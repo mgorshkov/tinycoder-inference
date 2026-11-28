@@ -14,7 +14,7 @@ cmake_minimum_required(VERSION 3.18.0)
 #   cmake --build build --config Release
 #   ctest --test-dir build            # when BUILD_TESTS=ON
 # ---------------------------------------------------------------------------
-project(tinycoder_inference VERSION 1.0.7 DESCRIPTION "High-Performant local inference engine" LANGUAGES CXX)
+project(tinycoder_inference VERSION 1.0.8 DESCRIPTION "High-Performant local inference engine" LANGUAGES CXX)
 enable_testing()
 
 # ---- Target architecture ----
@@ -176,6 +176,36 @@ if(ENABLE_CUDA AND TINYCODER_USER_CUDA_ARCHITECTURES)
     endif()
     unset(_tc_user_archs)
     unset(_tc_default_archs)
+endif()
+
+# Optional native architecture for the GPU in this build machine.  The shared
+# config ships a portable list (75;80;86) so one binary runs on Turing/Ampere;
+# on an Ada (89) or Blackwell (120) box that list has no native SASS, so every
+# launch depends on the driver JIT-ing the embedded PTX -- and when the driver
+# rejects that PTX (issue #16, sm_120 under WSL), no kernel runs at all.
+# scripts/build.sh detects the visible GPU and passes this; a CMake user can
+# pass -DTINYCODER_NATIVE_ARCH=120 directly.  It is appended to whatever list
+# was resolved above, never replaces it.
+set(TINYCODER_NATIVE_ARCH "" CACHE STRING
+    "Append this compute capability (e.g. 89 or 120) to CMAKE_CUDA_ARCHITECTURES")
+if(ENABLE_CUDA AND TINYCODER_NATIVE_ARCH)
+    string(REGEX REPLACE "[-].*$" "" _tc_native "${TINYCODER_NATIVE_ARCH}")
+    if(_tc_native MATCHES "^[0-9]+$" AND _tc_native GREATER_EQUAL 75)
+        list(FIND CMAKE_CUDA_ARCHITECTURES "${_tc_native}" _tc_native_idx)
+        if(_tc_native_idx EQUAL -1)
+            list(APPEND CMAKE_CUDA_ARCHITECTURES "${_tc_native}")
+            message(STATUS "tinycoder: appended native arch sm_${_tc_native} "
+                           "for this build machine")
+        else()
+            message(STATUS "tinycoder: native arch sm_${_tc_native} already in "
+                           "the CUDA architecture list")
+        endif()
+    else()
+        message(WARNING "tinycoder: TINYCODER_NATIVE_ARCH='${TINYCODER_NATIVE_ARCH}' "
+                        "is not a compute capability >= 75; ignored")
+    endif()
+    unset(_tc_native)
+    unset(_tc_native_idx)
 endif()
 
 # The shared Config.cmake requests CUDA C++20 unconditionally. CMake only knows
@@ -384,6 +414,25 @@ target_compile_definitions(tinycoder_core PRIVATE
 # CUDA configuration for the core library
 if(ENABLE_CUDA)
     target_compile_definitions(tinycoder_core PUBLIC USE_CUDA)
+    # The kernel self-test names the architectures this binary carries, so a
+    # failed launch can say "device sm_120, binary sm_75,80,86,89" instead of
+    # just returning cudaErrorNoKernelImageForDevice.  Normalize the CMake list
+    # ("75;80-real;86") to a comma string ("75,80,86").
+    set(TINYCODER_CUDA_ARCHS_TEXT "")
+    foreach(_tc_arch IN LISTS CMAKE_CUDA_ARCHITECTURES)
+        string(REGEX REPLACE "[-].*$" "" _tc_arch_num "${_tc_arch}")
+        if(_tc_arch_num MATCHES "^[0-9]+$")
+            if(TINYCODER_CUDA_ARCHS_TEXT STREQUAL "")
+                set(TINYCODER_CUDA_ARCHS_TEXT "${_tc_arch_num}")
+            else()
+                string(APPEND TINYCODER_CUDA_ARCHS_TEXT ",${_tc_arch_num}")
+            endif()
+        endif()
+    endforeach()
+    if(NOT TINYCODER_CUDA_ARCHS_TEXT STREQUAL "")
+        target_compile_definitions(tinycoder_core PRIVATE
+            TINYCODER_CUDA_ARCHS="${TINYCODER_CUDA_ARCHS_TEXT}")
+    endif()
     set_target_properties(tinycoder_core PROPERTIES
         CUDA_SEPARABLE_COMPILATION ON
     )

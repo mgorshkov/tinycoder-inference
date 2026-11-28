@@ -816,6 +816,7 @@ bool launchQGemm(int type, const void *wq, const float *x, float *out,
             static_cast<uint32_t>(actStride));
     cudaError_t qe = cudaGetLastError();
     if (qe != cudaSuccess) {
+        latchCudaFault("kQuantizeQ8K_Batch", qe);
         std::fprintf(stderr, "kQuantizeQ8K_Batch: %s\n",
                      cudaGetErrorString(qe));
         return false;
@@ -843,6 +844,7 @@ bool launchQGemm(int type, const void *wq, const float *x, float *out,
     }
     cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
+        latchCudaFault("kQGemmKxQ8K", e);
         std::fprintf(stderr, "kQGemmKxQ8K: %s\n", cudaGetErrorString(e));
         return false;
     }
@@ -935,7 +937,7 @@ bool launchQGemvQ81(int type, const void *wq, const uint8_t *q81,
         default:
             return false;
     }
-    return cudaGetLastError() == cudaSuccess;
+    return checkCudaLaunch("launchQGemv") == cudaSuccess;
 }
 
 bool launchQGemvFusedGUQ81(int type, const void *wg, const void *wu,
@@ -959,7 +961,7 @@ bool launchQGemvFusedGUQ81(int type, const void *wg, const void *wu,
     } else {
         return false;
     }
-    return cudaGetLastError() == cudaSuccess;
+    return checkCudaLaunch("launchQGemv") == cudaSuccess;
 }
 
 void launchQGemv(int type, const void *wq, const float *x, float *out,

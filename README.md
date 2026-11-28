@@ -14,10 +14,14 @@ only third-party code is non-inference plumbing: a shared CMake config and
 GoogleTest for unit tests (the CUDA Toolkit/cuBLAS is the system GPU runtime).
 All performance work is TinyCoder's own kernels.
 
-**GPU support.** The CUDA engine runs natively on **Turing, Ampere and Ada
-GPUs — including the RTX 2080 Ti, RTX 3090, RTX 4090 and RTX 5090** — plus newer
+**GPU support.** The CUDA engine runs natively on **Turing, Ampere, Ada and
+Blackwell GPUs — the RTX 2080 Ti, RTX 3090, RTX 4090 and RTX 5090** — plus newer
 architectures via forward-compatible PTX JIT, with runtime capability dispatch
-and a CPU fallback. See [Supported GPUs](#supported-gpus).
+and a CPU fallback. `./scripts/build.sh` detects the GPU it is building on and
+adds that architecture's native SASS (sm_89 on Ada, sm_120 on Blackwell with
+CUDA ≥ 12.8); a build that has to rely on PTX JIT proves the JIT works by
+launching a kernel before any weights are uploaded, and refuses to report a GPU
+result if it does not. See [Supported GPUs](#supported-gpus).
 
 ## Build & Install
 
@@ -45,7 +49,15 @@ TinyCoder builds and runs with only the base toolchain, but **both items below a
 ./scripts/build.sh --no-cuda                # CPU-only build (-DENABLE_CUDA=OFF)
 ./scripts/build.sh --cpu --no-tests         # CPU-only static lib, no tests/bench
 ./scripts/build.sh --no-clean               # reuse the existing build tree
+./scripts/build.sh --arch=75;80;86;89;120   # explicit kernel targets
 ```
+
+`build.sh` adds the visible GPU's compute capability to the portable default
+list when nvcc can target it, so building on a 4090/5090 produces native SASS
+for that card instead of depending on PTX JIT. `--arch=LIST` overrides the whole
+list (CMake syntax); `TINYCODER_CUDA_ARCHS` does the same from the environment.
+An explicit list passed to CMake (`-DCMAKE_CUDA_ARCHITECTURES=...`) still wins,
+and `-DTINYCODER_NATIVE_ARCH=89|120` appends one architecture to the default.
 
 The script **deletes the build tree first** (a stale `CMakeCache.txt` otherwise
 keeps describing an old configuration), configures CMake, builds
@@ -91,7 +103,10 @@ This installs the static library and headers (`install(TARGETS tinycoder_core �
 GPU performance against llama.cpp and exllamav3 — the comparison table, the measurement
 protocol, and the procedure used for the exllamav3 baseline — lives in
 [BENCHMARKS-2080TI.md](benchmarks/gpu/BENCHMARKS-2080TI.md), with the Ampere table in
-[BENCHMARKS-3090.md](benchmarks/gpu/BENCHMARKS-3090.md). CPU numbers for the same
+[BENCHMARKS-3090.md](benchmarks/gpu/BENCHMARKS-3090.md) and the Ada/Blackwell templates in
+[BENCHMARKS-4090.md](benchmarks/gpu/BENCHMARKS-4090.md) and
+[BENCHMARKS-5090.md](benchmarks/gpu/BENCHMARKS-5090.md) (row list and publication rules fixed;
+measurement cells stay empty until a card session runs the receipt). CPU numbers for the same
 checkpoints are in [BENCHMARKS-2X-XEON-E5-2686-V4.md](benchmarks/cpu/BENCHMARKS-2X-XEON-E5-2686-V4.md).
 
 ## Key Features
@@ -109,7 +124,7 @@ checkpoints are in [BENCHMARKS-2X-XEON-E5-2686-V4.md](benchmarks/cpu/BENCHMARKS-
   - **Attention** — warp flash attention (`kWarpAttention<HD>`, compile-time register accumulators, exactly `nHeads` warps) and the gated-delta-net recurrent kernels for qwen35's linear layers
   - **Decode capture** — the decode graph is captured into a CUDA graph (`TINYCODER_GPU_GRAPH`)
 - **EXL3 native kernels** — trellis reconstruct, GEMV and a fused prefill GEMM under [`cuda/exl3/`](src/cpp/core/cuda/exl3), with the cublasLt autotuned path as default and `TINYCODER_EXL3_LT=0` reproducing the older fixed-order k summation bit-for-bit
-- **Enabled by default** in builds compiled with `ENABLE_CUDA=ON`; all layers offloaded; automatic fallback to CPU when CUDA is unavailable or at the first forward error
+- **Enabled by default** in builds compiled with `ENABLE_CUDA=ON`; all layers offloaded; automatic fallback to CPU when CUDA is unavailable or at the first forward error. A kernel launch that never ran (no kernel image, rejected PTX, illegal launch) is latched and fails the forward, so a dead GPU path becomes a reported CPU fallback, never a fast but empty result; `tinycoder_bench --gpu` refuses to print numbers unless the GPU actually completed a forward
 - **Two offload modes for models that exceed VRAM**: hybrid partial offload keeps the whole model in RAM and mirrors the first `numGpuLayers` layers to the GPU, and the MoE path additionally streams experts for the 35B-A3B checkpoint through a layer arena while the dense body stays resident
 - Runtime controls: `TINYCODER_GPU=0` forces the CPU path, `TINYCODER_NGL` limits offload to N layers (unset → automatic VRAM fit), `TINYCODER_INT8_GEMM=0` disables the int8 prefill path, `TINYCODER_KV8=0` disables the int8 decode mirror (it follows the context plan by default), `TINYCODER_CONTEXT_KV8` pins the precision the planner may grant, `TINYCODER_GPU_VERBOSE=1` prints per-stage CUDA timings. Full list in [ENVIRONMENT.md](ENVIRONMENT.md).
 
@@ -121,8 +136,25 @@ The CUDA offload engine runs natively on **Turing, Ampere and Ada GPUs — inclu
 |---|---|---|---|
 | RTX 2080 Ti | Turing | sm_75 | Native SASS (`compute_75`) |
 | RTX 3090 | Ampere | sm_86 | Native SASS (`compute_86`) |
-| RTX 4090 | Ada | sm_89 | sm_86 SASS or embedded PTX JIT (build `-DCMAKE_CUDA_ARCHITECTURES=89` for native SASS) |
-| RTX 5090 | Blackwell | sm_120 | Embedded PTX JIT (build `-DCMAKE_CUDA_ARCHITECTURES=120` for native SASS) |
+| RTX 4090 | Ada | sm_89 | Native SASS when built on/for Ada (`./scripts/build.sh`, or `-DCMAKE_CUDA_ARCHITECTURES=89`); otherwise sm_86 SASS or PTX JIT |
+| RTX 5090 | Blackwell | sm_120 | Native SASS when built with CUDA ≥ 12.8 on/for Blackwell (`./scripts/build.sh`, or `-DCMAKE_CUDA_ARCHITECTURES=120`); otherwise PTX JIT |
+
+A card run is proved by `scripts/ada_blackwell_receipt.sh [86|89|120]`: it
+refuses a binary without that architecture's cubin, checks the static kernel
+budgets, runs the self-test, the text gate and the GGUF/EXL3 parity probes, and
+flags any throughput above the card's memory roof (a failure above 2x the
+file-size upper bound, a warning between 1x and 2x to verify the resident bytes).
+
+The engine launches one kernel (`GpuSelfTest.cu`) before uploading any weights.
+That launch is what turns a binary with no code for the device, or a driver that
+rejects the embedded PTX, into a named failure instead of a forward that
+"succeeds" with untouched logits. The diagnostic prints the device, the
+driver/runtime CUDA versions, and the architectures the binary carries. This is
+the defect behind issue #16: an sm_120 card under WSL silently executed no
+kernel and `tinycoder_bench` reported 2,184 tok/s on a 15.7 GB model (~19x the
+card's memory roof). On WSL, a CUDA toolkit newer than the Windows driver is the
+usual cause of a rejected PTX; update the driver or rebuild with a toolkit it
+supports, and prefer a native sm_120 build.
 
 ## Dependencies
 

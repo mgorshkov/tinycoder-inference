@@ -40,6 +40,7 @@
 #ifdef USE_CUDA
 
 #include "Int8Gemm.hpp"
+#include "gpu/GpuFault.hpp"
 
 #include "QuantBlocks.cuh"
 
@@ -573,10 +574,16 @@ namespace tinycoder::gpu {
                                  static_cast<uint32_t>(m));
                 return false;
             }
-            if (cudaGetLastError() != cudaSuccess) {
-                noteInt8Fallback("kernel launch error", type, static_cast<uint32_t>(n),
-                                 static_cast<uint32_t>(k), static_cast<uint32_t>(m));
-                return false;
+            {
+                const cudaError_t le = cudaGetLastError();
+                if (le != cudaSuccess) {
+                    latchCudaFault("int8 GEMM launch", le);
+                    noteInt8Fallback("kernel launch error", type,
+                                     static_cast<uint32_t>(n),
+                                     static_cast<uint32_t>(k),
+                                     static_cast<uint32_t>(m));
+                    return false;
+                }
             }
             if (ntiles % nblocks == 0) return true;
             // Fold the partial tiles stream-k split across blocks.
@@ -631,7 +638,7 @@ namespace tinycoder::gpu {
                 else
                     int8GemmFixupQ6KTile32<<<grid, fblock, 0, s>>>(out, fixup, k, n, m, n, m);
             }
-            return cudaGetLastError() == cudaSuccess;
+            return checkCudaLaunch("int8 gemm/gemv launch") == cudaSuccess;
         }
     }// namespace
 
@@ -800,6 +807,7 @@ namespace tinycoder::gpu {
         }
         const cudaError_t qerr = cudaGetLastError();
         if (qerr != cudaSuccess) {
+            latchCudaFault("int8 activation quantize", qerr);
             if (const char *dbg = std::getenv("TINYCODER_INT8_DBG"); dbg != nullptr)
                 std::fprintf(stderr,
                              "[int8] quantize launch error: %s (type=%u k=%u n=%u m=%u)\n",
@@ -935,7 +943,7 @@ namespace tinycoder::gpu {
         gemvQ4KFusedGUF32PlainCuda1<<<dim3((rows + 3) / 4), dim3(32, 4), 0, s>>>(
                 wg, wu, g_mvq, gout, uout, static_cast<int>(cols),
                 static_cast<int>(rows), 0);
-        return cudaGetLastError() == cudaSuccess;
+        return checkCudaLaunch("int8 gemm/gemv launch") == cudaSuccess;
     }
 
     bool int8GemvDualIQ2XS(const void *wg, const void *wu, const float *x,
@@ -954,7 +962,7 @@ namespace tinycoder::gpu {
         gemvIQ2XSFusedGUF32PlainCuda1<<<dim3((rows + 3) / 4), dim3(32, 4), 0, s>>>(
                 wg, wu, g_mvq, gout, uout, static_cast<int>(cols),
                 static_cast<int>(rows), 0);
-        return cudaGetLastError() == cudaSuccess;
+        return checkCudaLaunch("int8 gemm/gemv launch") == cudaSuccess;
     }
 
     bool int8GemvDualIQ3(const void *wg, const void *wu, const float *x,
@@ -973,7 +981,7 @@ namespace tinycoder::gpu {
         gemvIQ3XXSFusedGUF32PlainCuda1<<<dim3((rows + 3) / 4), dim3(32, 4), 0, s>>>(
                 wg, wu, g_mvq, gout, uout, static_cast<int>(cols),
                 static_cast<int>(rows), 0);
-        return cudaGetLastError() == cudaSuccess;
+        return checkCudaLaunch("int8 gemm/gemv launch") == cudaSuccess;
     }
 
     bool int8GemvExpert(int type, const void *w, const float *x, float *out,
@@ -997,7 +1005,7 @@ namespace tinycoder::gpu {
                                 static_cast<int>(colsPadded),
                                 static_cast<int>(quantRows),
                                 static_cast<void *>(s));
-        if (cudaGetLastError() != cudaSuccess) return false;
+        if (checkCudaLaunch("int8 gemv launch") != cudaSuccess) return false;
         const int strideY =
                 (xStride == 0) ? 0 : static_cast<int>(colsPadded / 32u);
         switch (type) {
@@ -1063,7 +1071,7 @@ namespace tinycoder::gpu {
             default:
                 return false;
         }
-        return cudaGetLastError() == cudaSuccess;
+        return checkCudaLaunch("int8 gemm/gemv launch") == cudaSuccess;
     }
 
     // Gate/up counterpart of int8GemvExpert, four rows per warp.
@@ -1093,7 +1101,7 @@ namespace tinycoder::gpu {
         gemvLaunchQuantizeQ8F32(x, g_mvq, static_cast<int>(cols),
                                 static_cast<int>(colsPadded), 1,
                                 static_cast<void *>(s));
-        if (cudaGetLastError() != cudaSuccess) return false;
+        if (checkCudaLaunch("int8 gemv launch") != cudaSuccess) return false;
         const int rows = static_cast<int>(rowsPer * nUsed);
         const int c = static_cast<int>(cols);
         const int rp = static_cast<int>(rowsPer);
@@ -1113,7 +1121,7 @@ namespace tinycoder::gpu {
             default:
                 return false;
         }
-        return cudaGetLastError() == cudaSuccess;
+        return checkCudaLaunch("int8 gemm/gemv launch") == cudaSuccess;
     }
 
     bool int8Gemv(int type, const void *w, const float *x, float *out,
@@ -1135,7 +1143,7 @@ namespace tinycoder::gpu {
                                 static_cast<int>(colsPadded),
                                 static_cast<int>(seqLen),
                                 static_cast<void *>(s));
-        if (cudaGetLastError() != cudaSuccess) return false;
+        if (checkCudaLaunch("int8 gemv launch") != cudaSuccess) return false;
         switch (type) {
             case kTypeQ4K_:
                 gemvLaunchQ4KF32Plain(
@@ -1208,7 +1216,7 @@ namespace tinycoder::gpu {
                         static_cast<void *>(s));
                 break;
         }
-        return cudaGetLastError() == cudaSuccess;
+        return checkCudaLaunch("int8 gemm/gemv launch") == cudaSuccess;
     }
 
 }// namespace tinycoder::gpu

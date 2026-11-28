@@ -34,6 +34,7 @@
 
 #include "EXL3Kernels.hpp"
 #include "GPUComputeInternal.hpp"
+#include "gpu/GpuSelfTest.hpp"
 
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
@@ -523,6 +524,24 @@ namespace tinycoder::gpu {
         if (!ensureCuda()) {
             errMsg = "CUDA runtime initialization failed";
             return false;
+        }
+        // One real launch before any weight is uploaded.  cudaGetDeviceProperties
+        // succeeds on a device this binary has no code for; the first launch is
+        // where a rejected PTX JIT (issue #16 on an sm_120 card) or a missing
+        // kernel image appears.  Failing here turns that into a CPU fallback
+        // with the device/build context in the message, instead of a forward
+        // that returns true with an untouched logits buffer.
+        {
+            std::string selfTestErr;
+            if (!gpuKernelSelfTest(selfTestErr)) {
+                errMsg = selfTestErr;
+                std::fprintf(stderr, "%s", selfTestErr.c_str());
+                return false;
+            }
+            // The self-test launch succeeded: forget any fatal code latched by
+            // an optional probe before this point.  From here on, a fatal
+            // launch error is the forward's fault and must stop it.
+            clearCudaFault();
         }
         // numGpuLayers defaults to numLayers; caller may pass a smaller value in
         // geom (via the numGpuLayers field below) for partial offload.

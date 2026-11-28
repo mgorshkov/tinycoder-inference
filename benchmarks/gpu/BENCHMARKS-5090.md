@@ -1,0 +1,140 @@
+# Benchmarking on RTX 5090: GPU Performance (TinyCoder vs llama.cpp)
+
+**Status: no row is published yet; every measurement cell below is intentionally
+empty.** This file is the card's template: the row list, the columns and the rules a
+number must satisfy are fixed here, so the first Blackwell session produces a table
+instead of a debate about what to measure. A cell may only be filled from a session that
+satisfies §2 on this card, in this repository; a figure from anywhere else is *reported*
+and goes in a footnote, never in the table.
+
+Per-card benchmark files: this one is the **RTX 5090** (32 GB, sm_120, GB202, 170 SMs,
+1792 GB/s nominal, 96 MB L2, 100 KB smem/SM, 99 KB opt-in per block, 48 warps/SM,
+`cp.async`, `mma.m16n8k32` int8, block-scaled `mxf4` MMA). Verify the smem limits on the
+card: `arch_check.py` assumes the values above, and `cudaDevAttrMaxSharedMemoryPerBlockOptin`
+is the authority. The reference box is [BENCHMARKS-2080TI.md](BENCHMARKS-2080TI.md); the
+other cards are [BENCHMARKS-3090.md](BENCHMARKS-3090.md) and
+[BENCHMARKS-4090.md](BENCHMARKS-4090.md). A number is only comparable within the file for
+the card it was measured on, and a row's baseline column must be measured on the same card
+in the same session.
+
+## 1. GPU comparison (TinyCoder vs llama.cpp / exllamav3)
+
+Columns follow the 2080 Ti / 3090 files: `tinycoder_bench --n-prompts 512 --n-gen 128`
+(**pp512 / tg128**), serial, no other tenant on the GPU. Values are tok/s; a blank row is
+not a result.
+
+| Model | File size | GPU mode TinyCoder | **TinyCoder pp512** | **TinyCoder tg128** | Baseline engine | **Baseline pp512** | **Baseline tg128** | decode % of memory roof | prefill % of int8 roof |
+|---|---|---|---|---|---|---|---|---|---|
+| [Qwen2.5-Coder-1.5B `q2_k`](https://huggingface.co/unsloth/Qwen2.5-Coder-1.5B-Instruct-GGUF/resolve/main/Qwen2.5-Coder-1.5B-Instruct-Q2_K.gguf) | 0.68 GB | full offload | — | — | llama.cpp | — | — | — | — |
+| [Qwen2.5-Coder-1.5B `iq3_xxs`](https://huggingface.co/ggml-org/Qwen2.5-Coder-1.5B-IQ3_XXS-GGUF/resolve/main/qwen2.5-coder-1.5b-iq3_xxs-imat.gguf) | 0.67 GB | full offload | — | — | llama.cpp | — | — | — | — |
+| [Qwen3.5-4B `Q4_K_M`](https://huggingface.co/LocalScribe/Qwen3.5-4B-Q4_K_M.gguf/resolve/main/Qwen3.5-4B-Q4_K_M.gguf) | 2.6 GB | full offload | — | — | llama.cpp | — | — | — | — |
+| [Qwen2.5-Coder-7B `iq2_s`](https://huggingface.co/ThomasBaruzier/Qwen2.5-Coder-7B-Instruct-GGUF/resolve/main/Qwen2.5-Coder-7B-Instruct-IQ2_S.gguf) | 2.6 GB | full offload | — | — | llama.cpp | — | — | — | — |
+| [Qwen2.5-Coder-7B `iq3_xxs`](https://huggingface.co/ThomasBaruzier/Qwen2.5-Coder-7B-Instruct-GGUF/resolve/main/Qwen2.5-Coder-7B-Instruct-IQ3_XXS.gguf) | 3.1 GB | full offload | — | — | llama.cpp | — | — | — | — |
+| [Ternary-Bonsai-2-27B `pq2_0` (Prism)](https://huggingface.co/prism-ml/Ternary-Bonsai-2-27B-gguf/resolve/main/Ternary-Bonsai-2-27B-PQ2_0.gguf) | 7.2 GB | full offload | — | — | PrismML llama.cpp (fork) | — | — | — | — |
+| [Ternary-Bonsai-2-27B `ptq1_0` (Prism)](https://huggingface.co/prism-ml/Ternary-Bonsai-2-27B-gguf/resolve/main/Ternary-Bonsai-2-27B-PTQ1_0.gguf) | 5.9 GB | full offload | — | — | PrismML llama.cpp (fork) | — | — | — | — |
+| [Ornith-1.5-9B `q4_k_m`](https://huggingface.co/bartowski/Ornith-1.5-9B-GGUF/resolve/main/Ornith-1.5-9B-Q4_K_M.gguf) | 5.9 GB | full offload | — | — | llama.cpp | — | — | — | — |
+| [Ornith-1.5-35B-A3B `q8_0`](https://huggingface.co/AtomicChat/Ornith-1.5-35B-A3B-GGUF/resolve/main/Ornith-1.5-35B-A3B-Q8_0.gguf) | 36.9 GB | hybrid (native Q8_0 experts on CPU + staged GPU slices) ¹ | — | — | llama.cpp `-ncmoe 99` | — | — | — | — |
+| [Inkling-2-Mini `iq2_xxs`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/Inkling-2-Mini-UD-IQ2_XXS.gguf) | 8.5 GB | full offload (`TINYCODER_INKLING_GPU=1`) | — | — | llama.cpp, Unsloth branch | — | — | — | — |
+| [Qwen3.8-27B EXL3 `1.60bpw`](https://huggingface.co/turboderp/Qwen3.8-27B-exl3/tree/SC_1.60bpw_H3) | 9.0 GB | full offload | — | — | exllamav3 1.6.6 | — | — | — | — |
+
+The last two columns are the reason this file exists. Absolute tok/s says nothing about
+whether the kernels are good on this card; the ratio against the **measured** roof does.
+The 5090's nominal peaks are 1792 GB/s and 419 TOPS int8 (dense); the
+session must measure the card's delivered memory bandwidth and int8 tensor roof in its
+own run, and the percentages use the measured numbers. Decode % = resident weight bytes ×
+tg128 / measured GB/s; prefill % = 2 × params × pp512 / measured TOPS.
+
+¹ Ornith-1.5-35B-A3B is 36.9 GB and does not fit a 32 GB 5090. The current default is
+native Q8_0 experts on the CPU with a per-layer staged slice on the GPU, the same
+placement as llama.cpp `-ncmoe 99`; it is a hybrid row, not a full-offload one, and its
+percentage cells stay blank unless both sides use the same quantisation and residency.
+
+## 2. What a row must satisfy before it is published
+
+Same rules as the 2080 Ti and 3090 files, plus the Blackwell-specific ones:
+
+1. **The text gate passes on the same tree and the same checkpoint**:
+   `./scripts/text_gate.sh`. A skip is a failure; a row whose shape is not on the
+   `AnswersQuestion` allow-list in `unit_tests/ModelTest.cpp` has no gate and cannot be
+   published.
+2. **The build contains native sm_120 SASS.** This is the rule issue #16 makes
+   non-negotiable: a binary carrying only sm_75/80/86 has no code for an sm_120 device,
+   and the PTX JIT that used to cover it can be rejected by the driver. Record the
+   configure line and check
+   `cuobjdump --list-elf build/benchmarks/tinycoder_bench | grep sm_120` with the
+   `cuobjdump` from the toolkit that built it (CUDA 12.4's cannot read sm_120).
+   `./scripts/build.sh` appends the visible GPU's arch when nvcc supports it; sm_120
+   needs CUDA ≥ 12.8.
+3. **The physics check passes**: `2 * params * tok_s / 1e12` (prefill, against the
+   measured int8 roof) and `weight_bytes * tok_s / 1e9` (decode, against the measured
+   memory roof). A number above the card's roof is a bug, not a win. The issue-16
+   report was 2,184 tok/s on 15.7 GB — ~19x the roof — and it was a dead GPU path.
+4. **Interleaved, three runs, spread reported**, with the card's clock and memory
+   temperature in the session log.
+5. **No silent fallback.** `tinycoder_bench` must print `[bench] compute path: GPU`, and
+   `--gpu` must complete; a dead GPU path exits 2 before any numbers. The resolved
+   kernel per projection is recorded (see §5), and the fallback counter must read zero
+   for a published row.
+6. **The toolkit and driver are recorded, and the kernel self-test passed.** The
+   self-test prints the driver's CUDA version and the runtime the binary was built
+   with; on WSL the driver is the Windows one, and a toolkit newer than that driver is
+   the failure mode that produced issue #16. A matching pair, recorded, is part of the
+   row.
+
+A row measured elsewhere is **reported**, never published: it may be tabulated in a
+footnote once the card and protocol are known, and it becomes a published row only after
+a session in this repository satisfies all six rules on that card.
+
+## 3. Protocol and build recipe
+
+```bash
+./scripts/build.sh                          # adds sm_120 when nvcc >= 12.8
+# or explicitly, for a cross-build:
+cmake -B build-5090 -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=120
+cmake --build build-5090 --target tinycoder_core tinycoder_bench -j 20 || exit 1
+"$(dirname "$(command -v nvcc)")/cuobjdump" --list-elf \
+    build-5090/benchmarks/tinycoder_bench | grep sm_120
+```
+
+Use the `cuobjdump` from the toolkit that built the binary — the system CUDA 12.4 one
+cannot read an sm_120 cubin. A 13.2 toolkit was verified on the reference box: `nvcc 13.2.51`, native sm_120,
+`arch_check` clean on the Blackwell cubin, and the same binary still runs sm_75. The
+toolkit must not be newer than the driver (the self-test reports both); on WSL the
+Windows driver is the limiting one. Benchmark protocol is identical to the 2080 Ti file:
+`--n-prompts 512 --n-gen 128 --threads 36`, serial, one process at a time, three runs,
+spread reported.
+
+## 4. Baselines on this card
+
+Each baseline must be built for `sm_120` and run on this card, in the same session:
+
+- **llama.cpp**: `-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=120`, `llama-bench -p 512
+  -n 128 -t 36 -r 1` (repeat interleaved with TinyCoder).
+- **PrismML fork** (the two Bonsai rows; stock llama.cpp cannot load either packing):
+  same build flags, `scripts/bonsai_baseline_bench.sh`.
+- **exllamav3 1.6.6** (EXL3 row): `scripts/exl3_baseline_bench.py`, with
+  `max_chunk_size` and `Cache(max_num_tokens=...)` equal and a multiple of 256.
+
+## 5. How this table gets filled
+
+One session, scripted end to end by
+[`scripts/ada_blackwell_receipt.sh`](../../scripts/ada_blackwell_receipt.sh):
+
+```bash
+./scripts/build.sh
+scripts/ada_blackwell_receipt.sh 120
+```
+
+The receipt reads `TC_BUILD` (default `build`); if you used the manual
+`cmake -B build-5090` recipe above, run it as
+`TC_BUILD=build-5090 scripts/ada_blackwell_receipt.sh 120`.
+
+It refuses a binary without an sm_120 cubin, runs `arch_check.py` for the card's
+architecture, runs the kernel self-test and the text gate, benchmarks each gated row
+three times with `--gpu`, and writes a physics-checked `RECEIPT.md`. Fill this table from
+that receipt, mark `Status: published` only when §2 holds for every row, and record the
+commit, toolkit, driver, clocks and measured roofs in the session log. If a row's text
+gate fails, its cells stay empty — a fast row that cannot answer a question is not a
+result.
+
+Back to the [README](../../README.md).

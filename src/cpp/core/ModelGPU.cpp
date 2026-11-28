@@ -28,6 +28,7 @@ SOFTWARE.
 
 #include "GGUFLoader.hpp"
 #include "GPUCompute.hpp"
+#include "gpu/GpuFault.hpp"
 #include "ModelInternal.hpp"
 
 #include <algorithm>
@@ -1135,17 +1136,58 @@ namespace tinycoder {
                      bool computeAllLogits, float *logitsOut, std::string &err) {
             std::lock_guard<std::mutex> lk(mtx_);
             if (!uploaded_) {
-                if (!ensureUploadedLocked(m, err)) return false;
+                if (!ensureUploadedLocked(m, err)) {
+                    gpuSessionOk_.store(false, std::memory_order_relaxed);
+                    return false;
+                }
+                clearCudaFault();
             }
+            // Start from a clean last-error slot: handled CUDA errors (a
+            // cudaMalloc that fell back, an allocation probe) are supposed to
+            // stay in that slot, and they must not be mistaken for a fault of
+            // this forward.
+            (void) cudaGetLastError();
+            bool ok;
             if (m.config_.architecture == ARCH_QWEN35MOE) {
-                return gpu_.forwardQwen35MoePrefix(tokens, computeAllLogits,
-                                                   logitsOut, err);
+                ok = gpu_.forwardQwen35MoePrefix(tokens, computeAllLogits,
+                                                 logitsOut, err);
+            } else if (m.config_.architecture == ARCH_QWEN35) {
+                ok = gpu_.forwardQwen35Prefix(tokens, computeAllLogits,
+                                              logitsOut, err);
+            } else {
+                ok = gpu_.forward(tokens, computeAllLogits, logitsOut, err);
             }
-            if (m.config_.architecture == ARCH_QWEN35) {
-                return gpu_.forwardQwen35Prefix(tokens, computeAllLogits, logitsOut,
-                                                err);
+            // A launch that never ran (no kernel image / rejected PTX) leaves
+            // the runtime's last-error slot set and the output buffer untouched.
+            // Without this check the forward returns true, the decoder reads
+            // stale logits, and the benchmark times launches that all failed --
+            // the issue #16 report (2,184 tok/s on a 15.7 GB model).
+            if (ok) {
+                latchCudaFault("GPU forward", cudaGetLastError());
+                if (cudaFaulted()) {
+                    err = cudaFaultText();
+                    ok = false;
+                }
+            } else if (err.empty() && cudaFaulted()) {
+                err = cudaFaultText();
             }
-            return gpu_.forward(tokens, computeAllLogits, logitsOut, err);
+            if (!ok && !gpu_.contextFull()) {
+                // A refused window is a request problem, not a GPU fault; the
+                // caller reports it separately.
+                std::fprintf(stderr, "[gpu] forward failed: %s\n",
+                             err.empty() ? "no detail" : err.c_str());
+            }
+            gpuSessionOk_.store(ok, std::memory_order_relaxed);
+            return ok;
+        }
+
+        // True only after a forward actually completed on the GPU.  The bench
+        // uses it to refuse to publish CPU numbers for a run that asked for
+        // the GPU path.
+        bool gpuPathActive() {
+            std::lock_guard<std::mutex> lk(mtx_);
+            return uploaded_ && !gpuUnavailable_ &&
+                   gpuSessionOk_.load(std::memory_order_relaxed);
         }
 
         // ---- Option D: build the static resident-expert policy (all trunks
@@ -1438,7 +1480,16 @@ namespace tinycoder {
         // Public entry for explicit pre-upload (Model::gpuUploadIfEnabled).
         bool uploadIfEnabled(Model &m, std::string &err) {
             std::lock_guard<std::mutex> lk(mtx_);
-            return ensureUploadedLocked(m, err);
+            const bool ok = ensureUploadedLocked(m, err);
+            if (ok) {
+                // The upload's optional probes (expert-cache build, format
+                // experiments) are allowed to fail and fall back; only the
+                // kernel self-test gates the device, and it already ran.  A
+                // fatal code latched by a handled probe must not fail the first
+                // forward of a healthy upload.
+                clearCudaFault();
+            }
+            return ok;
         }
 
         void destroy() {
@@ -1460,6 +1511,9 @@ namespace tinycoder {
         // armed: the callback is registered on gpu_ and the expert matrices are
         // NOT uploaded.  Guards the retry from firing more than once.
         bool moeCpuEnabled_ = false;
+        // Set true after a forward completed on the GPU, false on any failed
+        // or faulted one.  Read by Model::gpuPathActive()/tinycoder_bench.
+        std::atomic<bool> gpuSessionOk_{false};
         gpu::GPUModel gpu_;
     };
 
@@ -1520,6 +1574,11 @@ namespace tinycoder {
         if (!gpuState_ || !gpuState_->adapter) return 0;
         std::lock_guard<std::mutex> lk(gpuState_->adapter->mtx_);
         return gpuState_->adapter->gpu_.numGpuLayers();
+    }
+
+    bool Model::gpuPathActive() const {
+        if (!gpuState_ || !gpuState_->adapter) return false;
+        return gpuState_->adapter->gpuPathActive();
     }
 
     bool Model::gpuCopyHiddenOut(float *hiddenOut, uint32_t seqLen,

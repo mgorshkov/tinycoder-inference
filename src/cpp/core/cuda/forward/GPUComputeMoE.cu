@@ -3343,13 +3343,18 @@ namespace tinycoder::gpu {
                         }
                         // Same warp-per-row kernel as the chunk prefill (seqLen=1
                         // iteration) so batch and sequential are identical.
-                        kQ35GdnWarpScan<128><<<nVHeads * 32u, 128, 0, g_stream>>>(
-                                s.qN, s.kN, s.vN,
-                                s.q35Beta + static_cast<size_t>(st) * nVHeads,
-                                s.q35GateV + static_cast<size_t>(st) * nVHeads,
-                                q35GdnState,
-                                s.gdnOut + static_cast<size_t>(st) * valueDim, nVHeads,
-                                valueDim, 1, invSqrtV);
+                        // MAXBLK=8 is the occupancy budget (<=64 registers):
+                        // 12.4 reached 61 on its own, 13.2 chose 88 (5 blocks)
+                        // unless bounded.  The kernel is latency-bound, so the
+                        // resident-warp count is the lever.
+                        kQ35GdnWarpScan<128, 4u, 1u, true, false, 8u>
+                                <<<nVHeads * 32u, 128, 0, g_stream>>>(
+                                        s.qN, s.kN, s.vN,
+                                        s.q35Beta + static_cast<size_t>(st) * nVHeads,
+                                        s.q35GateV + static_cast<size_t>(st) * nVHeads,
+                                        q35GdnState,
+                                        s.gdnOut + static_cast<size_t>(st) * valueDim, nVHeads,
+                                        valueDim, 1, invSqrtV);
                     }
                 }
                 {
