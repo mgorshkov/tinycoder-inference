@@ -230,6 +230,12 @@ namespace tinycoder {
         /// the partial-offload continuation to know where the CPU starts.
         uint32_t gpuNGpuLayers() const;
 
+        /// @brief True only after a forward actually completed on the GPU
+        /// (upload succeeded, self-test passed, no fatal launch error).  A run
+        /// that asked for --gpu must check this before publishing a number,
+        /// otherwise a CPU fallback is reported as if it were a GPU result.
+        bool gpuPathActive() const;
+
         /// @brief Copy the GPU hidden state (after the offloaded layer prefix)
         /// back to the host for the CPU continuation (partial offload).
         bool gpuCopyHiddenOut(float *hiddenOut, uint32_t seqLen,

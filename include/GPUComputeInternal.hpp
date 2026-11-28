@@ -79,6 +79,10 @@ SOFTWARE.
 // (byte-identical to the host tables in GridTables.cpp, GridTablesIQ3S.cpp
 // and GGMLDequantize.hpp; auto-generated into this header).
 #include "GridTablesDevice.hpp"
+// Process-wide fatal-launch latch.  Included at file scope, outside the
+// anonymous namespace below, so GemmDispatch/ModelGPU and the fragments see
+// the same instance.
+#include "gpu/GpuFault.hpp"
 
 #include <cublas_v2.h>
 #include <cuda_fp16.h>

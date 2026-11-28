@@ -12,9 +12,10 @@ row until §2 is satisfied.
 
 Per-card benchmark files: this one is the **RTX 3090** (24 GB, sm_86, GA102, 82 SMs,
 936 GB/s, 100 KB smem/SM, 99 KB opt-in per block, `cp.async`, `mma.m16n8k32` int8).
-The reference box is [BENCHMARKS-2080TI.md](BENCHMARKS-2080TI.md); a number is only
-comparable within the file for the card it was measured on, and a row's baseline column
-must be measured on the same card in the same session.
+The reference box is [BENCHMARKS-2080TI.md](BENCHMARKS-2080TI.md); the newer cards have
+[BENCHMARKS-4090.md](BENCHMARKS-4090.md) and [BENCHMARKS-5090.md](BENCHMARKS-5090.md)
+templates. A number is only comparable within the file for the card it was measured on,
+and a row's baseline column must be measured on the same card in the same session.
 
 ## 1. GPU comparison (TinyCoder vs llama.cpp / exllamav3)
 

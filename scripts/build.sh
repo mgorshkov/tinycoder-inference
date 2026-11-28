@@ -52,6 +52,17 @@
 #   TINYCODER_BUILD_DIR   Build tree (default: build)
 #   TINYCODER_JOBS        Parallel compile jobs (default: all logical CPUs)
 #
+# CUDA architecture:
+#   --arch=LIST      kernel targets, CMake syntax (e.g. --arch=75;80;86;89;120).
+#                    Default: the portable list from the shared CMake config
+#                    (75;80;86) plus the compute capability of the GPU visible
+#                    on THIS machine when nvcc can target it.  Native SASS for
+#                    the card you build on is the difference between working and
+#                    relying on PTX JIT: an sm_120 card whose driver rejects the
+#                    embedded PTX fails every launch (issue #16).  sm_120 needs
+#                    CUDA >= 12.8, sm_89 needs >= 11.8.
+#   TINYCODER_CUDA_ARCHS  environment override for --arch.
+#
 # SIMD (each can be --X to enable or --no-X to disable):
 #   --sse2 / --no-sse2
 #   --avx  / --no-avx
@@ -82,6 +93,8 @@ BUILD_DIR="${TINYCODER_BUILD_DIR:-build}"
 # of __dp4a errors.  --no-clean / --incremental / TINYCODER_CLEAN=0 opt out.
 CLEAN="${TINYCODER_CLEAN:-1}"
 EXTRA_CMAKE_ARGS=()
+# Explicit kernel targets (CMake syntax).  Empty = portable default + native.
+CUDA_ARCHS="${TINYCODER_CUDA_ARCHS:-}"
 
 # ---- Parallelism ----
 # Use as many cores as possible: default to the number of logical CPUs the OS
@@ -99,6 +112,35 @@ detect_jobs() {
 }
 JOBS="${TINYCODER_JOBS:-${JOBS:-$(detect_jobs)}}"
 [[ "${JOBS}" =~ ^[1-9][0-9]*$ ]] || JOBS=1
+
+# Compute capability of the first visible GPU as CMake spells it ("75", "120").
+# Empty when there is no driver/GPU; the build then keeps the portable list.
+detect_gpu_arch() {
+    command -v nvidia-smi >/dev/null 2>&1 || return 0
+    local cc
+    cc="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null |
+        head -1 | tr -d '[:space:]')"
+    [[ "${cc}" =~ ^([0-9]+)\.([0-9]+)$ ]] || return 0
+    printf '%s%s' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+}
+
+# Does this nvcc know the architecture?  Version thresholds move between
+# toolkits (sm_120 arrived in 12.8), so ask the compiler instead of parsing a
+# version number.
+toolkit_supports_arch() {
+    local arch="$1" tmp rc
+    command -v nvcc >/dev/null 2>&1 || return 1
+    tmp="$(mktemp -d 2>/dev/null)" || return 1
+    printf '__global__ void tc_arch_probe() {}\n' > "${tmp}/probe.cu"
+    if nvcc -arch="sm_${arch}" -cubin -o "${tmp}/probe.cubin" \
+        "${tmp}/probe.cu" >/dev/null 2>&1; then
+        rc=0
+    else
+        rc=1
+    fi
+    rm -rf -- "${tmp}"
+    return "${rc}"
+}
 
 usage() {
     sed -n '2,100p' "$0" | sed 's/^# \{0,1\}//'
@@ -136,6 +178,9 @@ for arg in "$@"; do
         --no-clean|--incremental)
             CLEAN=0
             ;;
+        --arch=*)
+            CUDA_ARCHS="${arg#--arch=}"
+            ;;
         --help|-h)
             usage
             exit 0
@@ -165,6 +210,31 @@ for arg in "$@"; do
             ;;
     esac
 done
+
+# ---- CUDA kernel targets ----
+# An explicit list wins.  Otherwise keep the portable list and add the GPU this
+# machine will run on, so an Ada/Blackwell build carries native SASS instead of
+# depending on PTX JIT (whose failure mode is "no kernel runs", not a warning).
+DETECTED_ARCH=""
+if [[ "${CUDA_FLAGS}" == "-DENABLE_CUDA=ON" ]]; then
+    if [[ -n "${CUDA_ARCHS}" ]]; then
+        EXTRA_CMAKE_ARGS+=("-DCMAKE_CUDA_ARCHITECTURES=${CUDA_ARCHS}")
+        echo "CUDA kernels: explicit targets ${CUDA_ARCHS}"
+    else
+        DETECTED_ARCH="$(detect_gpu_arch)"
+        if [[ -n "${DETECTED_ARCH}" ]]; then
+            if toolkit_supports_arch "${DETECTED_ARCH}"; then
+                EXTRA_CMAKE_ARGS+=("-DTINYCODER_NATIVE_ARCH=${DETECTED_ARCH}")
+                echo "CUDA kernels: portable default + native sm_${DETECTED_ARCH}"
+            else
+                echo "WARNING: this nvcc cannot target the visible sm_${DETECTED_ARCH};"
+                echo "         the build will rely on PTX JIT.  For native SASS use"
+                echo "         a toolkit that supports it (sm_120 needs CUDA >= 12.8),"
+                echo "         or pass --arch=<supported list>."
+            fi
+        fi
+    fi
+fi
 
 ROOT_DIR="$(readlink -f "$(dirname "$BASH_SOURCE")/..")"
 cd "${ROOT_DIR}"

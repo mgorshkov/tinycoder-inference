@@ -1374,13 +1374,19 @@ namespace tinycoder::exl3gpu {
             for (int i = 0; i < 8; ++i) f[i] = decodeCode(w[i] & 0xffffu, CB);
         }
 
+        // 3 blocks/SM at 256 threads is the geometry the arch_check budget
+        // records (<=85 registers).  CUDA 13.2 allocated 97-104 registers here
+        // without a bound (12.4 used 75), which placed 2 blocks/SM; the bound
+        // restores the contract and removes the toolkit-dependent occupancy.
+        // This is the opt-in V1 decode path (TINYCODER_EXL3_GEMV=1).
         template<int CB, int SPLIT, bool GENERIC>
-        __global__ void exl3FusedMatVec(const uint16_t *__restrict__ trellis,
-                                        const float *__restrict__ suh,
-                                        uint32_t k, uint32_t K,
-                                        uint32_t tilesN, uint32_t tileU16,
-                                        const float *__restrict__ x,
-                                        float *__restrict__ z) {
+        __global__ void __launch_bounds__(256, 3)
+                exl3FusedMatVec(const uint16_t *__restrict__ trellis,
+                                const float *__restrict__ suh,
+                                uint32_t k, uint32_t K,
+                                uint32_t tilesN, uint32_t tileU16,
+                                const float *__restrict__ x,
+                                float *__restrict__ z) {
             constexpr int TPB = 8 / SPLIT;
             const int warp = threadIdx.x >> 5;
             const int lane = threadIdx.x & 31;

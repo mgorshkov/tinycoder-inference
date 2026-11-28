@@ -333,8 +333,9 @@ PATH=/tmp/exl3venv/bin:$PATH /tmp/exl3venv/bin/python scripts/exl3_ask.py <check
 
 ## Versioning and commits
 
-- A feature is developed as **one commit** on a branch whose name is the new tinycoder version
-  number (for example `1.0.4`).
+- A feature is developed as **one commit** on a branch whose name describes the task, not the
+  release version (for example `3090-optimization`, `native-moe-experts`, `ada-blackwell-support`).
+  The version belongs in the release commit and its tag, not in the branch name.
 - Squash all changes for that feature into that single commit; do not leave a chain of WIP commits.
 - While the feature is unreleased, new changes are **amended** to the existing commit
   (`git commit --amend`) rather than added as a second commit.

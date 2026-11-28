@@ -53,12 +53,12 @@ namespace {
 
     struct BenchOpts {
         std::string modelPath;
-        int32_t nPrompts = 512; // prompt token count
-        int32_t nGen = 128;     // generated token count
-        int32_t reps = 5;       // warm repeats
-        int32_t threads = 0;    // 0 = recommendedThreadCount()
-        uint32_t ctx = 0;        // --ctx: requested window, 0 = auto (2048)
-        int forceGpu = -1;       // --gpu = 1, --cpu/--no-gpu = 0, unset = -1
+        int32_t nPrompts = 512;// prompt token count
+        int32_t nGen = 128;    // generated token count
+        int32_t reps = 5;      // warm repeats
+        int32_t threads = 0;   // 0 = recommendedThreadCount()
+        uint32_t ctx = 0;      // --ctx: requested window, 0 = auto (2048)
+        int forceGpu = -1;     // --gpu = 1, --cpu/--no-gpu = 0, unset = -1
     };
 
     double nowMs() {
@@ -160,8 +160,8 @@ namespace {
     }
 
     struct RepResult {
-        double ms = 0.0;    // decode loop wall time (excludes prefill)
-        int32_t tokens = 0; // generated tokens this rep
+        double ms = 0.0;   // decode loop wall time (excludes prefill)
+        int32_t tokens = 0;// generated tokens this rep
     };
 
     // TINYCODER_TOKEN_TIMES=1: per-token decode timing. One summary line answers
@@ -274,7 +274,7 @@ namespace {
                      argv0);
     }
 
-} // namespace
+}// namespace
 
 int main(int argc, char **argv) {
     BenchOpts opt;
@@ -371,6 +371,22 @@ int main(int argc, char **argv) {
                  model.config().hiddenSize, model.config().intermediateSize,
                  model.config().vocabSize);
 
+    // --gpu is a promise about the numbers that follow.  Upload (and the
+    // kernel self-test inside it) before the warmup so a binary with no code
+    // for this device fails here instead of after a multi-minute CPU prefill.
+#ifdef USE_CUDA
+    if (opt.forceGpu == 1) {
+        std::string upErr;
+        if (!model.gpuUploadIfEnabled(&upErr)) {
+            std::fprintf(stderr,
+                         "[bench] --gpu was requested but the GPU path could "
+                         "not be initialised%s%s\n",
+                         upErr.empty() ? "" : ": ", upErr.c_str());
+            return 2;
+        }
+    }
+#endif
+
     const auto prompt = buildPrompt(opt.nPrompts);
     const int32_t vocab = static_cast<int32_t>(model.config().vocabSize);
 
@@ -394,6 +410,23 @@ int main(int argc, char **argv) {
                      "  warmup (COLD): %d tg tok in %.1f ms (%.1f tg tok/s); "
                      "prefill %d tok in %.1f ms (%.1f pp tok/s)\n",
                      r.tokens, r.ms, coldTg, opt.nPrompts, prefillMs, coldPp);
+    }
+
+    // Which path produced the warmup?  A CUDA build falls back to the CPU on a
+    // GPU fault (that is by design), and a benchmark that does not say so
+    // reports CPU numbers under a GPU heading.  With --gpu, a fallback is a
+    // failed run, not a result.
+    {
+        const bool gpuActive = model.gpuPathActive();
+        std::fprintf(stderr, "[bench] compute path: %s\n",
+                     gpuActive ? "GPU" : "CPU");
+        if (opt.forceGpu == 1 && !gpuActive) {
+            std::fprintf(stderr,
+                         "[bench] --gpu was requested but the GPU path did not "
+                         "complete a forward; refusing to report CPU numbers. "
+                         "See the [gpu] diagnostics above.\n");
+            return 2;
+        }
     }
 
     // ---- Measured reps ----

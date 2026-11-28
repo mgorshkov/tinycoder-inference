@@ -81,8 +81,11 @@ BUDGETS = {
     # slot to three registers.
     r"exl3GemvK1ILi2ELi8ELi4ELi0ELi1E": {"max_regs": 64, "min_blocks": 4},
     r"exl3GemvV3ILi2ELi8ELi4ELi2E": {"max_regs": 64, "min_blocks": 4},
-    # The opt-in TINYCODER_EXL3_GEMV=1 path: 68 registers, 3 blocks.M.
-    r"exl3FusedMatVec": {"max_regs": 72, "min_blocks": 3},
+    # The opt-in TINYCODER_EXL3_GEMV=1 V1 path.  The contract is 3 blocks/SM at
+    # 256 threads, i.e. <= 65536/(256*3) = 85 registers; the kernel carries
+    # __launch_bounds__(256, 3).  12.4 used 75 registers, 13.2 used 104 without
+    # the bound; the ceiling is the 3-block bound, not the old observed count.
+    r"exl3FusedMatVec": {"max_regs": 85, "min_blocks": 3},
     # EXL3 fused prefill: 128 registers, 2 blocks/SM, ~16 warps of 48.
     r"gemmFusedHmmaT": {"max_regs": 128, "min_blocks": 2},
 }
