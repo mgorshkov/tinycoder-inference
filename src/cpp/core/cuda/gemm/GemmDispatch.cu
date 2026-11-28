@@ -41,6 +41,8 @@
 
 #include "Int8Gemm.hpp"
 
+#include "QuantBlocks.cuh"
+
 #include <cuda_runtime.h>
 
 #include <cstdio>
@@ -230,7 +232,6 @@ namespace tinycoder::gpu {
         constexpr int kTypeIQ3XXS_ = 18;
         constexpr int kTypeIQ2XXS_ = 16;
         constexpr int kTypeIQ1S_ = 19;
-        constexpr int kInt8Y = 128;// weight rows per tile (Turing+)
 
         struct Int8Ctx {
             bool ok = false;
@@ -297,7 +298,7 @@ namespace tinycoder::gpu {
             const size_t tileXK = q8Tile ? 76u : 84u;
             const size_t nbsIds = static_cast<size_t>(tileX) * sizeof(int);
             const size_t nbsX =
-                    static_cast<size_t>(kInt8Y) * tileXK * sizeof(int);
+                    static_cast<size_t>(128) * tileXK * sizeof(int);
             const size_t nbsY = static_cast<size_t>(tileX) * 144u;
             const size_t pad = 8u * 32u * sizeof(int);
             return nbsIds + nbsX + ((nbsY + pad - 1u) / pad) * pad;
@@ -762,9 +763,11 @@ namespace tinycoder::gpu {
         // of 128, not of 512: Inkling's 2304 = 18*128 and 1152 = 9*128 dense
         // projections are aligned, and their quantized rows are exactly
         // (cols/128)*144 bytes, which is what yBytes below allocates.
-        // M (seqLen) is not padded either: the stream-k tile loader clamps its
-        // Q8_1 row reads to ncols_dst (int8MatmulProcessTile), so the last
-        // partial tile stays inside this exact allocation.
+        // M (seqLen) is rounded up to a whole 128-row tile and the tail rows
+        // are zeroed: the stream-k tile loader reads a full tile's Q8_1 rows,
+        // so padding the scratch (cheap) keeps the loader branch-free.  A
+        // per-row clamp used to live in int8MatmulProcessTile and cost ~4% on
+        // the full-tile prefill.
         if ((cols & 127u) != 0u) {
             noteInt8Fallback("cols is not a multiple of 128", type, rows, cols,
                              seqLen);
@@ -772,8 +775,9 @@ namespace tinycoder::gpu {
         }
 
         const Int8Ctx &c = ctx();
-        const size_t yBytes =
-                static_cast<size_t>(seqLen) * (static_cast<size_t>(cols) / 128u) * 144u;
+        const uint32_t yRowBytes = (cols / 128u) * 144u;
+        const uint32_t paddedSeq = (seqLen + 127u) & ~127u;
+        const size_t yBytes = static_cast<size_t>(paddedSeq) * yRowBytes;
         if (!ensure(g_yq, g_yqBytes, yBytes)) {
             noteInt8Fallback("cannot allocate the Q8_1 activation scratch", type,
                              rows, cols, seqLen);
@@ -804,6 +808,20 @@ namespace tinycoder::gpu {
                              cols, seqLen);
             return false;
         }
+        if (paddedSeq > seqLen) {
+            // The quantizer wrote seqLen rows; the tile loader may read the
+            // whole last tile.  Zeroing the tail keeps those reads
+            // deterministic (their outputs are dropped by the write-back).
+            const cudaError_t merr = cudaMemsetAsync(
+                    static_cast<char *>(g_yq) +
+                            static_cast<size_t>(seqLen) * yRowBytes,
+                    0, static_cast<size_t>(paddedSeq - seqLen) * yRowBytes, s);
+            if (merr != cudaSuccess) {
+                noteInt8Fallback("cannot zero the padded activation tail", type,
+                                 rows, cols, seqLen);
+                return false;
+            }
+        }
 
         int tileX = 128;
         if (seqLen < 64 || gemmSmemBytes(128, type) > static_cast<size_t>(c.smpbo))
@@ -820,7 +838,7 @@ namespace tinycoder::gpu {
         }
 
         const int ntx = (static_cast<int>(seqLen) + tileX - 1) / tileX;
-        const int nty = (static_cast<int>(rows) + kInt8Y - 1) / kInt8Y;
+        const int nty = (static_cast<int>(rows) + 127) / 128;
         const int ntiles = ntx * nty;
         // Stream-k splits the tile space across `nblocks`.  The baseline uses one
         // block per SM; that is 8 warps/SM and can leave the memory system
@@ -858,7 +876,7 @@ namespace tinycoder::gpu {
         const bool underfilled = ntiles < nmax;
         const int nblocks = !underfilled ? nmax : (fillGrid ? nmax : ntiles);
         const size_t fixBytes =
-                static_cast<size_t>(nblocks) * tileX * kInt8Y * sizeof(float);
+                static_cast<size_t>(nblocks) * tileX * 128u * sizeof(float);
         if (!ensure(g_fixup, g_fixupBytes, fixBytes)) return false;
 
         if (!launchSk(tileX, type, w, static_cast<const int *>(g_yq), out,

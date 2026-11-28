@@ -1614,7 +1614,18 @@ namespace tinycoder::gpu {
         const bool perm = gdnPerm && prismGdnVGrouped_ && prismRep_ > 1u &&
                           prismHeadV_ > 0u && prismNk_ > 0u;
         const uint32_t grid = (cols + prismBlock_ - 1u) / prismBlock_;
-        kPrismFoldToQ8<<<grid, 256, 0, g_stream>>>(
+        // The 1024-wide fold is one block per kPrismBlock tile, so the card is
+        // mostly idle: 256 threads = 2 load elements and 2 FWHT pairs per
+        // thread.  512 halves both while the q8 store phase still needs only
+        // the first 256 (guarded in the kernel).  TINYCODER_PQ2_FOLD_T pins a
+        // size for A/B.
+        static const uint32_t foldThreads = [] {
+            const char *e = std::getenv("TINYCODER_PQ2_FOLD_T");
+            const int v = e ? std::atoi(e) : 512;
+            return (v == 256 || v == 512) ? static_cast<uint32_t>(v)
+                                          : static_cast<uint32_t>(512);
+        }();
+        kPrismFoldToQ8<<<grid, foldThreads, 0, g_stream>>>(
                 x, prismXq_, prismXd_, cols, signs, perm ? prismHeadV_ : 0u,
                 perm ? prismNk_ : 0u, perm ? prismRep_ : 0u, mul, prismXqT_);
     }

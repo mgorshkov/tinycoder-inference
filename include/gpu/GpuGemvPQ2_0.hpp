@@ -712,7 +712,10 @@ __global__ void kPrismFoldToQ8(const float *__restrict__ v,
     prismFwhtShared(tile, kPrismBlock, tid, blockDim.x);
     // Thread t writes the 4 q8 bytes at positions 4t..4t+3 of the tile,
     // i.e. columns {j, j+4, j+8, j+12} of a 16-column group (the q8
-    // permutation above), so the store is one 32-bit word.
+    // permutation above), so the store is one 32-bit word.  Threads past
+    // kPrismBlock/4 only helped the load/FWHT phase above; without this
+    // guard their `xd` store would land in the next tile's chunk range.
+    if (tid * 4u >= kPrismBlock) return;
     const uint32_t e = tid * 4u;
     float vv[4];
 #pragma unroll
