@@ -21,8 +21,8 @@ with the old and new path in the same binary.
 | [Qwen3.5-4B `Q4_K_M`](https://huggingface.co/LocalScribe/Qwen3.5-4B-Q4_K_M.gguf/resolve/main/Qwen3.5-4B-Q4_K_M.gguf) | 2.6 GB | full offload | **4,212.5 tok/s** | **135.6 tok/s** | llama.cpp | 4,123.2 tok/s | 133.6 tok/s |
 | [Qwen2.5-Coder-7B `iq2_s`](https://huggingface.co/ThomasBaruzier/Qwen2.5-Coder-7B-Instruct-GGUF/resolve/main/Qwen2.5-Coder-7B-Instruct-IQ2_S.gguf) | 2.4 GB | full offload | **2,765.7 tok/s** | 87.7 tok/s | llama.cpp | 2,482.0 tok/s | **96.5 tok/s** |
 | [Qwen2.5-Coder-7B `iq3_xxs`](https://huggingface.co/ThomasBaruzier/Qwen2.5-Coder-7B-Instruct-GGUF/resolve/main/Qwen2.5-Coder-7B-Instruct-IQ3_XXS.gguf) | 2.9 GB | full offload | **3,060.5 tok/s** | 93.5 tok/s | llama.cpp | 2,938.0 tok/s | **97.4 tok/s** |
-| [Ternary-Bonsai-2-27B `pq2_0` (Prism)](https://huggingface.co/prism-ml/Ternary-Bonsai-2-27B-gguf/resolve/main/Ternary-Bonsai-2-27B-PQ2_0.gguf) | 6.7 GB | full offload | **880.6 tok/s** | **51.73 tok/s** | PrismML llama.cpp (fork) | 878.5 tok/s | 50.36 tok/s |
-| [Ternary-Bonsai-2-27B `ptq1_0` (Prism)](https://huggingface.co/prism-ml/Ternary-Bonsai-2-27B-gguf/resolve/main/Ternary-Bonsai-2-27B-PTQ1_0.gguf) | 5.5 GB | full offload | **880.7 tok/s** | 51.73 tok/s | PrismML llama.cpp (fork) | 848.1 tok/s | **65.29 tok/s** |
+| [Ternary-Bonsai-2-27B `pq2_0` (Prism)](https://huggingface.co/prism-ml/Ternary-Bonsai-2-27B-gguf/resolve/main/Ternary-Bonsai-2-27B-PQ2_0.gguf) | 6.7 GB | full offload | 880.0 tok/s | **54.36 tok/s** | PrismML llama.cpp (fork) | 880.7 tok/s | 50.56 tok/s |
+| [Ternary-Bonsai-2-27B `ptq1_0` (Prism)](https://huggingface.co/prism-ml/Ternary-Bonsai-2-27B-gguf/resolve/main/Ternary-Bonsai-2-27B-PTQ1_0.gguf) | 5.5 GB | full offload | **880.8 tok/s** | 54.41 tok/s | PrismML llama.cpp (fork) | 859.2 tok/s | **65.02 tok/s** |
 | [Ornith-1.5-9B `q4_k_m`](https://huggingface.co/bartowski/Ornith-1.5-9B-GGUF/resolve/main/Ornith-1.5-9B-Q4_K_M.gguf) | 5.9 GB | full offload | 2,575.7 tok/s | **85.8 tok/s** | llama.cpp | **2,652.0 tok/s** | 84.2 tok/s |
 | [Ornith-1.5-35B-A3B `q8_0` (native, staged FFNs)](https://huggingface.co/AtomicChat/Ornith-1.5-35B-A3B-GGUF/resolve/main/Ornith-1.5-35B-A3B-Q8_0.gguf) | 34.4 GB | **hybrid** (Q8_0 experts in RAM; per-layer CPU/GPU split) | **141.2 tok/s** | **22.5 tok/s** | llama.cpp `-ncmoe 99` | 140.5 tok/s | 21.9 tok/s |
 | [Inkling-2-Mini `iq2_xxs`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/Inkling-2-Mini-UD-IQ2_XXS.gguf) | 8.5 GB | full offload | **1200.0 tok/s** | **47.0 tok/s** | llama.cpp CUDA (`-ngl 99`, ctx 2048) | 883.6 tok/s | 44.3 tok/s |
@@ -132,25 +132,27 @@ cmake --build ~/llama-prism/build --target llama-bench -j 36
 (f16 KV cache, no speculative drafter). **The 96-100 tok/s figures published for this family are
 MTP-drafting numbers**; the fork's own plain-decode receipt is 68.3 tok/s on an RTX 4070 at ~90% of
 that card's bandwidth (`bonsai-ada-surgery`, `docs/speed/decode-efficiency.md`), and this card
-measures 50.36 on `pq2_0` = 345 GB/s of packed weight, 56% of the 616 GB/s roof. The gap to Ada is
+measures 50.56 on `pq2_0` = 346 GB/s of packed weight, 56% of the 616 GB/s roof. The gap to Ada is
 sm_75's missing async copy, not a kernel defect: the reference's own mat-vec is at 90% of peak there.
-TinyCoder's `pq2_0` decode is 2.7% ahead of that (51.73 against 50.36) on a q8_1 activation and
-`dp4a` over the same packed weight -- 6.42 GB of folded weight in 13.2 ms of GEMV, i.e. ~460 GB/s in
-the kernel -- and its remaining per-token cost is not the mat-vec: 4.4 ms of it is the GDN scan, the
-per-layer norms, the folds and the LM head. Prefill runs int8 tensor cores straight off the packed
-trits, as the fork does: the 2-bit codes are decoded inside the GEMM's tile loader, so no fp16 twin
-is materialised, and one fold serves each shared activation (gate/up, Q/K/V), so both prefill rows
-lead or match the fork: 880.7 against 848.1 on `ptq1_0`, and `pq2_0` leads by 2.1 tok/s (880.6
-against 878.5, a margin that is inside the spread rather than a win).
+TinyCoder's `pq2_0` decode is 7.5% ahead of that (54.36 against 50.56) on a q8_1 activation and
+`dp4a` over the same packed weight, and its remaining per-token cost is not the mat-vec: the GDN
+scan, the per-layer norms, the folds and the LM head. Prefill runs int8 tensor cores straight off the
+packed trits, as the fork does: the 2-bit codes are decoded inside the GEMM's tile loader, so no fp16
+twin is materialised, and one fold serves each shared activation (gate/up, Q/K/V), so both prefill
+rows match or lead the fork: 880.8 against 859.2 on `ptq1_0` (+2.5%), and `pq2_0` is a tie (880.0
+against 880.7, a margin inside the spread rather than a win). Both prefill cells were re-measured
+after the Q8_1 scratch was padded to a whole tile and the per-tile loader clamp removed: the clamp
+had cost 4.4% on `pq2_0` prefill (842 -> 880), while the padded scratch keeps the m=495 over-read
+fix that the clamp introduced.
 
-`PTQ1_0` is 1.75 bpw against `PQ2_0`'s 2.125, so the reference decodes it faster (65.3 vs 51.7) on
+`PTQ1_0` is 1.75 bpw against `PQ2_0`'s 2.125, so the reference decodes it faster (65.0 vs 54.4) on
 14% fewer bytes. TinyCoder's `ptq1_0` row reads the same ternary weights after a **lossless
 load-time transcode to the PQ2_0 block layout** (both packs hold identical trits and group scale --
 the transcoded file reproduces the native `pq2_0` file's top-5 logits to six decimals), so its
 per-token traffic equals the `pq2_0` row's and the two TinyCoder rows agree -- including prefill, which
 runs the same native int8 path on the transcoded blocks. The `ptq1_0` decode gap is therefore the
 transcode's own 1.19 GB/step: 5.66 GB native against 6.85 transcoded, which is 0.83, and the measured
-ratio is 0.79. A native 28 B/128 decode would land near 62 tok/s at the current per-byte rate; the
+ratio is 0.84. A native 28 B/128 decode would land near 65 tok/s at the current per-byte rate; the
 first attempt at one measured 4.6x slower (a per-code map lookup in the inner loop) and was not
 shipped, so the transcode stays and is also why the `ptq1_0` column exists at all.
 

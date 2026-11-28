@@ -485,15 +485,20 @@ __global__ void __launch_bounds__(128) kQGemvPQ2_0Twin(
     }
 }
 
-// Rows per warp for the fork-style q8 GEMV.  The reference uses 4;
-// TINYCODER_PQ2_Q8R selects the A/B geometry (1/2/4/8).
+// Rows per warp for the fork-style q8 GEMV.  The reference uses 4, but with
+// one row per warp the grid is 4x wider and the kernel keeps more 32-byte
+// weight sectors in flight: on the 27B ternary models, three interleaved
+// pairs at the canonical pp512/tg128 measured 52.10 -> 53.77 tok/s decode
+// (spread of each set < 0.15) with prefill unchanged (the prefill path is
+// the int8 GEMM, not this kernel).  TINYCODER_PQ2_Q8R selects the A/B
+// geometry (1/2/4/8).
 inline uint32_t pq2Q8Rows() {
     static const uint32_t r = [] {
         const char *e = std::getenv("TINYCODER_PQ2_Q8R");
-        const long v = e ? std::strtol(e, nullptr, 10) : 4;
+        const long v = e ? std::strtol(e, nullptr, 10) : 1;
         return (v == 1 || v == 2 || v == 4 || v == 8)
                        ? static_cast<uint32_t>(v)
-                       : static_cast<uint32_t>(4);
+                       : static_cast<uint32_t>(1);
     }();
     return r;
 }
