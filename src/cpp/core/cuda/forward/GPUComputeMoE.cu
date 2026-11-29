@@ -2594,34 +2594,32 @@ namespace tinycoder::gpu {
                                       m.type == kTypeIQ4NL)
                                              ? 32u
                                              : 256u;
-            // cuBLAS fp16 GEMM for a Q4_K/Q5_K prefill projection when its
-            // persistent fp16 twin is resident: the twin was built for exactly
-            // this, the GEMM needs no streaming dequant, and the fp16
-            // tensor-core path beats the int8 stream-k kernel on the shapes
-            // where the twin fits.  Without a twin the dequant is per-layer
-            // streaming and int8 wins, so the condition is the buffer, not a
-            // shape guess.  Measured pp512, Qwen3.5-4B: 3,766 -> 3,945 (all
-            // twins resident); Ornith-9B has only 17 twins and measured 5%
-            // slower when every Q4_K was forced through cuBLAS, which is what
-            // the twin test avoids.  TINYCODER_Q4_CUBLAS / _Q5_CUBLAS: =0
-            // disables, any other value forces it for every shape (for A/B).
+            // cuBLAS fp16 GEMM for a Q4_K/Q5_K prefill projection is OPT-IN, not
+            // the default, even when the persistent fp16 twin is resident.  The
+            // twin only removes the streaming dequant; it does not make the
+            // fp16 GEMM faster than the int8 stream-k kernel on these shapes.
+            // A 24 GB 3090 (all 248 twins resident) measured Ornith-9B pp512
+            // 3 385 with cuBLAS against 4 053 with int8 for Q4_K/Q5_K, i.e. the
+            // twin test cost 16-20% prefill on the card where it was most
+            // likely to fire.  Q6_K is different: it prefers cuBLAS, and it
+            // stays there.  The Qwen3.5-4B shape that motivated the old
+            // twins-resident default now measures 4 219.8 pp512 on int8 against
+            // 4 149.6 on cuBLAS, so even that trade went the other way.
+            // TINYCODER_Q4_CUBLAS / _Q5_CUBLAS: =1 forces cuBLAS, =0 (or unset)
+            // leaves the projection on int8; kept for A/B.
             auto cublasMode = [](const char *name) {
                 const char *e = std::getenv(name);
-                if (e == nullptr) return -1;
+                if (e == nullptr) return 0;
                 return e[0] == '0' ? 0 : 1;
             };
             static const int q4Mode = cublasMode("TINYCODER_Q4_CUBLAS");
             static const int q5Mode = cublasMode("TINYCODER_Q5_CUBLAS");
-            const bool twinReady = m.f16Twin != nullptr;
-            if (batchPrefill && !folded && m.type == kTypeQ4K &&
-                (q4Mode == 1 || (q4Mode < 0 && twinReady))) {
+            if (batchPrefill && !folded && m.type == kTypeQ4K && q4Mode == 1) {
                 std::string q4Err;
                 if (gemmQ8Cublas(m, x, y, seqLen, q4Err)) return true;
             }
             if (batchPrefill && !folded &&
-                (m.type == kTypeQ6K ||
-                 (m.type == kTypeQ5K &&
-                  (q5Mode == 1 || (q5Mode < 0 && twinReady))))) {
+                (m.type == kTypeQ6K || (m.type == kTypeQ5K && q5Mode == 1))) {
                 std::string q6Err;
                 if (gemmQ8Cublas(m, x, y, seqLen, q6Err)) return true;
             }
