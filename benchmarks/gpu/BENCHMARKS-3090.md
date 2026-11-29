@@ -38,7 +38,8 @@ the card's row list for a future run; the stand did not run it.
 `token embedding quant type 23 not implemented by GPU kernels` (type 23 is IQ4_XS; the
 embedding gather supports Q2_K/Q4_K/Q5_K/Q6_K/Q5_0/Q8_0/IQ3_S). This is a regression from
 main `6cf47c3`, not from the IQ-int8 change — the last good 3090 cell was 1 669 / 60.8 on
-`49e249c`. The baseline is the Unsloth llama.cpp branch (1 436 / 61.9).
+`49e249c`. Fixed on this branch; the cell stays `—` until the 3090 re-measure.
+The baseline is the Unsloth llama.cpp branch (1 436 / 61.9).
 
 ² Ornith-1.5-35B-A3B is **not a like-for-like row**. The TinyCoder cell is this tree's
 default since `a4af87f` — native Q8_0 experts on the CPU with a per-layer staged slice on
