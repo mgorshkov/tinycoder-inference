@@ -775,51 +775,6 @@ namespace tinycoder {
                              name) != prismWeightNames_.end();
         };
 
-        // Helper to convert a packed FP16 weight matrix to a row-major Q8_K block
-        // array (rows x blocksPerRow Q8KBlock), for the prefill Q8_K batch GEMM.
-        auto buildQ8K = [](const uint16_t *W_f16, uint32_t rows, uint32_t cols) {
-            constexpr uint32_t BLOCK_SIZE = 256;
-            uint32_t blocksPerRow = (cols + BLOCK_SIZE - 1) / BLOCK_SIZE;
-            std::vector<Q8KBlock> out(static_cast<size_t>(rows) * blocksPerRow);
-            std::vector<float> rowF32(cols);
-            // Manual FP16 -> FP32 (Model.cpp is not compiled with F16C).
-            for (uint32_t r = 0; r < rows; ++r) {
-                const uint16_t *src = W_f16 + static_cast<size_t>(r) * cols;
-                for (uint32_t i = 0; i < cols; ++i) {
-                    uint16_t h = src[i];
-                    uint32_t sign = (h >> 15) & 1;
-                    uint32_t exp = (h >> 10) & 0x1F;
-                    uint32_t mant = h & 0x3FF;
-                    uint32_t f32;
-                    if (exp == 0) {
-                        if (mant == 0) {
-                            f32 = sign << 31;
-                        } else {
-                            int n = 0;
-                            while ((mant & 0x200) == 0 && n < 10) {
-                                mant <<= 1;
-                                ++n;
-                            }
-                            mant &= 0x3FF;
-                            exp = 112 - n;
-                            f32 = (sign << 31) | (exp << 23) | ((mant - 512) << 14);
-                        }
-                    } else if (exp == 31) {
-                        f32 = (sign << 31) | (0xFF << 23) | (mant << 13);
-                    } else {
-                        exp = exp + (127 - 15);
-                        f32 = (sign << 31) | (exp << 23) | (mant << 13);
-                    }
-                    float v;
-                    std::memcpy(&v, &f32, sizeof(float));
-                    rowF32[i] = v;
-                }
-                GGMLDequantize::quantizeQ8K(rowF32.data(), cols,
-                                            out.data() + static_cast<size_t>(r) * blocksPerRow);
-            }
-            return out;
-        };
-
         // Helper to load a quantized weight tensor into a QuantizedMatrix.
         // Copies the raw quantized data without dequantizing.
         auto loadQuantized = [&](const std::string &name) -> QuantizedMatrix {
@@ -1136,6 +1091,41 @@ namespace tinycoder {
             }
         }
 
+        // Host F16 twin tables (attnQ/attnO/ffnDown) are ~2x the quantized
+        // bytes per matrix and are read only by the CPU forward and the debug
+        // paths.  On a unified-memory device that cannot afford them they are
+        // what turns a model llama.cpp fits into an OOM kill: the 2.4 GB
+        // Qwen2.5-Coder-7B iq2_s reached 7.5 GB of anonymous RSS, and the
+        // Orin Nano (8 GB shared with the GPU) could not load it.  Build them
+        // only when the host can pay; TINYCODER_HOST_F16=0/1 forces the call
+        // and TINYCODER_HOST_RAM_BUDGET_MB overrides the probe.
+        const bool hostF16 = [&]() -> bool {
+            const char *e = std::getenv("TINYCODER_HOST_F16");
+            if (e != nullptr && (e[0] == '0' || e[0] == '1')) return e[0] == '1';
+            uint64_t avail = tinycoder::detail::probeAvailableRamBytes();
+            if (const char *hb = std::getenv("TINYCODER_HOST_RAM_BUDGET_MB")) {
+                const long v = std::atol(hb);
+                if (v >= 0) avail = static_cast<uint64_t>(v) * 1024 * 1024;
+            }
+            if (avail == 0) return true;// cannot tell: keep the fast path
+            const uint64_t hidden = config_.hiddenSize;
+            const uint64_t inter = config_.intermediateSize;
+            // Per layer: attnQ and attnO are hidden x hidden, ffnDown is
+            // inter x hidden, each stored as F16.
+            const uint64_t need = static_cast<uint64_t>(config_.numLayers) * 2ull *
+                                  (2ull * hidden * hidden + inter * hidden);
+            const bool build = need <= avail / 2;
+            std::fprintf(stderr,
+                         "[mem] host F16 twins %s: need %.0f MB, host available "
+                         "%.0f MB (they are unused by the GPU path; "
+                         "TINYCODER_HOST_F16=0/1 forces)\n",
+                         build ? "ON" : "OFF (CPU path will use the quantized "
+                                        "matrices)",
+                         static_cast<double>(need) / 1048576.0,
+                         static_cast<double>(avail) / 1048576.0);
+            return build;
+        }();
+
         // Load per-layer weights (architecture-aware)
         layers_.resize(config_.numLayers);
         for (uint32_t i = 0; i < config_.numLayers; ++i) {
@@ -1149,16 +1139,15 @@ namespace tinycoder {
                 layers_[i].attnV = loadQuantized(prefix + "attn_v.weight");
                 layers_[i].attnO = loadQuantized(prefix + "attn_output.weight");
 
-                // Dequantize attnO to FP16 for exact float dot product (halves memory bandwidth vs F32)
-                {
+                // Dequantize attnO to FP16 for exact float dot product (halves
+                // memory bandwidth vs F32); see hostF16.
+                if (hostF16) {
                     auto &qm = layers_[i].attnO;
                     uint64_t numElements = static_cast<uint64_t>(qm.rows) * qm.cols;
                     layers_[i].attnO_deq_f16 = GGMLDequantize::dequantizeToF16(qm.type, qm.data.data(), numElements);
                 }
-                // Pre-pack attnO as Q8_K for the prefill Q8_K batch GEMM (P4).
-                layers_[i].attnO_q8k =
-                        buildQ8K(layers_[i].attnO_deq_f16.data(),
-                                 layers_[i].attnO.rows, layers_[i].attnO.cols);
+                // NOTE: attnO_q8k used to be built here and was read by nobody;
+                // removed (dead host memory).
 
                 // Pre-pack attnQ and attnK for the register-tiled Q8_K batch GEMM
                 // prefill path (Q2_K only). This lets the prefill Q/K projections
@@ -1181,16 +1170,15 @@ namespace tinycoder {
                 layers_[i].ffnUp = loadQuantized(prefix + "ffn_up.weight");
                 layers_[i].ffnDown = loadQuantized(prefix + "ffn_down.weight");
 
-                // Dequantize ffnDown to FP16
-                {
+                // Dequantize ffnDown to FP16 (CPU forward fast path; skipped
+                // when the host cannot afford the tables -- see hostF16).
+                if (hostF16) {
                     auto &qm = layers_[i].ffnDown;
                     uint64_t numElements = static_cast<uint64_t>(qm.rows) * qm.cols;
                     layers_[i].ffnDown_deq_f16 = GGMLDequantize::dequantizeToF16(qm.type, qm.data.data(), numElements);
                 }
-                // Pre-pack ffnDown as Q8_K for the prefill Q8_K batch GEMM (P4).
-                layers_[i].ffnDown_q8k =
-                        buildQ8K(layers_[i].ffnDown_deq_f16.data(),
-                                 layers_[i].ffnDown.rows, layers_[i].ffnDown.cols);
+                // NOTE: ffnDown_q8k used to be built here and was read by
+                // nobody (2.6 GB of dead host memory on the 7B); removed.
 
                 // Pre-pack ffnGate and ffnUp for gather-free SIMD access (Q2_K only)
                 // This eliminates the 2-bit extraction overhead in the SIMD kernel.

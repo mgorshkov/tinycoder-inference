@@ -43,6 +43,14 @@ target_link_libraries(tinycoder_test
     tinycoder_core
 )
 
+# ModelTest.cpp includes <cuda_runtime.h> under USE_CUDA.  Linking CUDA::cudart
+# carries the toolkit include directories, so the test no longer needs a manual
+# -I/usr/local/cuda/include (the Jetson report hit exactly that).
+if(ENABLE_CUDA)
+    find_package(CUDAToolkit REQUIRED)
+    target_link_libraries(tinycoder_test PRIVATE CUDA::cudart)
+endif()
+
 # ---- Toolchain workaround (CUDA + GCC) ----
 # nvcc's device-link step injects `-L/usr/lib/gcc/x86_64-linux-gnu/<N>` ahead of
 # the host C++ runtime, so the driver's implicit `-lstdc++` resolves to the
@@ -205,8 +213,11 @@ if(ENABLE_CUDA)
         CUDA::cudart
     )
 
+    # CUDA20 is a CMake >= 3.26 dialect; JetPack 6 ships 3.22 (Ubuntu 22.04),
+    # where this target failed with "requires the language dialect CUDA20".
+    # The probe has no C++20 needs, so take the same fallback the core uses.
     set_target_properties(int8_m16_probe PROPERTIES
-        CUDA_STANDARD 20
+        CUDA_STANDARD 17
         CUDA_STANDARD_REQUIRED ON
     )
 
