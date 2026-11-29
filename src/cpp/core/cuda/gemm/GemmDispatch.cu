@@ -718,14 +718,41 @@ namespace tinycoder::gpu {
                 {kTypeQ4K_, 3584, 3584},
                 {kTypeQ4K_, 512, 3584},
         };
+        // The table above was measured on the 68-SM 2080 Ti.  On sm_86 the
+        // int8/fp16 balance is different for the IQ types: the 2026-11-29 3090
+        // A/B (n-gen 32, threads 32) forced int8 for every table entry and
+        // measured IQ3_XXS pp512 3922 -> 4900 (+25%) and IQ2_S 3366 -> 3444
+        // (+2.3%); removing the fp16 twins alone gave +21% / -18%, so the win
+        // is specifically the IQ shapes' fp16 choice, not "no fp16 anywhere".
+        bool isAmpere() {
+            static const bool v = [] {
+                int dev = 0, major = 0;
+                if (cudaGetDevice(&dev) != cudaSuccess ||
+                    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor,
+                                           dev) != cudaSuccess)
+                    return false;
+                return major == 8;// sm_80/86/87; Ada/Blackwell stay with the table
+            }();
+            return v;
+        }
+
+        bool isIqType(uint32_t type) {
+            return type == kTypeIQ2S_ || type == kTypeIQ3XXS_ ||
+                   type == kTypeIQ3S_ || type == kTypeIQ2XS_;
+        }
     }// namespace
 
     bool int8GemmPreferred(uint32_t type, uint32_t rows, uint32_t cols) {
-        static const bool dispatchOn = [] {
+        // -1 = unset (arch-aware default), 0 = force int8 everywhere (the A/B
+        // arm that found the sm_86 IQ win), 1 = force the sm_75 table even on
+        // sm_86 (the old behaviour, kept for A/B).
+        static const int mode = [] {
             const char *e = std::getenv("TINYCODER_INT8_GEMM_DISPATCH");
-            return !(e != nullptr && e[0] != '\0' && e[0] == '0');
+            if (e == nullptr) return -1;
+            return e[0] == '0' ? 0 : 1;
         }();
-        if (!dispatchOn) return true;
+        if (mode == 0) return true;
+        if (mode < 0 && isAmpere() && isIqType(type)) return true;
         for (const Int8ShapeVerdict &v: kFp16FasterShapes)
             if (v.type == type && v.rows == rows && v.cols == cols) return false;
         return true;
