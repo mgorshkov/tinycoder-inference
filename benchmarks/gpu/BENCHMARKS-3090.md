@@ -7,54 +7,65 @@ The reference box is [BENCHMARKS-2080TI.md](BENCHMARKS-2080TI.md); the newer car
 templates. A number is only comparable within the file for the card it was measured on,
 and a row's baseline column must be measured on the same card in the same session.
 
+Measured 2026-11-29 at commit `0db7a6e` on a rented RTX 3090 (GPU1), CUDA 13.0.88,
+driver 580.178.04, `tinycoder_bench --n-prompts 512 --n-gen 128 --threads 32`; the
+baselines are from the same card and session. TinyCoder runs its defaults: Q4_K/Q5_K and
+the IQ prefill types use the int8 GEMM on sm_86.
+
 | Model | File size | GPU mode TinyCoder | **TinyCoder pp512** | **TinyCoder tg128** | Baseline engine | **Baseline pp512** | **Baseline tg128** |
 |---|---|---|---|---|---|---|---|
-| [Qwen2.5-Coder-1.5B `q2_k`](https://huggingface.co/unsloth/Qwen2.5-Coder-1.5B-Instruct-GGUF/resolve/main/Qwen2.5-Coder-1.5B-Instruct-Q2_K.gguf) | 0.68 GB | full offload | 14 880 | 448.2 | llama.cpp | 11 500 | 397.1 |
-| [Qwen2.5-Coder-1.5B `iq3_xxs`](https://huggingface.co/ggml-org/Qwen2.5-Coder-1.5B-IQ3_XXS-GGUF/resolve/main/qwen2.5-coder-1.5b-iq3_xxs-imat.gguf) | 0.67 GB | full offload | 14 892 | 433.2 | llama.cpp | 12 166 | 362.8 |
+| [Qwen2.5-Coder-1.5B `q2_k`](https://huggingface.co/unsloth/Qwen2.5-Coder-1.5B-Instruct-GGUF/resolve/main/Qwen2.5-Coder-1.5B-Instruct-Q2_K.gguf) | 0.68 GB | full offload | **14 872** | **449.5** | llama.cpp | 12 771 | 397.5 |
+| [Qwen2.5-Coder-1.5B `iq3_xxs`](https://huggingface.co/ggml-org/Qwen2.5-Coder-1.5B-IQ3_XXS-GGUF/resolve/main/qwen2.5-coder-1.5b-iq3_xxs-imat.gguf) | 0.67 GB | full offload | **14 842** | **431.5** | llama.cpp | 14 227 | 361.8 |
 | [Qwen3.5-4B `Q4_K_M`](https://huggingface.co/LocalScribe/Qwen3.5-4B-Q4_K_M.gguf/resolve/main/Qwen3.5-4B-Q4_K_M.gguf) | 2.6 GB | full offload | — | — | llama.cpp | — | — |
-| [Qwen2.5-Coder-7B `iq2_s`](https://huggingface.co/ThomasBaruzier/Qwen2.5-Coder-7B-Instruct-GGUF/resolve/main/Qwen2.5-Coder-7B-Instruct-IQ2_S.gguf) | 2.6 GB | full offload | 3 847 | 190.0 | llama.cpp | 4 698 | 180.0 |
-| [Qwen2.5-Coder-7B `iq3_xxs`](https://huggingface.co/ThomasBaruzier/Qwen2.5-Coder-7B-Instruct-GGUF/resolve/main/Qwen2.5-Coder-7B-Instruct-IQ3_XXS.gguf) | 3.1 GB | full offload | 4 463 | 176.3 | llama.cpp | 5 097 | 174.2 |
-| [Ternary-Bonsai-2-27B `pq2_0` (Prism)](https://huggingface.co/prism-ml/Ternary-Bonsai-2-27B-gguf/resolve/main/Ternary-Bonsai-2-27B-PQ2_0.gguf) | 7.2 GB | full offload | 1 430 | 77.1 | PrismML llama.cpp (fork) | 1 645 | 85.9 |
-| [Ternary-Bonsai-2-27B `ptq1_0` (Prism)](https://huggingface.co/prism-ml/Ternary-Bonsai-2-27B-gguf/resolve/main/Ternary-Bonsai-2-27B-PTQ1_0.gguf) | 5.9 GB | full offload | 1 430 | 77.0 | PrismML llama.cpp (fork) | 1 719 | 98.0 |
-| [Ornith-1.5-9B `q4_k_m`](https://huggingface.co/bartowski/Ornith-1.5-9B-GGUF/resolve/main/Ornith-1.5-9B-Q4_K_M.gguf) | 5.9 GB | full offload | 4 053 ³ | 124.5 ³ | llama.cpp | 4 617 | 126.4 |
-| [Ornith-1.5-35B-A3B `q8_0`](https://huggingface.co/AtomicChat/Ornith-1.5-35B-A3B-GGUF/resolve/main/Ornith-1.5-35B-A3B-Q8_0.gguf) | 36.9 GB | **CPU experts + staged slice** ² | 124.6 | 6.8 | llama.cpp `-ncmoe 99` | 182 | 4.3 |
-| [Inkling-2-Mini `iq2_xxs`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/Inkling-2-Mini-UD-IQ2_XXS.gguf) | 8.5 GB | full offload | 1 669 ¹ | 60.8 ¹ | llama.cpp, Unsloth branch | 1 424 | 61.9 |
-| [Qwen3.8-27B EXL3 `1.60bpw`](https://huggingface.co/turboderp/Qwen3.8-27B-exl3/tree/SC_1.60bpw_H3) | 9.0 GB | full offload | 936 | 37.2 | exllamav3 1.6.6 | 1 207 | 59.5 |
+| [Qwen2.5-Coder-7B `iq2_s`](https://huggingface.co/ThomasBaruzier/Qwen2.5-Coder-7B-Instruct-GGUF/resolve/main/Qwen2.5-Coder-7B-Instruct-IQ2_S.gguf) | 2.6 GB | full offload | 3 929 ⁴ | **188.9** | llama.cpp | **4 876** | 180.4 |
+| [Qwen2.5-Coder-7B `iq3_xxs`](https://huggingface.co/ThomasBaruzier/Qwen2.5-Coder-7B-Instruct-GGUF/resolve/main/Qwen2.5-Coder-7B-Instruct-IQ3_XXS.gguf) | 3.1 GB | full offload | **5 536** ⁴ | **177.4** | llama.cpp | 5 395 | 174.3 |
+| [Ternary-Bonsai-2-27B `pq2_0` (Prism)](https://huggingface.co/prism-ml/Ternary-Bonsai-2-27B-gguf/resolve/main/Ternary-Bonsai-2-27B-PQ2_0.gguf) | 7.2 GB | full offload | 1 430 | 77.4 | PrismML llama.cpp (fork) | **1 645** | **86.0** |
+| [Ternary-Bonsai-2-27B `ptq1_0` (Prism)](https://huggingface.co/prism-ml/Ternary-Bonsai-2-27B-gguf/resolve/main/Ternary-Bonsai-2-27B-PTQ1_0.gguf) | 5.9 GB | full offload | 1 430 | 77.4 | PrismML llama.cpp (fork) | **1 719** | **97.8** |
+| [Ornith-1.5-9B `q4_k_m`](https://huggingface.co/bartowski/Ornith-1.5-9B-GGUF/resolve/main/Ornith-1.5-9B-Q4_K_M.gguf) | 5.9 GB | full offload | 4 053 ³ | 124.8 ³ | llama.cpp | **5 113** | **126.4** |
+| [Ornith-1.5-35B-A3B `q8_0`](https://huggingface.co/AtomicChat/Ornith-1.5-35B-A3B-GGUF/resolve/main/Ornith-1.5-35B-A3B-Q8_0.gguf) | 36.9 GB | **CPU experts + staged slice** ² | 148.4 | 15.7 | llama.cpp `-ncmoe 99` | **202** | **20.6** |
+| [Inkling-2-Mini `iq2_xxs`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/Inkling-2-Mini-UD-IQ2_XXS.gguf) | 8.5 GB | **FAIL** (embedding type 23) ¹ | — | — | llama.cpp, Unsloth branch | **1 436** | **61.9** |
+| [Qwen3.8-27B EXL3 `1.60bpw`](https://huggingface.co/turboderp/Qwen3.8-27B-exl3/tree/SC_1.60bpw_H3) | 9.0 GB | full offload | 936 | 37.2 | exllamav3 1.6.6 | **1 209** | **59.1** |
 
-These are **reported** figures: one session on a rented 3090, not this repository. The
-stand's own question test passed 9 of its 10 rows; the EXL3 row answered `Paris`
-correctly but in one token, below the stand's five-token minimum, so it is recorded as an
-unpassed check there. No tok/s cell is bolded: llama.cpp's own prefill moved 12–32%
-between pairs on the small models, so a one-number "winner" on those rows would be false
-precision. Qwen3.5-4B is kept on the card's row list for a future run; the stand did not
-run it.
+These are **reported** figures: one session on a rented 3090, not this repository.
+Only the two 7B rows were answer-gated in this run (both PASS, "The capital of France is
+Paris."); the other rows were not gated, so none may be quoted as published (§2). **Bold**
+marks the numerically faster engine in that column; it is not a significance claim —
+llama.cpp's prefill moved 12–32% between pairs on the small models and ±8% on the 7B rows
+in this session, so several of the pp gaps are inside that jitter. Qwen3.5-4B is kept on
+the card's row list for a future run; the stand did not run it.
 
-¹ Inkling-2-Mini's TinyCoder cell is a **single run** through the full-device CUDA graph
-(`TINYCODER_INKLING_GPU=1`), not the mean of three pairs, on a build with the
-scratch-arena fix; before that fix the CUDA graph failed with `invalid argument` and
-silently fell back to the CPU at ~1.4 tok/s. The baseline is the Unsloth llama.cpp branch
-(the same baseline as the 2080 Ti row).
+¹ Inkling-2-Mini could not be measured: GPU offload is refused at load with
+`token embedding quant type 23 not implemented by GPU kernels` (type 23 is IQ4_XS; the
+embedding gather supports Q2_K/Q4_K/Q5_K/Q6_K/Q5_0/Q8_0/IQ3_S). This is a regression from
+main `6cf47c3`, not from the IQ-int8 change — the last good 3090 cell was 1 669 / 60.8 on
+`49e249c`. The baseline is the Unsloth llama.cpp branch (1 436 / 61.9).
 
 ² Ornith-1.5-35B-A3B is **not a like-for-like row**. The TinyCoder cell is this tree's
 default since `a4af87f` — native Q8_0 experts on the CPU with a per-layer staged slice on
 the GPU — while llama.cpp `-ncmoe 99` keeps the native Q8_0 experts on the CPU without
 the staged slice: the two differ in the device half of the residency plan, not in the
-quantisation. At 36.9 GB the native file does not fit on this card.
+quantisation. The baseline itself moved ±11.6% between pairs, and at 36.9 GB the native
+file does not fit on this card.
 
 ³ Ornith-1.5-9B is measured with Q4_K/Q5_K on int8 and Q6_K on cuBLAS. That is the
-tree's default: the old "cuBLAS when the fp16 twin is resident" rule cost this row 16%
-prefill on a card where every twin fits, so Q4_K/Q5_K now stay on the int8 stream-k GEMM
-and the env flags only force cuBLAS for A/B.
+tree's default since `1be8e5c`: the old "cuBLAS when the fp16 twin is resident" rule cost
+this row 16% prefill on a card where every twin fits (3 385 against 4 053 without the
+manual flags), so Q4_K/Q5_K now stay on the int8 stream-k GEMM.
+
+⁴ Qwen2.5-Coder-7B prefill uses the int8 GEMM for the IQ types on sm_86 since `0db7a6e`;
+the previous fp16-twin table measured 3 846 / 4 461 on the same shapes, so the default is
++2.2% on `iq2_s` and +24.1% on `iq3_xxs`. Decode is a separate path and is unchanged.
 
 ## Where TinyCoder is slower
 
-Decode: Bonsai `pq2_0` 77.1 vs 85.9 (−10%), `ptq1_0` 77.0 vs 98.0 (−21%), EXL3 37.2 vs
-59.5 (−37%), Ornith-9B 124.5 vs 126.4 (−1.5%), Inkling 60.8 vs 61.9 (−2%). It is ahead
-on the four small Qwen rows by 1–19%. Prefill: ahead on both 1.5B rows (+29% / +22%) and
-Inkling (+17%); behind llama.cpp on 7B (−18% / −12%) and Ornith-9B (−12%), PrismML on
-Bonsai (−13% / −17%), exllamav3 on EXL3 (−22%). The llama.cpp prefill jitter is wider
-than the 7B/9B deficits, so those two are not established to a tighter bound; the Bonsai
-and EXL3 gaps have no comparable jitter figure.
+Decode: Bonsai `pq2_0` 77.4 vs 86.0 (−10%), `ptq1_0` 77.4 vs 97.8 (−21%), EXL3 37.2 vs
+59.1 (−37%), Ornith-9B 124.8 vs 126.4 (−1.3%). It is ahead on the four small Qwen rows
+(+13% / +19% / +4.7% / +1.8%) and Inkling cannot be measured (footnote ¹). Prefill: ahead
+on both 1.5B rows (+16% / +4%) and now on 7B `iq3_xxs` (+2.6%); behind llama.cpp on 7B
+`iq2_s` (−19%) and Ornith-9B (−21%), PrismML on Bonsai (−13% / −17%), exllamav3 on EXL3
+(−23%). llama.cpp's prefill jitter (±8% on 7B, 12–32% on the small rows) covers the
+`iq3_xxs` +2.6% and does not cover the `iq2_s`/9B deficits; the Bonsai and EXL3 gaps have
+no comparable jitter figure. The 35B row is not comparable (footnote ²).
 
 ## 2. What a row must satisfy before it is published
 
