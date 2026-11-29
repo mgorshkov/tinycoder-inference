@@ -229,7 +229,18 @@ namespace tinycoder {
             // writes out of bounds (which surfaces later as an
             // "illegal memory access" on an unrelated CUDA call).  Falling back
             // to CPU here is safe and correct.
-            if (!supportedEmbeddingType(emb.type)) {
+            // Inkling's GPU path never gathers embeddings on the device: it
+            // embeds on the host and uploads the rows through the pinned staging
+            // ring (InklingForward/InklingBatched), so its IQ4_XS (type 23)
+            // token table is not an offload blocker.  The fail-loudly rule below
+            // exists for the architectures whose forward does read `embedQ_`
+            // with kEmbedDequant; applying it to Inkling rejected a model whose
+            // GPU path does not touch that kernel (last good 3090 cell:
+            // 1 669 / 60.8 on `49e249c`).
+            const bool hostEmbedded =
+                    cfg.architecture == ARCH_INKLING2 ||
+                    cfg.architecture == ARCH_INKLING2_LOOP;
+            if (!hostEmbedded && !supportedEmbeddingType(emb.type)) {
                 err = "GPU offload unsupported: token embedding quant type " +
                       std::to_string(emb.type) +
                       " not implemented by GPU kernels (need Q2_K/Q4_K/Q5_K/"
@@ -683,8 +694,15 @@ namespace tinycoder {
                              prism.n5120, prism.n6144, prism.n17408);
             }
 
+            // Inkling embeds on the host (hostEmbedded above); uploading a
+            // table no GPU kernel reads would spend 234 MB of VRAM on an
+            // IQ4_XS matrix the generic gather cannot decode.  Upload it only
+            // for the architectures whose forward actually reads embedQ_.
             const bool uploaded = gpu_.uploadWithPrism(
-                    deviceLayers, geom, emb.data.data(), emb.type, embRowBytes,
+                    deviceLayers, geom,
+                    hostEmbedded ? nullptr : emb.data.data(),
+                    hostEmbedded ? 0u : emb.type,
+                    hostEmbedded ? 0u : embRowBytes,
                     lmHeadQ, lmHeadType, lmHeadRowBytes, prism, err,
                     m.lmHead_.exl3);
             if (uploaded) {
@@ -1027,8 +1045,11 @@ namespace tinycoder {
                     // upload() releases every partially-allocated device buffer
                     // on failure (GPUComputeUpload.cu failCleanup), so this retry
                     // starts from a clean device.
-                    if (gpu_.upload(deviceLayers, geom, emb.data.data(), emb.type,
-                                    embRowBytes, lmHeadQ, lmHeadType,
+                    if (gpu_.upload(deviceLayers, geom,
+                                    hostEmbedded ? nullptr : emb.data.data(),
+                                    hostEmbedded ? 0u : emb.type,
+                                    hostEmbedded ? 0u : embRowBytes,
+                                    lmHeadQ, lmHeadType,
                                     lmHeadRowBytes, err, m.lmHead_.exl3)) {
                         // ---- Expert placement policy (2026-09-15) ----
                         // DEFAULT-ON (2026-09-17): the per-layer expert LRU
