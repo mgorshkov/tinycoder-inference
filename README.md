@@ -33,13 +33,15 @@ result if it does not. See [Supported GPUs](#supported-gpus).
   selected at configure time. On aarch64 (e.g. Jetson Orin) the engine builds with
   its scalar CPU path — no x86 intrinsics are referenced — and inference runs on the
   GPU. Pass `-DCMAKE_CUDA_ARCHITECTURES=87` for Orin native SASS; an explicit value
-  overrides the default `75;80;86` list.
+  overrides the default `75;80;86` list. **On an 8 GB Jetson, build with `-j1`
+  (or `-j2`) and stop other models first:** compiling the CUDA kernels alongside
+  a resident model exhausted the board once and it rebooted.
 
 ### Strongly recommended (large speed-up)
 
 TinyCoder builds and runs with only the base toolchain, but **both items below are strongly recommended** — without them you get the unoptimised fallback, not the numbers in [BENCHMARKS-2080TI.md](benchmarks/gpu/BENCHMARKS-2080TI.md):
 
-- **CUDA Toolkit** ≥ 11.0 + nvcc — **install this if you have any NVIDIA GPU.** CMake enables the GPU offload automatically when nvcc is on the `PATH` (`-DENABLE_CUDA=OFF` forces a CPU-only build); a CPU-only `tinycoder_bench` rejects `--gpu` with an explicit "needs a CUDA build" message rather than an unknown-option error. It enables the GPU offload engine on Turing / Ampere / Ada and newer (RTX 2080 Ti, RTX 3090, RTX 4090, RTX 5090). Without it the engine runs on the CPU only, which is several times to orders of magnitude slower depending on model size; on a model that does not fit in RAM it will not run at all.
+- **CUDA Toolkit** ≥ 11.0 + nvcc — **install this if you have any NVIDIA GPU.** CMake enables the GPU offload automatically when nvcc is on the `PATH`, and also looks in `/usr/local/cuda/bin` for the NVIDIA package layout (Jetson, where a non-interactive ssh session has no `/usr/local/cuda` on `PATH`); it prints which nvcc it used and says so explicitly when CUDA defaults OFF for lack of one (`-DENABLE_CUDA=OFF` forces a CPU-only build); a CPU-only `tinycoder_bench` rejects `--gpu` with an explicit "needs a CUDA build" message rather than an unknown-option error. It enables the GPU offload engine on Turing / Ampere / Ada and newer (RTX 2080 Ti, RTX 3090, RTX 4090, RTX 5090). Without it the engine runs on the CPU only, which is several times to orders of magnitude slower depending on model size; on a model that does not fit in RAM it will not run at all.
 - **OpenMP** — **usually already present with the compiler**, so this normally costs nothing. It parallelises the CPU path across all cores; without it CPU inference is single-threaded.
 
 ### One-shot build

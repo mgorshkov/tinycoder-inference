@@ -645,14 +645,29 @@ namespace tinycoder {
                                                           w.attnO.cols, attnProjData)) {
                             // handled by the compact Q3_K batch kernel (prefill)
                         } else if (seqLen > 1) {
-                            deqMatMulVecF16_Batch(w.attnO_deq_f16.data(), attnOutData, seqLen,
-                                                  w.attnO.rows, w.attnO.cols, attnProjData);
+                            // The F16 twin is a host-RAM fast path that a
+                            // memory-constrained load can decline (hostF16 in
+                            // ModelLoad): fall back to the quantized matrix.
+                            if (!w.attnO_deq_f16.empty()) {
+                                deqMatMulVecF16_Batch(w.attnO_deq_f16.data(), attnOutData, seqLen,
+                                                      w.attnO.rows, w.attnO.cols, attnProjData);
+                            } else {
+                                runParallel([&](uint32_t s) {
+                                    w.attnO.matMulVec(attnOutData + s * nHeads * headDim,
+                                                      attnProjData + s * hiddenSize);
+                                });
+                            }
                         } else {
                             runParallel([&](uint32_t s) {
                                 const float *attnRowPtr = attnOutData + s * nHeads * headDim;
-                                deqMatMulVecF16(w.attnO_deq_f16.data(), attnRowPtr,
-                                                w.attnO.rows, w.attnO.cols,
-                                                attnProjData + s * hiddenSize);
+                                if (!w.attnO_deq_f16.empty()) {
+                                    deqMatMulVecF16(w.attnO_deq_f16.data(), attnRowPtr,
+                                                    w.attnO.rows, w.attnO.cols,
+                                                    attnProjData + s * hiddenSize);
+                                } else {
+                                    w.attnO.matMulVec(attnRowPtr,
+                                                      attnProjData + s * hiddenSize);
+                                }
                             });
                         }
                     }// end if (supportsQ8KDot(attnO))
@@ -769,10 +784,15 @@ namespace tinycoder {
                                                           gateData, seqLen, w.ffnDown.rows,
                                                           w.ffnDown.cols,
                                                           scratch.ffnOut.data());
-                    } else {
+                    } else if (!w.ffnDown_deq_f16.empty()) {
                         deqMatMulVecF16_Batch(w.ffnDown_deq_f16.data(), gateData, seqLen,
                                               w.ffnDown.rows, w.ffnDown.cols,
                                               scratch.ffnOut.data());
+                    } else {
+                        runParallel([&](uint32_t s) {
+                            w.ffnDown.matMulVec(gateData + s * w.ffnDown.cols,
+                                                scratch.ffnOut.data() + s * hiddenSize);
+                        });
                     }
                     for (uint32_t s = 0; s < seqLen; ++s) {
                         addSIMD(hiddenData + s * hiddenSize,
@@ -878,10 +898,12 @@ namespace tinycoder {
                                         GGMLDequantize::matMulVecBatchQ8K(w.ffnDown.type, w.ffnDown.data.data(),
                                                                           ffnActPtr, 1, w.ffnDown.rows,
                                                                           w.ffnDown.cols, downBuf);
-                                    } else {
+                                    } else if (!w.ffnDown_deq_f16.empty()) {
                                         deqMatMulVecF16(w.ffnDown_deq_f16.data(), ffnActPtr,
                                                         w.ffnDown.rows, w.ffnDown.cols,
                                                         downBuf);
+                                    } else {
+                                        w.ffnDown.matMulVec(ffnActPtr, downBuf);
                                     }
                                 }
                                 addSIMD(hPtr, downBuf, hiddenSize);

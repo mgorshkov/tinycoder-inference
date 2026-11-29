@@ -1,0 +1,62 @@
+// CPU-only stubs for the Model gpu* API.
+//
+// The real definitions live in ModelGPU.cpp, which is wrapped whole in
+// `#ifdef USE_CUDA`.  Consumers outside that guard -- tinycoder_bench
+// (benchmarks/BenchMain.cpp asks gpuPathActive() before publishing a number)
+// and the test binaries -- therefore failed to LINK in a CPU-only build with
+//
+//   undefined reference to `tinycoder::Model::gpuPathActive() const'
+//
+// (reported on a Jetson build with -DENABLE_CUDA=OFF, 2026-11-30).  These
+// stubs keep the CPU build linkable and answer exactly what a build with no
+// GPU can answer: no GPU layers, no active GPU path, nothing uploaded.
+//
+// This file is in the same `src/cpp/core/*.cpp` glob as ModelGPU.cpp, so one of
+// the two definitions exists in every configuration.
+
+#include "Model.hpp"
+
+#ifndef USE_CUDA
+
+namespace tinycoder {
+
+    bool Model::gpuForward(const std::vector<int32_t> &tokens,
+                           bool computeAllLogits, float *logitsOut,
+                           std::string *errMsg) {
+        (void) tokens;
+        (void) computeAllLogits;
+        (void) logitsOut;
+        if (errMsg != nullptr) {
+            *errMsg = "GPU support is not compiled in (CPU-only build)";
+        }
+        return false;
+    }
+
+    bool Model::gpuUploadIfEnabled(std::string *errMsg) {
+        if (errMsg != nullptr) {
+            *errMsg = "GPU support is not compiled in (CPU-only build)";
+        }
+        return false;
+    }
+
+    void Model::gpuClearKV() {}
+
+    uint32_t Model::gpuNGpuLayers() const { return 0; }
+
+    bool Model::gpuPathActive() const { return false; }
+
+    bool Model::gpuCopyHiddenOut(float *hiddenOut, uint32_t seqLen,
+                                 std::string *errMsg) {
+        (void) hiddenOut;
+        (void) seqLen;
+        if (errMsg != nullptr) {
+            *errMsg = "GPU support is not compiled in (CPU-only build)";
+        }
+        return false;
+    }
+
+    void Model::gpuShutdown() {}
+
+}// namespace tinycoder
+
+#endif// !USE_CUDA

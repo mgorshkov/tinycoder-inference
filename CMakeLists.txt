@@ -14,7 +14,7 @@ cmake_minimum_required(VERSION 3.18.0)
 #   cmake --build build --config Release
 #   ctest --test-dir build            # when BUILD_TESTS=ON
 # ---------------------------------------------------------------------------
-project(tinycoder_inference VERSION 1.0.8 DESCRIPTION "High-Performant local inference engine" LANGUAGES CXX)
+project(tinycoder_inference VERSION 1.0.9 DESCRIPTION "High-Performant local inference engine" LANGUAGES CXX)
 enable_testing()
 
 # ---- Target architecture ----
@@ -36,11 +36,32 @@ endif()
 # reads like a typo rather than a build choice.  -DENABLE_CUDA=OFF still forces
 # the CPU build, and a box without nvcc falls back to it automatically.
 include(CheckLanguage)
+# NVIDIA's toolkit is not on PATH in a non-interactive ssh session (a stock
+# Jetson Orin: /usr/local/cuda/bin), so check_language(CUDA) reported "no nvcc",
+# ENABLE_CUDA silently defaulted OFF and the build came out CPU-only --
+# discovered only from "no GPU. RAM path" at run time.  Look where NVIDIA
+# installs it, and say clearly when CUDA is off for that reason.
+if(NOT CMAKE_CUDA_COMPILER)
+    foreach(_tc_nvcc IN ITEMS
+            "/usr/local/cuda/bin/nvcc"
+            "/usr/local/cuda-12.9/bin/nvcc"
+            "/usr/local/cuda-12.6/bin/nvcc"
+            "/opt/nvidia/cuda/bin/nvcc")
+        if(EXISTS "${_tc_nvcc}")
+            set(CMAKE_CUDA_COMPILER "${_tc_nvcc}" CACHE FILEPATH
+                "nvcc discovered outside PATH" FORCE)
+            message(STATUS "tinycoder: nvcc not on PATH; using ${_tc_nvcc}")
+            break()
+        endif()
+    endforeach()
+endif()
 check_language(CUDA)
 if(CMAKE_CUDA_COMPILER)
     set(TINYCODER_CUDA_DEFAULT ON)
 else()
     set(TINYCODER_CUDA_DEFAULT OFF)
+    message(STATUS "tinycoder: no nvcc found (looked on PATH and /usr/local/cuda); "
+                   "ENABLE_CUDA defaults OFF, so this will be a CPU-only build")
 endif()
 option(ENABLE_CUDA "Enable CUDA GPU acceleration (default: ON when nvcc is available)"
         ${TINYCODER_CUDA_DEFAULT})
@@ -436,23 +457,59 @@ if(ENABLE_CUDA)
     set_target_properties(tinycoder_core PROPERTIES
         CUDA_SEPARABLE_COMPILATION ON
     )
-    find_library(CUBLAS_LIBRARY cublas)
-    # cublasLt is used for the EXL3 prefill GEMM: cublasGemmEx's default tile
-    # quantises badly on this model's shapes (1.25x slower on ffn_down).  It
-    # ships in the same package as cublas.
-    find_library(CUBLASLT_LIBRARY cublasLt)
-    if(CUBLAS_LIBRARY)
-        target_link_libraries(tinycoder_core PRIVATE ${CUBLAS_LIBRARY})
+    # ---- CUDA runtime + cuBLAS from the toolkit that nvcc actually belongs to ----
+    # find_library(cublas) with no hints only works when CUDA came from the
+    # distro package (Ubuntu: headers in /usr/include, libs in /usr/lib).
+    # On a machine whose CUDA is NVIDIA's own (Jetson Orin: /usr/local/cuda/include
+    # and /usr/local/cuda/lib64) it found nothing, printed one warning and built
+    # a binary with no LM-head acceleration -- and the C++ translation units that
+    # include cuda_runtime.h (ContextPlan.cpp and friends) did not even see the
+    # headers, because nothing added the toolkit include directory.
+    # FindCUDAToolkit solves all three at once: its imported targets carry the
+    # include directories and the link line for the toolkit nvcc was found in.
+    find_package(CUDAToolkit QUIET)
+    if(CUDAToolkit_FOUND)
+        target_link_libraries(tinycoder_core PRIVATE CUDA::cudart)
+        target_include_directories(tinycoder_core PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
+        target_link_libraries(tinycoder_core PRIVATE CUDA::cublas)
         target_compile_definitions(tinycoder_core PRIVATE USE_CUBLAS)
-        message(STATUS "cuBLAS found: ${CUBLAS_LIBRARY}")
-        if(CUBLASLT_LIBRARY)
-            target_link_libraries(tinycoder_core PRIVATE ${CUBLASLT_LIBRARY})
-            message(STATUS "cuBLASLt found: ${CUBLASLT_LIBRARY}")
+        message(STATUS "CUDAToolkit ${CUDAToolkit_VERSION} found at "
+                       "${CUDAToolkit_LIBRARY_ROOT} (cudart + cuBLAS from the toolkit)")
+        # cublasLt is used for the EXL3 prefill GEMM: cublasGemmEx's default tile
+        # quantises badly on this model's shapes (1.25x slower on ffn_down).
+        if(TARGET CUDA::cublasLt)
+            target_link_libraries(tinycoder_core PRIVATE CUDA::cublasLt)
+            message(STATUS "cuBLASLt from CUDAToolkit (EXL3 prefill GEMM)")
         else()
-            message(WARNING "cuBLASLt not found - EXL3 prefill GEMM uses cublasGemmEx")
+            message(WARNING "CUDAToolkit has no cublasLt - EXL3 prefill GEMM uses cublasGemmEx")
         endif()
     else()
-        message(WARNING "cuBLAS not found - LM head CUDA acceleration disabled")
+        # Last-resort legacy path (very old CMake / hand-built CUDA).  Try the
+        # usual NVIDIA layout before giving up.
+        find_library(CUBLAS_LIBRARY cublas
+            HINTS ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES}/../lib64
+                  /usr/local/cuda/lib64)
+        find_library(CUBLASLT_LIBRARY cublasLt
+            HINTS ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES}/../lib64
+                  /usr/local/cuda/lib64)
+        if(CUBLAS_LIBRARY)
+            target_link_libraries(tinycoder_core PRIVATE ${CUBLAS_LIBRARY})
+            target_compile_definitions(tinycoder_core PRIVATE USE_CUBLAS)
+            message(STATUS "cuBLAS found (legacy lookup): ${CUBLAS_LIBRARY}")
+            if(CUBLASLT_LIBRARY)
+                target_link_libraries(tinycoder_core PRIVATE ${CUBLASLT_LIBRARY})
+                message(STATUS "cuBLASLt found (legacy lookup): ${CUBLASLT_LIBRARY}")
+            endif()
+        else()
+            # Never again a silent no-acceleration build: the old code only
+            # warned, which is how the Jetson report got a CUDA binary whose LM
+            # head ran on the CPU.
+            message(FATAL_ERROR
+                "cuBLAS not found: add CUDAToolkit to CMAKE_PREFIX_PATH "
+                "(-DCMAKE_PREFIX_PATH=/usr/local/cuda) or configure with "
+                "-DENABLE_CUDA=OFF for a CPU-only build.  Allowing the build to "
+                "continue would silently disable LM-head acceleration.")
+        endif()
     endif()
 endif()
 

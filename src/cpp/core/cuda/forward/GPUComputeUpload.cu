@@ -34,6 +34,7 @@
 
 #include "EXL3Kernels.hpp"
 #include "GPUComputeInternal.hpp"
+#include "ContextPlan.hpp"
 #include "gpu/GpuSelfTest.hpp"
 
 #include <cublas_v2.h>
@@ -1327,11 +1328,47 @@ namespace tinycoder::gpu {
                 long v = std::atol(mb);
                 if (v >= 0) margin = static_cast<uint64_t>(v) * 1024 * 1024;
             }
+            uint64_t twinBudget = 0;
             if (cudaMemGetInfo(&freeB, &totB) == cudaSuccess && freeB > margin) {
-                twinBytesRemaining_ = freeB - margin;
+                twinBudget = freeB - margin;
             } else {
                 twinEnabled_ = false;
             }
+            // Unified-memory devices (Jetson Orin and friends) back cudaMalloc
+            // with the SAME RAM the model, KV cache and host buffers live in,
+            // so a VRAM-only budget over-commits the box: on an 8 GB Orin Nano
+            // the 2.4 GB Qwen2.5-Coder-7B iq2_s got 5.4 GB of twins and was
+            // OOM-killed (report 2026-11-27).  Cap the twins by host RAM as
+            // well, leaving half of it for the model, KV and the process.
+            int integrated = 0;
+            if (cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, 0) !=
+                cudaSuccess) {
+                integrated = 0;
+            }
+            if (const char *um = std::getenv("TINYCODER_UNIFIED_MEMORY")) {
+                if (um[0] == '0' || um[0] == '1') integrated = (um[0] == '1');
+            }
+            uint64_t hostAvail = tinycoder::detail::probeAvailableRamBytes();
+            if (const char *hb = std::getenv("TINYCODER_HOST_RAM_BUDGET_MB")) {
+                const long v = std::atol(hb);
+                if (v >= 0) hostAvail = static_cast<uint64_t>(v) * 1024 * 1024;
+            }
+            const uint64_t hostCap = integrated ? hostAvail / 2 : ~0ull;
+            if (hostCap < twinBudget) twinBudget = hostCap;
+            twinBytesRemaining_ = twinBudget;
+            std::fprintf(stderr,
+                         "[mem] twins budget %.0f MB = min(free device %.0f - "
+                         "margin %.0f = %.0f, host %llu avail, unified %d -> "
+                         "cap %.0f)\n",
+                         static_cast<double>(twinBudget) / (1024.0 * 1024),
+                         static_cast<double>(freeB) / (1024.0 * 1024),
+                         static_cast<double>(margin) / (1024.0 * 1024),
+                         static_cast<double>((freeB > margin ? freeB - margin : 0)) /
+                                 (1024.0 * 1024),
+                         static_cast<unsigned long long>(hostAvail / (1024 * 1024)),
+                         integrated,
+                         static_cast<double>(hostCap == ~0ull ? 0 : hostCap) /
+                                 (1024.0 * 1024));
             auto twinMat = [&](DeviceMatrix &m) {
                 if (!twinEnabled_ || m.q == nullptr || m.rows == 0 || m.cols == 0)
                     return;
