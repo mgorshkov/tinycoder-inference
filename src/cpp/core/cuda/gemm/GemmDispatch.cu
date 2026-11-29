@@ -117,6 +117,9 @@ DECL_INT8_SK(128)
 __global__ void int8GemmStreamKIQ2STile32(const char *, const int *, float *, float *, int, int, int, int, int, int, int);
 __global__ void int8GemmStreamKIQ2STile64(const char *, const int *, float *, float *, int, int, int, int, int, int, int);
 __global__ void int8GemmStreamKIQ2STile128(const char *, const int *, float *, float *, int, int, int, int, int, int, int);
+__global__ void int8GemmStreamKIQ2XSTile32(const char *, const int *, float *, float *, int, int, int, int, int, int, int);
+__global__ void int8GemmStreamKIQ2XSTile64(const char *, const int *, float *, float *, int, int, int, int, int, int, int);
+__global__ void int8GemmStreamKIQ2XSTile128(const char *, const int *, float *, float *, int, int, int, int, int, int, int);
 __global__ void int8GemmStreamKIQ3XXSTile32(const char *, const int *, float *, float *, int, int, int, int, int, int, int);
 __global__ void int8GemmStreamKIQ3XXSTile64(const char *, const int *, float *, float *, int, int, int, int, int, int, int);
 __global__ void int8GemmStreamKIQ3XXSTile128(const char *, const int *, float *, float *, int, int, int, int, int, int, int);
@@ -126,6 +129,9 @@ __global__ void int8GemmStreamKIQ3STile128(const char *, const int *, float *, f
 __global__ void int8GemmFixupIQ2STile32(float *, const float *, int, int, int, int, int);
 __global__ void int8GemmFixupIQ2STile64(float *, const float *, int, int, int, int, int);
 __global__ void int8GemmFixupIQ2STile128(float *, const float *, int, int, int, int, int);
+__global__ void int8GemmFixupIQ2XSTile32(float *, const float *, int, int, int, int, int);
+__global__ void int8GemmFixupIQ2XSTile64(float *, const float *, int, int, int, int, int);
+__global__ void int8GemmFixupIQ2XSTile128(float *, const float *, int, int, int, int, int);
 __global__ void int8GemmFixupIQ3XXSTile32(float *, const float *, int, int, int, int, int);
 __global__ void int8GemmFixupIQ3XXSTile64(float *, const float *, int, int, int, int, int);
 __global__ void int8GemmFixupIQ3XXSTile128(float *, const float *, int, int, int, int, int);
@@ -364,6 +370,14 @@ namespace tinycoder::gpu {
                 else
                     setSmemAttrImpl(int8GemmStreamKIQ2STile32, bytes);
             }
+            if (type == kTypeIQ2XS_) {
+                if (tileX == 128)
+                    setSmemAttrImpl(int8GemmStreamKIQ2XSTile128, bytes);
+                else if (tileX == 64)
+                    setSmemAttrImpl(int8GemmStreamKIQ2XSTile64, bytes);
+                else
+                    setSmemAttrImpl(int8GemmStreamKIQ2XSTile32, bytes);
+            }
             if (type == kTypeIQ3XXS_) {
                 if (tileX == 128)
                     setSmemAttrImpl(int8GemmStreamKIQ3XXSTile128, bytes);
@@ -545,6 +559,16 @@ namespace tinycoder::gpu {
                 else
                     int8GemmStreamKIQ2STile32<<<grid, block, smem, s>>>(
                             wc, yq, out, fixup, k, n, m, strideRowX, m, n, m);
+            } else if (type == kTypeIQ2XS_) {
+                if (tileX == 128)
+                    int8GemmStreamKIQ2XSTile128<<<grid, block, smem, s>>>(
+                            wc, yq, out, fixup, k, n, m, strideRowX, m, n, m);
+                else if (tileX == 64)
+                    int8GemmStreamKIQ2XSTile64<<<grid, block, smem, s>>>(
+                            wc, yq, out, fixup, k, n, m, strideRowX, m, n, m);
+                else
+                    int8GemmStreamKIQ2XSTile32<<<grid, block, smem, s>>>(
+                            wc, yq, out, fixup, k, n, m, strideRowX, m, n, m);
             } else if (type == kTypeIQ3XXS_) {
                 if (tileX == 128)
                     int8GemmStreamKIQ3XXSTile128<<<grid, block, smem, s>>>(
@@ -616,6 +640,13 @@ namespace tinycoder::gpu {
                     int8GemmFixupIQ2STile64<<<grid, fblock, 0, s>>>(out, fixup, k, n, m, n, m);
                 else
                     int8GemmFixupIQ2STile32<<<grid, fblock, 0, s>>>(out, fixup, k, n, m, n, m);
+            } else if (type == kTypeIQ2XS_) {
+                if (tileX == 128)
+                    int8GemmFixupIQ2XSTile128<<<grid, fblock, 0, s>>>(out, fixup, k, n, m, n, m);
+                else if (tileX == 64)
+                    int8GemmFixupIQ2XSTile64<<<grid, fblock, 0, s>>>(out, fixup, k, n, m, n, m);
+                else
+                    int8GemmFixupIQ2XSTile32<<<grid, fblock, 0, s>>>(out, fixup, k, n, m, n, m);
             } else if (type == kTypeIQ3XXS_) {
                 if (tileX == 128)
                     int8GemmFixupIQ3XXSTile128<<<grid, fblock, 0, s>>>(out, fixup, k, n, m, n, m);
@@ -772,10 +803,26 @@ namespace tinycoder::gpu {
         if (std::getenv("TINYCODER_INT8_DBG") != nullptr)
             std::fprintf(stderr, "[int8] call type=%u k=%u n=%u m=%u\n", type,
                          cols, rows, seqLen);
+        // IQ2_XS (the 7B `iq2_s` gate/up) has a loader and a trait, but its
+        // stream-k kernels were never wired into this dispatch, so the type was
+        // refused and those projections ran the fp16 fallback.  The int8 route
+        // measured 2 625 pp512 on the 2080 Ti against 2 784 for the fallback,
+        // so it stays off on sm_75; on Ampere it is the candidate for the 7B
+        // `iq2_s` prefill gap and is on by default.  A/B:
+        // TINYCODER_IQ2XS_INT8=0 forces the old fallback, =1 forces int8.
+        if (type == kTypeIQ2XS_) {
+            static const int mode = [] {
+                const char *e = std::getenv("TINYCODER_IQ2XS_INT8");
+                if (e == nullptr) return -1;
+                return e[0] == '0' ? 0 : 1;
+            }();
+            if (mode == 0) return false;
+            if (mode < 0 && !isAmpere()) return false;
+        }
         if (type != kTypeQ4K_ && type != kTypeQ5K_ && type != kTypeQ6K_ &&
             type != kTypeQ8_0_ && type != kTypeIQ2S_ && type != kTypeIQ3XXS_ &&
-            type != kTypeIQ3S_ && type != kTypePQ2_0_ &&
-            type != kTypePTQ1_0_)
+            type != kTypeIQ3S_ && type != kTypeIQ2XS_ &&
+            type != kTypePQ2_0_ && type != kTypePTQ1_0_)
             return false;
         // Q8-dominant checkpoints hit the broken sm_75 Q80 tile loader; the
         // adapter disables it for those models only.
@@ -820,8 +867,9 @@ namespace tinycoder::gpu {
 
         cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
         if (type == kTypeQ6K_ || type == kTypeQ8_0_ || type == kTypeIQ2S_ ||
-            type == kTypeIQ3XXS_ || type == kTypeIQ3S_ ||
-            type == kTypePQ2_0_ || type == kTypePTQ1_0_) {
+            type == kTypeIQ2XS_ || type == kTypeIQ3XXS_ ||
+            type == kTypeIQ3S_ || type == kTypePQ2_0_ ||
+            type == kTypePTQ1_0_) {
             int8QuantizeQ8D4(
                     x, nullptr, g_yq, type, static_cast<int64_t>(cols),
                     static_cast<int64_t>(cols), 0, 0, static_cast<int64_t>(cols),
