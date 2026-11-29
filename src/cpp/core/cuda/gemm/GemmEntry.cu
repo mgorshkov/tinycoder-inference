@@ -250,6 +250,7 @@ DEFINE_INT8_SK_PAIR(TC_TYPE_Q8_0, Q80)
 DEFINE_INT8_SK_PAIR(TC_TYPE_PQ2_0, PQ20)
 DEFINE_INT8_SK_PAIR(TC_TYPE_PTQ1_0, PTQ10)
 DEFINE_INT8_SK_PAIR(TC_TYPE_IQ2_S, IQ2S)
+DEFINE_INT8_SK_PAIR(TC_TYPE_IQ2_XS, IQ2XS)
 DEFINE_INT8_SK_PAIR(TC_TYPE_IQ3_XXS, IQ3XXS)
 // IQ3_S had no int8 kernels at all, so `int8Gemm` refused type 21 and the
 // prefill attnO projection (IQ3_S in the 7B iq3_xxs file) fell back to
