@@ -1017,6 +1017,8 @@ namespace tinycoder::gpu {
         uint64_t twinBytesRemaining_ = 0;
         uint64_t twinBytesAlloc_ = 0;
         uint32_t twinMatrices_ = 0;
+        // Matrices not twinned because their projection runs int8.
+        uint32_t twinSkippedInt8_ = 0;
         // Reusable Q8_K activation scratch for the decode GEMV of the IQ2_S /
         // IQ3_XXS / IQ3_S matrices AND the Q8_0 x Q8_32 integer GEMV
         // (kQuantizeQ8_0x32/kQGemvQ8_0xQ8K — bit-exact with the CPU's

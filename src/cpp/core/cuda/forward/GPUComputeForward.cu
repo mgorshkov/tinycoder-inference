@@ -55,6 +55,23 @@
 
 namespace tinycoder::gpu {
     namespace {
+        // Prefill-only diagnostic (TINYCODER_INT8_DBG=1): one line per projection
+        // saying which GEMM path it took.  A remote log ("which path did this
+        // matrix use?") is worth more than inferring it from timings.
+        void logGemmPathSel(const char *mat, uint32_t type, uint32_t rows,
+                            uint32_t cols, bool useInt8, bool hasTwin,
+                            uint32_t seqLen) {
+            if (seqLen <= 1 || std::getenv("TINYCODER_INT8_DBG") == nullptr) {
+                return;
+            }
+            std::fprintf(stderr, "[gemm] %-8s type=%u %ux%u -> %s\n", mat, type,
+                         rows, cols,
+                         useInt8 ? "int8"
+                                 : (hasTwin ? "fp16 twin"
+                                            : "fp16 streaming dequant"));
+        }
+    }// namespace
+    namespace {
         // ---- Trunk phase timing (TINYCODER_TRUNK_PROF) ----------------------
         // layerGpuMs conflates attention, the GDN/SSM recurrent block and the
         // projection GEMMs, so nothing can be attributed to any of them.  These
@@ -4146,11 +4163,15 @@ namespace tinycoder::gpu {
                         w.attnO.f16Twin != nullptr &&
                         !int8GemmPreferred(static_cast<uint32_t>(w.attnO.type),
                                            w.attnO.rows, w.attnO.cols);
-                if (iqGemmO && (qLen & 511) == 0 && !oFp16Faster &&
-                    int8Gemm(static_cast<int>(w.attnO.type), w.attnO.q,
-                             s.attnOut, s.attnProj, seqLen, w.attnO.rows,
-                             w.attnO.cols, w.attnO.blocksPerRow,
-                             reinterpret_cast<void *>(g_stream))) {
+                const bool oInt8 =
+                        iqGemmO && (qLen & 511) == 0 && !oFp16Faster &&
+                        int8Gemm(static_cast<int>(w.attnO.type), w.attnO.q,
+                                 s.attnOut, s.attnProj, seqLen, w.attnO.rows,
+                                 w.attnO.cols, w.attnO.blocksPerRow,
+                                 reinterpret_cast<void *>(g_stream));
+                logGemmPathSel("attnO", w.attnO.type, w.attnO.rows, w.attnO.cols,
+                               oInt8, w.attnO.f16Twin != nullptr, seqLen);
+                if (oInt8) {
                 } else {
                     // attnOut is the fp32 attention result; make an fp16 twin for
                     // the fp16 tensor-core GEMM.
@@ -4392,6 +4413,12 @@ namespace tinycoder::gpu {
                                        w.ffnUp.blocksPerRow,
                                        reinterpret_cast<void *>(g_stream));
                     }
+                    logGemmPathSel("ffnGate", w.ffnGate.type, w.ffnGate.rows,
+                                   w.ffnGate.cols, gu8,
+                                   w.ffnGate.f16Twin != nullptr, seqLen);
+                    logGemmPathSel("ffnUp", w.ffnUp.type, w.ffnUp.rows,
+                                   w.ffnUp.cols, gu8,
+                                   w.ffnUp.f16Twin != nullptr, seqLen);
                     if (gu8) {
                     } else {
                         // hiddenF16 was converted before Q/K/V, but s.norm has since
@@ -4512,12 +4539,18 @@ namespace tinycoder::gpu {
                             w.ffnDown.f16Twin != nullptr &&
                             !int8GemmPreferred(static_cast<uint32_t>(w.ffnDown.type),
                                                w.ffnDown.rows, w.ffnDown.cols);
-                    if (iqGemmD && (I & 511) == 0 && w.ffnDown.cols >= 16384 &&
-                        !dFp16Faster &&
-                        int8Gemm(static_cast<int>(w.ffnDown.type), w.ffnDown.q,
-                                 s.gate, s.ffnOut, seqLen, w.ffnDown.rows,
-                                 w.ffnDown.cols, w.ffnDown.blocksPerRow,
-                                 reinterpret_cast<void *>(g_stream))) {
+                    const bool dInt8 =
+                            iqGemmD && (I & 511) == 0 &&
+                            w.ffnDown.cols >= 16384 && !dFp16Faster &&
+                            int8Gemm(static_cast<int>(w.ffnDown.type),
+                                     w.ffnDown.q, s.gate, s.ffnOut, seqLen,
+                                     w.ffnDown.rows, w.ffnDown.cols,
+                                     w.ffnDown.blocksPerRow,
+                                     reinterpret_cast<void *>(g_stream));
+                    logGemmPathSel("ffnDown", w.ffnDown.type, w.ffnDown.rows,
+                                   w.ffnDown.cols, dInt8,
+                                   w.ffnDown.f16Twin != nullptr, seqLen);
+                    if (dInt8) {
                         if (!downResidFused) {
                             kAddResidual<<<(seqLen * H + 255) / 256, 256, 0,
                                            g_stream>>>(s.hidden, s.ffnOut,
