@@ -107,6 +107,33 @@ namespace {
     // call a pass.
     constexpr double kDefaultTolerance = 2e-3;
 
+    // An execution-phase fault (illegal address) is asynchronous: the launch
+    // returns success, the kernel dies later, and the output buffer keeps
+    // whatever it held.  Without this sync a faulted shape reads as a numeric
+    // mismatch (or as a SKIP for every later shape once the context is
+    // poisoned) -- the reported sm_120 Q6_K failure (issue #16 follow-up) hid
+    // itself behind exactly that.  A fault is a gate FAILURE, never a skip, and
+    // there is no point continuing: the context is poisoned.
+    bool syncNoFault(const char *shape, const char *what) {
+        const cudaError_t e = cudaDeviceSynchronize();
+        if (e == cudaSuccess) return true;
+        std::fprintf(stderr, "[parity] FAIL %s: CUDA fault after %s: %s\n", shape,
+                     what, cudaGetErrorString(e));
+        return false;
+    }
+
+    // Why int8Gemm declined a shape, in the words a reader of the gate needs: a
+    // switch that is off is not a shape defect.
+    std::string refuseReason(uint32_t type, uint32_t rows, uint32_t seqLen) {
+        const char *q6 = std::getenv("TINYCODER_INT8_Q6K");
+        if (type == 14 && q6 != nullptr && q6[0] == '0')
+            return "Q6_K int8 disabled by TINYCODER_INT8_Q6K";
+        if (seqLen < 8) return "seqLen < 8 (the int8 prefill floor)";
+        if ((rows & 127u) != 0u)
+            return "rows is not a multiple of the 128-row tile";
+        return "refused by design";
+    }
+
     struct Options {
         std::string model;
         // A list, not a scalar: the dispatch picks the tile width from seqLen
@@ -236,6 +263,13 @@ int main(int argc, char **argv) {
     for (uint32_t sv: opt.seqLens) std::printf("%u ", sv);
     std::printf("tokens, %u rows per shape, tolerance %.3g relRMS\n", opt.rowsToCheck,
                 opt.tolerance);
+    {
+        int pageable = 0, dev = 0;
+        cudaGetDevice(&dev);
+        cudaDeviceGetAttribute(&pageable, cudaDevAttrPageableMemoryAccess, dev);
+        std::printf("[parity] pageable-memory access: %s; weights are staged on the device\n",
+                    pageable ? "yes" : "no");
+    }
 
     // Activation values are integers in [-127, 127] scaled by 2^-7, so each
     // 32-block's Q8_1 scale lands on 2^-7 and the quantized activations are the
@@ -313,15 +347,22 @@ int main(int argc, char **argv) {
                                                      s.blocksPerRow, nullptr);
             if (!ok) {
                 ++skipped;
-                std::printf("[parity] %-24s %-6s rows=%-6u cols=%-5u  SKIP (int8Gemm refused the shape)\n",
-                            s.name.c_str(), typeName(s.type), s.rows, s.cols);
+                std::printf("[parity] %-24s %-6s rows=%-6u cols=%-5u  SKIP (%s)\n",
+                            s.name.c_str(), typeName(s.type), s.rows, s.cols,
+                            refuseReason(s.type, s.rows, seqLen).c_str());
                 cudaFree(wDev);
                 cudaFree(outDev);
                 cudaFree(xDev);
                 continue;
             }
+            if (!syncNoFault(s.name.c_str(), "int8Gemm")) return 1;
             std::vector<float> outHost(n);
-            cudaMemcpy(outHost.data(), outDev, n * sizeof(float), cudaMemcpyDeviceToHost);
+            if (cudaMemcpy(outHost.data(), outDev, n * sizeof(float),
+                           cudaMemcpyDeviceToHost) != cudaSuccess) {
+                std::fprintf(stderr, "[parity] FAIL %s: D2H copy: %s\n", s.name.c_str(),
+                             cudaGetErrorString(cudaGetLastError()));
+                return 1;
+            }
 
             // ---- float64 reference on a sample of rows --------------------------
             // One row at a time, straight from the mmap: the dequantize path is the

@@ -39,19 +39,24 @@
 namespace {
 
     struct Probe {
-        uint32_t k;    // cols
-        uint32_t n;    // rows
-        uint32_t m;    // seqLen / tokens
-        uint32_t type; // GGML type
+        uint32_t k;   // cols
+        uint32_t n;   // rows
+        uint32_t m;   // seqLen / tokens
+        uint32_t type;// GGML type
     };
 
     const char *typeName(uint32_t t) {
         switch (t) {
-            case 8: return "Q8_0";
-            case 12: return "Q4_K";
-            case 13: return "Q5_K";
-            case 14: return "Q6_K";
-            default: return "?";
+            case 8:
+                return "Q8_0";
+            case 12:
+                return "Q4_K";
+            case 13:
+                return "Q5_K";
+            case 14:
+                return "Q6_K";
+            default:
+                return "?";
         }
     }
 
@@ -65,7 +70,7 @@ namespace {
                     argv0);
     }
 
-} // namespace
+}// namespace
 
 int main(int argc, char **argv) {
     std::vector<Probe> probes;
@@ -91,9 +96,12 @@ int main(int argc, char **argv) {
         }
     }
     if (probes.empty()) {
-        probes = {{2048, 8192, 495, 14}, {6144, 5120, 512, 14},
-                  {2048, 512, 495, 14},  {6144, 5120, 8, 14},
-                  {6144, 5120, 7, 14}};
+        // 8192/512/495 rows are the recovered 3090 report shapes; 5120x8 and
+        // x7 pin the m>=8 floor.  2048/48, 2048/127 and 2048/129 pin the other
+        // floor: the dense kernels have no partial-row-tile clamp, so a row
+        // count that is not a multiple of 128 must be refused, not run (the
+        // 48-row case read past the weight buffer before this was gated).
+        probes = {{2048, 8192, 495, 14}, {6144, 5120, 512, 14}, {2048, 512, 495, 14}, {6144, 5120, 8, 14}, {6144, 5120, 7, 14}, {2048, 48, 8, 14}, {2048, 127, 8, 14}, {2048, 128, 8, 14}, {2048, 129, 8, 14}};
     }
     if (!tinycoder::gpu::int8GemmAvailable()) {
         std::fprintf(stderr, "[probe] int8 GEMM not available on this device/build\n");
@@ -127,7 +135,7 @@ int main(int argc, char **argv) {
                      source.c_str());
         return 2;
     }
-    constexpr uint32_t kPatternBlocks = 8; // 2048 values, the report's smallest k
+    constexpr uint32_t kPatternBlocks = 8;// 2048 values, the report's smallest k
     std::printf("[probe] source %s: %u Q6_K blocks per row, using %u as the pattern\n",
                 source.c_str(), srcBlocks, kPatternBlocks);
 
@@ -172,7 +180,7 @@ int main(int argc, char **argv) {
                 for (uint32_t i = 0; i < nb; ++i) {
                     blk[i] = static_cast<float>(static_cast<int>(rng() % 255u) - 127);
                 }
-                blk[rng() % nb] = 127.0f; // pin the block max so d is well defined
+                blk[rng() % nb] = 127.0f;// pin the block max so d is well defined
                 for (uint32_t i = 0; i < nb; ++i) blk[i] *= actScale;
             }
         }
@@ -199,9 +207,13 @@ int main(int argc, char **argv) {
                 static_cast<int>(p.type), wDev, xDev, outDev, p.m, p.n, p.k,
                 blocksPerRow, nullptr);
         if (!ok) {
-            if (p.m < 8) {
-                std::printf("[probe] %s k=%-5u n=%-6u m=%-4u  ok (m<8 refused by design)\n",
-                            typeName(p.type), p.k, p.n, p.m);
+            // Two documented floors are refusals, not failures: m<8 and a row
+            // count that is not a whole 128-row tile (int8Gemm's contract; the
+            // dense kernels do not clamp a partial row tile).
+            if (p.m < 8 || (p.n & 127u) != 0u) {
+                std::printf("[probe] %s k=%-5u n=%-6u m=%-4u  ok (%s refused by design)\n",
+                            typeName(p.type), p.k, p.n, p.m,
+                            p.m < 8 ? "m<8" : "rows % 128 != 0");
                 ++verified;
             } else {
                 const cudaError_t e = cudaGetLastError();
@@ -217,9 +229,30 @@ int main(int argc, char **argv) {
             continue;
         }
 
+        // An execution-phase fault is asynchronous; without this sync the
+        // shape would be scored against a stale buffer and the poisoned
+        // context would turn every later shape into a bogus pass/fail.
+        const cudaError_t syncErr = cudaDeviceSynchronize();
+        if (syncErr != cudaSuccess) {
+            std::printf("[probe] %s k=%-5u n=%-6u m=%-4u  FAIL (CUDA fault: %s)\n",
+                        typeName(p.type), p.k, p.n, p.m,
+                        cudaGetErrorString(syncErr));
+            cudaFree(outDev);
+            cudaFree(xDev);
+            cudaFree(wDev);
+            return 1;
+        }
         std::vector<float> outHost(outN);
-        cudaMemcpy(outHost.data(), outDev, outN * sizeof(float),
-                   cudaMemcpyDeviceToHost);
+        if (cudaMemcpy(outHost.data(), outDev, outN * sizeof(float),
+                       cudaMemcpyDeviceToHost) != cudaSuccess) {
+            std::printf("[probe] %s k=%-5u n=%-6u m=%-4u  FAIL (D2H copy: %s)\n",
+                        typeName(p.type), p.k, p.n, p.m,
+                        cudaGetErrorString(cudaGetLastError()));
+            cudaFree(outDev);
+            cudaFree(xDev);
+            cudaFree(wDev);
+            return 1;
+        }
 
         // Reference: fp64 dot over every dequantised row for a sample of rows.
         const uint32_t rowsToCheck = std::min<uint32_t>(p.n, 16u);
@@ -250,7 +283,8 @@ int main(int argc, char **argv) {
         std::printf("[probe] %s k=%-5u n=%-6u m=%-4u  %s relRMS=%.3e\n",
                     typeName(p.type), p.k, p.n, p.m, pass ? "PASS" : "FAIL", relRms);
         if (pass) ++verified;
-        else ++failures;
+        else
+            ++failures;
 
         cudaFree(outDev);
         cudaFree(xDev);

@@ -236,6 +236,82 @@ on a 4090/5090 here; that remains the receipt's job. The lesson is general: a ke
 bound, or the next toolkit may silently halve it, and the budget itself should be the
 exact `65536/(threads·blocks)` ceiling rather than one compiler's observed count.
 
+### 6.2 Issue #16 follow-up: the second-model request, and the partial row tile
+
+The reporter's second report (2026-11-29) is that a 5090 run of
+`ada_blackwell_receipt.sh 120` printed PASS while the GGUF int8 path was broken:
+`int8GemmStreamKQ6KTile32` made an out-of-bounds global read on
+`Ornith-1.5-9B-Q4_K_M` (Q6_K `output.weight`, 248320 x 4096, m=8) and
+`gemvQ6KF32W8` returned zeros. The receipt could not see either: the run passed
+`TC_MODELS=<27B EXL3>`, so the int8 GEMM/GEMV probes never ran, and the summary
+said "parity probes skipped: 0" while the whole GGUF path was unprobed. That is
+the fragility the report names, and it is a receipt defect, not a card defect.
+
+What reproduces on the reference box (RTX 2080 Ti, sm_75), and what does not:
+
+* The reporter's exact shape is **exact** here. `int8_gemm_parity
+  Ornith-1.5-9B-Q4_K_M --seqlen 8 --rows 4` gives Q6_K `output.weight`
+  248320 x 4096, m=8, relRMS **9.686e-08**, and `gemv_decode_parity` gives the
+  same tensor at m=1
+  **1.031e-07**; the 27B Q4_K_M Q6_K `output.weight` is 9.135e-08. The Q6_K
+  arithmetic, the stream-k split and the `int64_t kbc` are therefore not the
+  defect: for these shapes `kbc <= 124,160` (nowhere near `INT_MAX`), `QI6_K` is
+  **32** (not 2), and the 27B's `output.weight` is k=5120 — the report's
+  "k=4096" is the 9B shape. The proposed `int tmp = kbc` truncation, the
+  `offset_x` overflow and the tile-size mismatch are not present as described.
+* A real defect *is* reachable on the issue's checkpoints, but it is the
+  **partial row tile**, not Q6_K. The dense stream-k wrappers (GemmEntry.cu)
+  instantiate `need_check=false`, so neither the tile loader nor the write-back
+  clamps its row index. `blk.0.ssm_alpha` (Q8_0, 48 rows) read past the weight
+  buffer and wrote rows 48..127 over the *next* token's rows, so the gate
+  returned relRMS 1.0e3; `int8_gemm_shape_probe` shows the contract cleanly:
+  n=127 and n=129 fail, n=128 is exact, n=48 fails (Q6_K, 2048xN, m=8), and
+  compute-sanitizer names the read 128 B past the weight allocation. `int8Gemm`
+  now **refuses** `rows % 128 != 0` (counted fallback to the integer kernel,
+  which is correct; the engine serves the GDN alpha/beta maps from `int8Gemv`).
+  The 27B Q4_K_M int8 gate (`--seqlen 8 --rows 4 --max-shapes 40`) went from
+  26 verified + 1 FAIL to **25 verified, 1 skipped, 0 outside tolerance**. This also explains the old "broken sm_75
+  Q80 tile loader" (illegal access on Ornith-9B-Q8_0): it was a 32-row
+  `ssm_alpha`, i.e. this defect, not a Q8_0 one; the `int8GemmSetQ8Enabled`
+  switch is now documented as an A/B knob, not a workaround.
+* The sm_120 wild read and the zero-output GEMV **did not reproduce and remain
+  unverified**: no Blackwell card is attached. What was provable is that the
+  tools hid them. A launch returns success before an illegal address kills the
+  kernel, so a faulted shape read as a numeric failure and every later shape as
+  a SKIP once the context was poisoned. `int8_gemm_parity`,
+  `gemv_decode_parity` and `int8_gemm_shape_probe` now synchronize after each
+  shape and **exit non-zero on a CUDA fault**, and `TINYCODER_INT8_Q6K=0` now
+  disables the decode and expert GEMVs as well as the prefill GEMM (before,
+  the documented escape hatch covered only prefill).
+
+The issue's own checkpoint was also gated end to end on the reference box after
+the fix: `TINYCODER_MODEL_PATH=<27B Q4_K_M> tinycoder_test
+--gtest_filter=FullQuestions/SampleQuestionTest.AnswersQuestion/1` prints
+`"The capital of France is **Paris**."` (40 of 65 layers offloaded, 42-token
+prefill 44.5 s, 8 tokens 6.0 s). The run's dispatch line is the interesting
+part: `[8:2000]` Q8_0 calls went through the mat-vec path, i.e. the 48-row
+`ssm_alpha` map is a GEMV shape in practice, which is why refusing it in
+`int8Gemm` costs the engine nothing.
+
+The receipt now refuses to publish when no GGUF was gated, runs the int8 GEMM
+and decode-GEMV probes on *every* GGUF row, runs the synthetic partial-tile
+probe, and reports how many probes actually ran. The card step that remains:
+
+```
+TC_MODELS="/data/models/ornith/Ornith-1.5-9B-Q4_K_M.gguf \
+           /data/models/qwen/qwen3.8-27b/qwen3.8-27B-exl3-1.60bpw" \
+  scripts/ada_blackwell_receipt.sh 120
+```
+
+The card session's hand-off checklist, including the exact commands and what to
+send back, is `docs/issue-16-5090-confirmation-instructions.md`.
+
+If the Q6_K probe fails there, the failure is now named (non-zero exit with the
+CUDA error) and `TINYCODER_INT8_Q6K=0` is a complete workaround;
+`compute-sanitizer --tool memcheck ./build/unit_tests/int8_gemm_shape_probe --shape 4096,248320,8,14`
+on the card localises the instruction. Until that run exists, no 5090 row may
+claim the Q6_K int8 path.
+
 ## 7. Ada/Blackwell tuning backlog (requires the card, in receipt order)
 
 These are the levers from `docs/specs/2026-11-20-sm86-ampere-kernels.md` that

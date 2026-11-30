@@ -175,20 +175,73 @@ if [ -x "${UT}/exl3_gpu_parity" ]; then
         "$(grep -c '\[FAIL\]' "${OUT}/04b_exl3_parity.log" 2>/dev/null || true)" |
         tee "${OUT}/04b_exl3_parity.txt"
 fi
-GGUF=""
+# Every GGUF row, not just the first: the EXL3 row runs the cuBLAS/EXL3 path
+# and cannot exercise int8Gemm or the Q6_K/Q8_0 GEMVs.  A receipt that benches
+# only an EXL3 checkpoint therefore says nothing about the GGUF int8 path --
+# which is how the reported 5090 Q6_K int8 fault (issue #16 follow-up) sat
+# behind a passing single-model receipt.
+GGUFS=""
 for m in ${BENCHED}; do
-    [ -f "${m}" ] && { GGUF="${m}"; break; }
+    [ -f "${m}" ] && GGUFS="${GGUFS} ${m}"
 done
-if [ -n "${GGUF}" ] && [ -x "${UT}/int8_gemm_parity" ]; then
-    "${UT}/int8_gemm_parity" "${GGUF}" --seqlen 1,8,64,128 \
-        > "${OUT}/04b_int8_gemm_parity.log" 2>&1 || PARITY_FAIL=1
-    tail -1 "${OUT}/04b_int8_gemm_parity.log" | tee "${OUT}/04b_int8_gemm_parity.txt"
+if [ -z "${GGUFS}" ]; then
+    die "no GGUF checkpoint was gated: the int8 prefill GEMM and the decode GEMV
+were never probed, and an EXL3 row alone cannot certify this card.
+Pass a GGUF in TC_MODELS, e.g.
+  TC_MODELS=\"/data/models/ornith/Ornith-1.5-9B-Q4_K_M.gguf <exl3-dir>\" scripts/ada_blackwell_receipt.sh ${ARCH}"
 fi
-if [ -n "${GGUF}" ] && [ -x "${UT}/gemv_decode_parity" ]; then
-    "${UT}/gemv_decode_parity" "${GGUF}" \
-        > "${OUT}/04b_gemv_decode_parity.log" 2>&1 || PARITY_FAIL=1
-    tail -1 "${OUT}/04b_gemv_decode_parity.log" | tee "${OUT}/04b_gemv_decode_parity.txt"
+PROBES_RUN=0
+FIRST_GGUF=""
+for m in ${GGUFS}; do
+    label="$(basename "${m}")"
+    [ -n "${FIRST_GGUF}" ] || FIRST_GGUF="${m}"
+    if [ -x "${UT}/int8_gemm_parity" ]; then
+        "${UT}/int8_gemm_parity" "${m}" --seqlen 1,8,64,128 \
+            > "${OUT}/04b_int8_gemm_parity_${label}.log" 2>&1 || PARITY_FAIL=1
+        tail -1 "${OUT}/04b_int8_gemm_parity_${label}.log" |
+            tee "${OUT}/04b_int8_gemm_parity_${label}.txt"
+        PROBES_RUN=$((PROBES_RUN + 1))
+    else
+        echo "SKIP: ${UT}/int8_gemm_parity not built (prefill int8 GEMM unprobed)" |
+            tee -a "${OUT}/04b_skipped.txt"
+    fi
+    if [ -x "${UT}/gemv_decode_parity" ]; then
+        "${UT}/gemv_decode_parity" "${m}" \
+            > "${OUT}/04b_gemv_decode_parity_${label}.log" 2>&1 || PARITY_FAIL=1
+        tail -1 "${OUT}/04b_gemv_decode_parity_${label}.log" |
+            tee "${OUT}/04b_gemv_decode_parity_${label}.txt"
+        PROBES_RUN=$((PROBES_RUN + 1))
+    else
+        echo "SKIP: ${UT}/gemv_decode_parity not built (decode GEMV unprobed)" |
+            tee -a "${OUT}/04b_skipped.txt"
+    fi
+done
+# The synthetic contract probe: no checkpoint has a row count that is not a
+# multiple of 128 in a projection int8Gemm is asked to prefill, so only this
+# tool can gate the partial-row-tile refusal that a 48-row ssm_alpha tensor
+# used to trip.
+if [ -x "${UT}/int8_gemm_shape_probe" ]; then
+    "${UT}/int8_gemm_shape_probe" --source "${FIRST_GGUF}" \
+        > "${OUT}/04b_int8_shape_probe.log" 2>&1
+    sprc=$?
+    if [ "${sprc}" -eq 0 ]; then
+        PROBES_RUN=$((PROBES_RUN + 1))
+    elif grep -q "no Q6_K tensor" "${OUT}/04b_int8_shape_probe.log"; then
+        # The probe synthesises its shapes from a real Q6_K block run; a
+        # checkpoint without one cannot exercise it.  Say so instead of
+        # pretending the contract was tested.
+        echo "SKIP: ${FIRST_GGUF} carries no Q6_K tensor for the shape probe" |
+            tee -a "${OUT}/04b_skipped.txt"
+    else
+        PARITY_FAIL=1
+    fi
+    tail -1 "${OUT}/04b_int8_shape_probe.log" |
+        tee "${OUT}/04b_int8_shape_probe.txt"
+else
+    echo "SKIP: ${UT}/int8_gemm_shape_probe not built (partial-tile contract unprobed)" |
+        tee -a "${OUT}/04b_skipped.txt"
 fi
+[ "${PROBES_RUN}" -gt 0 ] || die "no kernel parity probe ran; this receipt has no card evidence"
 for m in ${BENCHED}; do
     if [ -d "${m}" ] && [ -x "${UT}/tiny_logits_probe" ]; then
         "${UT}/tiny_logits_probe" "${m}" "def hello():" \
@@ -281,6 +334,7 @@ say "summary"
     echo "- physics: $(if [ "${PHYS_FAIL}" -ne 0 ]; then echo FAIL; elif [ "${PHYS_WARN}" -ne 0 ]; then echo "WARN (upper-bound check)"; else echo PASS; fi); see 05_physics.txt"
     skipped=0
     [ -f "${OUT}/04b_skipped.txt" ] && skipped=$(wc -l < "${OUT}/04b_skipped.txt")
+    echo "- parity probes: ${PROBES_RUN} run (int8 GEMM + decode GEMV per GGUF, shape contract)"
     echo "- parity probes skipped: ${skipped} (see 04b_skipped.txt)"
     echo
     echo "A row above the memory roof is a defect; a row whose text gate failed is not a result."

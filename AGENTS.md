@@ -220,6 +220,16 @@ different class of mistake.
    outside tolerance` and exit non-zero when they verified nothing, because a run that
    skipped every shape used to print the same clean line as a real pass.
 
+5b. **int8 GEMM contract** — `./build/unit_tests/int8_gemm_shape_probe` must print
+   **9 verified, 0 failed**. Two refusals are part of the contract, not failures: m<8
+   and `rows % 128 != 0`. The dense stream-k kernels have no partial-row-tile clamp
+   (they instantiate `need_check=false`), and the refusal is what keeps that from reading
+   past the weight row and writing rows 48..127 over the next token's rows; `int8Gemm`
+   enforces it in one place. The probe's n=128 case is exact and n=48/127/129 must be
+   refused — if n=48 ever runs again, the gate is gone. This was found via issue #16's
+   27B Q4_K_M checkpoint, whose `ssm_alpha` Q8_0 tensor has 48 rows: compute-sanitizer
+   named a read 128 B past the weight allocation before the guard existed.
+
 6. **Suite** — `./build/unit_tests/tinycoder_test` must report **0 failed** (119 tests / 102
    passed as of this writing; the total grew from the older 113/96 note, so compare the failure count,
    not the total)
@@ -323,7 +333,8 @@ PATH=/tmp/exl3venv/bin:$PATH /tmp/exl3venv/bin/python scripts/exl3_ask.py <check
   file, and its device frames mix three different source files (mis-symbolicated). Those are
   false positives on file-backed weights, not kernel bugs — do not chase them. Use it when the
   buffers under test are `cudaMalloc`ed by the harness itself.
-- **Do not commit.** The user commits; leave the tree dirty and describe what changed.
+- **Make a commit with a 1-line message; do not push.** The commit stays local on the task
+  branch; pushing is the user's call.
 - **Do not add date-stamped or changelog paragraphs to README.md.** No "Re-measured <date>", no "an
   earlier edition recorded X". Numbers belong in the table; the procedure belongs in the method
   section; history belongs in the ledger.
@@ -339,17 +350,15 @@ PATH=/tmp/exl3venv/bin:$PATH /tmp/exl3venv/bin/python scripts/exl3_ask.py <check
 - Squash all changes for that feature into that single commit; do not leave a chain of WIP commits.
 - While the feature is unreleased, new changes are **amended** to the existing commit
   (`git commit --amend`) rather than added as a second commit.
-- Every release is one commit with a meaningful message describing the feature and its verified
-  numbers.
-- **Commit messages must be as short and concise as possible while staying true.** Subject line,
-  then only what a reader needs to judge the commit: the number that changed with both sides of the
-  comparison, the defects fixed (so `git log --grep` can find them), and the gates that now exist.
-  Everything else — cost models, negative results, per-file walkthroughs, the story of how a bug was
-  found — belongs in the design doc, the plan and the ledger, which is where knowledge is supposed to
-  survive. A message that has grown to explain itself has become a document in the wrong place: a
-  200-line body is not more thorough, it is unread.
-- When amending, **rewrite the body wholesale** instead of appending to it. A message that
-  accumulates paragraphs turns into a changelog nobody reads top to bottom.
+- **Commit messages are one line, subject only — no body, no paragraphs.** Short, true and
+  searchable: the number that changed with both sides of the comparison, the defect fixed (so
+  `git log --grep` can find it), the gate that now exists. A reader judges the commit from
+  `git log --oneline`. Everything else — cost models, negative results, per-file walkthroughs, the
+  story of how a bug was found — belongs in the design doc, the plan and the ledger, which is where
+  knowledge is supposed to survive. A message that needs a body has become a document in the wrong
+  place.
+- Every release is one commit whose one-line message names the feature and its verified numbers.
+- When amending, replace the one-line message; there is no body to rewrite.
 - **Never claim a number the committed tree cannot reproduce.** If a speed was measured with an env
   knob, on another card, or on a build that is no longer the one being committed, either say so in
   the same sentence or leave the number out.

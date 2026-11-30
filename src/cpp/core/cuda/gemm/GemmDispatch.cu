@@ -467,6 +467,12 @@ namespace tinycoder::gpu {
         // reference on real weights to 3.4e-4, tools/int8_gemm_parity) and off
         // only to reproduce the old silent-fallback numbers.  The fallback is
         // kQGemmKxQ8K, which is correct but not tensor-core.
+        //
+        // The switch covers BOTH halves of the engine: the prefill
+        // int8Gemm and the per-token int8Gemv (plus its expert variant).  An
+        // escape hatch that only turned off the prefill would still run the
+        // Q6_K decode GEMV, which is exactly the path a card report named as
+        // broken (issue #16 follow-up); the card's receipt now probes both.
         bool q6kInt8Enabled() {
             static const bool on = [] {
                 const char *e = std::getenv("TINYCODER_INT8_Q6K");
@@ -873,8 +879,10 @@ namespace tinycoder::gpu {
             type != kTypeIQ3S_ && type != kTypeIQ2XS_ &&
             type != kTypePQ2_0_ && type != kTypePTQ1_0_)
             return false;
-        // Q8-dominant checkpoints hit the broken sm_75 Q80 tile loader; the
-        // adapter disables it for those models only.
+        // Kept as an A/B switch only.  The "broken sm_75 Q80 tile loader"
+        // (illegal access on Ornith-9B-Q8_0) was not a Q8_0 defect: it was the
+        // partial-row-tile read refused a few lines below, and it hit whichever
+        // type had a row count that was not a multiple of 128.
         if (type == kTypeQ8_0_ && !g_q8GemmEnabled) return false;
         if (type == kTypeQ6K_ && !q6kInt8Enabled()) {
             noteInt8Fallback("Q6_K int8 path disabled by TINYCODER_INT8_Q6K", type,
@@ -884,6 +892,24 @@ namespace tinycoder::gpu {
         if (seqLen < 8 || rows == 0 || cols == 0) {
             noteInt8Fallback("seqLen/rows/cols below the int8 floor", type, rows,
                              cols, seqLen);
+            return false;
+        }
+        // The dense stream-k wrappers (GemmEntry.cu) instantiate
+        // need_check=false: neither the tile loader nor the write-back clamps
+        // its row index (i), because the checked variant is not compiled for
+        // them.  A row count that is not a whole 128-row tile therefore reads
+        // past the weight tensor and writes rows 48..127 over the NEXT token's
+        // rows 0..79.  Reproduced on the reference box with the 48-row
+        // ssm_alpha Q8_0 tensor (relRMS 1.0e3) and synthetically at n=48/127/129
+        // Q6_K; n=128 is exact (tools/int8_gemm_shape_probe pins all four).
+        // compute-sanitizer names the read: "128 bytes before the nearest
+        // allocation" for n=48, i.e. past the end of the weight buffer.  Refuse
+        // the shape instead of corrupting the output; the integer fallback is
+        // correct, and the engine serves these small GDN alpha/beta maps from
+        // int8Gemv, not from here.
+        if ((rows & 127u) != 0u) {
+            noteInt8Fallback("rows is not a multiple of the 128-row tile", type,
+                             rows, cols, seqLen);
             return false;
         }
         // The activation quantizer packs one Q8_1 block per 32 values and writes
@@ -1117,6 +1143,9 @@ namespace tinycoder::gpu {
         // xStride 0: every expert reads the same activation row (gate/up).
         // xStride == cols: the per-expert rows are contiguous (down).
         if (xStride != 0 && xStride != cols) return false;
+        // Honour the Q6_K escape hatch on the expert path too: leaving it on
+        // only in the GEMV made TINYCODER_INT8_Q6K=0 a prefill-only workaround.
+        if (type == kTypeQ6K_ && !q6kInt8Enabled()) return false;
         const uint32_t rows = rowsPer * nUsed;
         const uint32_t colsPadded = (cols + 511u) & ~511u;
         const uint32_t quantRows = (xStride == 0) ? 1u : nUsed;
@@ -1257,6 +1286,11 @@ namespace tinycoder::gpu {
             type != kTypeIQ2S_ && type != kTypeIQ2XS_ &&
             type != kTypeIQ3S_ && type != kTypeIQ3XXS_)
             return false;
+        // The Q6_K escape hatch must cover decode as well as prefill: a card
+        // where the Q6_K MMA path faults on prefill (issue #16 follow-up,
+        // sm_120) has no reason to trust the Q6_K GEMV, and the documented
+        // TINYCODER_INT8_Q6K=0 workaround has to turn off both.
+        if (type == kTypeQ6K_ && !q6kInt8Enabled()) return false;
         // block_q8_1 is 36 B per 32 values; rows are padded to 512 values.
         const uint32_t colsPadded = (cols + 511u) & ~511u;
         const size_t need = static_cast<size_t>(seqLen) * (colsPadded / 32u) * 36u;

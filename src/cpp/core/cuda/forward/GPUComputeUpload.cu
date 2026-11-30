@@ -509,9 +509,10 @@ namespace tinycoder::gpu {
                                    const PrismGPUConfig &prism,
                                    std::string &errMsg,
                                    const Exl3LinearInfo *lmHeadExl3) {
-        // The sm_75 Q8_0 int8-MMA tile loader corrupts the fixup for
-        // Q8-dominant checkpoints (Ornith-9B-Q8_0: illegal access); keep the
-        // path for Q4/Q5/Q6 models, which use Q8_0 only for side matrices.
+        // The Q8_0 int8-MMA path used to be blamed for an illegal access on
+        // Ornith-9B-Q8_0; the cause was a 32-row ssm_alpha tensor and the
+        // dense kernels' missing partial-tile row clamp (see int8Gemm, which
+        // now refuses rows % 128 != 0).  Keep the switch on.
         int8GemmSetQ8Enabled(true);
 
         if (allocated_) destroy();
