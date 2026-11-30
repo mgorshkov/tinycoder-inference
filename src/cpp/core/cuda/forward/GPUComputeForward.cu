@@ -809,9 +809,16 @@ namespace tinycoder::gpu {
         //                            fix is CPU/GPU overlap, not more kernels)
         // Events are local (created lazily, destroyed before return); nothing
         // is recorded unless the env flag is set.
+        // TINYCODER_PROFILE is the documented switch and used to print an EMPTY
+        // "FORWARD PROFILE" block on the GPU path, because only the host
+        // ScopedProfile stages were collected and this path records none of
+        // them.  It now also enables the event-based phase timings, which are
+        // the numbers that actually describe the GPU path.
         static thread_local const bool phaseProf = [] {
-            const char *e = std::getenv("TINYCODER_PHASE_PROFILE");
-            return e != nullptr && e[0] != '\0' && e[0] != '0';
+            const char *a = std::getenv("TINYCODER_PHASE_PROFILE");
+            const char *b = std::getenv("TINYCODER_PROFILE");
+            return (a != nullptr && a[0] != '\0' && a[0] != '0') ||
+                   (b != nullptr && b[0] != '\0' && b[0] != '0');
         }();
         struct PhaseAcc {
             double trunkMs = 0.0;     // ev1-ev0 per layer (trunk+D2H+shexp dev)
@@ -838,8 +845,13 @@ namespace tinycoder::gpu {
                 }
             }
         }
+        std::vector<uint8_t> phaseMarked;
+        if (phaseProf) phaseMarked.assign(nGpu, 0);
         auto phaseMark = [&](uint32_t layerIdx, uint32_t slot) {
             if (!phaseProf) return;
+            if (layerIdx < phaseMarked.size()) {
+                phaseMarked[layerIdx] |= static_cast<uint8_t>(1u << slot);
+            }
             cudaEventRecord(phaseEv[layerIdx][slot], g_stream);
         };
         if (moeTr) {
@@ -3353,17 +3365,29 @@ namespace tinycoder::gpu {
         //                    (router + fills + sync waits + enqueue) -- the
         //                    CPU/GPU overlap lever.
         if (phaseProf && !phaseEv.empty()) {
-            double devTrunk = 0.0, devRank = 0.0, devAttn = 0.0, devTail = 0.0;
+            double devTrunk = 0.0, devRank = 0.0, devAttn = 0.0;
+            // Only deltas between slots that were actually recorded mean
+            // anything: a dense model marks 0 (layer start) and 3 (end of
+            // attention) but not 1/2 (those are the MoE hand-off), and reading
+            // an unrecorded event reports a bogus span.
             for (size_t li = 0; li < phaseEv.size(); ++li) {
+                const uint8_t mask = phaseMarked.empty()
+                                             ? 0xFFu
+                                             : phaseMarked[li];
                 float t0 = 0.0f, t1 = 0.0f, ta = 0.0f, tt = 0.0f;
-                cudaEventElapsedTime(&t0, phaseEv[li][0], phaseEv[li][1]);
-                cudaEventElapsedTime(&t1, phaseEv[li][1], phaseEv[li][2]);
-                cudaEventElapsedTime(&ta, phaseEv[li][0], phaseEv[li][3]);
-                cudaEventElapsedTime(&tt, phaseEv[li][3], phaseEv[li][1]);
-                devTrunk += t0;
-                devRank += t1;
-                devAttn += ta;
-                devTail += tt;
+                if ((mask & 0x1u) && (mask & 0x2u)) {// slots 0 and 1
+                    cudaEventElapsedTime(&t0, phaseEv[li][0], phaseEv[li][1]);
+                    devTrunk += t0;
+                }
+                if ((mask & 0x6u) == 0x6u) {// slots 1 and 2
+                    cudaEventElapsedTime(&t1, phaseEv[li][1], phaseEv[li][2]);
+                    devRank += t1;
+                }
+                if ((mask & 0x9u) == 0x9u) {// slots 0 and 3
+                    cudaEventElapsedTime(&ta, phaseEv[li][0], phaseEv[li][3]);
+                    devAttn += ta;
+                }
+                (void) tt;
             }
             float devMs2 = 0.0f;
             if (moeEvStart_ && moeEvEnd_) {
@@ -3379,7 +3403,8 @@ namespace tinycoder::gpu {
                          "devTrunk=%.1f(%u L) devRank=%.1f(%u L) devOther=%.1f "
                          "perLayerTrunk=%.2f perLayerRank=%.2f "
                          "perLayerBubble=%.2f\n"
-                         "[phase] devAttn=%.1f(%.2f/L) devTrunkTail=%.1f(%.2f/L)\n",
+                         "[phase] devAttn=%.1f(%.2f/L) "
+                         "(attention span ev0->ev3, per layer)\n",
                          wallMs, static_cast<double>(devMs2),
                          wallMs - static_cast<double>(devMs2), devTrunk,
                          static_cast<unsigned>(phaseEv.size()), devRank,
@@ -3389,9 +3414,7 @@ namespace tinycoder::gpu {
                          (wallMs - static_cast<double>(devMs2)) /
                                  static_cast<double>(phaseEv.size()),
                          devAttn,
-                         devAttn / static_cast<double>(phaseEv.size()),
-                         devTail,
-                         devTail / static_cast<double>(phaseEv.size()));
+                         devAttn / static_cast<double>(phaseEv.size()));
             // LM-head device span: devOther / (the final sync is not on the
             // timeline) approximates the finalNorm + LM-head GEMV + D2H.
         }
@@ -3827,6 +3850,19 @@ namespace tinycoder::gpu {
                 // twins).  Q/K/V share the hiddenF16 X buffer; the three GEMMs
                 // each re-dequant its own matrix into wF16_.
                 void *wF = nullptr;
+                // Q/K/V take THIS branch at prefill (cuBLAS fp16, batched); they
+                // never reach int8Gemm, which is why a log that only covers the
+                // int8 sites showed no attn_q/k/v lines at all.  Log them here so
+                // a remote report covers every projection of the layer.
+                logGemmPathSel("attnQ", w.attnQ.type, w.attnQ.rows,
+                               w.attnQ.cols, false,
+                               w.attnQ.f16Twin != nullptr, seqLen);
+                logGemmPathSel("attnK", w.attnK.type, w.attnK.rows,
+                               w.attnK.cols, false,
+                               w.attnK.f16Twin != nullptr, seqLen);
+                logGemmPathSel("attnV", w.attnV.type, w.attnV.rows,
+                               w.attnV.cols, false,
+                               w.attnV.f16Twin != nullptr, seqLen);
                 if (!dequantMatrixF16(w.attnQ, &wF, errMsg) ||
                     !gemmXWt(s.q, s.hiddenF16, wF, w.attnQ.rows, w.attnQ.cols) ||
                     !dequantMatrixF16(w.attnK, &wF, errMsg) ||

@@ -128,6 +128,18 @@ namespace tinycoder::detail {
             if (!g_profileEnabled) return;
             std::lock_guard<std::mutex> lk(g_profileMutex);
             std::cout << "\n=== FORWARD PROFILE (ms) ===\n";
+            if (g_profile.empty()) {
+                // Explained rather than left blank: on the GPU path the host
+                // stages are not where the time goes, and the event-based
+                // timings ([phase] lines) are recorded only by the MoE prefix
+                // walk, so a dense model legitimately reports nothing here.
+                // Saying so beats an empty block that looks like a bug.
+                std::cout << "  (no host-side stages recorded; on the GPU path "
+                             "the event-based [phase] lines carry the timings, "
+                             "and the dense forward does not record them -- use "
+                             "the per-projection [gemm] log and "
+                             "unit_tests/int8_gemm_probe instead)\n";
+            }
             for (auto &kv: g_profile) {
                 double ms = std::chrono::duration_cast<std::chrono::microseconds>(kv.second.total).count() / 1000.0;
                 std::cout << "  " << kv.first << ": " << ms << " ms  (" << kv.second.calls << " calls)\n";
