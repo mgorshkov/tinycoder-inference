@@ -55,6 +55,11 @@ namespace tinycoder::gpu {
     /// @param stream      CUDA stream (void* to keep this header CUDA-free).
     /// @return false when the shape/type is unsupported or a launch failed; the
     ///         caller then falls back to the integer kQGemmKxQ8K kernel.
+    ///
+    /// @note rows must be a multiple of the 128-row tile, and the dense kernels
+    ///       do not clamp a partial tile: a row count like 48 reads past the
+    ///       weight tensor and writes over the next token's rows.  Such shapes
+    ///       are refused (false) rather than computed.  SeqLen must be >= 8.
     bool int8Gemm(int type, const void *w, const float *x, float *out,
                   uint32_t seqLen, uint32_t rows, uint32_t cols,
                   uint32_t blocksPerRow, void *stream);
@@ -104,10 +109,11 @@ namespace tinycoder::gpu {
     ///        before a CUDA graph capture: cudaMalloc is not capturable.
     void int8GemvReserve(uint32_t cols, uint32_t seqLen);
 
-    /// @brief Enable/disable the Q8_0 int8-MMA path at runtime.  The sm_75 Q80
-    /// tile loader is broken for Q8-dominant checkpoints (illegal access on
-    /// Ornith-9B-Q8_0), while Q4_K checkpoints use it for their Q8_0 side
-    /// matrices.  Set false only when the model's main projections are Q8_0.
+    /// @brief Enable/disable the Q8_0 int8-MMA path at runtime.  Kept as an A/B
+    ///        switch: the "illegal access on Ornith-9B-Q8_0" that motivated it
+    ///        was the partial-row-tile defect now refused by int8Gemm (a 32-row
+    ///        ssm_alpha tensor), not a Q8_0-specific one.  Set false only to
+    ///        compare the Q8_0 int8 GEMM against its fallback.
     void int8GemmSetQ8Enabled(bool enabled);
 
     /// @brief Fused IQ3_XXS gate+up GEMV: one Q8_1 activation quantization, both

@@ -106,6 +106,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <string>
@@ -119,27 +120,67 @@ namespace {
 
     const char *typeName(uint32_t t) {
         switch (t) {
-            case 8: return "Q8_0";
-            case 12: return "Q4_K";
-            case 13: return "Q5_K";
-            case 14: return "Q6_K";
-            case 16: return "IQ2_XXS";
-            case 17: return "IQ2_XS";
-            case 18: return "IQ3_XXS";
-            case 19: return "IQ1_S";
-            case 21: return "IQ3_S";
-            case 22: return "IQ2_S";
-            case 40: return "NVFP4";
-            case 42: return "Q2_0";
-            case 142: return "PQ2_0";
-            case 143: return "PTQ1_0";
-            default: return "?";
+            case 8:
+                return "Q8_0";
+            case 12:
+                return "Q4_K";
+            case 13:
+                return "Q5_K";
+            case 14:
+                return "Q6_K";
+            case 16:
+                return "IQ2_XXS";
+            case 17:
+                return "IQ2_XS";
+            case 18:
+                return "IQ3_XXS";
+            case 19:
+                return "IQ1_S";
+            case 21:
+                return "IQ3_S";
+            case 22:
+                return "IQ2_S";
+            case 40:
+                return "NVFP4";
+            case 42:
+                return "Q2_0";
+            case 142:
+                return "PQ2_0";
+            case 143:
+                return "PTQ1_0";
+            default:
+                return "?";
         }
     }
 
     // The gate. See the header comment: this band is the Q8_1 activation
     // convention's width, not the kernel's error.
     constexpr double kDefaultTolerance = 2e-4;
+
+    // An execution-phase fault (illegal address) is asynchronous: the launch
+    // returns success, the kernel dies later, and the output buffer keeps
+    // whatever it held.  Without this sync a faulted shape reads as
+    // relRMS=1.0 ("outside tolerance"), and once the context is poisoned every
+    // later shape reads as SKIP -- which is exactly how the reported Q6_K
+    // failure on sm_120 (issue #16 follow-up) hid itself.  A fault is a gate
+    // FAILURE, never a skip, and there is no point continuing: the context is
+    // poisoned.
+    bool syncNoFault(const char *shape, const char *what) {
+        const cudaError_t e = cudaDeviceSynchronize();
+        if (e == cudaSuccess) return true;
+        std::fprintf(stderr, "[parity] FAIL %s: CUDA fault after %s: %s\n", shape,
+                     what, cudaGetErrorString(e));
+        return false;
+    }
+
+    // Why int8Gemv/int8GemvExpert declined a shape, in the words a reader of
+    // the gate needs: a switch that is off is not the same as a shape defect.
+    std::string refuseReason(uint32_t type) {
+        const char *q6 = std::getenv("TINYCODER_INT8_Q6K");
+        if (type == 14 && q6 != nullptr && q6[0] == '0')
+            return "Q6_K int8 disabled by TINYCODER_INT8_Q6K";
+        return "refused by design";
+    }
 
     struct Options {
         std::string model;
@@ -173,7 +214,8 @@ namespace {
     };
 
     struct ExpertProbe {
-        bool ran = false;// false: int8GemvExpert refused the shape
+        bool ran = false;    // false: int8GemvExpert refused the shape
+        bool faulted = false;// the kernel died: the context is poisoned
         bool pass = false;
         double relRms = 0.0;
         double relMax = 0.0;
@@ -243,15 +285,20 @@ namespace {
                                   static_cast<float *>(dy), s.rowsPer, s.cols,
                                   didx, nUsed, 0u, nullptr);
         if (launched) {
-            cudaMemcpy(gpu.data(), dy, outElems * sizeof(float),
-                       cudaMemcpyDeviceToHost);
+            if (!syncNoFault(s.name.c_str(),
+                             fourRow ? "int8GemvExpert4" : "int8GemvExpert")) {
+                r.faulted = true;
+            } else {
+                cudaMemcpy(gpu.data(), dy, outElems * sizeof(float),
+                           cudaMemcpyDeviceToHost);
+            }
         }
         cudaFree(dw);
         cudaFree(dx);
         cudaFree(dy);
         cudaFree(didx);
         r.ran = launched;
-        if (!launched) return r;
+        if (!launched || r.faulted) return r;
 
         const uint32_t stride = std::max<uint32_t>(1u, s.rowsPer / rowsToCheck);
         double sumSqErr = 0.0, sumSqRef = 0.0;
@@ -435,7 +482,7 @@ int main(int argc, char **argv) {
 
     std::printf("[parity] model   %s\n", opt.model.c_str());
     std::printf("[parity] seqlen  ");
-    for (uint32_t sv : opt.seqLens) std::printf("%u ", sv);
+    for (uint32_t sv: opt.seqLens) std::printf("%u ", sv);
     std::printf("tokens, %u rows per shape, tolerance %.3g relRMS\n", opt.rowsToCheck,
                 opt.tolerance);
 
@@ -451,162 +498,171 @@ int main(int argc, char **argv) {
     int verified = 0;
     int skipped = 0;
     for (const auto &s: shapes) {
-      if (s.expert) {
-        // Single-token path only (the expert GEMV has no batch dimension), so
-        // the seqLen sweep does not apply.  Both kernels are probed: the
-        // one-row entry the prefill path uses and the 4-rows-per-warp entry the
-        // decode gate/up now prefers.
-        const ExpertProbe pr =
-                probeExpertShape(s, opt.rowsToCheck, opt.tolerance, false);
-        if (!pr.ran) {
-            ++skipped;
-            std::printf("[parity] %-24s %-6s rowsPer=%-5u cols=%-5u  SKIP "
-                        "(no one-row int8 expert entry for this type)\n",
-                        s.name.c_str(), typeName(s.type), s.rowsPer, s.cols);
-        } else {
-            ++verified;
-            if (!pr.pass) ++failures;
-            std::printf("[parity] %-4s %-24s %-6s rowsPer=%-5u cols=%-5u experts=%-4u "
-                        "expert-1row relRMS=%.3e relMax=%.3e\n",
-                        pr.pass ? "PASS" : "FAIL", s.name.c_str(),
-                        typeName(s.type), s.rowsPer, s.cols, s.nExperts, pr.relRms,
-                        pr.relMax);
-            if (opt.verbose || !pr.pass)
-                std::printf("           expert-1row rows=%zu id=[7,3,11,0,1,2,4,5]\n",
-                            pr.compared);
-        }
-        // The four-rows-per-warp entry serves only the gate/up types.
-        if (s.type == 16 || s.type == 17 || s.type == 19 || s.type == 22) {
-            const ExpertProbe p4 =
-                    probeExpertShape(s, opt.rowsToCheck, opt.tolerance, true);
-            if (!p4.ran) {
+        if (s.expert) {
+            // Single-token path only (the expert GEMV has no batch dimension), so
+            // the seqLen sweep does not apply.  Both kernels are probed: the
+            // one-row entry the prefill path uses and the 4-rows-per-warp entry the
+            // decode gate/up now prefers.
+            const ExpertProbe pr =
+                    probeExpertShape(s, opt.rowsToCheck, opt.tolerance, false);
+            if (pr.faulted) return 1;
+            if (!pr.ran) {
                 ++skipped;
-                std::printf("[parity] %-24s %-6s rowsPer=%-5u cols=%-5u  SKIP "
-                            "(no 4-row int8 expert entry for this type)\n",
-                            s.name.c_str(), typeName(s.type), s.rowsPer, s.cols);
+                std::printf("[parity] %-24s %-6s rowsPer=%-5u cols=%-5u  SKIP (%s)\n",
+                            s.name.c_str(), typeName(s.type), s.rowsPer, s.cols,
+                            refuseReason(s.type).c_str());
             } else {
                 ++verified;
-                if (!p4.pass) ++failures;
+                if (!pr.pass) ++failures;
                 std::printf("[parity] %-4s %-24s %-6s rowsPer=%-5u cols=%-5u experts=%-4u "
-                            "expert-4row relRMS=%.3e relMax=%.3e\n",
-                            p4.pass ? "PASS" : "FAIL", s.name.c_str(),
-                            typeName(s.type), s.rowsPer, s.cols, s.nExperts,
-                            p4.relRms, p4.relMax);
-                if (opt.verbose || !p4.pass)
-                    std::printf("           expert-4row rows=%zu id=[7,3,11,0,1,2,4,5]\n",
-                                p4.compared);
+                            "expert-1row relRMS=%.3e relMax=%.3e\n",
+                            pr.pass ? "PASS" : "FAIL", s.name.c_str(),
+                            typeName(s.type), s.rowsPer, s.cols, s.nExperts, pr.relRms,
+                            pr.relMax);
+                if (opt.verbose || !pr.pass)
+                    std::printf("           expert-1row rows=%zu id=[7,3,11,0,1,2,4,5]\n",
+                                pr.compared);
             }
-        }
-        continue;
-      }
-      for (const uint32_t seqLen : opt.seqLens) {
-        opt.seqLen = seqLen;
-        const size_t n = static_cast<size_t>(opt.seqLen) * s.rows;
-        // Activations carry the shape's own row stride: int8Gemv indexes x as
-        // [seqLen][cols], so a buffer padded to the largest probed cols would be
-        // read at the wrong offset for every narrower shape.  (It was, and every
-        // shape "failed" at relRMS ~1.3 -- the probe's first bug, and a reminder
-        // that this tool is itself code that can be wrong.)
-        std::vector<float> xHost(static_cast<size_t>(opt.seqLen) * s.cols, 0.0f);
-        for (uint32_t t = 0; t < opt.seqLen; ++t) {
-            for (uint32_t k = 0; k < s.cols; k += 32u) {
-                float *blk = xHost.data() + static_cast<size_t>(t) * s.cols + k;
-                const uint32_t nb = std::min<uint32_t>(32u, s.cols - k);
-                for (uint32_t i = 0; i < nb; ++i) {
-                    blk[i] = static_cast<float>(static_cast<int>(rng() % 255u) - 127);
+            // The four-rows-per-warp entry serves only the gate/up types.
+            if (s.type == 16 || s.type == 17 || s.type == 19 || s.type == 22) {
+                const ExpertProbe p4 =
+                        probeExpertShape(s, opt.rowsToCheck, opt.tolerance, true);
+                if (p4.faulted) return 1;
+                if (!p4.ran) {
+                    ++skipped;
+                    std::printf("[parity] %-24s %-6s rowsPer=%-5u cols=%-5u  SKIP "
+                                "(no 4-row int8 expert entry for this type)\n",
+                                s.name.c_str(), typeName(s.type), s.rowsPer, s.cols);
+                } else {
+                    ++verified;
+                    if (!p4.pass) ++failures;
+                    std::printf("[parity] %-4s %-24s %-6s rowsPer=%-5u cols=%-5u experts=%-4u "
+                                "expert-4row relRMS=%.3e relMax=%.3e\n",
+                                p4.pass ? "PASS" : "FAIL", s.name.c_str(),
+                                typeName(s.type), s.rowsPer, s.cols, s.nExperts,
+                                p4.relRms, p4.relMax);
+                    if (opt.verbose || !p4.pass)
+                        std::printf("           expert-4row rows=%zu id=[7,3,11,0,1,2,4,5]\n",
+                                    p4.compared);
                 }
-                blk[rng() % nb] = 127.0f;// pin the block max, so d is well defined
-                for (uint32_t i = 0; i < nb; ++i) blk[i] *= actScale;
             }
-        }
-        // Every shape gets the same token rows only in the sense that the values
-        // are drawn from one stream; the reference uses this same buffer, so the
-        // two sides agree on the inputs by construction.
-        float *xDev = nullptr;
-        if (cudaMalloc(&xDev, xHost.size() * sizeof(float)) != cudaSuccess) {
-            std::fprintf(stderr, "[parity] cudaMalloc(x) failed\n");
-            return 2;
-        }
-        cudaMemcpy(xDev, xHost.data(), xHost.size() * sizeof(float), cudaMemcpyHostToDevice);
-        float *outDev = nullptr;
-        if (cudaMalloc(&outDev, n * sizeof(float)) != cudaSuccess) {
-            std::fprintf(stderr, "[parity] cudaMalloc(out) failed for %s\n", s.name.c_str());
-            return 2;
-        }
-        cudaMemset(outDev, 0, n * sizeof(float));
-        const bool ok = tinycoder::gpu::int8Gemv(static_cast<int>(s.type), s.weights, xDev,
-                                                 outDev, opt.seqLen, s.rows, s.cols,
-                                                 nullptr);
-        if (!ok) {
-            ++skipped;
-            std::printf("[parity] %-24s %-6s rows=%-6u cols=%-5u  SKIP (int8Gemv refused the shape)\n",
-                        s.name.c_str(), typeName(s.type), s.rows, s.cols);
-            cudaFree(outDev);
-            cudaFree(xDev);
             continue;
         }
-        std::vector<float> outHost(n);
-        cudaMemcpy(outHost.data(), outDev, n * sizeof(float), cudaMemcpyDeviceToHost);
-
-        // ---- float64 reference on a sample of rows --------------------------
-        // One row at a time, straight from the mmap: the dequantize path is the
-        // engine's own (GGMLDequantize), so the reference weights are by
-        // definition the weights the fp16 twin would hold.
-        const uint32_t rowBytes =
-                static_cast<uint32_t>((static_cast<uint64_t>(s.cols) /
-                                       tinycoder::ggmlBlockSize(s.type)) *
-                                      tinycoder::ggmlTypeSize(s.type));
-        const uint32_t stride = std::max<uint32_t>(1u, s.rows / opt.rowsToCheck);
-        double sumSqErr = 0.0, sumSqRef = 0.0, maxAbsErr = 0.0, maxAbsRef = 0.0;
-        size_t compared = 0;
-        for (uint32_t r = 0; r < s.rows && compared < opt.rowsToCheck; r += stride) {
-            // dequantize(), not dequantizeToF16(): the fp16 variant rounds every
-            // dequantized weight to fp16 before returning it, and that rounding
-            // (~2.4e-4 relative) was the dominant term in this probe's error
-            // band -- it made the kernel look 4e-4 loose against a reference
-            // that was itself the loose one.  fp32 here and the only remaining
-            // difference is accumulation order.
-            const std::vector<float> deq =
-                    tinycoder::GGMLDequantize::dequantize(s.type, s.weights + static_cast<uint64_t>(r) * rowBytes,
-                                                    s.cols);
-            if (deq.size() != s.cols) {
-                std::fprintf(stderr, "[parity] dequantize failed for type %u\n", s.type);
-                cudaFree(outDev);
-                cudaFree(xDev);
+        for (const uint32_t seqLen: opt.seqLens) {
+            opt.seqLen = seqLen;
+            const size_t n = static_cast<size_t>(opt.seqLen) * s.rows;
+            // Activations carry the shape's own row stride: int8Gemv indexes x as
+            // [seqLen][cols], so a buffer padded to the largest probed cols would be
+            // read at the wrong offset for every narrower shape.  (It was, and every
+            // shape "failed" at relRMS ~1.3 -- the probe's first bug, and a reminder
+            // that this tool is itself code that can be wrong.)
+            std::vector<float> xHost(static_cast<size_t>(opt.seqLen) * s.cols, 0.0f);
+            for (uint32_t t = 0; t < opt.seqLen; ++t) {
+                for (uint32_t k = 0; k < s.cols; k += 32u) {
+                    float *blk = xHost.data() + static_cast<size_t>(t) * s.cols + k;
+                    const uint32_t nb = std::min<uint32_t>(32u, s.cols - k);
+                    for (uint32_t i = 0; i < nb; ++i) {
+                        blk[i] = static_cast<float>(static_cast<int>(rng() % 255u) - 127);
+                    }
+                    blk[rng() % nb] = 127.0f;// pin the block max, so d is well defined
+                    for (uint32_t i = 0; i < nb; ++i) blk[i] *= actScale;
+                }
+            }
+            // Every shape gets the same token rows only in the sense that the values
+            // are drawn from one stream; the reference uses this same buffer, so the
+            // two sides agree on the inputs by construction.
+            float *xDev = nullptr;
+            if (cudaMalloc(&xDev, xHost.size() * sizeof(float)) != cudaSuccess) {
+                std::fprintf(stderr, "[parity] cudaMalloc(x) failed\n");
                 return 2;
             }
-            for (uint32_t t = 0; t < opt.seqLen; ++t) {
-                const float *xr = xHost.data() + static_cast<size_t>(t) * s.cols;
-                double ref = 0.0;
-                for (uint32_t k = 0; k < s.cols; ++k) {
-                    ref += static_cast<double>(deq[k]) * static_cast<double>(xr[k]);
-                }
-                const double got = static_cast<double>(outHost[static_cast<size_t>(t) * s.rows + r]);
-                const double err = got - ref;
-                sumSqErr += err * err;
-                sumSqRef += ref * ref;
-                maxAbsErr = std::max(maxAbsErr, std::fabs(err));
-                maxAbsRef = std::max(maxAbsRef, std::fabs(ref));
+            cudaMemcpy(xDev, xHost.data(), xHost.size() * sizeof(float), cudaMemcpyHostToDevice);
+            float *outDev = nullptr;
+            if (cudaMalloc(&outDev, n * sizeof(float)) != cudaSuccess) {
+                std::fprintf(stderr, "[parity] cudaMalloc(out) failed for %s\n", s.name.c_str());
+                return 2;
             }
-            ++compared;
-        }
-        cudaFree(outDev);
-        cudaFree(xDev);
+            cudaMemset(outDev, 0, n * sizeof(float));
+            const bool ok = tinycoder::gpu::int8Gemv(static_cast<int>(s.type), s.weights, xDev,
+                                                     outDev, opt.seqLen, s.rows, s.cols,
+                                                     nullptr);
+            if (!ok) {
+                ++skipped;
+                std::printf("[parity] %-24s %-6s rows=%-6u cols=%-5u  SKIP (%s)\n",
+                            s.name.c_str(), typeName(s.type), s.rows, s.cols,
+                            refuseReason(s.type).c_str());
+                cudaFree(outDev);
+                cudaFree(xDev);
+                continue;
+            }
+            if (!syncNoFault(s.name.c_str(), "int8Gemv")) return 1;
+            std::vector<float> outHost(n);
+            if (cudaMemcpy(outHost.data(), outDev, n * sizeof(float),
+                           cudaMemcpyDeviceToHost) != cudaSuccess) {
+                std::fprintf(stderr, "[parity] FAIL %s: D2H copy: %s\n", s.name.c_str(),
+                             cudaGetErrorString(cudaGetLastError()));
+                return 1;
+            }
 
-        const double relRms = sumSqRef > 0.0 ? std::sqrt(sumSqErr / sumSqRef) : 0.0;
-        const double relMax = maxAbsRef > 0.0 ? maxAbsErr / maxAbsRef : 0.0;
-        const bool pass = relRms <= opt.tolerance;
-        ++verified;
-        if (!pass) ++failures;
-        std::printf("[parity] %-4s %-24s %-6s rows=%-6u cols=%-5u m=%-3u relRMS=%.3e "
-                    "relMax=%.3e\n",
-                    pass ? "PASS" : "FAIL", s.name.c_str(), typeName(s.type), s.rows,
-                    s.cols, seqLen, relRms, relMax);
-        if (opt.verbose || !pass) {
-            std::printf("           weights=%s bpr=%u rowBytes=%u sampled=%zu\n",
-                        typeName(s.type), s.blocksPerRow, rowBytes, compared);
+            // ---- float64 reference on a sample of rows --------------------------
+            // One row at a time, straight from the mmap: the dequantize path is the
+            // engine's own (GGMLDequantize), so the reference weights are by
+            // definition the weights the fp16 twin would hold.
+            const uint32_t rowBytes =
+                    static_cast<uint32_t>((static_cast<uint64_t>(s.cols) /
+                                           tinycoder::ggmlBlockSize(s.type)) *
+                                          tinycoder::ggmlTypeSize(s.type));
+            const uint32_t stride = std::max<uint32_t>(1u, s.rows / opt.rowsToCheck);
+            double sumSqErr = 0.0, sumSqRef = 0.0, maxAbsErr = 0.0, maxAbsRef = 0.0;
+            size_t compared = 0;
+            for (uint32_t r = 0; r < s.rows && compared < opt.rowsToCheck; r += stride) {
+                // dequantize(), not dequantizeToF16(): the fp16 variant rounds every
+                // dequantized weight to fp16 before returning it, and that rounding
+                // (~2.4e-4 relative) was the dominant term in this probe's error
+                // band -- it made the kernel look 4e-4 loose against a reference
+                // that was itself the loose one.  fp32 here and the only remaining
+                // difference is accumulation order.
+                const std::vector<float> deq =
+                        tinycoder::GGMLDequantize::dequantize(s.type, s.weights + static_cast<uint64_t>(r) * rowBytes,
+                                                              s.cols);
+                if (deq.size() != s.cols) {
+                    std::fprintf(stderr, "[parity] dequantize failed for type %u\n", s.type);
+                    cudaFree(outDev);
+                    cudaFree(xDev);
+                    return 2;
+                }
+                for (uint32_t t = 0; t < opt.seqLen; ++t) {
+                    const float *xr = xHost.data() + static_cast<size_t>(t) * s.cols;
+                    double ref = 0.0;
+                    for (uint32_t k = 0; k < s.cols; ++k) {
+                        ref += static_cast<double>(deq[k]) * static_cast<double>(xr[k]);
+                    }
+                    const double got = static_cast<double>(outHost[static_cast<size_t>(t) * s.rows + r]);
+                    const double err = got - ref;
+                    sumSqErr += err * err;
+                    sumSqRef += ref * ref;
+                    maxAbsErr = std::max(maxAbsErr, std::fabs(err));
+                    maxAbsRef = std::max(maxAbsRef, std::fabs(ref));
+                }
+                ++compared;
+            }
+            cudaFree(outDev);
+            cudaFree(xDev);
+
+            const double relRms = sumSqRef > 0.0 ? std::sqrt(sumSqErr / sumSqRef) : 0.0;
+            const double relMax = maxAbsRef > 0.0 ? maxAbsErr / maxAbsRef : 0.0;
+            const bool pass = relRms <= opt.tolerance;
+            ++verified;
+            if (!pass) ++failures;
+            std::printf("[parity] %-4s %-24s %-6s rows=%-6u cols=%-5u m=%-3u relRMS=%.3e "
+                        "relMax=%.3e\n",
+                        pass ? "PASS" : "FAIL", s.name.c_str(), typeName(s.type), s.rows,
+                        s.cols, seqLen, relRms, relMax);
+            if (opt.verbose || !pass) {
+                std::printf("           weights=%s bpr=%u rowBytes=%u sampled=%zu\n",
+                            typeName(s.type), s.blocksPerRow, rowBytes, compared);
+            }
         }
-      }
     }
 
     // A skip is not a pass: this tool exits non-zero when it verified nothing,
