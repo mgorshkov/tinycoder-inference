@@ -51,6 +51,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -64,34 +65,55 @@ namespace {
     constexpr int GGML_TYPE_Q4_K = 12;
     constexpr int GGML_TYPE_Q5_K = 13;
     constexpr int GGML_TYPE_Q6_K = 14;
+    constexpr int GGML_TYPE_IQ2_XS = 17;
     constexpr int GGML_TYPE_IQ2_S = 22;
     constexpr int GGML_TYPE_IQ3_XXS = 18;
     constexpr int GGML_TYPE_IQ3_S = 21;
 
     const char *typeName(int t) {
         switch (t) {
-        case GGML_TYPE_Q8_0: return "Q8_0";
-        case GGML_TYPE_Q4_K: return "Q4_K";
-        case GGML_TYPE_Q5_K: return "Q5_K";
-        case GGML_TYPE_Q6_K: return "Q6_K";
-        case GGML_TYPE_IQ2_S: return "IQ2_S";
-        case GGML_TYPE_IQ3_XXS: return "IQ3XXS";
-        case GGML_TYPE_IQ3_S: return "IQ3S";
-        default: return "?";
+            case GGML_TYPE_Q8_0:
+                return "Q8_0";
+            case GGML_TYPE_Q4_K:
+                return "Q4_K";
+            case GGML_TYPE_Q5_K:
+                return "Q5_K";
+            case GGML_TYPE_Q6_K:
+                return "Q6_K";
+            case GGML_TYPE_IQ2_XS:
+                return "IQ2_XS";
+            case GGML_TYPE_IQ2_S:
+                return "IQ2_S";
+            case GGML_TYPE_IQ3_XXS:
+                return "IQ3XXS";
+            case GGML_TYPE_IQ3_S:
+                return "IQ3S";
+            default:
+                return "?";
         }
     }
 
     // bytes per quant block and values per block
     size_t typeSize(int t) {
         switch (t) {
-        case GGML_TYPE_Q8_0: return 34;
-        case GGML_TYPE_Q4_K: return 144;
-        case GGML_TYPE_Q5_K: return 176;
-        case GGML_TYPE_Q6_K: return 210;
-        case GGML_TYPE_IQ2_S: return 82;
-        case GGML_TYPE_IQ3_XXS: return 98;
-        case GGML_TYPE_IQ3_S: return 110;
-        default: return 0;
+            case GGML_TYPE_Q8_0:
+                return 34;
+            case GGML_TYPE_Q4_K:
+                return 144;
+            case GGML_TYPE_Q5_K:
+                return 176;
+            case GGML_TYPE_Q6_K:
+                return 210;
+            case GGML_TYPE_IQ2_XS:
+                return 74;// iq2_xs: 74 B / 256 weights
+            case GGML_TYPE_IQ2_S:
+                return 82;
+            case GGML_TYPE_IQ3_XXS:
+                return 98;
+            case GGML_TYPE_IQ3_S:
+                return 110;
+            default:
+                return 0;
         }
     }
     size_t typeBlock(int t) {
@@ -167,6 +189,24 @@ namespace {
             {"q4k ref 3584x18944", GGML_TYPE_Q4_K, 3584, 18944},
     };
 
+    // Qwen2.5-Coder-7B-Instruct-IQ2_S as it actually ships: the projection
+    // types are a MIX, which the kSevenB set above does not model.  Measured
+    // from the loader log (blk.0 and [gemm] path lines):
+    //   attn_q/k  IQ2_XS 17, attn_v Q4_K, attn_o IQ3_S 21,
+    //   ffn_gate/up IQ2_XS 17 (18944x3584), ffn_down IQ3_S 21 (3584x18944).
+    // This is the set the Orin Nano prefill investigation needs: on Ampere
+    // every i-quant here is int8-routed, so --compare answers, per shape, what
+    // int8 versus cuBLAS fp16 costs ON THAT BOARD.
+    const Shape kSevenBIq2Xs[] = {
+            {"attn_q (IQ2_XS)", GGML_TYPE_IQ2_XS, 3584, 3584},
+            {"attn_k (IQ2_XS)", GGML_TYPE_IQ2_XS, 512, 3584},
+            {"attn_v (Q4_K)  ", GGML_TYPE_Q4_K, 512, 3584},
+            {"attn_o (IQ3_S) ", GGML_TYPE_IQ3_S, 3584, 3584},
+            {"ffn_gate(IQ2_XS)", GGML_TYPE_IQ2_XS, 18944, 3584},
+            {"ffn_up  (IQ2_XS)", GGML_TYPE_IQ2_XS, 18944, 3584},
+            {"ffn_down(IQ3_S)", GGML_TYPE_IQ3_S, 3584, 18944},
+    };
+
     // Qwen2.5-Coder-1.5B `iq3_xxs`: hidden 1536, intermediate 8960, 28 layers,
     // 12 query / 2 KV heads.  This is the prefill row whose shapes are SMALL in
     // n -- q/k/v are 256-1536 rows and attnO/down are 12-16 tiles of 128 -- so
@@ -226,8 +266,14 @@ namespace {
         Scan r;
         for (size_t i = 0; i < n; ++i) {
             const float v = h[i];
-            if (std::isnan(v)) { ++r.nanCount; continue; }
-            if (std::isinf(v)) { ++r.infCount; continue; }
+            if (std::isnan(v)) {
+                ++r.nanCount;
+                continue;
+            }
+            if (std::isinf(v)) {
+                ++r.infCount;
+                continue;
+            }
             const float a = std::fabs(v);
             if (a > r.maxAbs) r.maxAbs = a;
             if (a < r.minAbs) r.minAbs = a;
@@ -287,8 +333,7 @@ namespace {
         const float med = samples[samples.size() / 2];
         const double flops = 2.0 * s.rows * s.cols * seqLen;
         if (g_scan) {
-            printScan("int8", s, scanOut(static_cast<const float *>(out),
-                                        static_cast<size_t>(seqLen) * s.rows));
+            printScan("int8", s, scanOut(static_cast<const float *>(out), static_cast<size_t>(seqLen) * s.rows));
         }
         cudaFree(w);
         cudaFree(x);
@@ -365,8 +410,7 @@ namespace {
         *convertMs = cvt[cvt.size() / 2] * 0.75f;
         const double flops = 2.0 * s.rows * s.cols * seqLen;
         if (g_scan) {
-            printScan("fp16", s, scanOut(static_cast<const float *>(out),
-                                        static_cast<size_t>(seqLen) * s.rows));
+            printScan("fp16", s, scanOut(static_cast<const float *>(out), static_cast<size_t>(seqLen) * s.rows));
         }
         cudaFree(w);
         cudaFree(x);
@@ -387,14 +431,20 @@ int main(int argc, char **argv) {
     bool compare = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--models") == 0 && i + 1 < argc) models = argv[++i];
-        else if (std::strcmp(argv[i], "--reps") == 0 && i + 1 < argc) reps = std::atoi(argv[++i]);
-        else if (std::strcmp(argv[i], "--seqlen") == 0 && i + 1 < argc) seqLen = std::atoi(argv[++i]);
-        else if (std::strcmp(argv[i], "--csv") == 0) csv = true;
-        else if (std::strcmp(argv[i], "--compare") == 0) compare = true;
-        else if (std::strcmp(argv[i], "--nan") == 0) g_scan = true;
-        else if (std::strcmp(argv[i], "--sweep") == 0) models = "sweep";
+        else if (std::strcmp(argv[i], "--reps") == 0 && i + 1 < argc)
+            reps = std::atoi(argv[++i]);
+        else if (std::strcmp(argv[i], "--seqlen") == 0 && i + 1 < argc)
+            seqLen = std::atoi(argv[++i]);
+        else if (std::strcmp(argv[i], "--csv") == 0)
+            csv = true;
+        else if (std::strcmp(argv[i], "--compare") == 0)
+            compare = true;
+        else if (std::strcmp(argv[i], "--nan") == 0)
+            g_scan = true;
+        else if (std::strcmp(argv[i], "--sweep") == 0)
+            models = "sweep";
         else {
-            std::fprintf(stderr, "usage: %s [--models 7b|9b|7biq3|all] [--reps N] [--seqlen N] [--csv]\n", argv[0]);
+            std::fprintf(stderr, "usage: %s [--models 7b|9b|7biq3|7biq2xs|all] [--reps N] [--seqlen N] [--csv]\n", argv[0]);
             return 2;
         }
     }
@@ -417,7 +467,24 @@ int main(int argc, char **argv) {
         const Shape warm = {"warm", GGML_TYPE_Q4_K, 8192, 4096};
         // Boost is slow to engage (idle 300 MHz -> 1350 -> 1965 MHz takes ~10 s
         // of sustained load), so wait for it instead of guessing a duration.
-        for (int i = 0; i < 20000 && smClock() < 1900; ++i) timeShape(warm, seqLen, 2);
+        // Warm until the SM clock stops climbing, bounded in TIME not by a
+        // clock target: an Orin Nano tops out near 1 GHz, so a `while (clock <
+        // 1900)` loop spun the full 20000 heavy GEMM iterations and the probe
+        // never produced a table on that board (reported 2026-11-30).
+        const auto boostStart = std::chrono::steady_clock::now();
+        unsigned int lastClock = smClock();
+        int steady = 0;
+        for (int i = 0; i < 20000; ++i) {
+            const double elapsed = std::chrono::duration<double>(
+                                           std::chrono::steady_clock::now() - boostStart)
+                                           .count();
+            if (elapsed > 3.0) break;
+            timeShape(warm, seqLen, 1);
+            const unsigned int c = smClock();
+            steady = (c > lastClock + 5) ? 0 : steady + 1;
+            lastClock = c;
+            if (steady >= 8 && elapsed > 0.5) break;
+        }
         if (!csv)
             std::fprintf(stderr, "clock after warmup: %u MHz (was %u MHz)\n", smClock(), c0);
     }
@@ -465,8 +532,9 @@ int main(int argc, char **argv) {
             const Result r = timeShape(v[i], seqLen, reps);
             if (csv) std::printf("%s,%s,%u,%u,%.3f,%.2f,%u\n", v[i].name, typeName(v[i].type),
                                  v[i].rows, v[i].cols, r.ms, r.tflops, clk);
-            else std::printf("%-18s %-6s %7u %7u %9.3f %8.2f  %4u MHz\n", v[i].name, typeName(v[i].type),
-                             v[i].rows, v[i].cols, r.ms, r.tflops, clk);
+            else
+                std::printf("%-18s %-6s %7u %7u %9.3f %8.2f  %4u MHz\n", v[i].name, typeName(v[i].type),
+                            v[i].rows, v[i].cols, r.ms, r.tflops, clk);
         }
     };
     const auto runSel = [&](const Shape *v, size_t n) { compare ? runCompare(v, n) : run(v, n); };
@@ -474,6 +542,8 @@ int main(int argc, char **argv) {
         runSel(kSevenB, sizeof(kSevenB) / sizeof(kSevenB[0]));
     if (models == "all" || models == "9b")
         runSel(kNineB, sizeof(kNineB) / sizeof(kNineB[0]));
+    if (models == "all" || models == "7biq2xs")
+        runSel(kSevenBIq2Xs, std::size(kSevenBIq2Xs));
     if (models == "7biq3")
         runSel(kSevenBIq3, sizeof(kSevenBIq3) / sizeof(kSevenBIq3[0]));
     if (models == "1p5b" || models == "all")

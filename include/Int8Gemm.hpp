@@ -79,6 +79,11 @@ namespace tinycoder::gpu {
     bool int8GemmTypeUsable(uint32_t type);
     bool int8GemmPreferred(uint32_t type, uint32_t rows, uint32_t cols);
 
+    /// @brief True when int8Gemm() accepts this type on THIS device (arch and
+    /// mode gates included), not merely that the shape table prefers int8.
+    /// Used by the uploader to decide whether an fp16 twin can be skipped.
+    bool int8GemmTypeUsable(uint32_t type);
+
     /// @brief Small-batch (1..8 tokens) quantized mat-vec (Q8_1 activations,
     ///        one warp per row). This is the decode path: the per-token weight
     ///        stream is the only wall.

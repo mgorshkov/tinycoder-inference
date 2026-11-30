@@ -814,6 +814,30 @@ namespace tinycoder::gpu {
         }
     }// namespace
 
+    namespace {
+        bool g_q8GemmEnabled = true;
+    }
+
+    // Whether this device routes IQ2_XS through the int8 stream-k kernels.
+    // Ampere and newer accept it; sm_75 refuses (int8 measured 2625 pp512
+    // against 2784 for the fp16 fallback there) and falls back.  Kept in one
+    // place because the uploader needs the same answer to decide whether a
+    // matrix can go without its fp16 twin.
+    bool iq2xsInt8Enabled() {
+        static const int mode = [] {
+            const char *e = std::getenv("TINYCODER_IQ2XS_INT8");
+            if (e == nullptr) return -1;
+            return e[0] == '0' ? 0 : 1;
+        }();
+        if (mode == 0) return false;
+        if (mode > 0) return true;
+        return isAmpere();
+    }
+
+    /// True when int8Gemm() will actually accept this type on THIS device (arch
+    /// and mode gates included), as opposed to merely being preferred by the
+    /// shape table.
+
     bool int8GemmPreferred(uint32_t type, uint32_t rows, uint32_t cols) {
         // -1 = unset (arch-aware default), 0 = force int8 everywhere (the A/B
         // arm that found the sm_86 IQ win), 1 = force the sm_75 table even on
@@ -844,10 +868,6 @@ namespace tinycoder::gpu {
         return true;
     }
 
-    namespace {
-        bool g_q8GemmEnabled = true;
-    }
-
     void int8GemmSetQ8Enabled(bool enabled) { g_q8GemmEnabled = enabled; }
 
 
@@ -861,6 +881,14 @@ namespace tinycoder::gpu {
     bool int8GemmIsSm86() { return ctx().cc == 860; }
 
     bool int8GemmTypeUsable(uint32_t type) {
+        if (!int8GemmAvailable()) return false;
+        // Arch / mode gates first: IQ2_XS is refused on sm_75 on purpose (int8
+        // measured 2 625 pp512 there against 2 784 for the fp16 fallback) and
+        // Q8_0 has a model-level A/B switch.  The uploader calls this same
+        // function to decide whether a matrix can go without its fp16 twin, so
+        // the routing decision and the GEMM cannot disagree.
+        if (type == kTypeIQ2XS_) return iq2xsInt8Enabled();
+        if (type == kTypeQ8_0_) return g_q8GemmEnabled;
         return type == kTypeQ4K_ || type == kTypeQ5K_ || type == kTypeQ6K_ ||
                type == kTypeQ8_0_ || type == kTypeIQ2S_ || type == kTypeIQ3XXS_ ||
                type == kTypeIQ3S_ || type == kTypeIQ2XS_ ||
@@ -881,15 +909,8 @@ namespace tinycoder::gpu {
         // so it stays off on sm_75; on Ampere it is the candidate for the 7B
         // `iq2_s` prefill gap and is on by default.  A/B:
         // TINYCODER_IQ2XS_INT8=0 forces the old fallback, =1 forces int8.
-        if (type == kTypeIQ2XS_) {
-            static const int mode = [] {
-                const char *e = std::getenv("TINYCODER_IQ2XS_INT8");
-                if (e == nullptr) return -1;
-                return e[0] == '0' ? 0 : 1;
-            }();
-            if (mode == 0) return false;
-            if (mode < 0 && !isAmpere()) return false;
-        }
+        // One gate for "would int8Gemm accept this type on THIS device":
+        // supported-type list + per-arch IQ2_XS rule + the Q8_0 A/B switch.
         if (!int8GemmTypeUsable(type)) return false;
         // Kept as an A/B switch only.  The "broken sm_75 Q80 tile loader"
         // (illegal access on Ornith-9B-Q8_0) was not a Q8_0 defect: it was the

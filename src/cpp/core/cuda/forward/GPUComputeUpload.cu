@@ -33,6 +33,7 @@
 #ifdef USE_CUDA
 
 #include "EXL3Kernels.hpp"
+#include "Int8Gemm.hpp"
 #include "GPUComputeInternal.hpp"
 #include "ContextPlan.hpp"
 #include "gpu/GpuSelfTest.hpp"
@@ -760,6 +761,7 @@ namespace tinycoder::gpu {
         twinBytesRemaining_ = 0;
         twinBytesAlloc_ = 0;
         twinMatrices_ = 0;
+        twinSkippedInt8_ = 0;
         {
             const char *tw = std::getenv("TINYCODER_PREFILL_TWINS");
             if (tw == nullptr || std::strcmp(tw, "0") != 0) {
@@ -1370,9 +1372,17 @@ namespace tinycoder::gpu {
                          integrated,
                          static_cast<double>(hostCap == ~0ull ? 0 : hostCap) /
                                  (1024.0 * 1024));
+            // A matrix whose projection will run through the int8 GEMM never
+            // reads its fp16 twin: the twin exists only for the cuBLAS fp16
+            // route.  Allocating it anyway was pure waste, and on a unified
+            // memory board (Jetson Orin) it was 2.2 GB -- i.e. most of the
+            // 1.3-1.5x footprint this engine showed against llama.cpp, which
+            // keeps no fp16 copies at all.  On Ampere every i-quant is
+            // int8-preferred, so those twins were allocated and never used.
             auto twinMat = [&](DeviceMatrix &m) {
                 if (!twinEnabled_ || m.q == nullptr || m.rows == 0 || m.cols == 0)
                     return;
+
                 // Native EXL3 has no GGML block layout to dequantize here (the
                 // fused GEMV reads the trellis directly).
                 if (m.type == GGML_TYPE_EXL3) return;
@@ -1406,8 +1416,10 @@ namespace tinycoder::gpu {
                     int8GemmTypeUsable(m.type) &&
                     int8GemmPreferred(static_cast<uint32_t>(m.type),
                                       static_cast<uint32_t>(m.rows),
-                                      static_cast<uint32_t>(m.cols)))
+                                      static_cast<uint32_t>(m.cols))) {
+                    ++twinSkippedInt8_;
                     return;
+                }
                 const uint64_t need =
                         static_cast<uint64_t>(m.rows) * m.cols * sizeof(__half);
                 if (need == 0 || need > twinBytesRemaining_) return;
@@ -1481,11 +1493,13 @@ namespace tinycoder::gpu {
         if (twinEnabled_) {
             std::fprintf(stderr,
                          "[gpu] prefill fp16 twins: %u matrices, %.1f MiB "
-                         "allocated (%.1f MiB budget remaining)\n",
+                         "allocated (%.1f MiB budget remaining); %u skipped "
+                         "because their projection runs int8\n",
                          twinMatrices_,
                          static_cast<double>(twinBytesAlloc_) / (1024.0 * 1024),
                          static_cast<double>(twinBytesRemaining_) /
-                                 (1024.0 * 1024));
+                                 (1024.0 * 1024),
+                         twinSkippedInt8_);
         } else {
             std::fprintf(stderr,
                          "[gpu] prefill fp16 twins DISABLED (streaming dequant "
