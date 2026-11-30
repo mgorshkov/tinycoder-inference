@@ -25,6 +25,10 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+// <cstdio> is required for std::fprintf/stderr: under CUDA C++20 it used to
+// arrive transitively, under CUDA C++17 (CMake 3.22, stock JetPack 6) it does
+// not, and the build failed with "namespace \"std\" has no member fprintf".
+#include <cstdio>
 #include <cmath>
 #include <cstring>
 #include <string>

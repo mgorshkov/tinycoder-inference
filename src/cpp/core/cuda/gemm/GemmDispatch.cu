@@ -740,6 +740,16 @@ namespace tinycoder::gpu {
             uint32_t type, rows, cols;
         };
         constexpr Int8ShapeVerdict kFp16FasterShapes[] = {
+                // Measured on the Jetson Orin Nano (sm_87, 2026-11-30) with
+                // `int8_gemm_probe --compare --models 7biq2xs`, the real
+                // Qwen2.5-Coder-7B-Instruct-IQ2_S inventory.  int8 loses on the
+                // small projections there by 1.6-2x (attn_q 5.16 vs 2.69 ms,
+                // attn_k 0.91 vs 0.51, attn_v 0.97 vs 0.51, attn_o 4.98 vs
+                // 3.06) and wins on the three big ones (gate/up/down).
+                {kTypeIQ2XS_, 3584, 3584},
+                {kTypeIQ2XS_, 512, 3584},
+                {kTypeQ4K_, 512, 3584},
+                {kTypeIQ3S_, 3584, 3584},
                 {kTypeIQ3XXS_, 8960, 1536},
                 {kTypeIQ3XXS_, 3584, 3584},
                 {kTypeIQ3XXS_, 512, 3584},
@@ -848,10 +858,38 @@ namespace tinycoder::gpu {
             return e[0] == '0' ? 0 : 1;
         }();
         if (mode == 0) return true;
-        if (mode < 0 && isAmpere() && isIqType(type)) return true;
-        if (mode < 0 && isSm86())
+        // Order matters, and it is: explicit int8-faster measurements, then the
+        // fp16-faster measurements, then the architecture default.
+        //   * The two sm_86 int8 tables below are 3090 measurements; they must
+        //     win over the generic fp16 table.
+        //   * The fp16 table must be consulted BEFORE the "all i-quants are int8
+        //     on Ampere" default: that shortcut used to run first, so on an Orin
+        //     every i-quant shape went int8 even where the board's own probe says
+        //     cuBLAS fp16 is faster (attn_o 2.38 vs 4.02 ms, measured there
+        //     2026-12-01, 1.7x).
+        if (mode < 0 && isAmpere() && isIqType(type)) {
+            bool explicitInt8 = false;
+            if (isSm86()) {
+                for (const Int8ShapeVerdict &v: kSm86Int8FasterShapes) {
+                    if (v.type == type && v.rows == rows && v.cols == cols) {
+                        explicitInt8 = true;
+                        break;
+                    }
+                }
+            }
+            if (!explicitInt8) {
+                for (const Int8ShapeVerdict &v: kFp16FasterShapes) {
+                    if (v.type == type && v.rows == rows && v.cols == cols) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+        }
+        if (mode < 0 && isSm86()) {
             for (const Int8ShapeVerdict &v: kSm86Int8FasterShapes)
                 if (v.type == type && v.rows == rows && v.cols == cols) return true;
+        }
         // Q6_K, the two shapes the 3090 measured (+7.3/+7.7%: 9B pp512
         // 3 598 -> 3 876 GPU0, 4 050 -> 4 347 GPU1).  Explicit rows, not
         // "all Q6_K": lm_head 248 320 x 4 096 and other checkpoints' Q6_K rows
@@ -860,11 +898,13 @@ namespace tinycoder::gpu {
                 {kTypeQ6K_, 8192, 4096},
                 {kTypeQ6K_, 4096, 12288},
         };
-        if (mode < 0 && isSm86())
+        if (mode < 0 && isSm86()) {
             for (const Int8ShapeVerdict &v: kInt8FasterOnSm86)
                 if (v.type == type && v.rows == rows && v.cols == cols) return true;
+        }
         for (const Int8ShapeVerdict &v: kFp16FasterShapes)
             if (v.type == type && v.rows == rows && v.cols == cols) return false;
+        if (mode < 0 && isAmpere() && isIqType(type)) return true;
         return true;
     }
 
