@@ -27,8 +27,14 @@ result if it does not. See [Supported GPUs](#supported-gpus).
 
 ### Prerequisites
 
-- **C++20 compiler** (GCC ≥ 13, Clang ≥ 14, or MSVC 2019+)
-- **CMake** ≥ 3.18
+- **C++20 host compiler** — GCC ≥ 13 or Clang ≥ 14. The C++ sources are built
+  with `-std=c++20` (`CXX_STANDARD 20`, required); MSVC is not a supported
+  toolchain (the tree targets GCC/Clang on Linux, x86-64 and aarch64).
+- **CMake** ≥ 3.18; **≥ 3.26 for CUDA C++20.** The `.cu` sources use whichever
+  CUDA dialect the CMake in use knows, and CMake only learned the `CUDA20`
+  dialect in 3.26: on the stock JetPack 6 / Ubuntu 22.04 CMake 3.22 they are
+  built as CUDA C++17, which is a supported, tested configuration (it is what
+  the Jetson build uses).
 - **x86-64 or aarch64.** The AVX2 / AVX-512 / AMX CPU kernels are x86-only and are
   selected at configure time. On aarch64 (e.g. Jetson Orin) the engine builds with
   its scalar CPU path — no x86 intrinsics are referenced — and inference runs on the
