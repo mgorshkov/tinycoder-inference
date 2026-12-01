@@ -244,6 +244,13 @@ different class of mistake.
    They print the generated text, so read it — a passing keyword check and a plausible-looking
    completion are not the same thing.
 
+   **AVX-512 code needs SDE on this box.** The reference CPU has no AVX-512, so a change in
+   `SIMDMatMulVecAVX512.cpp` cannot be judged by the default build. Configure a second tree with
+   `-DENABLE_AVX512=ON` and run the suite under Intel SDE (external download, not a repo
+   dependency): `sde64 -skx -- build-avx512/unit_tests/tinycoder_test --gtest_filter='DequantizeTest.*'`.
+   This is how the Q2_K min term, counted once per lane and then 16 times by the horizontal sum,
+   was found and verified (issue #16); the AVX2 build was green throughout.
+
 7. **float32 -> float16 must not flush subnormals.** `GGMLDequantize::floatToHalf` shifted the
    mantissa by `(14 - exp)` and then by another 13, so every magnitude below `2^-13` (1.22e-4)
    converted to **exactly zero**. Everything that writes an fp16 scale went through it, and the one

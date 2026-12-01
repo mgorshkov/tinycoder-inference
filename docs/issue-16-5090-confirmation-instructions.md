@@ -169,3 +169,34 @@ Add the 27B Q4_K_M GGUF to `TC_MODELS` if it is still on the box. Send the whole
 - Every command's output and exit code from §3–§6, plus the receipt directory.
 - If anything differs from the bracketed expectations above, that difference is
   the finding: do not patch the tree to make it pass.
+
+## Result (2026-11-30 session) and what is left
+
+The first session answered the key question: **the fault was the probe, not the
+kernel.** The synthetic probe ran the same Q6_K kernel, shape (`4096x248320`,
+m=8) and tile from `cudaMalloc`'d weights, passed at relRMS 1.086e-07, and
+produced **0 sanitizer errors** (m=64/128 and `5120,248320` likewise). The
+real-checkpoint probes faulted on the first shape, and with
+`TINYCODER_INT8_Q6K=0` the next shape (`token_embd`, Q4_K) faulted identically:
+the fault follows the weight pointer. The probes were handing the checkpoint's
+file mapping to the kernel, and WSL has no pageable-memory access
+(`cudaDevAttrPageableMemoryAccess = 0`; the reference box reports 1). Both
+probes now stage each shape's weights on the device and print that capability,
+so this cannot be misread again.
+
+Also from that session:
+
+- The receipt's text gate refused the 9B because the file said
+  `block_count = 33`, while the table's checkpoint (and HF's current file,
+  5,910,782,848 B) has 32. Send `sha256sum` + size + where it came from; the
+  gate was right to refuse an unlisted shape, and the receipt now runs its
+  probes before that gate so a revision mismatch cannot hide card evidence.
+- `DequantizeTest.Q2_K_Q8KernelVsReference` exposes a real AVX-512 host bug
+  (min term counted 16 times). It is fixed in the tree; re-run the suite with
+  `-DENABLE_AVX512=ON` to confirm, or with `ENABLE_AVX512=OFF` to see the AVX2
+  path pass.
+
+What is left is one re-run with the staged-weight probes: the three probe
+commands in §3, the escape-hatch pair in §4, and the two-model receipt in §6.
+The sanitizer step in §5 is no longer needed for this fault — the probe was
+reading unmapped host memory, which is not a kernel bug to localise.

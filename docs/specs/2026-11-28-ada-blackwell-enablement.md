@@ -274,15 +274,36 @@ What reproduces on the reference box (RTX 2080 Ti, sm_75), and what does not:
   Q80 tile loader" (illegal access on Ornith-9B-Q8_0): it was a 32-row
   `ssm_alpha`, i.e. this defect, not a Q8_0 one; the `int8GemmSetQ8Enabled`
   switch is now documented as an A/B knob, not a workaround.
-* The sm_120 wild read and the zero-output GEMV **did not reproduce and remain
-  unverified**: no Blackwell card is attached. What was provable is that the
-  tools hid them. A launch returns success before an illegal address kills the
-  kernel, so a faulted shape read as a numeric failure and every later shape as
-  a SKIP once the context was poisoned. `int8_gemm_parity`,
-  `gemv_decode_parity` and `int8_gemm_shape_probe` now synchronize after each
-  shape and **exit non-zero on a CUDA fault**, and `TINYCODER_INT8_Q6K=0` now
-  disables the decode and expert GEMVs as well as the prefill GEMM (before,
-  the documented escape hatch covered only prefill).
+* **The sm_120 "wild read" was the probe, not the kernel.** The reporter's card
+  session (2026-11-30) is its own control: `int8_gemm_shape_probe --shape
+  4096,248320,8,14` (same Q6_K kernel, shape, m and tile, but weights in
+  `cudaMalloc`) passes with relRMS 1.086e-7 and **0 sanitizer errors**, and so do
+  m=64/128, `5120,248320,8` and `4096,8192,8`; the real-checkpoint probes fault
+  on the *first* shape, and with `TINYCODER_INT8_Q6K=0` the next shape
+  (`token_embd`, Q4_K) faults identically. The fault tracks the weight pointer,
+  not the type: the probes passed `loader.getTensor()` (the file mmap) straight
+  to the kernel, and WSL does not support pageable-memory access
+  (`cudaDevAttrPageableMemoryAccess = 0`; the reference box reports 1). Both
+  probes now stage each shape's weights in `cudaMalloc` and print the
+  capability; the earlier `+0x22e0` / "124 TB from the nearest allocation" is
+  what an unmapped host pointer looks like in memcheck.
+* **The reporter's 9B is a different revision.** His run loads
+  `33 layers, 4096 hidden`; the table's checkpoint and HF's current file
+  (5,910,782,848 B) declare `qwen35.block_count = 32`. The text gate correctly
+  refused an unlisted shape, but the old script died there *before* the parity
+  probes, so his receipt archive has no probe logs (he ran them by hand). The
+  receipt now runs the probes first and lets the text gate decide only whether a
+  throughput row may be published.
+* **AVX-512 Q2_K was a real host-only bug, fixed here.** His `build.sh` test run
+  failed `DequantizeTest.Q2_K_Q8KernelVsReference` (kernel -440.538 vs reference
+  199.717). Reproduced on this box under Intel SDE (`sde64 -skx`) with an
+  `ENABLE_AVX512=ON` build: the kernel added the block's scalar min term to all
+  16 accumulator lanes and then summed the lanes, counting it 16 times
+  (16 x -42.6 = -681.6, plus the +241.1 main sum = -440.5). Subtracting it once
+  after the reduction gives **198.538**, matching the AVX2 kernel and the
+  reference. The reference CPU has no AVX-512, so the coverage rule is now:
+  configure `-DENABLE_AVX512=ON` and run `DequantizeTest.*` under
+  `sde64 -skx` (all 36 pass); the AVX2 build was and remains green.
 
 The issue's own checkpoint was also gated end to end on the reference box after
 the fix: `TINYCODER_MODEL_PATH=<27B Q4_K_M> tinycoder_test
@@ -293,24 +314,20 @@ part: `[8:2000]` Q8_0 calls went through the mat-vec path, i.e. the 48-row
 `ssm_alpha` map is a GEMV shape in practice, which is why refusing it in
 `int8Gemm` costs the engine nothing.
 
-The receipt now refuses to publish when no GGUF was gated, runs the int8 GEMM
-and decode-GEMV probes on *every* GGUF row, runs the synthetic partial-tile
-probe, and reports how many probes actually ran. The card step that remains:
+The receipt now refuses to publish when no GGUF was given, runs the int8 GEMM
+and decode-GEMV probes on *every* GGUF row before the text gate, runs the
+synthetic partial-tile probe, and reports how many probes actually ran. The card
+session's hand-off checklist is
+`docs/issue-16-5090-confirmation-instructions.md`.
 
-```
-TC_MODELS="/data/models/ornith/Ornith-1.5-9B-Q4_K_M.gguf \
-           /data/models/qwen/qwen3.8-27b/qwen3.8-27B-exl3-1.60bpw" \
-  scripts/ada_blackwell_receipt.sh 120
-```
-
-The card session's hand-off checklist, including the exact commands and what to
-send back, is `docs/issue-16-5090-confirmation-instructions.md`.
-
-If the Q6_K probe fails there, the failure is now named (non-zero exit with the
-CUDA error) and `TINYCODER_INT8_Q6K=0` is a complete workaround;
-`compute-sanitizer --tool memcheck ./build/unit_tests/int8_gemm_shape_probe --shape 4096,248320,8,14`
-on the card localises the instruction. Until that run exists, no 5090 row may
-claim the Q6_K int8 path.
+The card step that remains is a re-run of that session with the staged-weight
+probes, because the first one could not read the checkpoint through the file
+mapping: the probes it produced faulted on host memory and say nothing about the
+kernels. With the staged probes the expected output is the reference-box set
+(`int8_gemm_parity` ~25 verified, `gemv_decode_parity` 12 verified, shape probe
+9 verified), and `TINYCODER_INT8_Q6K=0` remains the complete workaround if the
+card disagrees. Until that run exists, no 5090 row may claim the Q6_K int8
+path.
 
 ## 7. Ada/Blackwell tuning backlog (requires the card, in receipt order)
 

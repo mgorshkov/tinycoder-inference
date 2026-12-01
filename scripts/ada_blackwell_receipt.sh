@@ -135,34 +135,22 @@ pre-upload runs the same self-test before any number is printed)" |
         tee "${OUT}/03_selftest.txt"
 fi
 
-say "text gate (a throughput number only exists if this passes)"
-TEXT_FAIL=0
-GATE_FAIL=0
-BENCHED=""
-for m in ${TC_MODELS:-}; do
-    [ -e "${m}" ] || { echo "SKIP missing ${m}"; continue; }
-    label="$(basename "${m}")"
-    if [ -x scripts/text_gate.sh ]; then
-        TEST_BIN="${TC_BUILD}/unit_tests/tinycoder_test" \
-            scripts/text_gate.sh "${m}" > "${OUT}/04_text_gate_${label}.txt" 2>&1
-        grc=$?
-        if [ "${grc}" -ne 0 ]; then
-            echo "TEXT GATE FAIL: ${m} (see 04_text_gate_${label}.txt)"
-            TEXT_FAIL=1
-            GATE_FAIL=1
-            continue
-        fi
-        echo "text gate PASS: ${m}"
-        BENCHED="${BENCHED} ${m}"
-    else
-        echo "SKIP: scripts/text_gate.sh missing; no row will be benched"
-    fi
-done
-[ "${GATE_FAIL}" -eq 0 ] || die "at least one text gate failed; no numbers published"
-
 say "kernel parity probes (the card, not just the bench)"
+# Probes run BEFORE the text gate on purpose: the card evidence they produce
+# must exist even when one checkpoint is unlisted (a text-gate skip is a
+# checkpoint-revision problem, not a card problem).  The text gate then decides
+# whether a throughput row may be published.
 PARITY_FAIL=0
 UT="${TC_BUILD}/unit_tests"
+MODELS=""
+for m in ${TC_MODELS:-}; do
+    if [ -e "${m}" ]; then
+        MODELS="${MODELS} ${m}"
+    else
+        echo "SKIP missing ${m}"
+    fi
+done
+[ -n "${MODELS}" ] || die "TC_MODELS names no existing checkpoint; nothing to probe or bench"
 for t in exl3_gpu_parity int8_gemm_parity gemv_decode_parity tiny_logits_probe; do
     [ -x "${UT}/${t}" ] ||
         echo "SKIP: ${UT}/${t} not built (build the unit_tests targets to include it)" |
@@ -181,11 +169,11 @@ fi
 # which is how the reported 5090 Q6_K int8 fault (issue #16 follow-up) sat
 # behind a passing single-model receipt.
 GGUFS=""
-for m in ${BENCHED}; do
+for m in ${MODELS}; do
     [ -f "${m}" ] && GGUFS="${GGUFS} ${m}"
 done
 if [ -z "${GGUFS}" ]; then
-    die "no GGUF checkpoint was gated: the int8 prefill GEMM and the decode GEMV
+    die "no GGUF checkpoint was given: the int8 prefill GEMM and the decode GEMV
 were never probed, and an EXL3 row alone cannot certify this card.
 Pass a GGUF in TC_MODELS, e.g.
   TC_MODELS=\"/data/models/ornith/Ornith-1.5-9B-Q4_K_M.gguf <exl3-dir>\" scripts/ada_blackwell_receipt.sh ${ARCH}"
@@ -242,7 +230,7 @@ else
         tee -a "${OUT}/04b_skipped.txt"
 fi
 [ "${PROBES_RUN}" -gt 0 ] || die "no kernel parity probe ran; this receipt has no card evidence"
-for m in ${BENCHED}; do
+for m in ${MODELS}; do
     if [ -d "${m}" ] && [ -x "${UT}/tiny_logits_probe" ]; then
         "${UT}/tiny_logits_probe" "${m}" "def hello():" \
             > "${OUT}/04b_logits_probe.log" 2>&1 || PARITY_FAIL=1
@@ -258,6 +246,30 @@ for m in ${BENCHED}; do
     fi
 done
 [ "${PARITY_FAIL}" -eq 0 ] || die "a kernel parity probe failed; no numbers published"
+
+say "text gate (a throughput number only exists if this passes)"
+TEXT_FAIL=0
+GATE_FAIL=0
+BENCHED=""
+for m in ${MODELS}; do
+    label="$(basename "${m}")"
+    if [ -x scripts/text_gate.sh ]; then
+        TEST_BIN="${TC_BUILD}/unit_tests/tinycoder_test" \
+            scripts/text_gate.sh "${m}" > "${OUT}/04_text_gate_${label}.txt" 2>&1
+        grc=$?
+        if [ "${grc}" -ne 0 ]; then
+            echo "TEXT GATE FAIL: ${m} (see 04_text_gate_${label}.txt)"
+            TEXT_FAIL=1
+            GATE_FAIL=1
+            continue
+        fi
+        echo "text gate PASS: ${m}"
+        BENCHED="${BENCHED} ${m}"
+    else
+        echo "SKIP: scripts/text_gate.sh missing; no row will be benched"
+    fi
+done
+[ "${GATE_FAIL}" -eq 0 ] || die "at least one text gate failed; no numbers published"
 
 if [ -z "${BENCHED}" ]; then
     say "no checkpoint was gated; nothing to bench"
