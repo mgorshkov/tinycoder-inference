@@ -24,7 +24,7 @@ its defaults: Q4_K/Q5_K and the IQ prefill types use the int8 GEMM on sm_86.
 | [Ternary-Bonsai-2-27B `ptq1_0` (Prism)](https://huggingface.co/prism-ml/Ternary-Bonsai-2-27B-gguf/resolve/main/Ternary-Bonsai-2-27B-PTQ1_0.gguf) | 5.9 GB | full offload | 1 430 | 77.4 | PrismML llama.cpp (fork) | **1 719** | **97.8** |
 | [Ornith-1.5-9B `q4_k_m`](https://huggingface.co/bartowski/Ornith-1.5-9B-GGUF/resolve/main/Ornith-1.5-9B-Q4_K_M.gguf) | 5.9 GB | full offload | 4 053 ³ | 124.8 ³ | llama.cpp | **5 113** | **126.4** |
 | [Ornith-1.5-35B-A3B `q8_0`](https://huggingface.co/AtomicChat/Ornith-1.5-35B-A3B-GGUF/resolve/main/Ornith-1.5-35B-A3B-Q8_0.gguf) | 36.9 GB | **CPU experts + staged slice** ² | 148.4 | 15.7 | llama.cpp `-ncmoe 99` | **202** | **20.6** |
-| [Inkling-2-Mini `iq2_xxs`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/Inkling-2-Mini-UD-IQ2_XXS.gguf) | 8.5 GB | **FAIL** (embedding type 23) ¹ | — | — | llama.cpp, Unsloth branch | **1 436** | **61.9** |
+| [Inkling-2-Mini `iq2_xxs`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/Inkling-2-Mini-UD-IQ2_XXS.gguf) | 8.5 GB | full offload | **1 668** ¹ | 60.0 ¹ | llama.cpp, Unsloth branch | 1 443 | **61.0** |
 | [Qwen3.8-27B EXL3 `1.60bpw`](https://huggingface.co/turboderp/Qwen3.8-27B-exl3/tree/SC_1.60bpw_H3) | 9.0 GB | full offload | 936 | 37.2 | exllamav3 1.6.6 | **1 209** | **59.1** |
 
 These are **reported** figures: one session on a rented 3090, not this repository.
@@ -35,12 +35,14 @@ llama.cpp's prefill moved 12–32% between pairs on the small models and ±8% on
 in this session, so several of the pp gaps are inside that jitter. Qwen3.5-4B is kept on
 the card's row list for a future run; the stand did not run it.
 
-¹ Inkling-2-Mini could not be measured: GPU offload is refused at load with
-`token embedding quant type 23 not implemented by GPU kernels` (type 23 is IQ4_XS; the
-embedding gather supports Q2_K/Q4_K/Q5_K/Q6_K/Q5_0/Q8_0/IQ3_S). This is a regression from
-main `6cf47c3`, not from the IQ-int8 change — the last good 3090 cell was 1 669 / 60.8 on
-`49e249c`. Fixed on this branch; the cell stays `—` until the 3090 re-measure.
-The baseline is the Unsloth llama.cpp branch (1 436 / 61.9).
+¹ Inkling-2-Mini was blocked by a regression from main `6cf47c3`: GPU offload was
+refused at load with `token embedding quant type 23 not implemented by GPU kernels`
+(type 23 is IQ4_XS). The engine never reads that table on Inkling's GPU path — it embeds
+on the host and uploads the rows — so the fix skips the gate and the unused 234 MB upload
+for that architecture (`cd05531`). The row is the first measurement after the fix:
+1 668 / 60.0 against the Unsloth llama.cpp branch's 1 443 / 61.0 in the same session,
+i.e. prefill ahead and decode within 2%. The last pre-regression cell was 1 669 / 60.8 on
+`49e249c`.
 
 ² Ornith-1.5-35B-A3B is **not a like-for-like row**. The TinyCoder cell is this tree's
 default since `a4af87f` — native Q8_0 experts on the CPU with a per-layer staged slice on
@@ -62,9 +64,10 @@ Decode is a separate path and is unchanged.
 ## Where TinyCoder is slower
 
 Decode: Bonsai `pq2_0` 77.4 vs 86.0 (−10%), `ptq1_0` 77.4 vs 97.8 (−21%), EXL3 37.2 vs
-59.1 (−37%), Ornith-9B 124.8 vs 126.4 (−1.3%). It is ahead on the four small Qwen rows
-(+13% / +19% / +4.6% / +1.8%) and Inkling cannot be measured (footnote ¹). Prefill: ahead
-on both 1.5B rows (+16% / +4%) and on 7B `iq3_xxs` (+2.6%); behind llama.cpp on 7B
+59.1 (−37%), Ornith-9B 124.8 vs 126.4 (−1.3%), Inkling 60.0 vs 61.0 (−1.6%). It is ahead
+on the four small Qwen rows (+13% / +19% / +4.6% / +1.8%). Prefill: ahead
+on both 1.5B rows (+16% / +4%), on 7B `iq3_xxs` (+2.6%) and Inkling (+16%); behind
+llama.cpp on 7B
 `iq2_s` (−5.4%) and Ornith-9B (−21%), PrismML on Bonsai (−13% / −17%), exllamav3 on EXL3
 (−23%). llama.cpp's prefill jitter (±8% on 7B, 12–32% on the small rows) covers both 7B
 values (+2.6% and −5.4%) and does not cover the 9B deficit; the Bonsai and EXL3 gaps have
