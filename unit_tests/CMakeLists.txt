@@ -165,6 +165,16 @@ if(ENABLE_CUDA)
     # ---- int8 GEMM numeric gate (diagnostic; not a gtest) ----
     # Compares int8Gemm against a float64 dot over the dequantized weights of a
     # real checkpoint, per (type, rows, cols).  Gates the sm_86 prefill work.
+    # ---- Q4_K staging-share probe (single vs double-buffered stage) ----
+    add_executable(int8_q4k_stage_probe
+        ../tools/int8_q4k_stage_probe.cu
+    )
+    target_link_libraries(int8_q4k_stage_probe PRIVATE CUDA::cudart)
+    set_target_properties(int8_q4k_stage_probe PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+    )
+
     add_executable(int8_gemm_parity
         ../tools/int8_gemm_parity.cpp
     )
