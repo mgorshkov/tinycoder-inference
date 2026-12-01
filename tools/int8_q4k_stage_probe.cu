@@ -232,8 +232,18 @@ int main() {
     }
     cudaMemcpy(w, host.data(), bytes, cudaMemcpyHostToDevice);
     const int major = ccMajor();
-    std::printf("device sm_%d%d, %d blocks (one per SM), %d stages x %d iters\n",
-                major, ccMinor(), smCount(), stages, iters);
+    // Identify the card by PCI bus id, not by the CUDA ordinal: on a multi-GPU
+    // box an ordinal-labelled run was attributed to the wrong card's clock, and
+    // the two cards here differ by 16% in SM clock.  The bus id cannot be
+    // confused between processes.
+    int dev = 0;
+    cudaGetDevice(&dev);
+    cudaDeviceProp prop{};
+    char pci[32] = {0};
+    cudaGetDeviceProperties(&prop, dev);
+    cudaDeviceGetPCIBusId(pci, sizeof(pci), dev);
+    std::printf("device %s [%s] sm_%d%d, %d blocks (one per SM), %d stages x %d iters\n",
+                prop.name, pci, major, ccMinor(), smCount(), stages, iters);
 
     const double st = run<0>("stage-only", w, stages, iters, kDec256, sink);
     const double mm = run<1>("mma-only", w, stages, iters, kDec256, sink);
