@@ -748,6 +748,12 @@ namespace tinycoder::gpu {
                 {kTypeQ4K_, 3584, 18944},
                 {kTypeQ4K_, 3584, 3584},
                 {kTypeQ4K_, 512, 3584},
+                // Q6_K, Ornith-9B attn_qkv and ffn_down: cuBLAS fp16 wins on
+                // sm_75 by 2.3% (2080 Ti, pp512: 2 573 vs 2 508 tok/s with the
+                // int8 branch forced on), which is exactly the hypothesis the
+                // sm_86 Q6_K branch had to be tested against.
+                {kTypeQ6K_, 8192, 4096},
+                {kTypeQ6K_, 4096, 12288},
         };
         // Rows that flip to the other side on sm_86 only.  Measured on the RTX
         // 3090 (2026-12-01, int8_gemm_probe --compare, 1845 MHz): int8 is
@@ -815,6 +821,17 @@ namespace tinycoder::gpu {
         if (mode < 0 && isAmpere() && isIqType(type)) return true;
         if (mode < 0 && isSm86())
             for (const Int8ShapeVerdict &v: kSm86Int8FasterShapes)
+                if (v.type == type && v.rows == rows && v.cols == cols) return true;
+        // Q6_K, the two shapes the 3090 measured (+7.3/+7.7%: 9B pp512
+        // 3 598 -> 3 876 GPU0, 4 050 -> 4 347 GPU1).  Explicit rows, not
+        // "all Q6_K": lm_head 248 320 x 4 096 and other checkpoints' Q6_K rows
+        // were never measured.  sm_86 only -- sm_75 keeps the table verdict.
+        constexpr Int8ShapeVerdict kInt8FasterOnSm86[] = {
+                {kTypeQ6K_, 8192, 4096},
+                {kTypeQ6K_, 4096, 12288},
+        };
+        if (mode < 0 && isSm86())
+            for (const Int8ShapeVerdict &v: kInt8FasterOnSm86)
                 if (v.type == type && v.rows == rows && v.cols == cols) return true;
         for (const Int8ShapeVerdict &v: kFp16FasterShapes)
             if (v.type == type && v.rows == rows && v.cols == cols) return false;

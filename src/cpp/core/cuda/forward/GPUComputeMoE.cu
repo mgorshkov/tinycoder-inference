@@ -2618,6 +2618,42 @@ namespace tinycoder::gpu {
                 std::string q4Err;
                 if (gemmQ8Cublas(m, x, y, seqLen, q4Err)) return true;
             }
+            // Q6_K prefill on the tensor-core int8 stream-k kernel, chosen by
+            // the same per-shape dispatcher the dense path uses
+            // (int8GemmPreferred), instead of the cuBLAS fp16 twin this quants
+            // used to insist on.  The dispatcher is the only policy: where it
+            // still answers "cuBLAS" for a Q6_K row (sm_75 keeps its table) the
+            // branch does not fire and the twin path below stays as it was.
+            // Q4_K/Q5_K are deliberately not here: they already take the int8
+            // tensor-core path inside launchQGemm, and routing them through
+            // int8Gemm directly measured 0.5% slower on both cards (9B,
+            // 2026-12-01).
+            // Ornith-9B q4_k_m pp512: MEASURE (baseline 3 598 GPU0, 4 050 GPU1).
+            // TINYCODER_Q6_INT8=0 keeps the old forced-cuBLAS Q6_K path so both
+            // arms stay measurable in one binary; the 2080 Ti is the card that
+            // decides whether the sm_75 table has a say here (it has no Q6_K
+            // row, so int8GemmPreferred answers true on sm_75 too).
+            static const bool q6Int8 = [] {
+                const char *e = std::getenv("TINYCODER_Q6_INT8");
+                return !(e != nullptr && e[0] == '0');
+            }();
+            if (q6Int8 && batchPrefill && !folded && seqLen >= 8u && nRows >= 128u &&
+                (nCols & 511u) == 0u && m.type == kTypeQ6K &&
+                int8GemmPreferred(static_cast<uint32_t>(m.type), nRows, nCols)) {
+                const bool ok8 = int8Gemm(static_cast<int>(m.type), m.q, x, y,
+                                          seqLen, nRows, nCols, m.blocksPerRow,
+                                          reinterpret_cast<void *>(g_stream));
+                // The fault is asynchronous: sync before trusting the result,
+                // exactly as the Q8_0 int8 branch above does.
+                const cudaError_t e8 = cudaStreamSynchronize(g_stream);
+                if (e8 != cudaSuccess) {
+                    std::fprintf(stderr, "[q6int8] rows=%u cols=%u seq=%u: %s\n",
+                                 nRows, nCols, seqLen, cudaGetErrorString(e8));
+                    cudaGetLastError();
+                } else if (ok8) {
+                    return true;
+                }
+            }
             if (batchPrefill && !folded &&
                 (m.type == kTypeQ6K || (m.type == kTypeQ5K && q5Mode == 1))) {
                 std::string q6Err;
