@@ -350,17 +350,13 @@ namespace tinycoder::simd {
 
         __m512 acc = _mm512_setzero_ps();
 
-        // Fold the min term: acc += -dmin * d * sum_g mins[g] * bsums[g].
-        // mins are 4-bit (0-15), bsums are int16. Only 16 groups, so a scalar
-        // loop is negligible compared to the 256-element main loop.
-        {
-            int minsSum = 0;
-            for (int g = 0; g < 16; ++g) {
-                uint8_t m = (scales[g] >> 4) & 0xF;
-                minsSum += static_cast<int>(m) * q8->bsums[g];
-            }
-            acc = _mm512_fmadd_ps(_mm512_set1_ps(-dmin * d),
-                                  _mm512_set1_ps(static_cast<float>(minsSum)), acc);
+        // The min term is one value per block: sum_g mins[g] * bsums[g].
+        // mins are 4-bit (0-15), bsums are int16; 16 groups is negligible next
+        // to the 256-element main loop.
+        int minsSum = 0;
+        for (int g = 0; g < 16; ++g) {
+            uint8_t m = (scales[g] >> 4) & 0xF;
+            minsSum += static_cast<int>(m) * q8->bsums[g];
         }
 
         for (int n = 0; n < 256; n += 128) {
@@ -404,7 +400,13 @@ namespace tinycoder::simd {
             qs_expanded += 128;
         }
 
-        return _mm512_reduce_add_ps(acc);
+        // Subtract the min term ONCE, after the horizontal reduction.  Adding
+        // it to `acc` with a broadcast (the shape the AVX2 kernel uses per
+        // lane) and then summing the 16 lanes counts it 16 times: this kernel
+        // returned -440.538 for the Q2_K test block where the AVX2 kernel and
+        // the reference give 198.538/199.717 (issue #16,
+        // DequantizeTest.Q2_K_Q8KernelVsReference).
+        return _mm512_reduce_add_ps(acc) - dmin * d * static_cast<float>(minsSum);
     }
 
     // ---- AVX-512 batch GEMM for NVFP4 / Q2_0 (Inkling-2-Mini MoE experts) ----

@@ -485,6 +485,13 @@ int main(int argc, char **argv) {
     for (uint32_t sv: opt.seqLens) std::printf("%u ", sv);
     std::printf("tokens, %u rows per shape, tolerance %.3g relRMS\n", opt.rowsToCheck,
                 opt.tolerance);
+    {
+        int pageable = 0, dev = 0;
+        cudaGetDevice(&dev);
+        cudaDeviceGetAttribute(&pageable, cudaDevAttrPageableMemoryAccess, dev);
+        std::printf("[parity] pageable-memory access: %s; weights are staged on the device\n",
+                    pageable ? "yes" : "no");
+    }
 
     // Activation values are integers in [-127, 127] scaled by 2^-7, so each
     // 32-block's Q8_1 scale lands on 2^-7 and the quantized activations are the
@@ -548,6 +555,29 @@ int main(int argc, char **argv) {
             }
             continue;
         }
+        // A kernel can dereference the checkpoint mmap only when the driver
+        // advertises cudaDevAttrPageableMemoryAccess; WSL reports 0, and the
+        // first launch then returns "illegal memory access" -- issue #16 read
+        // that as a Q6_K kernel fault on sm_120 until the same shape passed from
+        // cudaMalloc'd weights (tools/int8_gemm_shape_probe).  Stage once per
+        // shape, not per seqLen.
+        const uint32_t rowBytes =
+                static_cast<uint32_t>((static_cast<uint64_t>(s.cols) /
+                                       tinycoder::ggmlBlockSize(s.type)) *
+                                      tinycoder::ggmlTypeSize(s.type));
+        const uint64_t wBytes = static_cast<uint64_t>(rowBytes) * s.rows;
+        void *wDev = nullptr;
+        const bool staged = wBytes > 0 && cudaMalloc(&wDev, wBytes) == cudaSuccess &&
+                            cudaMemcpy(wDev, s.weights, wBytes,
+                                       cudaMemcpyHostToDevice) == cudaSuccess;
+        if (!staged) {
+            std::printf("[parity] %-24s %-6s rows=%-6u cols=%-5u  SKIP (cannot stage "
+                        "weights on device: %s)\n",
+                        s.name.c_str(), typeName(s.type), s.rows, s.cols,
+                        cudaGetErrorString(cudaGetLastError()));
+            if (wDev != nullptr) cudaFree(wDev);
+            continue;
+        }
         for (const uint32_t seqLen: opt.seqLens) {
             opt.seqLen = seqLen;
             const size_t n = static_cast<size_t>(opt.seqLen) * s.rows;
@@ -583,7 +613,7 @@ int main(int argc, char **argv) {
                 return 2;
             }
             cudaMemset(outDev, 0, n * sizeof(float));
-            const bool ok = tinycoder::gpu::int8Gemv(static_cast<int>(s.type), s.weights, xDev,
+            const bool ok = tinycoder::gpu::int8Gemv(static_cast<int>(s.type), wDev, xDev,
                                                      outDev, opt.seqLen, s.rows, s.cols,
                                                      nullptr);
             if (!ok) {
@@ -608,10 +638,6 @@ int main(int argc, char **argv) {
             // One row at a time, straight from the mmap: the dequantize path is the
             // engine's own (GGMLDequantize), so the reference weights are by
             // definition the weights the fp16 twin would hold.
-            const uint32_t rowBytes =
-                    static_cast<uint32_t>((static_cast<uint64_t>(s.cols) /
-                                           tinycoder::ggmlBlockSize(s.type)) *
-                                          tinycoder::ggmlTypeSize(s.type));
             const uint32_t stride = std::max<uint32_t>(1u, s.rows / opt.rowsToCheck);
             double sumSqErr = 0.0, sumSqRef = 0.0, maxAbsErr = 0.0, maxAbsRef = 0.0;
             size_t compared = 0;
@@ -663,6 +689,7 @@ int main(int argc, char **argv) {
                             typeName(s.type), s.blocksPerRow, rowBytes, compared);
             }
         }
+        cudaFree(wDev);
     }
 
     // A skip is not a pass: this tool exits non-zero when it verified nothing,
