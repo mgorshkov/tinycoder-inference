@@ -1327,6 +1327,26 @@ namespace tinycoder::gpu {
                             sizeof(float) * 24 +
                     128ull * 1024 * 1024;
             uint64_t margin = scratchEst + largestMat + 256ull * 1024 * 1024;
+            int integratedForMargin = 0;
+            if (cudaDeviceGetAttribute(&integratedForMargin,
+                                       cudaDevAttrIntegrated, 0) != cudaSuccess) {
+                integratedForMargin = 0;
+            }
+            // Same override as the budget itself, so the unified-memory policy
+            // can be exercised on a discrete box (and pinned on a unified one).
+            if (const char *um = std::getenv("TINYCODER_UNIFIED_MEMORY")) {
+                if (um[0] == '0' || um[0] == '1') integratedForMargin = (um[0] == '1');
+            }
+            if (integratedForMargin != 0) {
+                // On unified memory this reserve is charged against the same
+                // 8 GB the model and KV live in, so the scratch-based figure
+                // left 75 MB of twins on an Orin -- and the twin budget swung
+                // 75..1124 MB between runs depending on what else was loaded.
+                // Measured there: a 1000 MB reserve runs 1568 MB of twins with
+                // no fall (28/28 attn_o layers, +3.5% prefill).
+                const uint64_t unifiedCap = 1024ull * 1024 * 1024;
+                if (margin > unifiedCap) margin = unifiedCap;
+            }
             if (const char *mb = std::getenv("TINYCODER_PREFILL_TWIN_MARGIN_MB")) {
                 long v = std::atol(mb);
                 if (v >= 0) margin = static_cast<uint64_t>(v) * 1024 * 1024;
@@ -1479,6 +1499,11 @@ namespace tinycoder::gpu {
                                  return static_cast<uint64_t>(a->rows) * a->cols >
                                         static_cast<uint64_t>(b->rows) * b->cols;
                              });
+            // attnO first: on the Orin probe it is the most valuable twin per
+            // layer (-1.64 ms against -0.76 for attn_q), and all 28 cost about
+            // 700 MB, so a starved budget should still cover them before the
+            // FFN matrices take everything.
+            for (uint32_t L = 0; L < nGpu; ++L) twinMat(layers_[L].attnO);
             for (DeviceMatrix *m: twinCands) twinMat(*m);
             if (twinBytesAlloc_ == 0) twinEnabled_ = false;
         }
