@@ -1438,7 +1438,7 @@ namespace tinycoder::gpu {
                     const char *e = std::getenv("TINYCODER_TWINS_ALL");
                     return e != nullptr && e[0] == '1';
                 }();
-                if (!twinsAll && int8GemmIsSm86() &&
+                if (!twinsAll && int8GemmTwinSkipArch() &&
                     (static_cast<int64_t>(m.rows) >= gate || static_cast<int64_t>(m.cols) >= gate) &&
                     int8GemmTypeUsable(m.type) &&
                     int8GemmPreferred(static_cast<uint32_t>(m.type),
