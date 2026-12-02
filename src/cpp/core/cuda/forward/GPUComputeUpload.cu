@@ -1375,6 +1375,17 @@ namespace tinycoder::gpu {
                 // Native EXL3 has no GGML block layout to dequantize here (the
                 // fused GEMV reads the trellis directly).
                 if (m.type == GGML_TYPE_EXL3) return;
+                // A twin is only ever read through the cuBLAS fp16 path, which
+                // int8GemmPreferred() chooses per shape.  For a huge ffn
+                // projection it now answers int8, so the twin would be dead
+                // VRAM: 10.4 GiB of them on the 7B Q4_K_M (2026-12-01, GPU1).
+                // Attention keeps its twins: dropping those cost 2.5% of
+                // prefill on the same run (5 325 -> 5 190 tok/s).
+                if (geom_.architecture == 0 && (m.rows >= 8192 || m.cols >= 8192) &&
+                    int8GemmPreferred(static_cast<uint32_t>(m.type),
+                                      static_cast<uint32_t>(m.rows),
+                                      static_cast<uint32_t>(m.cols)))
+                    return;
                 const uint64_t need =
                         static_cast<uint64_t>(m.rows) * m.cols * sizeof(__half);
                 if (need == 0 || need > twinBytesRemaining_) return;
