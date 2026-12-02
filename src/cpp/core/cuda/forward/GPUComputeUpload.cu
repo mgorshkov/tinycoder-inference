@@ -1402,6 +1402,9 @@ namespace tinycoder::gpu {
             auto twinMat = [&](DeviceMatrix &m) {
                 if (!twinEnabled_ || m.q == nullptr || m.rows == 0 || m.cols == 0)
                     return;
+                // Idempotent: the priority passes below and the generic pass
+                // visit the same matrices.
+                if (m.f16Twin != nullptr) return;
 
                 // Native EXL3 has no GGML block layout to dequantize here (the
                 // fused GEMV reads the trellis directly).
@@ -1503,7 +1506,26 @@ namespace tinycoder::gpu {
             // layer (-1.64 ms against -0.76 for attn_q), and all 28 cost about
             // 700 MB, so a starved budget should still cover them before the
             // FFN matrices take everything.
+            // Priority order, measured on the Orin Nano (2026-12-02): the
+            // attention matrices are the ones whose fp16 route wins there, and
+            // all of them together are ~1.6 GB (28 x [25.7 + 25.7 + 3.7 + 3.7]
+            // MB).  Spending the budget on them first, in this order, is what
+            // made the board reach 358.6 pp512 instead of 354; letting the
+            // largest-first pass take the FFN twins starved them.
+            // attn_o first everywhere: it is the shape whose fp16 route wins on
+            // both cards, and it costs ~700 MB for 28 layers.
             for (uint32_t L = 0; L < nGpu; ++L) twinMat(layers_[L].attnO);
+            // Q/K/V ahead of the FFN only on Ampere+, where the operator's board
+            // measured it (all 112 attention twins at 1 568 MiB gave 358.6 pp512
+            // against 354 starved).  On sm_75 the same reorder costs 0.7%
+            // (7B iq2_s 2 751.9 -> 2 734 pp512) because there the FFN gate/up
+            // twins are the ones the fp16 route reads, so the published row
+            // keeps the largest-first pass.
+            if (int8GemmTwinSkipArch()) {
+                for (uint32_t L = 0; L < nGpu; ++L) twinMat(layers_[L].attnQ);
+                for (uint32_t L = 0; L < nGpu; ++L) twinMat(layers_[L].attnK);
+                for (uint32_t L = 0; L < nGpu; ++L) twinMat(layers_[L].attnV);
+            }
             for (DeviceMatrix *m: twinCands) twinMat(*m);
             if (twinBytesAlloc_ == 0) twinEnabled_ = false;
         }
