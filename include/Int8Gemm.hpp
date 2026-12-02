@@ -75,6 +75,8 @@ namespace tinycoder::gpu {
     /// true, i.e. the status quo (int8), so an unmeasured checkpoint cannot
     /// regress.  Callers must also require that the fp16 twin exists: with no
     /// twin the fp16 route dequantizes on every call and int8 always wins.
+    bool int8GemmIsSm86();
+    bool int8GemmTypeUsable(uint32_t type);
     bool int8GemmPreferred(uint32_t type, uint32_t rows, uint32_t cols);
 
     /// @brief Small-batch (1..8 tokens) quantized mat-vec (Q8_1 activations,

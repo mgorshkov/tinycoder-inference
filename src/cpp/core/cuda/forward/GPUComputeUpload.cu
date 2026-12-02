@@ -1382,7 +1382,28 @@ namespace tinycoder::gpu {
                 // VRAM: 10.4 GiB of them on the 7B Q4_K_M (2026-12-01, GPU1).
                 // Attention keeps its twins: dropping those cost 2.5% of
                 // prefill on the same run (5 325 -> 5 190 tok/s).
-                if (geom_.architecture == 0 && (m.rows >= 8192 || m.cols >= 8192) &&
+                // Type gate: a twin is dead only when the prefill path really
+                // goes through int8Gemm for this type.  int8Gemm has kernels
+                // for the K-quants and the i-quants, but NOT for Q2_K/Q3_K --
+                // and for those int8GemmPreferred() still answers "int8" (they
+                // are absent from the fp16 table), so a size test alone stripped
+                // a twin the engine still uses.  Measured: 1.5B Q2_K pp512
+                // 14 906 -> 12 172 (-18%) with the type-blind rule.
+                // 16 384, not 8 192: the IQ prefill path only runs int8 when
+                // the ffn rows reach that size (GPUComputeForward's own gate),
+                // so a 1.5B-class ffn (8 960 rows) still reads its twin --
+                // stripping it there cost 12% (1.5B iq3_xxs 14 883 -> 13 110).
+                // Size gate follows the path that actually reads the twin:
+                // Q4_K/Q6_K prefill goes to int8Gemm at any size (our branch),
+                // so 8 192 is enough there; every other type keeps the engine's
+                // own IQ gate, which needs 16 384 ffn rows before it leaves the
+                // fp16 twin -- below that a 1.5B-class model still reads it
+                // (stripping it cost 12%: 1.5B iq3_xxs 14 883 -> 13 110).
+                const bool q4q6 = m.type == GGML_TYPE_Q4_K || m.type == GGML_TYPE_Q6_K;
+                const int64_t gate = q4q6 ? 8192 : 16384;
+                if (int8GemmIsSm86() &&
+                    (static_cast<int64_t>(m.rows) >= gate || static_cast<int64_t>(m.cols) >= gate) &&
+                    int8GemmTypeUsable(m.type) &&
                     int8GemmPreferred(static_cast<uint32_t>(m.type),
                                       static_cast<uint32_t>(m.rows),
                                       static_cast<uint32_t>(m.cols)))
