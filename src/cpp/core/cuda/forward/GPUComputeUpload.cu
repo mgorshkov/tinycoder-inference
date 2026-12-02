@@ -1378,6 +1378,38 @@ namespace tinycoder::gpu {
             }
             const uint64_t hostCap = integrated ? hostAvail / 2 : ~0ull;
             if (hostCap < twinBudget) twinBudget = hostCap;
+            // Unified memory: floor the budget at the attention set.  That set
+            // IS what the prefill reads from its twins (FFN goes int8 there),
+            // and it is small -- 28 x (25.7 + 25.7 + 3.7 + 3.7) MB = 1.65 GB on
+            // the 7B iq2_s -- but the free-memory formula made it 71..1799 MB
+            // across runs on the operator's Orin depending on what else was
+            // loaded, so the same binary measured 353.7 or 358.6 pp512.  With
+            // the floor the configuration is the measured one whenever RAM can
+            // hold it, and a failed allocation still falls back per matrix.
+            if (integrated) {
+                uint64_t attnBytes = 0;
+                for (uint32_t L = 0; L < nGpu; ++L) {
+                    const DeviceMatrix *attn[4] = {&layers_[L].attnO,
+                                                   &layers_[L].attnQ,
+                                                   &layers_[L].attnK,
+                                                   &layers_[L].attnV};
+                    for (const DeviceMatrix *m: attn) {
+                        if (m->q != nullptr && m->rows > 0 && m->cols > 0) {
+                            attnBytes += static_cast<uint64_t>(m->rows) * m->cols *
+                                         sizeof(__half);
+                        }
+                    }
+                }
+                const uint64_t want = std::min(attnBytes, hostCap);
+                if (attnBytes > 0 && want > twinBudget) {
+                    std::fprintf(stderr,
+                                 "[mem] unified: twin budget floored at the "
+                                 "attention set, %.0f MB -> %.0f MB\n",
+                                 static_cast<double>(twinBudget) / (1024.0 * 1024),
+                                 static_cast<double>(want) / (1024.0 * 1024));
+                    twinBudget = want;
+                }
+            }
             twinBytesRemaining_ = twinBudget;
             std::fprintf(stderr,
                          "[mem] twins budget %.0f MB = min(free device %.0f - "
