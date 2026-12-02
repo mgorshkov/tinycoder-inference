@@ -59,6 +59,7 @@ SOFTWARE.
 #include "ThreadPool.hpp"
 
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <vector>
@@ -819,6 +820,19 @@ namespace tinycoder {
         const uint32_t intermediateSize = config_.intermediateSize;
         const uint32_t nLayer = nLayers - config_.nextnPredictLayers;
         const uint32_t seqLen = static_cast<uint32_t>(tokens.size());
+
+        // This probe runs its own CPU layer loop, so it needs the host K/V even
+        // when the GPU owns the session: without it the first full-attention
+        // layer indexed an empty host cache and the probe segfaulted on a fully
+        // GPU-offloaded model (9B q4_k_m on the 2080 Ti).  Allocate for every
+        // layer (idempotent); ensureHostKv refuses with a message if RAM cannot
+        // hold the window.
+        if (!ensureHostKv(0)) {
+            std::fprintf(stderr,
+                         "[TinyCoder] debugQwen35PerLayer: cannot allocate host "
+                         "K/V for the CPU probe\n");
+            return perLayer;
+        }
 
         clearKVCache();
 
