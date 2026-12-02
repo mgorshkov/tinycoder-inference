@@ -918,7 +918,11 @@ namespace tinycoder::gpu {
     // True on sm_86 only.  The twin skip it gates was measured there; on sm_75
     // stripping the FFN twins costs prefill (4B Q4_K_M 4 212 -> 3 891,
     // 7B iq2_s 2 766 -> 2 531 on the 2080 Ti, 2026-12-02).
-    bool int8GemmIsSm86() { return ctx().cc == 860; }
+    // ctx().cc is major*100 + minor, i.e. 806 for sm_86 and 750 for sm_75.
+    // Comparing it with 860 was never true, which silently disabled the twin
+    // skip on every card: the 7B Q4_K lost 3% (5 324 -> 5 166) and 8.7 GB of
+    // dead FFN twins came back (RTX 3090, 2026-12-02).  Use the local predicate.
+    bool int8GemmIsSm86() { return isSm86(); }
 
     // Architectures where an i-quant projection that routes to int8 must NOT hold
     // an fp16 twin.  This is every Ampere-or-newer part, not just sm_86: the
@@ -926,7 +930,9 @@ namespace tinycoder::gpu {
     // int8) and the waste starved the attention matrices -- 24 unused twins,
     // 0.5 GB, on an 8 GB board, measured 2026-12-02.  sm_75 keeps its twins:
     // stripping them there costs prefill (7B iq2_s 2 766 -> 2 531).
-    bool int8GemmTwinSkipArch() { return ctx().cc >= 860; }
+    // major >= 8 is cc >= 800 in this encoding; 860 excluded sm_80 and sm_86
+    // as well, so this read false on every Ampere part it was written for.
+    bool int8GemmTwinSkipArch() { return ctx().cc >= 800; }
 
     bool int8GemmTypeUsable(uint32_t type) {
         if (!int8GemmAvailable()) return false;
