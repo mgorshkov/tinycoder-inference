@@ -878,6 +878,15 @@ namespace tinycoder::gpu {
                 }
             }
             if (!explicitInt8) {
+                // The fp16 table is consulted for IQ shapes on Ampere because
+                // the Orin (sm_87) measured cuBLAS winning on its small
+                // i-quants.  sm_86 measured the opposite for the same shapes --
+                // 7B iq3_xxs / iq2_s attn 3584x3584 are int8-faster on a 3090
+                // (the 2026-11-29 A/B, +25% whole-model) -- so the table's IQ
+                // verdict must not reach sm_86.  It only became visible when
+                // a8bcbea started handing attention twins out first: with a
+                // twin present the engine actually takes the fp16 path.
+                if (isSm86()) return true;
                 for (const Int8ShapeVerdict &v: kFp16FasterShapes) {
                     if (v.type == type && v.rows == rows && v.cols == cols) {
                         return false;
@@ -932,7 +941,10 @@ namespace tinycoder::gpu {
     // stripping them there costs prefill (7B iq2_s 2 766 -> 2 531).
     // major >= 8 is cc >= 800 in this encoding; 860 excluded sm_80 and sm_86
     // as well, so this read false on every Ampere part it was written for.
-    bool int8GemmTwinSkipArch() { return ctx().cc >= 800; }
+    // Ampere only: sm_90/sm_100/sm_120 were never measured, and this gates both
+    // the twin skip and the attention-first budget order, so widening it would
+    // ship an unmeasured behaviour to Hopper/Blackwell.
+    bool int8GemmTwinSkipArch() { return ctx().cc >= 800 && ctx().cc < 900; }
 
     bool int8GemmTypeUsable(uint32_t type) {
         if (!int8GemmAvailable()) return false;
