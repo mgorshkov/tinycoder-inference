@@ -1,11 +1,15 @@
 # Benchmarking on RTX 5090: GPU Performance (TinyCoder vs llama.cpp)
 
-**Status: no row is published yet; every measurement cell below is intentionally
-empty.** This file is the card's template: the row list, the columns and the rules a
-number must satisfy are fixed here, so the first Blackwell session produces a table
-instead of a debate about what to measure. A cell may only be filled from a session that
-satisfies §2 on this card, in this repository; a figure from anywhere else is *reported*
-and goes in a footnote, never in the table.
+**Status: two rows are reported from a 2026-12-02 contributor session (²); they are not
+yet published.** That session satisfies §2 rules 1 (text gates PASS), 2 (native sm_120
+SASS) and 5 (`compute path: GPU`, zero int8 fallbacks). It falls short on rule 4 (no
+per-run clocks/temperature), on rule 6 (the explicit self-test step was SKIPped for lack
+of a small checkpoint; the upload self-test ran implicitly) and on the measured-roof part
+of rule 3 (the physics check uses the nominal 1 792 GB/s), and it measured no baseline
+engine on the card. The other rows are open. The row list, the columns and the rules a
+number must satisfy are fixed here, so a session produces a table instead of a debate
+about what to measure. A figure from a session that does not satisfy all six rules is
+*reported* with its gaps named, never quoted as published.
 
 Per-card benchmark files: this one is the **RTX 5090** (32 GB, sm_120, GB202, 170 SMs,
 1792 GB/s nominal, 96 MB L2, 100 KB smem/SM, 99 KB opt-in per block, 48 warps/SM,
@@ -32,10 +36,10 @@ not a result.
 | [Qwen2.5-Coder-7B `iq3_xxs`](https://huggingface.co/ThomasBaruzier/Qwen2.5-Coder-7B-Instruct-GGUF/resolve/main/Qwen2.5-Coder-7B-Instruct-IQ3_XXS.gguf) | 3.1 GB | full offload | — | — | llama.cpp | — | — | — | — |
 | [Ternary-Bonsai-2-27B `pq2_0` (Prism)](https://huggingface.co/prism-ml/Ternary-Bonsai-2-27B-gguf/resolve/main/Ternary-Bonsai-2-27B-PQ2_0.gguf) | 7.2 GB | full offload | — | — | PrismML llama.cpp (fork) | — | — | — | — |
 | [Ternary-Bonsai-2-27B `ptq1_0` (Prism)](https://huggingface.co/prism-ml/Ternary-Bonsai-2-27B-gguf/resolve/main/Ternary-Bonsai-2-27B-PTQ1_0.gguf) | 5.9 GB | full offload | — | — | PrismML llama.cpp (fork) | — | — | — | — |
-| [Ornith-1.5-9B `q4_k_m`](https://huggingface.co/bartowski/Ornith-1.5-9B-GGUF/resolve/main/Ornith-1.5-9B-Q4_K_M.gguf) | 5.9 GB | full offload | — | — | llama.cpp | — | — | — | — |
+| [Ornith-1.5-9B `q4_k_m`](https://huggingface.co/bartowski/Ornith-1.5-9B-GGUF/resolve/main/Ornith-1.5-9B-Q4_K_M.gguf) | 5.9 GB | full offload ² | 10 078 ² | 185.4 ² | llama.cpp | — | — | — | — |
 | [Ornith-1.5-35B-A3B `q8_0`](https://huggingface.co/AtomicChat/Ornith-1.5-35B-A3B-GGUF/resolve/main/Ornith-1.5-35B-A3B-Q8_0.gguf) | 36.9 GB | hybrid (native Q8_0 experts on CPU + staged GPU slices) ¹ | — | — | llama.cpp `-ncmoe 99` | — | — | — | — |
 | [Inkling-2-Mini `iq2_xxs`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/Inkling-2-Mini-UD-IQ2_XXS.gguf) | 8.5 GB | full offload (`TINYCODER_INKLING_GPU=1`) | — | — | llama.cpp, Unsloth branch | — | — | — | — |
-| [Qwen3.8-27B EXL3 `1.60bpw`](https://huggingface.co/turboderp/Qwen3.8-27B-exl3/tree/SC_1.60bpw_H3) | 9.0 GB | full offload | — | — | exllamav3 1.6.6 | — | — | — | — |
+| [Qwen3.8-27B EXL3 `1.60bpw`](https://huggingface.co/turboderp/Qwen3.8-27B-exl3/tree/SC_1.60bpw_H3) | 9.0 GB | full offload ² | 2 039 ² | 81.8 ² | exllamav3 1.6.6 | — | — | — | — |
 
 The last two columns are the reason this file exists. Absolute tok/s says nothing about
 whether the kernels are good on this card; the ratio against the **measured** roof does.
@@ -43,6 +47,28 @@ The 5090's nominal peaks are 1792 GB/s and 419 TOPS int8 (dense); the
 session must measure the card's delivered memory bandwidth and int8 tensor roof in its
 own run, and the percentages use the measured numbers. Decode % = resident weight bytes ×
 tg128 / measured GB/s; prefill % = 2 × params × pp512 / measured TOPS.
+
+² **Reported session (2026-12-02), not yet published.** Measured at commit `aeed8d8`;
+the branch has since been rebased onto `8ef1595`, whose changes are sm_86 dispatch and
+tool refactors, so the sm_120 paths this row exercises are unchanged. RTX 5090 (WSL),
+driver 610.88, CUDA 13.4.92, `tinycoder_bench --n-prompts 512 --n-gen 128 --reps 1
+--threads 36 --gpu`, serial, GPU0; produced by `scripts/ada_blackwell_receipt.sh 120`.
+Three runs, table cell = median: 9B `q4_k_m` pp512 10 092.7 / 10 069.1 / 10 077.6,
+tg128 185.43 / 186.19 / 176.92; 27B EXL3 pp512 2 030.0 / 2 043.5 / 2 039.1, tg128
+81.76 / 81.46 / 82.17. The 9B checkpoint is HF's current file (5,910,782,848 B,
+`qwen35.block_count = 32`); a 33-layer file with the same name is **not** this row. The
+same run's gates: text gates PASS on both checkpoints, parity probes 3 run (int8 GEMM
+36 verified / 12 skipped, GEMV 12 / 0, shape contract 9 / 0), `exl3_gpu_parity` PASS,
+`tiny_logits_probe` id=198, `[bench] compute path: GPU`, and **zero** `[int8] fallback`
+lines. Physics against the nominal roof: 9B 1 100.5 GB/s implied (61.4% of 1 792), 27B
+697.6 GB/s (38.9%), both `ok` — the receipt's upper-bound check, not a measured roof.
+**Missing for publication:** per-run SM/memory clocks and temperature (rule 4); the
+card's measured delivered bandwidth/tensor roof (the physics check above is against the
+nominal 1 792 GB/s, and the two percentage columns stay blank); an explicit kernel
+self-test step (the receipt's `03_selftest` SKIPped because the small checkpoint was not
+on the machine; the bench's `--gpu` upload self-test ran instead); and a baseline engine
+measured on this card in this session (baseline columns stay blank). The session ran on
+the contributor's machine, not this repository.
 
 ¹ Ornith-1.5-35B-A3B is 36.9 GB and does not fit a 32 GB 5090. The current default is
 native Q8_0 experts on the CPU with a per-layer staged slice on the GPU, the same
