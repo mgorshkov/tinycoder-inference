@@ -25,6 +25,10 @@ MODELS=(
   "/data/models/qwen/qwen2.5/qwen2.5-coder-1.5b-iq3_xxs-imat.gguf|Paris|1.5B iq3_xxs"
   "/data/models/qwen/qwen2.5/qwen2.5-coder-7b-instruct-iq3_xxs-imat.gguf|Paris|7B iq3_xxs"
   "/data/models/qwen/qwen2.5/Qwen2.5-Coder-7B-Instruct-IQ2_S.gguf|Paris|7B iq2_s"
+  # Qwen3.5-4B has a published 2080 Ti row and no gate until now: it is the row
+  # whose prefill the 3090's int8 defaults cost 5% (4B 3 989 vs 4 210 with the
+  # defaults scoped to sm_86).
+  "/data/models/qwen/qwen3.5/Qwen3.5-4B-Q4_K_M.gguf|Paris|4B q4_k_m"
   "/data/models/ornith/Ornith-1.5-9B-Q4_K_M.gguf|Paris|9B q4_k_m"
   "/data/models/ornith/Ornith-1.5-35B-A3B-Q8_0.gguf|Paris|35B-A3B"
   # Prism Ternary-Bonsai-2-27B: PQ2_0 (2-bit slots) and PTQ1_0 (base-3 trits,
