@@ -2607,14 +2607,32 @@ namespace tinycoder::gpu {
             // 4 149.6 on cuBLAS, so even that trade went the other way.
             // TINYCODER_Q4_CUBLAS / _Q5_CUBLAS: =1 forces cuBLAS, =0 (or unset)
             // leaves the projection on int8; kept for A/B.
+            // The int8 default was measured on sm_86.  On sm_75 the twin-gated
+            // cuBLAS choice is faster for the same shapes: Qwen3.5-4B pp512
+            // measured 4 231 twin-gated against 3 989 on int8 (2080 Ti,
+            // 2026-12-02, bisect f466be9).  So the default is per architecture;
+            // the env knobs still override it either way.
+            static const bool sm86 = [] {
+                int dev = 0, major = 0, minor = 0;
+                if (cudaGetDevice(&dev) != cudaSuccess) return false;
+                if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor,
+                                           dev) != cudaSuccess)
+                    return false;
+                if (cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor,
+                                           dev) != cudaSuccess)
+                    return false;
+                return major == 8 && minor == 6;
+            }();
             auto cublasMode = [](const char *name) {
                 const char *e = std::getenv(name);
-                if (e == nullptr) return 0;
+                if (e == nullptr) return sm86 ? 0 : -1;// -1 = twin-gated default
                 return e[0] == '0' ? 0 : 1;
             };
             static const int q4Mode = cublasMode("TINYCODER_Q4_CUBLAS");
             static const int q5Mode = cublasMode("TINYCODER_Q5_CUBLAS");
-            if (batchPrefill && !folded && m.type == kTypeQ4K && q4Mode == 1) {
+            const bool twinReady = m.f16Twin != nullptr;
+            if (batchPrefill && !folded && m.type == kTypeQ4K &&
+                (q4Mode == 1 || (q4Mode < 0 && twinReady))) {
                 std::string q4Err;
                 if (gemmQ8Cublas(m, x, y, seqLen, q4Err)) return true;
             }
@@ -2637,7 +2655,11 @@ namespace tinycoder::gpu {
                 const char *e = std::getenv("TINYCODER_Q6_INT8");
                 return !(e != nullptr && e[0] == '0');
             }();
-            if (q6Int8 && batchPrefill && !folded && seqLen >= 8u && nRows >= 128u &&
+            // sm_86 only: the two measured Q6_K rows and the Ampere list above
+            // are 3090 measurements.  On sm_75 an unmeasured Q6_K shape (the 4B
+            // attn_qkv, 9 216 x 2 560) was being sent here by default and cost
+            // 2.4% of prefill (4 100 against 4 216 with cuBLAS).
+            if (sm86 && q6Int8 && batchPrefill && !folded && seqLen >= 8u && nRows >= 128u &&
                 (nCols & 511u) == 0u && m.type == kTypeQ6K &&
                 int8GemmPreferred(static_cast<uint32_t>(m.type), nRows, nCols)) {
                 const bool ok8 = int8Gemm(static_cast<int>(m.type), m.q, x, y,
@@ -2655,7 +2677,8 @@ namespace tinycoder::gpu {
                 }
             }
             if (batchPrefill && !folded &&
-                (m.type == kTypeQ6K || (m.type == kTypeQ5K && q5Mode == 1))) {
+                (m.type == kTypeQ6K ||
+                 (m.type == kTypeQ5K && (q5Mode == 1 || (q5Mode < 0 && twinReady))))) {
                 std::string q6Err;
                 if (gemmQ8Cublas(m, x, y, seqLen, q6Err)) return true;
             }
