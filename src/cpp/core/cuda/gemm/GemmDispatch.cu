@@ -749,6 +749,21 @@ namespace tinycoder::gpu {
                 {kTypeQ4K_, 3584, 3584},
                 {kTypeQ4K_, 512, 3584},
         };
+        // Rows that flip to the other side on sm_86 only.  Measured on the RTX
+        // 3090 (2026-12-01, int8_gemm_probe --compare, 1845 MHz): int8 is
+        // faster on all three big Q4_K rows here, by 25-45% per shape, and
+        // Qwen2.5-Coder-7B Q4_K_M prefill goes pp512 4 023 -> 5 325 (+32.4%)
+        // on GPU1 and 3 530 -> 4 715 (+33.6%) on GPU0.  Rows are listed, not
+        // thresholded: 512x3 584 stays fp16 on the 3090 as well (0.060 vs
+        // 0.042 ms, the fixed per-call cost dominates there), and it is already
+        // in the shared table above.  sm_87 (Orin) must NOT inherit this list:
+        // there int8 loses on 3 584x3 584 (attn_q 5.16 vs 2.69 ms) and that is
+        // what 9a70382 was about.
+        constexpr Int8ShapeVerdict kSm86Int8FasterShapes[] = {
+                {kTypeQ4K_, 18944, 3584},
+                {kTypeQ4K_, 3584, 18944},
+                {kTypeQ4K_, 3584, 3584},
+        };
         // The table above was measured on the 68-SM 2080 Ti.  On sm_86 the
         // int8/fp16 balance is different for the IQ types: the 2026-11-29 3090
         // A/B (n-gen 32, threads 32) forced int8 for every table entry and
@@ -763,6 +778,20 @@ namespace tinycoder::gpu {
                                            dev) != cudaSuccess)
                     return false;
                 return major == 8;// sm_80/86/87; Ada/Blackwell stay with the table
+            }();
+            return v;
+        }
+
+        bool isSm86() {
+            static const bool v = [] {
+                int dev = 0, major = 0, minor = 0;
+                if (cudaGetDevice(&dev) != cudaSuccess ||
+                    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor,
+                                           dev) != cudaSuccess ||
+                    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor,
+                                           dev) != cudaSuccess)
+                    return false;
+                return major == 8 && minor == 6;// 3090; sm_87 (Orin) keeps 9a70382
             }();
             return v;
         }
@@ -784,6 +813,9 @@ namespace tinycoder::gpu {
         }();
         if (mode == 0) return true;
         if (mode < 0 && isAmpere() && isIqType(type)) return true;
+        if (mode < 0 && isSm86())
+            for (const Int8ShapeVerdict &v: kSm86Int8FasterShapes)
+                if (v.type == type && v.rows == rows && v.cols == cols) return true;
         for (const Int8ShapeVerdict &v: kFp16FasterShapes)
             if (v.type == type && v.rows == rows && v.cols == cols) return false;
         return true;
