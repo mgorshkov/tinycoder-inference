@@ -103,6 +103,25 @@ sm_75 constraints that repeatedly matter:
   published for weeks from a path that emitted noise, because the 9B was not on the allow-list at
   all, and the 35B-A3B gate existed and could not answer when it was finally run.
 
+### Acceptance: a row may not get slower
+
+**A change is not accepted unless every row it can touch is faster than, or equal to, the number
+already in the corresponding benchmark file** (`benchmarks/gpu/BENCHMARKS-2080TI.md`,
+`benchmarks/gpu/BENCHMARKS-3090.md`). That file is the contract, not last week's local run: compare
+against the published row, on that file's card, with the canonical protocol above.
+
+- Measure the affected rows **before and after on the same box**, three runs each, and quote the
+  spread. This machine drifts: a run was seen at 44% of its neighbours on an otherwise idle card, so
+  a single sample is not evidence of anything.
+- **A default measured on one architecture must not change another one's rows.** A 3090 default that
+  reached sm_75 cost the 4B row 5% of prefill (3 989 against 4 210) and needed a 19-commit bisect to
+  find. Gate such a default on the card that justified it (`isSm86()`), and verify both cards.
+- A regression that is the **point** of the change (a correctness fix, a format change) is allowed
+  only if the row is re-measured and the benchmark file updated in the same commit, with the reason
+  in the ledger. "It is slower but more correct" without the new number is not a commit.
+- If a row regresses and you cannot say which change caused it, bisect before merging. An
+  unexplained 5% is how a published table quietly stops being true.
+
 ### Physics and text, in that order
 
 `pp512`/`tg128` say how fast, the question tests say whether it is doing the job at all. Run the
