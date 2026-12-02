@@ -2021,6 +2021,13 @@ TEST_F(ReferenceCompareTest, Qwen35LayerwiseDivergence) {
     // SIMD path first.
     SharedTestEnv::model->clearKVCache();
     auto simdLayers = SharedTestEnv::model->debugQwen35PerLayer(tokens);
+    if (simdLayers.empty()) {
+        // The probe allocates host K/V for its own CPU layer loop; if the host
+        // cannot hold that window it returns empty.  Skip explicitly: passing
+        // with no rows compared is worse than saying the probe did not run.
+        GTEST_SKIP() << "debugQwen35PerLayer could not allocate host K/V for "
+                        "the CPU probe";
+    }
     // Scalar baseline.
     setForceScalarForTest(true);
     SharedTestEnv::model->clearKVCache();
