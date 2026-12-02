@@ -851,6 +851,22 @@ namespace tinycoder::gpu {
     void int8GemmSetQ8Enabled(bool enabled) { g_q8GemmEnabled = enabled; }
 
 
+    // Types this file has stream-k kernels for.  Callers that allocate fp16
+    // prefill twins must ask this, not int8GemmPreferred(): that predicate only
+    // says which path is faster, and it answers "int8" for Q2_K/Q3_K, which
+    // have no kernel here at all.
+    // True on sm_86 only.  The twin skip it gates was measured there; on sm_75
+    // stripping the FFN twins costs prefill (4B Q4_K_M 4 212 -> 3 891,
+    // 7B iq2_s 2 766 -> 2 531 on the 2080 Ti, 2026-12-02).
+    bool int8GemmIsSm86() { return ctx().cc == 860; }
+
+    bool int8GemmTypeUsable(uint32_t type) {
+        return type == kTypeQ4K_ || type == kTypeQ5K_ || type == kTypeQ6K_ ||
+               type == kTypeQ8_0_ || type == kTypeIQ2S_ || type == kTypeIQ3XXS_ ||
+               type == kTypeIQ3S_ || type == kTypeIQ2XS_ ||
+               type == kTypePQ2_0_ || type == kTypePTQ1_0_;
+    }
+
     bool int8Gemm(int type, const void *w, const float *x, float *out,
                   uint32_t seqLen, uint32_t rows, uint32_t cols,
                   uint32_t blocksPerRow, void *stream) {
@@ -874,11 +890,7 @@ namespace tinycoder::gpu {
             if (mode == 0) return false;
             if (mode < 0 && !isAmpere()) return false;
         }
-        if (type != kTypeQ4K_ && type != kTypeQ5K_ && type != kTypeQ6K_ &&
-            type != kTypeQ8_0_ && type != kTypeIQ2S_ && type != kTypeIQ3XXS_ &&
-            type != kTypeIQ3S_ && type != kTypeIQ2XS_ &&
-            type != kTypePQ2_0_ && type != kTypePTQ1_0_)
-            return false;
+        if (!int8GemmTypeUsable(type)) return false;
         // Kept as an A/B switch only.  The "broken sm_75 Q80 tile loader"
         // (illegal access on Ornith-9B-Q8_0) was not a Q8_0 defect: it was the
         // partial-row-tile read refused a few lines below, and it hit whichever
