@@ -1271,11 +1271,35 @@ namespace tinycoder {
                     // mode (instead of thrashing) when available RAM is not at
                     // least 1.5x that plus 8 GB.
                     {
-                        const long pages = sysconf(_SC_AVPHYS_PAGES);
-                        const long psize = sysconf(_SC_PAGESIZE);
-                        const double availGb = (pages > 0 && psize > 0)
-                                                       ? static_cast<double>(pages) * psize / 1e9
-                                                       : 0.0;
+                        // MemAvailable, not MemFree.  `_SC_AVPHYS_PAGES` is
+                        // MemFree, and on a build box that keeps its source tree
+                        // in page cache that is a few GB while 100+ GB is
+                        // reclaimable: the guard then declined the staged split
+                        // (needs ~24 GB) on a machine with 117 GB available,
+                        // costing the 35B-A3B row 141.2 -> 127.6 pp512.  The
+                        // kernel reclaims the cache for a pinned mirror.
+                        const auto memAvailableGb = []() -> double {
+                            std::FILE *f = std::fopen("/proc/meminfo", "r");
+                            if (f != nullptr) {
+                                char line[256];
+                                while (std::fgets(line, sizeof(line), f) != nullptr) {
+                                    unsigned long long kb = 0;
+                                    if (std::sscanf(line, "MemAvailable: %llu kB",
+                                                    &kb) == 1) {
+                                        std::fclose(f);
+                                        return static_cast<double>(kb) * 1024.0 /
+                                               1e9;
+                                    }
+                                }
+                                std::fclose(f);
+                            }
+                            const long pages = sysconf(_SC_AVPHYS_PAGES);
+                            const long psize = sysconf(_SC_PAGESIZE);
+                            return (pages > 0 && psize > 0)
+                                           ? static_cast<double>(pages) * psize / 1e9
+                                           : 0.0;
+                        };
+                        const double availGb = memAvailableGb();
                         const double needGb =
                                 (static_cast<double>(numLayers) * S * 3.4e6) / 1e9;
                         if (availGb > 0.0 && availGb < needGb * 1.5 + 8.0) {
