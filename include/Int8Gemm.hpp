@@ -73,11 +73,14 @@ namespace tinycoder::gpu {
     /// table in GemmDispatch.cu lists the shapes where `tools/int8_gemm_probe
     /// --compare` measured fp16 winning; every shape NOT in the table answers
     /// true, i.e. the status quo (int8), so an unmeasured checkpoint cannot
-    /// regress.  A caller must NOT require an fp16 twin for the fp16 route: the
-    /// streaming dequant it costs (25 MB, ~0.5 ms on an Orin) is cheap next to
-    /// the int8 GEMM on the shapes the table lists -- requiring the twin made
-    /// the routing depend on how much memory happened to be free at start.
+    /// regress.  Callers must also require that the fp16 twin exists: without
+    /// one the fp16 route dequantizes on every call, and on an Orin Nano that
+    /// measured *slower* than int8 (339.3 against 345.2 tok/s).
     bool int8GemmIsSm86();
+
+    /// @brief True on every Ampere-or-newer part (cc >= 86): an i-quant
+    /// projection that routes to int8 does not need its fp16 twin there.
+    bool int8GemmTwinSkipArch();
 
     /// @brief True when int8Gemm() accepts this type on THIS device (arch and
     /// mode gates included), not merely that the shape table prefers int8.

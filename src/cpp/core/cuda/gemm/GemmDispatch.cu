@@ -920,6 +920,14 @@ namespace tinycoder::gpu {
     // 7B iq2_s 2 766 -> 2 531 on the 2080 Ti, 2026-12-02).
     bool int8GemmIsSm86() { return ctx().cc == 860; }
 
+    // Architectures where an i-quant projection that routes to int8 must NOT hold
+    // an fp16 twin.  This is every Ampere-or-newer part, not just sm_86: the
+    // Orin Nano (sm_87) allocates the twins, never reads them (its FFN runs
+    // int8) and the waste starved the attention matrices -- 24 unused twins,
+    // 0.5 GB, on an 8 GB board, measured 2026-12-02.  sm_75 keeps its twins:
+    // stripping them there costs prefill (7B iq2_s 2 766 -> 2 531).
+    bool int8GemmTwinSkipArch() { return ctx().cc >= 860; }
+
     bool int8GemmTypeUsable(uint32_t type) {
         if (!int8GemmAvailable()) return false;
         // Arch / mode gates first: IQ2_XS is refused on sm_75 on purpose (int8

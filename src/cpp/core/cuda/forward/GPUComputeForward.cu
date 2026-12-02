@@ -4193,14 +4193,14 @@ namespace tinycoder::gpu {
                 // Per-shape path selection: int8GemmPreferred() answers false
                 // for the shapes where int8_gemm_probe --compare measured the
                 // cuBLAS fp16 route to be faster (see GemmDispatch.cu for the
-                // table).  This does NOT require an fp16 twin any more: on the
-                // Orin Nano the fp16 route measured 2.38 ms against 4.02 ms for
-                // int8 on this exact 3584x3584 IQ3_S matrix, and the streaming
-                // dequant it costs when no twin exists (~0.5 ms for 25 MB) still
-                // leaves it ahead -- while tying the choice to the twin made the
-                // result depend on how much memory happened to be free at start
-                // (2 to 22 of 28 layers).
+                // table).  The fp16 route REQUIRES the twin: without one it
+                // dequantizes 25 MB on every call, and on the Orin Nano that
+                // cost more than the int8 GEMM it replaced -- measured there
+                // 2026-12-02: 339.3 tok/s with streaming dequant against 345.2
+                // with int8 (~0.9 ms per layer).  So an untwinned attnO stays on
+                // int8; the twin keep-alive is what makes fp16 worth it.
                 const bool oFp16Faster =
+                        w.attnO.f16Twin != nullptr &&
                         !int8GemmPreferred(static_cast<uint32_t>(w.attnO.type),
                                            w.attnO.rows, w.attnO.cols);
                 const bool oInt8 =
