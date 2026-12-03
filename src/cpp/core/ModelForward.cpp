@@ -79,12 +79,19 @@ namespace tinycoder {
 #ifdef USE_CUDA
         // Inkling full-device graph.  It owns its own K/V and conv state; the
         // CPU path below remains the reference and the fallback.
+        // GPU by default, like every other model: the full-device graph owns
+        // its own K/V and conv state and the CPU path stays as the reference
+        // and the fallback (taken when this is off, or when available() says
+        // no).  TINYCODER_INKLING_GPU=0 restores the CPU path for A/B -- before
+        // 2026-12-03 the switch was opt-in and the same command ran 900x slower
+        // on the CPU path without saying so.
         const char *inklingGpuEnv = std::getenv("TINYCODER_INKLING_GPU");
+        const bool inklingGpuWanted =
+                !(inklingGpuEnv != nullptr && inklingGpuEnv[0] == '0');
         if (!forceCpuForward_ &&
             (config_.architecture == ARCH_INKLING2 ||
              config_.architecture == ARCH_INKLING2_LOOP) &&
-            inklingGpuEnv != nullptr && inklingGpuEnv[0] != '\0' &&
-            inklingGpuEnv[0] != '0') {
+            inklingGpuWanted) {
             if (!inklingGpu_) inklingGpu_ = std::make_shared<gpu::InklingGPU>();
             if (inklingGpu_->available()) {
                 tinycoder::Array<float> logits(tinycoder::Shape{computeAllLogits
@@ -96,6 +103,7 @@ namespace tinycoder {
                 std::string gerr;
                 if (inklingGpu_->forward(*this, tokens, computeAllLogits,
                                          logits.data(), gerr)) {
+                    inklingGpuRan_ = true;
                     kvCache_.pos += tokens.size();
                     return logits;
                 }

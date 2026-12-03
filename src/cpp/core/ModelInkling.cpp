@@ -303,9 +303,11 @@ namespace tinycoder {
         double profQ = 0, profC = 0, profT = 0, profA = 0, profO = 0, profF = 0, profM = 0;
         auto nowT = [] { return std::chrono::steady_clock::now(); };
 #ifdef USE_CUDA
+        // Default-on, matching ModelForward: the env var only turns it off.
         const char *inklingGpuEnv = std::getenv("TINYCODER_INKLING_GPU");
-        if (inklingGpuEnv != nullptr && inklingGpuEnv[0] != '\0' &&
-            inklingGpuEnv[0] != '0' && !inklingGpu_) {
+        const bool inklingGpuWanted =
+                !(inklingGpuEnv != nullptr && inklingGpuEnv[0] == '0');
+        if (inklingGpuWanted && !inklingGpu_) {
             inklingGpu_ = std::make_shared<gpu::InklingGPU>();
             std::fprintf(stderr, "[inkling] hybrid GPU matvecs: %s\n",
                          inklingGpu_->available() ? "enabled" : "unavailable");
