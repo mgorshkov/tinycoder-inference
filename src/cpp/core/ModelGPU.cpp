@@ -1601,6 +1601,15 @@ namespace tinycoder {
 
     bool Model::gpuUploadIfEnabled(std::string *errMsg) {
         if (!gpu::gpuEnabled()) return false;
+        // Inkling never uploads through the dense engine: its whole GPU path is
+        // the inkling2 full-device graph.  An eager dense upload here fails on
+        // its tensors and leaves the session marked GPU-unavailable, which is
+        // what made `--gpu` refuse a run the Inkling path had already computed
+        // (it reported "compute path: CPU" over 1 657 tok/s).  Report success
+        // and let the first forward take the Inkling branch.
+        if (config_.architecture == ARCH_INKLING2 ||
+            config_.architecture == ARCH_INKLING2_LOOP)
+            return true;
         if (!gpuState_) gpuState_ = new ModelGPUState();
         if (!gpuState_->adapter) gpuState_->adapter = new ModelGPUAdapter();
         std::string err;
