@@ -9,9 +9,10 @@ and a row's baseline column must be measured on the same card in the same sessio
 
 Measured 2026-12-02/03 on a rented RTX 3090 (GPU1) with the SM clock locked at 1845 MHz,
 CUDA 13.0.88, driver 580.178.04,
-`tinycoder_bench --n-prompts 512 --n-gen 128 --threads 32`; the baselines are from the
-same card and session. Three alternating pairs, the same procedure the published table uses; the Inkling row is its own
-2026-12-03 session on the same card. TinyCoder runs its
+`tinycoder_bench --n-prompts 512 --n-gen 128 --threads 32`; each row's baseline is from the
+same card and session. Three alternating pairs, the same procedure the published table uses.
+The Qwen3.5-4B and Inkling rows are their own 2026-12-03 sessions on the same card; the rest are
+the 2026-12-02 R1 session. TinyCoder runs its
 defaults, including the sm_86 int8 prefill for Q4_K/Q5_K, the IQ types and the two Q6_K
 shapes; both columns come from this one session.
 
@@ -19,7 +20,7 @@ shapes; both columns come from this one session.
 |---|---|---|---|---|---|---|---|
 | [Qwen2.5-Coder-1.5B `q2_k`](https://huggingface.co/unsloth/Qwen2.5-Coder-1.5B-Instruct-GGUF/resolve/main/Qwen2.5-Coder-1.5B-Instruct-Q2_K.gguf) | 0.68 GB | full offload | **14 890** | **451** | llama.cpp | 10 309 | 398 |
 | [Qwen2.5-Coder-1.5B `iq3_xxs`](https://huggingface.co/ggml-org/Qwen2.5-Coder-1.5B-IQ3_XXS-GGUF/resolve/main/qwen2.5-coder-1.5b-iq3_xxs-imat.gguf) | 0.67 GB | full offload | 14 844 | **433** | llama.cpp | **17 326** | 362 |
-| [Qwen3.5-4B `Q4_K_M`](https://huggingface.co/LocalScribe/Qwen3.5-4B-Q4_K_M.gguf/resolve/main/Qwen3.5-4B-Q4_K_M.gguf) | 2.6 GB | full offload | — | — | llama.cpp | — | — |
+| [Qwen3.5-4B `Q4_K_M`](https://huggingface.co/LocalScribe/Qwen3.5-4B-Q4_K_M.gguf/resolve/main/Qwen3.5-4B-Q4_K_M.gguf) | 2.6 GB | full offload | 6 209 | **193.3** | llama.cpp | **8 265** | 191.0 |
 | [Qwen2.5-Coder-7B `iq2_s`](https://huggingface.co/ThomasBaruzier/Qwen2.5-Coder-7B-Instruct-GGUF/resolve/main/Qwen2.5-Coder-7B-Instruct-IQ2_S.gguf) | 2.6 GB | full offload | **4 823** | **189** | llama.cpp | 4 558 | 181 |
 | [Qwen2.5-Coder-7B `iq3_xxs`](https://huggingface.co/ThomasBaruzier/Qwen2.5-Coder-7B-Instruct-GGUF/resolve/main/Qwen2.5-Coder-7B-Instruct-IQ3_XXS.gguf) | 3.1 GB | full offload | 5 540 | **178** | llama.cpp | **5 924** | 174 |
 | [Ternary-Bonsai-2-27B `pq2_0` (Prism)](https://huggingface.co/prism-ml/Ternary-Bonsai-2-27B-gguf/resolve/main/Ternary-Bonsai-2-27B-PQ2_0.gguf) | 7.2 GB | full offload | 1 430 | 77 | PrismML llama.cpp (fork) | **1 646** | **86** |
@@ -36,7 +37,8 @@ Ornith-9B 125 vs 126 (−1%), 35B 21 vs 21 (level), Inkling 60.9 vs 61.9 (−1.7
 the four small Qwen rows
 (+13% / +20% / +5% / +2%). Prefill: ahead on 1.5B `q2_k` (+44%), 7B `iq2_s` (+6%), Inkling (+14%) and both
 1.5B/7B halves of the Q4_K/Q6_K work; behind llama.cpp on 1.5B `iq3_xxs` (−14%), 7B
-`iq3_xxs` (−6%), Ornith-9B (−14%), PrismML on Bonsai (−13% / −17%), exllamav3 on EXL3
+`iq3_xxs` (−6%), Qwen3.5-4B (−25%), Ornith-9B (−14%), PrismML on Bonsai (−13% / −17%),
+exllamav3 on EXL3
 (−23%). But the four run protocols disagree by up to 19 points on the 1.5B rows, so none of
 those orderings is established to better than that; what survives every protocol is the
 Bonsai and EXL3 decode deficit and the 9B prefill gap, and the 9B prefill is the one that
