@@ -939,6 +939,11 @@ namespace tinycoder {
         // the CPU keeps the loop/conv/attention glue.  Null unless
         // TINYCODER_INKLING_GPU=1 and the device is usable.
         std::shared_ptr<gpu::InklingGPU> inklingGpu_;
+        // Set once the full-device Inkling graph has completed a forward.  The
+        // dense GPU model never uploads these weights, so gpuPathActive() has
+        // no other way to know the run is on the GPU -- without this the bench
+        // printed "compute path: CPU" over a 1 201 tok/s GPU result.
+        bool inklingGpuRan_ = false;
 #endif
         // Force the CPU path in forward() even when the GPU engine is enabled
         // and the session is eligible.  Set ONLY by the GPU adapter while it
