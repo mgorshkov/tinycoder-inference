@@ -36,6 +36,7 @@ add_executable(tinycoder_test
     Int8PackParityTest.cpp
     Deepseek2GpuTest.cpp
     Gemma4GpuTest.cpp
+    ArchPolicyTest.cpp
     SharedTestEnv.cpp
 )
 

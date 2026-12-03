@@ -28,6 +28,7 @@
 
 #include "GGUFLoader.hpp"
 #include "GPUCompute.hpp"
+#include "gpu/GpuCaps.hpp"
 #include "gpu/GpuFault.hpp"
 #include "ModelInternal.hpp"
 
@@ -708,6 +709,26 @@ namespace tinycoder {
             if (uploaded) {
                 std::fprintf(stderr, "[gpu] offload=full layers=%u\n",
                              static_cast<unsigned>(deviceLayers.size()));
+                // One line that says which card the dispatch thinks it is on and
+                // what it may do differently there.  The receipt greps it, so a
+                // run can never be certified against a policy it did not use --
+                // and a TINYCODER_FAKE_CC arm is visible here too.
+                {
+                    const tinycoder::gpu::GpuCaps &caps = tinycoder::gpu::gpuCaps();
+                    const tinycoder::gpu::ArchPolicy pol =
+                            tinycoder::gpu::archPolicyForCc(caps.cc);
+                    // Printed as the card's own cc (7.5, 10.0), not the
+                    // internal 750/1000 encoding: this line is read by people.
+                    std::fprintf(stderr,
+                                 "[gpu] arch: sm_%d.%d (%d SMs%s, %s), policy "
+                                 "iq-int8=%d iq2xs-int8=%d twin-skip=%d "
+                                 "sm86-table=%d\n",
+                                 caps.cc / 100, (caps.cc % 100) / 10, caps.smCount,
+                                 caps.mig ? ", MIG instance" : "",
+                                 caps.integrated ? "unified memory" : "discrete",
+                                 pol.iqQuantInt8 ? 1 : 0, pol.iq2xsInt8 ? 1 : 0,
+                                 pol.twinSkip ? 1 : 0, pol.sm86ShapeTable ? 1 : 0);
+                }
                 // Host copies the full-offload path will never read again: the
                 // pre-dequantised embedding tables (F32/F16, up to 5 GB for a
                 // 248320 x 5120 vocab) are only used by the CPU LM head.  The

@@ -69,6 +69,7 @@
 // one 64-k chunk with the four scale slots used as-is.
 #include "../gemm/Int8Mma.cuh"
 #include "../gemm/QuantDot.cuh"
+#include "gpu/GpuCaps.hpp"
 #include "gpu/InklingKernels.hpp"
 
 #ifdef USE_CUDA
@@ -1124,16 +1125,8 @@ namespace tinycoder::gpu {
             const uint32_t kbCount = cols / kKChunk;
             static size_t g_smemOptin = 0;
             if (g_smemOptin == 0) {
-                int optin = 0;
-                int device = 0;
-                if (cudaGetDevice(&device) == cudaSuccess &&
-                    cudaDeviceGetAttribute(&optin,
-                                           cudaDevAttrMaxSharedMemoryPerBlockOptin,
-                                           device) == cudaSuccess &&
-                    optin > 0)
-                    g_smemOptin = static_cast<size_t>(optin);
-                else
-                    g_smemOptin = 1;
+                const int optin = tinycoder::gpu::gpuCaps().smemOptinPerBlock;
+                g_smemOptin = optin > 0 ? static_cast<size_t>(optin) : 1;
             }
             // 32-token k-tile form: a block owns a 32-token M tile and 64
             // output rows, and only the current weight k-tile is resident, so

@@ -114,8 +114,17 @@ protocol, and the procedure used for the exllamav3 baseline — lives in
 [BENCHMARKS-3090.md](benchmarks/gpu/BENCHMARKS-3090.md) and the Ada/Blackwell templates in
 [BENCHMARKS-4090.md](benchmarks/gpu/BENCHMARKS-4090.md) and
 [BENCHMARKS-5090.md](benchmarks/gpu/BENCHMARKS-5090.md) (row list and publication rules fixed;
-measurement cells stay empty until a card session runs the receipt). CPU numbers for the same
-checkpoints are in [BENCHMARKS-2X-XEON-E5-2686-V4.md](benchmarks/cpu/BENCHMARKS-2X-XEON-E5-2686-V4.md).
+measurement cells stay empty until a card session runs the receipt). The datacenter cards have
+their own pages — [T4](benchmarks/gpu/BENCHMARKS-T4.md),
+[A100/A800/A30](benchmarks/gpu/BENCHMARKS-A100.md),
+[Ampere PCIe](benchmarks/gpu/BENCHMARKS-AMPERE-PRO.md),
+[L4/L20/L40/L40S](benchmarks/gpu/BENCHMARKS-L40S.md),
+[H100/H200](benchmarks/gpu/BENCHMARKS-H100.md),
+[B100/B200/GB200](benchmarks/gpu/BENCHMARKS-B200.md),
+[B300/GB300](benchmarks/gpu/BENCHMARKS-B300.md) — indexed in
+[benchmarks/gpu/README.md](benchmarks/gpu/README.md), all templates until a card runs
+`scripts/gpu_receipt.sh`. CPU numbers for the same checkpoints are in
+[BENCHMARKS-2X-XEON-E5-2686-V4.md](benchmarks/cpu/BENCHMARKS-2X-XEON-E5-2686-V4.md).
 
 ## Key Features
 
@@ -138,20 +147,39 @@ checkpoints are in [BENCHMARKS-2X-XEON-E5-2686-V4.md](benchmarks/cpu/BENCHMARKS-
 
 #### Supported GPUs
 
-The CUDA offload engine runs natively on **Turing, Ampere and Ada GPUs — including the RTX 2080 Ti, RTX 3090, RTX 4090 and RTX 5090** — and on newer architectures through forward-compatible PTX JIT. Every path launches real CUDA kernels and queries the device at runtime, and the engine falls back to the CPU path when no usable GPU is present.
+The CUDA offload engine runs natively from **Turing through the datacenter Blackwells and Rubin** — RTX 2080 Ti, T4, A100/A800/A30, A10/A40/A16/A2, L4/L20/L40/L40S, H100/H200/H800/H20/GH200, B100/B200/GB200, B300/GB300, RTX PRO 6000 Blackwell, and Rubin once a CUDA 13.4+ toolkit is available. Every path launches real CUDA kernels and queries the device at runtime, and the engine falls back to the CPU path when no usable GPU is present.
 
-| GPU | Architecture | Compute capability | How it runs |
-|---|---|---|---|
-| RTX 2080 Ti | Turing | sm_75 | Native SASS (`compute_75`) |
-| RTX 3090 | Ampere | sm_86 | Native SASS (`compute_86`) |
-| RTX 4090 | Ada | sm_89 | Native SASS when built on/for Ada (`./scripts/build.sh`, or `-DCMAKE_CUDA_ARCHITECTURES=89`); otherwise sm_86 SASS or PTX JIT |
-| RTX 5090 | Blackwell | sm_120 | Native SASS when built with CUDA ≥ 12.8 on/for Blackwell (`./scripts/build.sh`, or `-DCMAKE_CUDA_ARCHITECTURES=120`); otherwise PTX JIT |
+`./scripts/build.sh` adds the native architecture of the GPU it builds on, and
+drops any requested target the installed toolkit cannot produce, naming the
+toolkit that could (`sm_100`/`sm_120` need CUDA ≥ 12.8, `sm_103` ≥ 12.9, Rubin's
+`sm_107` ≥ 13.4). `--arch=datacenter` builds for H100/B200/B300/RTX PRO 6000.
 
-A card run is proved by `scripts/ada_blackwell_receipt.sh [86|89|120]`: it
-refuses a binary without that architecture's cubin, checks the static kernel
-budgets, runs the self-test, the text gate and the GGUF/EXL3 parity probes, and
-flags any throughput above the card's memory roof (a failure above 2x the
-file-size upper bound, a warning between 1x and 2x to verify the resident bytes).
+| GPU | Compute capability | Status |
+|---|---|---|
+| RTX 2080 Ti | sm_75 | measured (the reference box) |
+| T4 | sm_75 | native, same code path as the 2080 Ti |
+| V100 | sm_70 | **not supported**: a CUDA 12.x-only build, and the engine's minimum is sm_75 |
+| A100 / A800 / A30 | sm_80 | native; receipt pending (no card on the reference box) |
+| A10 / A10G / A16 / A2 / A40 | sm_86 | native; the 3090 measurements apply |
+| Orin Nano (Jetson) | sm_87 | measured |
+| L4 / L20 / L40 / L40S | sm_89 | native; receipt pending |
+| RTX 4090 / 5090 | sm_89 / sm_120 | native when built for the card |
+| H100 / H200 / H800 / H20 / GH200 | sm_90 | native; receipt pending |
+| B100 / B200 / GB200 | sm_100 | native; receipt pending |
+| B300 / GB300 | sm_103 | native; receipt pending |
+| RTX PRO 6000 Blackwell / "B40" | sm_120 | native; receipt pending |
+| GB10 (DGX Spark) | sm_121 | native; receipt pending |
+| Rubin | sm_107 | build-ready; needs CUDA ≥ 13.4, not verifiable here |
+| P100 / P40 / P4 / P6 | sm_60 / sm_61 | **not supported**: CUDA 13 removed offline compilation for Pascal |
+
+"Receipt pending" means the code path is compiled and unit-tested for that
+compute capability but no card has run it here: `scripts/gpu_receipt.sh [arch]`
+is the one command that turns that into evidence on the machine that has the
+card. It refuses a binary without that architecture's cubin, checks the static
+kernel budgets, runs the self-test, the GGUF/EXL3 parity probes and the text
+gate, records the device's routing policy, and flags any throughput above the
+card's memory roof (a failure above 2x the file-size upper bound, a warning
+between 1x and 2x to verify the resident bytes).
 
 The engine launches one kernel (`GpuSelfTest.cu`) before uploading any weights.
 That launch is what turns a binary with no code for the device, or a driver that

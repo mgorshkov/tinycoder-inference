@@ -82,6 +82,7 @@
 // Process-wide fatal-launch latch.  Included at file scope, outside the
 // anonymous namespace below, so GemmDispatch/ModelGPU and the fragments see
 // the same instance.
+#include "gpu/GpuCaps.hpp"
 #include "gpu/GpuFault.hpp"
 
 #include <cublas_v2.h>

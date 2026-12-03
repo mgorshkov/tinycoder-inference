@@ -32,6 +32,7 @@
 
 #include "gpu/GpuSelfTest.hpp"
 
+#include "gpu/GpuCaps.hpp"
 #include "gpu/GpuFault.hpp"
 
 #include <cuda_runtime.h>
@@ -191,15 +192,27 @@ namespace tinycoder::gpu {
                             "or would not JIT the embedded PTX.\n";
                 }
                 if (haveProps) {
+                    // Name the toolkit this device actually needs.  The old
+                    // line said "sm_120 needs CUDA >= 12.8" on every device,
+                    // so an sm_89 card was told to install 12.8 for nothing and
+                    // an sm_100 card was told nothing useful at all.
+                    const int devCc = props.major * 100 + props.minor * 10;
+                    const char *minToolkit =
+                            tinycoder::gpu::tcArchMinToolkit(devCc);
+                    const std::string need =
+                            (minToolkit != nullptr && minToolkit[0] != '\0')
+                                    ? std::string("this target needs CUDA >= ") +
+                                              minToolkit
+                                    : std::string("no documented toolkit floor");
                     char line[512];
                     std::snprintf(
                             line, sizeof(line),
                             "[gpu]   rebuild for this device: "
                             "./scripts/build.sh --arch %s "
-                            "(-DCMAKE_CUDA_ARCHITECTURES=%s); sm_120 needs "
-                            "CUDA >= 12.8\n",
+                            "(-DCMAKE_CUDA_ARCHITECTURES=%s); %s\n",
                             deviceArch(props.major, props.minor).c_str(),
-                            deviceArch(props.major, props.minor).c_str());
+                            deviceArch(props.major, props.minor).c_str(),
+                            need.c_str());
                     r.err += line;
                 }
                 r.err +=
