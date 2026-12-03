@@ -30,6 +30,7 @@ SOFTWARE.
 // be built and parity-tested against EXL3Codec without pulling in the Model.
 
 #include "EXL3Kernels.hpp"
+#include "gpu/GpuCaps.hpp"
 
 #ifdef USE_CUDA
 
@@ -2443,15 +2444,12 @@ namespace tinycoder::exl3gpu {
         inline int pickKsplit(uint32_t grid, uint32_t chunks, bool allow) {
             if (!allow) return 1;
             int ks = 1;
+            // Grid geometry is a multiple of the SM count, so it must be the
+            // device's (a MIG slice's, a 148-SM B200's), not the 68 the
+            // constants below were scaled from.  gpu/GpuCaps.hpp owns the query.
             static const uint32_t nsm = [] {
-                int n = 0;
-                int dev = 0;
-                if (cudaGetDevice(&dev) != cudaSuccess ||
-                    cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev) !=
-                            cudaSuccess ||
-                    n <= 0)
-                    n = 68;
-                return static_cast<uint32_t>(n);
+                const int n = tinycoder::gpu::gpuCaps().smCount;
+                return static_cast<uint32_t>(n > 0 ? n : 68);
             }();
             const uint32_t gridLow = 192u * nsm / 68u;
             const uint32_t gridFull = 272u * nsm / 68u;

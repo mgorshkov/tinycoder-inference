@@ -78,8 +78,10 @@ namespace tinycoder::gpu {
     /// measured *slower* than int8 (339.3 against 345.2 tok/s).
     bool int8GemmIsSm86();
 
-    /// @brief True on every Ampere-or-newer part (cc >= 86): an i-quant
-    /// projection that routes to int8 does not need its fp16 twin there.
+    /// @brief True where an int8-routed i-quant projection skips its fp16 twin.
+    ///        Today that is the Ampere range [800, 900) (sm_80/86/87/89), from
+    ///        gpu/GpuCaps.hpp's policy table; sm_75 and every unmeasured
+    ///        datacenter part (sm_90/100/103/107/120/121) keep the twin.
     bool int8GemmTwinSkipArch();
 
     /// @brief True when int8Gemm() accepts this type on THIS device (arch and

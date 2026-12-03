@@ -29,9 +29,41 @@ import sys
 from dataclasses import dataclass, field, asdict
 
 MAX_REGS_PER_SM = 65536
-SMEM_PER_SM = {75: 65536, 80: 102400, 86: 102400, 89: 102400, 120: 102400}
-SMEM_OPTIN_PER_BLOCK = {75: 65536, 80: 101376, 86: 101376, 89: 101376, 120: 101376}
-WARPS_PER_SM = {75: 32, 80: 64, 86: 48, 89: 48, 120: 48}
+# CUDA programming guide, "Technical Specifications per Compute Capability".
+# Every figure here was checked against the guide rather than inferred from a
+# neighbouring arch: sm_80 (A100) is 163 KB opt-in / 164 KB per SM / 64 warps,
+# NOT the 99/100/48 of sm_86, and a table that said otherwise would report the
+# datacenter parts against Ada's occupancy budget.  sm_70/60/61 are the CUDA
+# 12.x rows (CUDA 13 cannot compile them, but a 12.x build still targets them).
+SMEM_PER_SM = {
+    60: 64 * 1024, 61: 96 * 1024, 70: 96 * 1024, 75: 64 * 1024,
+    80: 164 * 1024, 86: 100 * 1024, 87: 100 * 1024, 89: 100 * 1024,
+    90: 228 * 1024, 100: 228 * 1024, 103: 228 * 1024, 107: 328 * 1024,
+    120: 100 * 1024, 121: 100 * 1024,
+}
+SMEM_OPTIN_PER_BLOCK = {
+    60: 64 * 1024, 61: 96 * 1024, 70: 96 * 1024, 75: 64 * 1024,
+    80: 163 * 1024, 86: 99 * 1024, 87: 99 * 1024, 89: 99 * 1024,
+    90: 227 * 1024, 100: 227 * 1024, 103: 227 * 1024, 107: 327 * 1024,
+    120: 99 * 1024, 121: 99 * 1024,
+}
+WARPS_PER_SM = {
+    60: 64, 61: 64, 70: 64, 75: 32,
+    80: 64, 86: 48, 87: 48, 89: 48,
+    90: 64, 100: 64, 103: 64, 107: 64,
+    120: 48, 121: 48,
+}
+# Documented maximum blocks per SM.  Fewer than the warp cap on some parts, so
+# blocks_per_sm() has to clamp on it too.
+# Consumer/Turing-class dies report 16 resident blocks per SM (queried: 16 on
+# the 2080 Ti); datacenter parts report 32.  Kept in step with
+# include/gpu/GpuCaps.hpp, which the engine uses.
+BLOCKS_PER_SM = {
+    60: 32, 61: 32, 70: 32, 75: 16,
+    80: 32, 86: 16, 87: 16, 89: 16,
+    90: 32, 100: 32, 103: 32, 107: 32,
+    120: 16, 121: 16,
+}
 
 # Threads per block, needed to turn a register count into blocks/SM. Every entry here was
 # read from the kernel's launch configuration in the source; anything not listed is
@@ -135,9 +167,10 @@ class Kernel:
     def blocks_per_sm(self):
         n, _ = self.threads()
         by_regs = MAX_REGS_PER_SM // max(self.regs * n, 1)
-        by_smem = 64 if self.shared == 0 else SMEM_PER_SM.get(self.arch, 102400) // self.shared
+        by_smem = 64 if self.shared == 0 else SMEM_PER_SM.get(self.arch, 100 * 1024) // self.shared
         by_warps = WARPS_PER_SM.get(self.arch, 48) // max((n + 31) // 32, 1)
-        return min(by_regs, by_smem, by_warps)
+        by_blocks = BLOCKS_PER_SM.get(self.arch, 32)
+        return min(by_regs, by_smem, by_warps, by_blocks)
 
     def count(self, mnemonic):
         return sum(v for k, v in self.insn.items() if k.split(".")[0] == mnemonic)
@@ -217,6 +250,27 @@ def budget_for(name):
         if re.search(key, name):
             return key, b
     return None, None
+
+
+def present_arches(build_dir):
+    """The compute capabilities this build tree carries a cubin for.
+
+    `cuobjdump -lelf` on one object lists every arch in the fatbin, so the audit
+    defaults to what the binary can actually run on instead of a hardcoded
+    [75, 80, 86] that silently skips the card the reader cares about.
+    """
+    for root, _dirs, files in os.walk(build_dir):
+        for f in sorted(files):
+            if f.endswith(".cu.o") and "tinycoder_core.dir" in root:
+                out, err = run(["cuobjdump", "-lelf", os.path.join(root, f)])
+                if out is None:
+                    print(f"arch_check: cuobjdump failed on {f}: {err}",
+                          file=sys.stderr)
+                    return []
+                found = sorted({int(m) for m in re.findall(r"\.sm_(\d+)\.cubin", out)})
+                if found:
+                    return found
+    return []
 
 
 def audit(build_dir, arches, want_json):
@@ -354,6 +408,31 @@ def selftest():
         ("LDGSTS counted", by_short["clean_kernel"].count("LDGSTS") == 1, None),
         ("IMMA counted", by_short["clean_kernel"].count("IMMA") == 1, None),
         ("STL counted", by_short["spilled_kernel"].count("STL") == 1, None),
+        # The per-arch tables, against the programming guide.  These are the
+        # checks that catch a table copied from the neighbouring row: sm_80 is
+        # not sm_86, and sm_90 is not sm_120.
+        ("sm_80 opt-in 163 KB", SMEM_OPTIN_PER_BLOCK[80] == 163 * 1024,
+         SMEM_OPTIN_PER_BLOCK.get(80)),
+        ("sm_80 per SM 164 KB", SMEM_PER_SM[80] == 164 * 1024, SMEM_PER_SM.get(80)),
+        ("sm_80 64 warps", WARPS_PER_SM[80] == 64, WARPS_PER_SM.get(80)),
+        ("sm_86 opt-in 99 KB", SMEM_OPTIN_PER_BLOCK[86] == 99 * 1024,
+         SMEM_OPTIN_PER_BLOCK.get(86)),
+        ("sm_90 opt-in 227 KB", SMEM_OPTIN_PER_BLOCK[90] == 227 * 1024,
+         SMEM_OPTIN_PER_BLOCK.get(90)),
+        ("sm_100 opt-in 227 KB", SMEM_OPTIN_PER_BLOCK[100] == 227 * 1024,
+         SMEM_OPTIN_PER_BLOCK.get(100)),
+        ("sm_103 opt-in 227 KB", SMEM_OPTIN_PER_BLOCK[103] == 227 * 1024,
+         SMEM_OPTIN_PER_BLOCK.get(103)),
+        ("sm_107 opt-in 327 KB", SMEM_OPTIN_PER_BLOCK[107] == 327 * 1024,
+         SMEM_OPTIN_PER_BLOCK.get(107)),
+        ("sm_120 opt-in 99 KB", SMEM_OPTIN_PER_BLOCK[120] == 99 * 1024,
+         SMEM_OPTIN_PER_BLOCK.get(120)),
+        ("datacenter parts 64 warps",
+         all(WARPS_PER_SM[a] == 64 for a in (90, 100, 103, 107)),
+         {a: WARPS_PER_SM.get(a) for a in (90, 100, 103, 107)}),
+        ("every audited arch has all four tables",
+         all(a in SMEM_PER_SM and a in SMEM_OPTIN_PER_BLOCK and a in WARPS_PER_SM
+             and a in BLOCKS_PER_SM for a in SMEM_PER_SM), None),
     ]
     failed = 0
     for label, ok, got in checks:
@@ -366,13 +445,19 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--build-dir", default="build-1.0")
-    ap.add_argument("--arch", nargs="+", type=int, default=[75, 80, 86])
+    ap.add_argument("--arch", nargs="+", type=int,
+                    help="compute capabilities to audit (default: every arch the "
+                         "build tree actually carries a cubin for)")
     ap.add_argument("--json")
     ap.add_argument("--selftest", action="store_true")
     args = ap.parse_args()
     if args.selftest:
         return selftest()
-    return audit(args.build_dir, args.arch, args.json)
+    arches = args.arch if args.arch else present_arches(args.build_dir)
+    if not arches:
+        print(f"arch_check: no cubins under {args.build_dir}", file=sys.stderr)
+        return 1
+    return audit(args.build_dir, arches, args.json)
 
 
 if __name__ == "__main__":

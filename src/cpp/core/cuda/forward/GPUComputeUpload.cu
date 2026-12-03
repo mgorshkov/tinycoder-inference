@@ -1327,11 +1327,11 @@ namespace tinycoder::gpu {
                             sizeof(float) * 24 +
                     128ull * 1024 * 1024;
             uint64_t margin = scratchEst + largestMat + 256ull * 1024 * 1024;
-            int integratedForMargin = 0;
-            if (cudaDeviceGetAttribute(&integratedForMargin,
-                                       cudaDevAttrIntegrated, 0) != cudaSuccess) {
-                integratedForMargin = 0;
-            }
+            // From the capability record: this is the one datacenter policy the
+            // design singles out (a GH200/GB200 will take the Orin branch), so
+            // it must be the same answer every other caller gets, and one a
+            // unit test can reach with a fake cc.
+            int integratedForMargin = tinycoder::gpu::gpuCaps().integrated ? 1 : 0;
             // Same override as the budget itself, so the unified-memory policy
             // can be exercised on a discrete box (and pinned on a unified one).
             if (const char *um = std::getenv("TINYCODER_UNIFIED_MEMORY")) {
@@ -1363,11 +1363,7 @@ namespace tinycoder::gpu {
             // the 2.4 GB Qwen2.5-Coder-7B iq2_s got 5.4 GB of twins and was
             // OOM-killed (report 2026-11-27).  Cap the twins by host RAM as
             // well, leaving half of it for the model, KV and the process.
-            int integrated = 0;
-            if (cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, 0) !=
-                cudaSuccess) {
-                integrated = 0;
-            }
+            int integrated = tinycoder::gpu::gpuCaps().integrated ? 1 : 0;
             if (const char *um = std::getenv("TINYCODER_UNIFIED_MEMORY")) {
                 if (um[0] == '0' || um[0] == '1') integrated = (um[0] == '1');
             }

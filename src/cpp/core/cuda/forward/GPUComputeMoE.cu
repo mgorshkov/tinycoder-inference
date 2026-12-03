@@ -33,7 +33,9 @@
 #ifdef USE_CUDA
 
 #include "GPUComputeInternal.hpp"
+#include "gpu/GpuCaps.hpp"
 #include "Int8Gemm.hpp"
+
 
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
@@ -2612,17 +2614,10 @@ namespace tinycoder::gpu {
             // measured 4 231 twin-gated against 3 989 on int8 (2080 Ti,
             // 2026-12-02, bisect f466be9).  So the default is per architecture;
             // the env knobs still override it either way.
-            static const bool sm86 = [] {
-                int dev = 0, major = 0, minor = 0;
-                if (cudaGetDevice(&dev) != cudaSuccess) return false;
-                if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor,
-                                           dev) != cudaSuccess)
-                    return false;
-                if (cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor,
-                                           dev) != cudaSuccess)
-                    return false;
-                return major == 8 && minor == 6;
-            }();
+            // The 3090 measurement above is what made the int8 default; the
+            // card query is the capability record's (gpu/GpuCaps.hpp), so a
+            // fake cc can exercise this branch off an sm_86 box.
+            static const bool sm86 = tinycoder::gpu::gpuCaps().cc == 860;
             auto cublasMode = [](const char *name) {
                 const char *e = std::getenv(name);
                 if (e == nullptr) return sm86 ? 0 : -1;// -1 = twin-gated default

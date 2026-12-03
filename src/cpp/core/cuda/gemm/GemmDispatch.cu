@@ -40,6 +40,7 @@
 #ifdef USE_CUDA
 
 #include "Int8Gemm.hpp"
+#include "gpu/GpuCaps.hpp"
 #include "gpu/GpuFault.hpp"
 
 #include "QuantBlocks.cuh"
@@ -247,32 +248,24 @@ namespace tinycoder::gpu {
             int smpbo = 48 * 1024;
         };
 
-        Int8Ctx &ctx() {
-            static Int8Ctx c = [] {
-                Int8Ctx r;
-                int dev = 0;
-                if (cudaGetDevice(&dev) != cudaSuccess) return r;
-                int major = 0, minor = 0, nsm = 0, smem = 0;
-                if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor,
-                                           dev) != cudaSuccess)
-                    return r;
-                if (cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor,
-                                           dev) != cudaSuccess)
-                    return r;
-                if (cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount,
-                                           dev) != cudaSuccess)
-                    return r;
-                if (cudaDeviceGetAttribute(
-                            &smem, cudaDevAttrMaxSharedMemoryPerBlockOptin,
-                            dev) != cudaSuccess)
-                    smem = 48 * 1024;
-                r.cc = major * 100 + minor;
-                r.nsm = nsm;
-                r.smpbo = smem;
-                r.ok = (major > 7) || (major == 7 && minor >= 5);
-                return r;
-            }();
-            return c;
+        // One source of truth for "what card is this": gpu/GpuCaps.hpp.  The
+        // device query, the per-arch limits and the routing policy all live
+        // there so the policy can be unit-tested without the card; this struct
+        // keeps the shape the ~40 call sites already use.
+        // By value, built from the capability record on every call: the record
+        // is the cache, and a second static here would go stale the moment
+        // TINYCODER_FAKE_CC changes -- which is exactly what the arch-policy
+        // test does.  A mutex-guarded read plus four field copies is nothing
+        // next to a GEMM.
+        Int8Ctx ctx() {
+            const tinycoder::gpu::GpuCaps &caps = tinycoder::gpu::gpuCaps();
+            Int8Ctx r;
+            r.cc = caps.cc;
+            r.nsm = caps.smCount;
+            r.smpbo = caps.smemOptinPerBlock > 0 ? caps.smemOptinPerBlock
+                                                 : 48 * 1024;
+            r.ok = tinycoder::gpu::supportsInt8Mma(caps.cc);
+            return r;
         }
 
         void *g_yq = nullptr;
@@ -680,12 +673,13 @@ namespace tinycoder::gpu {
     }// namespace
 
     bool int8GemmAvailable() {
-        static const bool enabled = [] {
+        // The env switch caches (it cannot change under a run); the arch
+        // answer must not, or a fake cc set after the first call is ignored.
+        static const int mode = [] {
             const char *e = std::getenv("TINYCODER_INT8_GEMM");
-            if (e != nullptr && e[0] != '\0' && e[0] == '0') return false;
-            return ctx().ok;
+            return (e != nullptr && e[0] != '\0' && e[0] == '0') ? 0 : 1;
         }();
-        return enabled;
+        return mode != 0 && ctx().ok;
     }
 
     // -------------------------------------------------------------------------
@@ -792,31 +786,14 @@ namespace tinycoder::gpu {
         // measured IQ3_XXS pp512 3922 -> 4900 (+25%) and IQ2_S 3366 -> 3444
         // (+2.3%); removing the fp16 twins alone gave +21% / -18%, so the win
         // is specifically the IQ shapes' fp16 choice, not "no fp16 anywhere".
-        bool isAmpere() {
-            static const bool v = [] {
-                int dev = 0, major = 0;
-                if (cudaGetDevice(&dev) != cudaSuccess ||
-                    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor,
-                                           dev) != cudaSuccess)
-                    return false;
-                return major == 8;// sm_80/86/87; Ada/Blackwell stay with the table
-            }();
-            return v;
-        }
+        // The routing answers are the ones gpu/GpuCaps.hpp records as "what
+        // this card said before the table existed" (iqQuantInt8 was `major ==
+        // 8`, which includes Ada; twinSkip was cc in [800, 900)).  Reading them
+        // from the table is what makes an A100/H100/B200 answer testable on the
+        // 2080 Ti, and what keeps an unmeasured card on the status quo.
+        bool isAmpere() { return tinycoder::gpu::archPolicyForCc(ctx().cc).iqQuantInt8; }
 
-        bool isSm86() {
-            static const bool v = [] {
-                int dev = 0, major = 0, minor = 0;
-                if (cudaGetDevice(&dev) != cudaSuccess ||
-                    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor,
-                                           dev) != cudaSuccess ||
-                    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor,
-                                           dev) != cudaSuccess)
-                    return false;
-                return major == 8 && minor == 6;// 3090; sm_87 (Orin) keeps 9a70382
-            }();
-            return v;
-        }
+        bool isSm86() { return ctx().cc == 860; }
 
         bool isIqType(uint32_t type) {
             return type == kTypeIQ2S_ || type == kTypeIQ3XXS_ ||
@@ -841,7 +818,7 @@ namespace tinycoder::gpu {
         }();
         if (mode == 0) return false;
         if (mode > 0) return true;
-        return isAmpere();
+        return tinycoder::gpu::archPolicyForCc(ctx().cc).iq2xsInt8;
     }
 
     /// True when int8Gemm() will actually accept this type on THIS device (arch
@@ -927,10 +904,11 @@ namespace tinycoder::gpu {
     // True on sm_86 only.  The twin skip it gates was measured there; on sm_75
     // stripping the FFN twins costs prefill (4B Q4_K_M 4 212 -> 3 891,
     // 7B iq2_s 2 766 -> 2 531 on the 2080 Ti, 2026-12-02).
-    // ctx().cc is major*100 + minor, i.e. 806 for sm_86 and 750 for sm_75.
-    // Comparing it with 860 was never true, which silently disabled the twin
-    // skip on every card: the 7B Q4_K lost 3% (5 324 -> 5 166) and 8.7 GB of
-    // dead FFN twins came back (RTX 3090, 2026-12-02).  Use the local predicate.
+    // ctx().cc is major*100 + minor*10 (860 for sm_86, 750 for sm_75); the old
+    // major*100 + minor encoding made 806, and comparing it with 860 was never
+    // true, which silently disabled the twin skip on every card: the 7B Q4_K
+    // lost 3% (5 324 -> 5 166) and 8.7 GB of dead FFN twins came back (RTX
+    // 3090, 2026-12-02).  Use the local predicate.
     bool int8GemmIsSm86() { return isSm86(); }
 
     // Architectures where an i-quant projection that routes to int8 must NOT hold
@@ -939,12 +917,14 @@ namespace tinycoder::gpu {
     // int8) and the waste starved the attention matrices -- 24 unused twins,
     // 0.5 GB, on an 8 GB board, measured 2026-12-02.  sm_75 keeps its twins:
     // stripping them there costs prefill (7B iq2_s 2 766 -> 2 531).
-    // major >= 8 is cc >= 800 in this encoding; 860 excluded sm_80 and sm_86
-    // as well, so this read false on every Ampere part it was written for.
+    // The range is [800, 900) in this encoding (see GpuCaps.hpp), which is what
+    // `major == 8` meant: Ampere proper, Orin, and Ada.
     // Ampere only: sm_90/sm_100/sm_120 were never measured, and this gates both
     // the twin skip and the attention-first budget order, so widening it would
     // ship an unmeasured behaviour to Hopper/Blackwell.
-    bool int8GemmTwinSkipArch() { return ctx().cc >= 800 && ctx().cc < 900; }
+    bool int8GemmTwinSkipArch() {
+        return tinycoder::gpu::archPolicyForCc(ctx().cc).twinSkip;
+    }
 
     bool int8GemmTypeUsable(uint32_t type) {
         if (!int8GemmAvailable()) return false;
