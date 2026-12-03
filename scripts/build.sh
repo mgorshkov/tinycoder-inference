@@ -54,6 +54,10 @@
 #
 # CUDA architecture:
 #   --arch=LIST      kernel targets, CMake syntax (e.g. --arch=75;80;86;89;120).
+#                    --arch=datacenter is a preset for 90;100;103;120 (H100..B300
+#                    and RTX PRO 6000), filtered to the targets this nvcc can
+#                    produce; CMake drops the rest at configure time with the
+#                    toolkit version each one needs.
 #                    Default: the portable list from the shared CMake config
 #                    (75;80;86) plus the compute capability of the GPU visible
 #                    on THIS machine when nvcc can target it.  Native SASS for
@@ -180,6 +184,9 @@ for arg in "$@"; do
             ;;
         --arch=*)
             CUDA_ARCHS="${arg#--arch=}"
+            if [[ "${CUDA_ARCHS}" == "datacenter" ]]; then
+                CUDA_ARCHS="90;100;103;120"
+            fi
             ;;
         --help|-h)
             usage

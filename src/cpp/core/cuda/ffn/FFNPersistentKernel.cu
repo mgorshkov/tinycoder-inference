@@ -61,6 +61,8 @@
 
 namespace cg = cooperative_groups;
 
+#include "gpu/GpuCaps.hpp"
+
 namespace tinycoder::gpu {
     namespace {
 
@@ -534,9 +536,10 @@ namespace tinycoder::gpu {
         static int smCount = -1;
         static int coopLaunch = 0;
         if (smCount < 0) {
-            if (cudaDeviceGetAttribute(&smCount,
-                                       cudaDevAttrMultiProcessorCount,
-                                       0) != cudaSuccess) {
+            // The SM count a grid may be sized from is the capability record's
+            // -- on a MIG slice it is the slice's SMs, not the board's.
+            smCount = tinycoder::gpu::gpuCaps().smCount;
+            if (smCount <= 0) {
                 smCount = -1;
                 return false;
             }
@@ -562,13 +565,7 @@ namespace tinycoder::gpu {
         if (q81) {
             static long maxSmemOptin = -1;
             if (maxSmemOptin < 0) {
-                int v = 0;
-                maxSmemOptin = (cudaDeviceGetAttribute(
-                                        &v,
-                                        cudaDevAttrMaxSharedMemoryPerBlockOptin,
-                                        0) == cudaSuccess)
-                                       ? static_cast<long>(v)
-                                       : 0L;
+                maxSmemOptin = tinycoder::gpu::gpuCaps().smemOptinPerBlock;
             }
             if (maxSmemOptin <= 0 ||
                 smemQ81 > static_cast<size_t>(maxSmemOptin)) {

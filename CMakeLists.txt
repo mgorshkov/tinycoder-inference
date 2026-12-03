@@ -149,6 +149,176 @@ endif()
 # request such as -DCMAKE_CUDA_ARCHITECTURES=87 on Jetson Orin. Remember the
 # user's value here and restore it below.
 set(TINYCODER_USER_CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
+# Remember the request across a compiler change.  CMake re-detects the CUDA
+# compiler, clears the compiler-dependent cache entries, and the value captured
+# above is then empty -- so a tree that was configured for sm_100 with CUDA 13.2
+# and re-configured with the 12.4 nvcc on PATH silently built a Turing-only
+# binary while still printing "architectures from the command line: 100".
+# (Reproduced 2026-12-03.)
+# Remember the request across a restart.  Changing CMAKE_CUDA_COMPILER makes
+# CMake delete the cache and re-run the configure, and the value captured above
+# is then empty -- so a tree configured for sm_100 with CUDA 13.2 and then
+# re-configured with the 12.4 nvcc silently built a Turing-only binary while the
+# transcript still said "architectures from the command line: 100".
+# (Reproduced 2026-12-03.)  The note lives in the build tree, which survives the
+# restart; it is written below, after filtering, and only when this invocation
+# carried a request that filtering changed.
+set(TINYCODER_ARCH_REQUEST_FILE "${CMAKE_BINARY_DIR}/tc-arch-request.txt")
+if(NOT TINYCODER_USER_CUDA_ARCHITECTURES AND EXISTS "${TINYCODER_ARCH_REQUEST_FILE}")
+    file(READ "${TINYCODER_ARCH_REQUEST_FILE}" _tc_remembered)
+    string(STRIP "${_tc_remembered}" _tc_remembered)
+    if(_tc_remembered)
+        set(TINYCODER_USER_CUDA_ARCHITECTURES "${_tc_remembered}")
+        message(STATUS "tinycoder: restoring the requested CUDA architectures "
+                       "'${_tc_remembered}' (CMake reset the cache for a compiler "
+                       "change)")
+    endif()
+    unset(_tc_remembered)
+endif()
+
+# ---- Architecture targets this toolkit can actually produce -----------------
+# CMake's own "is the CUDA compiler working" test compiles a probe with the
+# requested -gencode list, so a target the toolkit does not know fails there and
+# the whole configure dies with "The CUDA compiler ... is broken" -- which says
+# nothing about the real cause.  A tester with a B200 and CUDA 12.4 passing
+# -DCMAKE_CUDA_ARCHITECTURES=100 must be told "sm_100 needs CUDA >= 12.8",
+# at configure time, and then get a build for the targets that do exist.
+#
+# The probe is one empty kernel per arch, cached in the build tree, because the
+# same question is asked on every reconfigure.
+set(TINYCODER_ARCH_MIN_TOOLKIT
+    "60=8.0" "61=8.0" "70=9.0" "75=10.0" "80=11.0" "86=11.1"
+    "89=11.8" "90=11.8" "100=12.8" "103=12.9" "107=13.4" "110=13.0"
+    "120=12.8" "121=12.9")
+
+function(tc_arch_targetable arch out_var)
+    # Keywords ("native", "all", "all-major") and suffixed targets ("86-real",
+    # "100a") are left to CMake: it resolves them itself, and the suffixed ones
+    # are opt-in and expected to be exact.
+    if(NOT arch MATCHES "^[0-9]+$")
+        set(${out_var} TRUE PARENT_SCOPE)
+        return()
+    endif()
+    # Keyed on the compiler as well as the arch: the same build tree can be
+    # re-configured with a different toolkit, and a cached "no" from the old one
+    # would make the new toolkit report that it cannot target its own arch
+    # (reproduced 2026-12-03: 13.2 claiming it cannot target sm_100).
+    string(MD5 _compiler_key "${CMAKE_CUDA_COMPILER}")
+    set(_cache "TINYCODER_ARCH_PROBE_${arch}_${_compiler_key}")
+    if(DEFINED ${_cache})
+        set(${out_var} "${${_cache}}" PARENT_SCOPE)
+        return()
+    endif()
+    set(_dir "${CMAKE_BINARY_DIR}/tc-arch-probe")
+    file(MAKE_DIRECTORY "${_dir}")
+    set(_src "${_dir}/probe_${arch}.cu")
+    set(_cubin "${_dir}/probe_${arch}.cubin")
+    file(WRITE "${_src}" "__global__ void tc_arch_probe() {}\n")
+    execute_process(
+        COMMAND "${CMAKE_CUDA_COMPILER}" -arch=sm_${arch} -cubin -o "${_cubin}" "${_src}"
+        RESULT_VARIABLE _rc OUTPUT_QUIET ERROR_QUIET)
+    if(_rc EQUAL 0)
+        set(_ok TRUE)
+    else()
+        set(_ok FALSE)
+    endif()
+    set(${_cache} "${_ok}" CACHE INTERNAL "nvcc can target sm_${arch}")
+    set(${out_var} "${_ok}" PARENT_SCOPE)
+endfunction()
+
+function(tc_arch_min_toolkit arch out_var)
+    set(_v "")
+    foreach(_e IN LISTS TINYCODER_ARCH_MIN_TOOLKIT)
+        if(_e MATCHES "^${arch}=(.*)$")
+            set(_v "${CMAKE_MATCH_1}")
+            break()
+        endif()
+    endforeach()
+    set(${out_var} "${_v}" PARENT_SCOPE)
+endfunction()
+
+# Filter the user's list BEFORE enable_language(CUDA) runs.
+if(ENABLE_CUDA AND CMAKE_CUDA_COMPILER AND TINYCODER_USER_CUDA_ARCHITECTURES)
+    set(_tc_kept "")
+    set(_tc_dropped "")
+    foreach(_a IN LISTS TINYCODER_USER_CUDA_ARCHITECTURES)
+        string(REGEX REPLACE "[-].*$" "" _n "${_a}")
+        if(_n MATCHES "^[0-9]+$" AND _n LESS 75)
+            continue()               # the >= sm_75 rule below warns about these
+        endif()
+        tc_arch_targetable("${_a}" _ok)
+        if(_ok)
+            list(APPEND _tc_kept "${_a}")
+        else()
+            list(APPEND _tc_dropped "${_a}")
+        endif()
+    endforeach()
+    if(_tc_dropped)
+        string(REPLACE ";" ", " _dropped_text "${_tc_dropped}")
+        # enable_language() has not run yet, so CMAKE_CUDA_COMPILER_VERSION is
+        # empty here; ask nvcc instead of printing "this toolkit ()".
+        execute_process(COMMAND "${CMAKE_CUDA_COMPILER}" --version
+                        OUTPUT_VARIABLE _nvcc_version_text
+                        ERROR_QUIET OUTPUT_STRIP_TRAILING_WHITESPACE)
+        string(REGEX MATCH "release [0-9]+\\.[0-9]+" _nvcc_release
+               "${_nvcc_version_text}")
+        string(REPLACE "release " "" _nvcc_ver "${_nvcc_release}")
+        if(NOT _nvcc_ver)
+            set(_nvcc_ver "unknown version")
+        endif()
+        set(_advice "")
+        foreach(_d IN LISTS _tc_dropped)
+            tc_arch_min_toolkit("${_d}" _min)
+            if(_min)
+                if(_advice STREQUAL "")
+                    set(_advice "sm_${_d} needs CUDA >= ${_min}")
+                else()
+                    string(APPEND _advice "; sm_${_d} needs CUDA >= ${_min}")
+                endif()
+            endif()
+        endforeach()
+        if(_advice STREQUAL "")
+            set(_advice "no release notes entry for those targets")
+        endif()
+        message(WARNING
+            "tinycoder: nvcc ${_nvcc_ver} cannot target ${_dropped_text}; dropped "
+            "from the kernel list (${_advice}). Use a newer toolkit for native SASS "
+            "on those cards, or pass -DCMAKE_CUDA_ARCHITECTURES=<targets this "
+            "toolkit supports>.")
+        unset(_nvcc_version_text)
+        unset(_nvcc_release)
+        unset(_nvcc_ver)
+    endif()
+    if(NOT _tc_kept)
+        message(FATAL_ERROR
+            "tinycoder: none of the requested CUDA architectures "
+            "('${TINYCODER_USER_CUDA_ARCHITECTURES}') can be produced by this "
+            "toolkit (${CMAKE_CUDA_COMPILER_VERSION}). Remove the stale cache "
+            "entry or pass -DCMAKE_CUDA_ARCHITECTURES=75;80;86.")
+    endif()
+    # Keep the unfiltered request: it is what a later reconfigure with a newer
+    # toolkit should retry.  (A later -D that filtering does not change is not
+    # recorded; the note can only grow the list, and every entry in it is
+    # re-probed before use.)
+    if(NOT "${_tc_kept}" STREQUAL "${TINYCODER_USER_CUDA_ARCHITECTURES}")
+        file(WRITE "${TINYCODER_ARCH_REQUEST_FILE}"
+             "${TINYCODER_USER_CUDA_ARCHITECTURES}")
+    endif()
+    # The cache entry is what enable_language() reads, and it can be stale in a
+    # different way from the variable above: after a restored request the cache
+    # still holds the *old* (already filtered) list, so compare against it too,
+    # not only against the requested one.  Without this a restored 75;100 built
+    # sm_75 while the summary printed 75;100.
+    if(NOT "${_tc_kept}" STREQUAL "${CMAKE_CUDA_ARCHITECTURES}")
+        set(CMAKE_CUDA_ARCHITECTURES "${_tc_kept}" CACHE STRING
+            "CUDA architectures to build for" FORCE)
+    endif()
+    set(TINYCODER_USER_CUDA_ARCHITECTURES "${_tc_kept}")
+    unset(_tc_kept)
+    unset(_tc_dropped)
+    unset(_dropped_text)
+    unset(_advice)
+endif()
 
 # Apply global cmake options (compiler checks, CUDA setup, OpenMP, etc.)
 include(${cmake_SOURCE_DIR}/Config.cmake)
@@ -211,7 +381,8 @@ set(TINYCODER_NATIVE_ARCH "" CACHE STRING
     "Append this compute capability (e.g. 89 or 120) to CMAKE_CUDA_ARCHITECTURES")
 if(ENABLE_CUDA AND TINYCODER_NATIVE_ARCH)
     string(REGEX REPLACE "[-].*$" "" _tc_native "${TINYCODER_NATIVE_ARCH}")
-    if(_tc_native MATCHES "^[0-9]+$" AND _tc_native GREATER_EQUAL 75)
+    tc_arch_targetable("${_tc_native}" _tc_native_ok)
+    if(_tc_native MATCHES "^[0-9]+$" AND _tc_native GREATER_EQUAL 75 AND _tc_native_ok)
         list(FIND CMAKE_CUDA_ARCHITECTURES "${_tc_native}" _tc_native_idx)
         if(_tc_native_idx EQUAL -1)
             list(APPEND CMAKE_CUDA_ARCHITECTURES "${_tc_native}")
@@ -222,8 +393,12 @@ if(ENABLE_CUDA AND TINYCODER_NATIVE_ARCH)
                            "the CUDA architecture list")
         endif()
     else()
+        tc_arch_min_toolkit("${_tc_native}" _tc_native_min)
         message(WARNING "tinycoder: TINYCODER_NATIVE_ARCH='${TINYCODER_NATIVE_ARCH}' "
-                        "is not a compute capability >= 75; ignored")
+                        "is not a compute capability >= 75 this toolkit can target"
+                        "${_tc_native_min}; ignored (sm_${_tc_native} needs CUDA >= "
+                        "${_tc_native_min})")
+        unset(_tc_native_min)
     endif()
     unset(_tc_native)
     unset(_tc_native_idx)
@@ -457,7 +632,9 @@ if(ENABLE_CUDA)
         endif()
     endforeach()
     if(NOT TINYCODER_CUDA_ARCHS_TEXT STREQUAL "")
-        target_compile_definitions(tinycoder_core PRIVATE
+        # PUBLIC: the bench's --print-caps line and the receipt need to say which
+        # architectures this binary carries, not just the self-test.
+        target_compile_definitions(tinycoder_core PUBLIC
             TINYCODER_CUDA_ARCHS="${TINYCODER_CUDA_ARCHS_TEXT}")
     endif()
     set_target_properties(tinycoder_core PROPERTIES

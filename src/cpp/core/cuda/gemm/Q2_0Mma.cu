@@ -59,6 +59,7 @@
 // row starts land on disjoint 4-bank groups).
 
 #include "Int8Mma.cuh"
+#include "gpu/GpuCaps.hpp"
 #include "gpu/InklingKernels.hpp"
 
 #ifdef USE_CUDA
@@ -499,16 +500,9 @@ namespace tinycoder::gpu {
         // (cols beyond ~1.3k on this 64 KB/SM part).
         static size_t g_smemOptin = 0;
         if (g_smemOptin == 0) {
-            int optin = 0;
-            int device = 0;
-            if (cudaGetDevice(&device) == cudaSuccess &&
-                cudaDeviceGetAttribute(
-                        &optin, cudaDevAttrMaxSharedMemoryPerBlockOptin,
-                        device) == cudaSuccess &&
-                optin > 0)
-                g_smemOptin = static_cast<size_t>(optin);
-            else
-                g_smemOptin = 1;// cannot query: never take the slab path
+            const int optin = tinycoder::gpu::gpuCaps().smemOptinPerBlock;
+            g_smemOptin = optin > 0 ? static_cast<size_t>(optin)
+                                    : 1;// cannot query: never take the slab path
         }
         if (smemBytes <= g_smemOptin &&
             cudaFuncSetAttribute(q2_0MmaCoalesced,
