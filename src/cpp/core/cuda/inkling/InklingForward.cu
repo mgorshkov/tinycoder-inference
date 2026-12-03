@@ -421,8 +421,8 @@ namespace tinycoder::gpu {
             return bad("int8 GEMV unavailable (TINYCODER_INT8_GEMM=0?)");
 
         // ---- recurrent state --------------------------------------------------
-        const uint64_t kvFloats = static_cast<uint64_t>(im->slots) *
-                                  im->maxSeq * im->kvDim;
+        uint64_t kvFloats = static_cast<uint64_t>(im->slots) *
+                            im->maxSeq * im->kvDim;
         const uint64_t convFloats = static_cast<uint64_t>(im->slots) *
                                     im->histLen * im->sconvChannels;
         cudaError_t ce = cudaStreamCreateWithFlags(&im->stream,
@@ -458,9 +458,22 @@ namespace tinycoder::gpu {
             }
             return true;
         };
-        if (!alloc(reinterpret_cast<void **>(&im->kCache), kvFloats * sizeof(float),
-                   "kv_slots_k"))
-            return false;
+        // The K/V slots are sized for the granted context, and on an 11 GB card
+        // the weights plus the batched-prefill scratch leave too little for the
+        // model's default window: the run used to die at cudaMalloc(kv_slots_k)
+        // with ~50 MiB free.  Halving the granted context is a real reduction
+        // (InklingForward/Batched already refuse kvPos+tokens > maxSeq), so the
+        // model runs on the card at a smaller window instead of not at all.
+        while (!alloc(reinterpret_cast<void **>(&im->kCache),
+                      kvFloats * sizeof(float), "kv_slots_k")) {
+            if (im->maxSeq <= 512u) return false;
+            im->maxSeq /= 2u;
+            kvFloats = static_cast<uint64_t>(im->slots) * im->maxSeq * im->kvDim;
+            std::fprintf(stderr,
+                         "[inkling] K/V did not fit; granted context reduced to "
+                         "%u tokens (%.0f MiB for K+V)\n",
+                         im->maxSeq, 2.0 * static_cast<double>(kvFloats) * sizeof(float) / (1024.0 * 1024.0));
+        }
         if (!alloc(reinterpret_cast<void **>(&im->vCache), kvFloats * sizeof(float),
                    "kv_slots_v"))
             return false;
