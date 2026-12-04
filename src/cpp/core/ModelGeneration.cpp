@@ -131,15 +131,29 @@ namespace tinycoder {
         // is what the reference CLI's -p does and what the model actually
         // answers to: "The capital of France is **Paris**".
         if (config_.architecture == ARCH_GEMMA4) {
+            // llama.cpp's built-in GEMMA template, which is the framing this
+            // checkpoint answers to: "<start_of_turn>user\n<system+question>
+            // <end_of_turn>\n<start_of_turn>model\n".  Gemma has no `system`
+            // role, so the system text is merged into the first user turn.  The
+            // markers are ordinary text in this vocabulary (they encode to 7
+            // and 6 pieces), not special tokens.
             std::string systemText;
-            std::string userText;
+            std::string result;
             for (const auto &msg: messages) {
-                if (msg.first == "system") systemText += msg.second + "\n\n";
-                else
-                    userText += msg.second;
+                if (msg.first == "system") {
+                    systemText += msg.second;
+                    continue;
+                }
+                const std::string role =
+                        msg.first == "assistant" ? "model" : msg.first;
+                result += "<start_of_turn>" + role + "\n";
+                if (!systemText.empty() && role != "model") {
+                    result += systemText + "\n\n";
+                    systemText.clear();
+                }
+                result += msg.second + "<end_of_turn>\n";
             }
-            std::string result = systemText + userText;
-            if (addGenerationPrompt) result += "\n";
+            if (addGenerationPrompt) result += "<start_of_turn>model\n";
             return result;
         }
 
