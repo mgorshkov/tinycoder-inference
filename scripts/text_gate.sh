@@ -33,6 +33,9 @@ MODELS=(
   "/data/models/ornith/Ornith-1.5-35B-A3B-Q8_0.gguf|Paris|35B-A3B"
   # Prism Ternary-Bonsai-2-27B: PQ2_0 (2-bit slots) and PTQ1_0 (base-3 trits,
   # transcoded to the PQ2_0 block layout at load).  Both are in benchmarks/gpu/BENCHMARKS-2080TI.md.
+  # NVIDIA-Nemotron-3.5-Bolt-E4B (gemma4 with per-layer inputs, QK-norm,
+  # input gate, layer-output scale and shared-KV/SWA blocks).
+  "/data/models/nemotron/NVIDIA-Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf|Paris|nemotron bolt e4b q4_k_m"
   "/data/models/bonsai/Ternary-Bonsai-2-27B-PQ2_0.gguf|Paris|bonsai pq2_0"
   "/data/models/bonsai/Ternary-Bonsai-2-27B-PTQ1_0.gguf|Paris|bonsai ptq1_0"
   # Qwen3.8-27B EXL3 (qwen35 dense hybrid, hidden 5120, 65 layers).  It has a

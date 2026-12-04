@@ -676,9 +676,13 @@ TEST_P(SampleQuestionTest, AnswersQuestion) {
     const bool isInkling = ((cfg.architecture == ARCH_INKLING2 ||
                              cfg.architecture == ARCH_INKLING2_LOOP) &&
                             cfg.hiddenSize == 2304 && cfg.numLayers == 24);
+    // NVIDIA-Nemotron-3.5-Bolt-E4B: gemma4 with per-layer inputs, QK-norm,
+    // input gate, layer-output scale and shared-KV/SWA blocks.
+    const bool isNemotronBolt = (cfg.architecture == ARCH_GEMMA4 &&
+                                 cfg.hiddenSize == 2560 && cfg.numLayers == 42);
     if (!isGptQwen025B && !isQwen25Coder7B && !isQwen25Coder15B &&
         !isQwen3527B && !isQwen354B && !isBonsai && !isQwen35MoE &&
-        !isOrnith9B && !isInkling) {
+        !isOrnith9B && !isInkling && !isNemotronBolt) {
         GTEST_SKIP() << "generation keyword assertions validated against the "
                         "IQ3_XXS Qwen2-0.5B and Qwen2.5-Coder-7B reference "
                         "models plus the Qwen3.6-27B (qwen35) model; loaded "
