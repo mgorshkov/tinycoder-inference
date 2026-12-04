@@ -120,7 +120,11 @@ namespace tinycoder {
             // Proportional RoPE (gemma4): ggml multiplies the inverse frequency
             // by freq_factors[pair], so the angle becomes
             // pos * theta^(-2d/dim) * factor.
-            if (d2 < ropeFreqs.size()) {
+            // Proportional RoPE applies to the full-attention layers only; the
+            // table is sized for their head width (n_embd_head/2).  Applying it
+            // to the narrower SWA blocks multiplied the wrong factors into the
+            // first half of their frequencies.
+            if (pairs == ropeFreqs.size()) {
                 freq[d2] *= ropeFreqs[d2];
             }
         }

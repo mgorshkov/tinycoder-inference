@@ -968,6 +968,26 @@ namespace tinycoder {
             return false;
         }
 
+        // Gemma4 proportional RoPE frequency factors.  The consumer lives in
+        // ensureRoPETables(); without this load the table is always empty and
+        // the feature is dead code (which is what happened: the commit that
+        // added the multiplication shipped without this hunk).
+        if (config_.architecture == ARCH_GEMMA4) {
+            auto info = loader.getTensorInfo("rope_freqs.weight");
+            if (info) {
+                if (const uint8_t *rf = loader.getTensor("rope_freqs.weight")) {
+                    uint64_t n = 1;
+                    for (auto d: info->shape) n *= d;
+                    if (info->type == GGML_TYPE_F32 && n > 0) {
+                        ropeFreqs.resize(n);
+                        std::memcpy(ropeFreqs.data(), rf, n * sizeof(float));
+                        std::cout << "[TinyCoder] rope_freqs: " << n
+                                  << " frequency factors" << std::endl;
+                    }
+                }
+            }
+        }
+
         // Load token embeddings (keep quantized)
         {
             auto info = loader.getTensorInfo("token_embd.weight");
@@ -1255,6 +1275,22 @@ namespace tinycoder {
                 }
             } else if (config_.architecture == ARCH_GEMMA4) {
                 // ---- Gemma4 architecture (dense and MoE) ----
+                // Refuse variants whose blocks this forward does not implement
+                // yet.  Regressing this guard let NVIDIA-Nemotron-3.5-Bolt load
+                // and produce unused-token logits instead of stopping with a
+                // diagnostic; keep it until the forward is verified against the
+                // reference engine.
+                if (loader.getTensor("per_layer_token_embd.weight") != nullptr ||
+                    loader.getTensor("blk.0.inp_gate.weight") != nullptr ||
+                    loader.getTensor("blk.0.attn_q_norm.weight") != nullptr) {
+                    std::cerr << "[TinyCoder] Gemma4 checkpoint uses blocks this "
+                                 "engine does not implement yet (per-layer input "
+                                 "embeddings, QK-norm, input gate or layer-output "
+                                 "scale); refusing rather than publishing numbers "
+                                 "for it."
+                              << std::endl;
+                    return false;
+                }
                 // Gemma4 checkpoints differ in which optional blocks they carry,
                 // and this loader implements only the plain transformer set:
                 // attn_q/k/v/output, ffn gate/up/down and the RMS norms.  A
@@ -1263,17 +1299,6 @@ namespace tinycoder {
                 // those tensors ignored -- NVIDIA-Nemotron-3.5-Bolt-E4B has all
                 // of them and crashed with a stack smash instead of a
                 // diagnostic.  Refuse loudly until the blocks are implemented.
-                if (loader.getTensor("per_layer_token_embd.weight") != nullptr ||
-                    loader.getTensor("blk.0.inp_gate.weight") != nullptr ||
-                    loader.getTensor("blk.0.attn_q_norm.weight") != nullptr) {
-                    std::cerr << "[TinyCoder] Gemma4 checkpoint uses blocks this "
-                                 "engine does not implement (per-layer input "
-                                 "embeddings, QK-norm, input gate or layer-output "
-                                 "scale); refusing rather than running them as "
-                                 "zero."
-                              << std::endl;
-                    return false;
-                }
                 // Quantized attention weights (no biases)
                 layers_[i].attnQ = loadQuantized(prefix + "attn_q.weight");
                 layers_[i].attnK = loadQuantized(prefix + "attn_k.weight");
