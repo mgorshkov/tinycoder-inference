@@ -156,9 +156,6 @@ namespace tinycoder {
 
         // Regex pattern for pre-tokenization (GPT-2 pattern)
         std::string pretokenizeRegex_;
-        /// Gemma/SentencePiece vocabularies key merges on U+2581, not on a space.
-        bool usesSentencePieceMarker_ = false;
-        std::string vocabKey(const std::string &piece) const;
 
         // Cache for BPE encodings
         mutable std::unordered_map<std::string, std::vector<int32_t>> bpeCache_;
