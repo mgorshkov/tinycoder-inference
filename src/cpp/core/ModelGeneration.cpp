@@ -122,6 +122,22 @@ namespace tinycoder {
             return result;
         }
 
+        // GigaChat3.1 (deepseek2) carries a Jinja tool-rendering protocol that
+        // this engine cannot evaluate; rendering it produced 290 characters of
+        // raw macros and a nonsense continuation.  The reference CLI with -p
+        // sends the prompt as plain text and the model answers it directly
+        // ("The capital of France is Paris."), so do the same here.
+        if (config_.architecture == ARCH_DEEPSEEK2) {
+            std::string result;
+            for (const auto &msg: messages) {
+                if (!result.empty()) result += "\n";
+                result += msg.second;
+            }
+            if (std::getenv("TINYCODER_PROMPT_DBG") != nullptr)
+                std::fprintf(stderr, "[prompt] >>>%s<<<\n", result.c_str());
+            return result;
+        }
+
         // Gemma4-family checkpoints in this collection carry a 20 KB Jinja
         // template for a protocol this engine does not implement (`<|"|>`,
         // `<|think|>`, `<|channel>thought ... <channel|>`, `<turn|>`) and their

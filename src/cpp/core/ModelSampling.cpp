@@ -532,8 +532,14 @@ namespace tinycoder {
         // the model answers "The capital of France is **Paris**" there.  Without
         // it the very first sampled token is wrong while the forward still runs,
         // which is what we saw (a Bengali token instead of "The").
-        if (config_.architecture == ARCH_GEMMA4 && !tokens.empty() &&
-            tokenizer_.bosTokenId() >= 0 && tokens.front() != tokenizer_.bosTokenId()) {
+        // Gemma and DeepSeek both expect a leading BOS; the reference prepends
+        // it, and without it every token sits one position early.  Measured on
+        // GigaChat3.1: our layer-0 attn_norm matched the reference's SECOND row
+        // exactly, i.e. the whole prompt was shifted by one token.
+        if ((config_.architecture == ARCH_GEMMA4 ||
+             config_.architecture == ARCH_DEEPSEEK2) &&
+            !tokens.empty() && tokenizer_.bosTokenId() >= 0 &&
+            tokens.front() != tokenizer_.bosTokenId()) {
             tokens.insert(tokens.begin(), tokenizer_.bosTokenId());
         }
         return tokens;

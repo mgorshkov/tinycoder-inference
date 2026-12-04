@@ -258,7 +258,14 @@ namespace tinycoder {
         uint32_t headDim = config_.headDim;
         uint32_t nGroups = nHeads / nKVHeads;
 
-        float invSqrtHeadDim = 1.0f / std::sqrt(static_cast<float>(headDim));
+        // Gemma4 sets self.scaling = 1.0: the reference pins
+        // hparams.f_attention_scale = 1.0f for this architecture ("no
+        // pre-attn scaling"), so the 1/sqrt(headDim) used by every other
+        // family is wrong here and makes the softmax 16x too sharp.
+        float invSqrtHeadDim =
+                config_.architecture == ARCH_GEMMA4
+                        ? 1.0f
+                        : 1.0f / std::sqrt(static_cast<float>(headDim));
         constexpr float LOG2E = 1.4426950408889634f;
         // Fixed stack max for headDim.  Gemma4 checkpoints such as
         // Nemotron-3.5-Bolt use 512 (and 256 for their SWA blocks), so the old

@@ -51,6 +51,10 @@ MODELS=(
   # The optional fourth field is a space-separated environment for that row.
   "/data/models/inkling/inkling-2-mini/Inkling-2-Mini-UD-IQ2_XXS.gguf|Paris|inkling2 iq2_xxs|TINYCODER_INKLING_GPU=1"
   "/data/models/inkling/inkling-2-mini/Inkling-2-Mini-UD-Q3_K_XL.gguf|Paris|inkling2 q3_k_xl|"
+  # GigaChat3.1-10B-A1.8B: deepseek2 (MLA + 64-expert MoE, gating func = sigmoid).
+  # The MLA forward is new, so the flag is required until it is load-enabled by
+  # default.
+  "/data/models/gigachat/GigaChat3.1-10B-A1.8B-q6_K.gguf|Paris|gigachat deepseek2|"
 )
 
 fail=0
