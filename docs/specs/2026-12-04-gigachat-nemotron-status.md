@@ -1,7 +1,23 @@
 # GigaChat3.1 / Nemotron-3.5 support: state and remaining defect
 
-Status: **both checkpoints load and run; neither passes `scripts/text_gate.sh`.**
-Nothing in this work is committed. The working tree and `/tmp/wip-backup/` hold it.
+Status: **GigaChat3.1 works and is committed** (`3760a0a`, branch
+`new-models-gigachat-nemotron`); it passes `scripts/text_gate.sh` and all 13
+checkpoints in that script pass. **Nemotron-3.5-Bolt does not work** and is
+still refused by default. No benchmark rows have been added for either: the
+GigaChat forward is CPU-only and unoptimised (~0.4 tok/s decode, prefill of 512
+would take hours), so it cannot produce a comparable `pp512`/`tg128` number yet.
+
+## The bug that made GigaChat work
+
+`Model::forwardDeepseek2` indexed the query buffer, which is `nHeads x 192`,
+with a stride of `lora + rope` = 576. Head 0 therefore read the right slice and
+**every other head read another head's data or zeros**. Every layer comparison
+up to round 71 sampled element 0 of token 0 — head 0's output and the one token
+whose attention is a single position — so the model looked correct while being
+entirely wrong for everything else. Fixing the stride to `nope + rope` made
+`ffn_inp` and `l_out-3` for token 1 match the reference to 1-2% and the text
+gate pass. Lesson: dump a quantity that must be non-zero (the roped query) and
+sample a token that must mix positions (token 1), not element 0 of token 0.
 
 ## GigaChat3.1-10B-A1.8B (deepseek2, MLA + MoE)
 
