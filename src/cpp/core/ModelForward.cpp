@@ -380,8 +380,14 @@ namespace tinycoder {
                                          nEmbdPerLayer;
                     rmsNormSIMD(slice, slice, perLayerProjNorm.data(),
                                 nEmbdPerLayer);
+                    // rmsNormSIMD already multiplied by per_layer_proj_norm;
+                    // the reference multiplies by those weights exactly once
+                    // (ggml_rms_norm then ggml_mul(proj_norm_w)).  Multiplying
+                    // again squared them and inflated the per-layer block ~8x:
+                    // measured per_layer_embd_out-0 went from ~1304 to 13.545
+                    // against the reference's 14.279.
                     for (uint32_t i = 0; i < nEmbdPerLayer; ++i) {
-                        dst[i] = slice[i] * perLayerProjNorm.data()[i] * normScale +
+                        dst[i] = slice[i] * normScale +
                                  row[static_cast<size_t>(l) * nEmbdPerLayer + i] *
                                          tokScale;
                     }
