@@ -150,6 +150,15 @@ current, unfixed picture at layer 0:
 | `Qcur-0` | -185.37 | -3583.14 | 0.052x |
 | `Vcur-0` | 100.31 | 2860.38 | 0.035x |
 
+Two of those suspects are now eliminated (round 79): `blk.0.attn_norm.weight`
+loads **exactly** (`mean=10.1318 rms=11.1152`, matching the file) and the
+**Q8_0 embedding** matches an independent Python dequant element for element
+(`inp_scaled[0..2] = 1.072183 -0.404597 -0.971034` on both). So the input and
+the norm weights are right, and the surviving suspect for the 1.55x `attn_norm`
+discrepancy is the RMS-norm arithmetic itself (`rmsNormSIMD` versus
+`ggml_rms_norm`) — check whether the weights are applied once and whether the
+mean is over `n_embd`.
+
 `headDim` is correctly 256 for this SWA layer and both head 0 (`q[0] = -6.48`) and
 head 1 (`q[headDim] = -3.46`) are populated, so it is not the GigaChat stride
 bug. Note that a pure input-scale error would cancel inside the RMS norm, yet
