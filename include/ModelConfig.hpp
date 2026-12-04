@@ -114,12 +114,26 @@ namespace tinycoder {
         /// before load, or it arrives through tc_engine_load's max_seq_len.
         uint32_t maxSeqLen = 0;
         float ropeTheta = 1000000.0f;
+        // Gemma4 declares a second base for its sliding-window blocks
+        // (rope.freq_base_swa).  Using one base for both makes the 35 SWA
+        // blocks rotate at the wrong frequencies -- the whole model is then
+        // correct except for the answer.
+        float ropeThetaSwa = 0.0f;
+        float ropeThetaForLayer(uint32_t layer) const {
+            if (ropeThetaSwa <= 0.0f) return ropeTheta;
+            const bool swa = layer < swaPattern.size() && swaPattern[layer];
+            return swa ? ropeThetaSwa : ropeTheta;
+        }
         uint32_t headDim = 128;// hiddenSize / numAttentionHeads
 
         // Gemma4-specific parameters
-        float finalLogitSoftcapping = 0.0f;  // 0 = disabled
-        uint32_t expertCount = 0;            // 0 = dense (non-MoE)
-        uint32_t expertUsedCount = 0;        // 0 = dense (non-MoE)
+        float finalLogitSoftcapping = 0.0f;// 0 = disabled
+        uint32_t expertCount = 0;          // 0 = dense (non-MoE)
+        // DeepSeek router activation: 0 unset, 1 softmax, 2 sigmoid.  GigaChat3.1
+        // declares expert_gating_func = 2; using softmax made the selected
+        // weights far too peaked (top weight 0.96 against the reference's ~0.75).
+        uint32_t expertGatingFunc = 0;
+        uint32_t expertUsedCount = 0;        // top-k experts per token
         uint32_t expertFeedForwardLength = 0;// per-expert FFN size
         uint32_t ropeDimensionCount = 0;     // 0 = use headDim
 

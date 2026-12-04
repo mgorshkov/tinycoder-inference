@@ -676,9 +676,14 @@ TEST_P(SampleQuestionTest, AnswersQuestion) {
     const bool isInkling = ((cfg.architecture == ARCH_INKLING2 ||
                              cfg.architecture == ARCH_INKLING2_LOOP) &&
                             cfg.hiddenSize == 2304 && cfg.numLayers == 24);
+    // GigaChat3.1-10B-A1.8B: deepseek2 (MLA + MoE), hidden 1536, 26 blocks.
+    // Its question test must actually run rather than skip, or the row would
+    // have no gate at all.
+    const bool isGigaChat = (cfg.architecture == ARCH_DEEPSEEK2 &&
+                             cfg.hiddenSize == 1536 && cfg.numLayers == 26);
     if (!isGptQwen025B && !isQwen25Coder7B && !isQwen25Coder15B &&
         !isQwen3527B && !isQwen354B && !isBonsai && !isQwen35MoE &&
-        !isOrnith9B && !isInkling) {
+        !isOrnith9B && !isInkling && !isGigaChat) {
         GTEST_SKIP() << "generation keyword assertions validated against the "
                         "IQ3_XXS Qwen2-0.5B and Qwen2.5-Coder-7B reference "
                         "models plus the Qwen3.6-27B (qwen35) model; loaded "
@@ -781,6 +786,7 @@ TEST_P(SampleQuestionTest, AnswersQuestion) {
     // ...") and emits EOS before the final code block.  For THIS checkpoint
     // only, accept the concept keyword from the preamble; every other model
     // still has to produce the code-output keyword.
+    std::fprintf(stderr, "[gen] >>>%s<<<\n", generatedText.c_str());
     std::string lowerOutput = generatedText;
     std::string lowerKeyword = qa.expectedKeyword;
     std::transform(lowerOutput.begin(), lowerOutput.end(), lowerOutput.begin(),

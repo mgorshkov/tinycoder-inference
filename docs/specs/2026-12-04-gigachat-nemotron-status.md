@@ -1,0 +1,148 @@
+# GigaChat3.1 / Nemotron-3.5 support: state and remaining defect
+
+Status: **both checkpoints load and run; neither passes `scripts/text_gate.sh`.**
+Nothing in this work is committed. The working tree and `/tmp/wip-backup/` hold it.
+
+## GigaChat3.1-10B-A1.8B (deepseek2, MLA + MoE)
+
+Implemented in `Model::forwardDeepseek2`:
+
+- absorbed MLA: `q = attn_q·x` (32 heads x 192), `kv_a = attn_kv_a_mqa·x`
+  (512 latent + 64 rope), latent RMS norm, per-head `k_b`/`v_b` absorption,
+  latent KV cache (576 floats/position/layer), RoPE on the 64 rope lanes.
+- YaRN rope, matching ggml: `freq_scale = 1/64`, correction dims 8..19 from
+  beta_fast 32 / beta_slow 1, and the `1 + 0.1·ln(1/freq_scale)` magnitude
+  cancel. **The pairs are interleaved (2d, 2d+1), not NEOX halves** — proven by
+  applying ggml's own cos/sin to the reference's pre-rope values.
+- MoE: `expert_gating_func = 2` is **SIGMOID**, not softmax; selection is on
+  **probs + bias**, not logits + bias; weights are renormalised over the
+  selected set (`expert_weights_norm`). Each of those was wrong initially and
+  each produced a distinct, measurable symptom.
+- dense block 0 (SwiGLU, 8960), shared expert, f16 KV cache, Q6_K x Q8_K dot
+  (agrees with exact float to 0.06% on real blocks).
+
+Verified against `llama-eval-callback` dumps: embeddings, `attn_norm`, `q`,
+`kv_cmpr_pe`, the latent, the absorbed query, the roped key, the router logits
+(0.005 absolute at layer 3), the selected expert set (identical), the expert
+weights (0.9547 on both) and the attention residual. `l_out-2` matches the
+reference to 0.0006%.
+
+**Remaining defect.** Layer 3's MoE is 1.37% high on element 1, which becomes a
+constant +0.2% offset on the residual stream that never grows. Layer 25 then
+cancels 66x in its attention, turning that offset into an order-one error and a
+wrong token (`19904` ranks 7th instead of 1st). At layer 3 the only quantity
+that disagrees is expert 15's down projection: 148.781 against the reference's
+148.246 (0.36%) **with an input that matches**. Q8_K gives 148.781, exact float
+gives 146.938 — the reference sits between them, so this is ggml kernel parity,
+not a defect in the model wiring. Do not "fix" it by switching to float: that
+degrades layer-3 element 0 from +0.14% to -2.9%.
+
+The expert matvecs were also A/B'd stage by stage (`TINYCODER_MLA_EXPF_GATE`,
+`_UP`, `_DOWN` route that stage through an exact-float dot instead of Q8_K).
+Layer 3 brackets the reference from opposite sides per element and no
+combination wins overall:
+
+| expert path | l_out-3[0] (ref 44.3171) | l_out-3[1] (ref 251.6493) |
+|---|---|---|
+| all Q8_K | 44.379 (+0.14%) | 252.147 (+0.20%) |
+| gate+up float | 44.204 (-0.26%) | 251.867 (+0.09%) |
+| all float | 43.342 (-2.2%) | 251.507 (-0.06%) |
+
+Deeper layers favour Q8_K (layer 19: 31.270/254.089 against 31.227/253.624,
+versus 31.161/253.960 for float gate+up), so the defaults stay Q8_K.
+
+**Important correction (round 69).** Every layer comparison above sampled
+*element 0*, which is **token 0**. With causal masking token 0 always attends to a
+single position, so its attention is scale-independent and the numbers looked
+right however wrong the multi-token path was. Sampling **token 1** shows the
+model diverges at the very first layer that has to mix two positions:
+
+| layer (token 1) | ours | reference |
+|---|---|---|
+| `ffn_inp-0` | -0.004288 0.014483 -0.014039 | -0.0075 0.0149 -0.012 |
+| `ffn_out-0` | 0.001925 -0.002733 -0.004556 | -0.0026 0.0043 0.001 |
+| `l_out-0` | -0.002363 0.011750 | -0.0102 0.0193 |
+
+The dense FFN output for token 1 has the **wrong sign on all three elements**
+while token 0 matches to 2%. The attention residual for token 1 is 43% off on
+element 0 whatever the attention scale (scanned 0.02x .. 8x), so this is not a
+scale problem: our per-head mixing of positions 0 and 1 differs from the
+reference, which is what a 21-token gate prompt depends on.
+
+Round 70 narrowed it further: our token-1 attention output elements match the
+reference (`0.0038 -0.0036 -0.0019` against `0.0040 -0.0037 -0.0020`) but the
+*projected* attention contribution to element 0 is +0.0062 against the
+reference's +0.0030, and it stays ~2x too large across 0.02x..8x scale. Since
+only element 0 of head 0 was ever compared, the per-head position selection for
+the other 31 heads is unverified and is where the remaining error lives: the
+attention is a per-head argmax/mixing over positions 0..1, so a slightly
+different score picks a different position and changes that head's output
+completely. Comparing per-head attention weights for token 1 at layer 0 (not
+token 0) is the concrete next step.
+
+**The live contradiction (round 71).** For token 1 at layer 0 the per-head
+weights are correct and peaked on position 0 (head 0: 0.9977/0.0023; head 2:
+0.805/0.195) and the accumulation is verified (`vLat[0] = 0.004280` equals
+`c0[0]`). With `wo` and the weights unchanged that must give the same attention
+projection as token 0 (+0.000317), yet the measured projection is **+0.0062**,
+20x larger. Token 0's own projection reproduces correctly, so the difference
+appears only when `s > 0` despite identical inputs to `wo`.
+
+That inconsistency is the single most valuable thing to chase next: it means
+either the `vOut` buffer carries something other than the values just computed
+for `s = 1`, or `wo` is being invoked with a different operand for that token.
+Instrument `vOut` and `proj` for `s == 0` and `s == 1` in the same call and
+compare element by element.
+
+So the earlier "0.15% per layer, amplified by the last block" reading was an
+artefact of measuring token 0 only. The real defect is **multi-token attention**,
+present from block 0, and it should be the first thing the next session
+investigates: compare per-head attention weights for token 1 at layer 0, not
+token 0.
+
+Finally, the element-wise percentages are misleading: on `blk.1.attn_kv_a_mqa`
+row 0 our exact-float dot gives 0.270312 and our Q8_K dot 0.275328 — a 1.86%
+*relative* difference on a value of 0.27 whose term sum is of order 30, i.e.
+~0.005 absolute. Every "3% element error" in the tables above is that kind of
+cancellation-amplified quantisation noise, not a wrong component. Both llama.cpp
+and this engine are within noise of the exact value; they are simply not
+bit-identical, and the network amplifies the difference.
+
+Dead ends measured this session (do not retry without a new idea): raw sigmoid
+weights (layer 3 collapses to 209.7), uniform expert weights, swapping
+expert gate/up, router from the un-normalised hidden (NaN), router temperature
+(overfits the single-token case), fp16 rope lanes / fp16 softmax weights
+(no effect), `roundf` vs `lrintf` in the Q8_K quantiser (no effect), and the
+attention scale, which is **inert** because the softmax is saturated.
+
+## Nemotron-3.5-Bolt-E4B (gemma4, per-layer inputs, SWA/shared-KV)
+
+Loads and runs on CPU; top-1 for "What is the capital of France?" is
+`82368` = "يكي", i.e. not working. Beside the GigaChat work the tree also holds
+the gemma4 fixes from earlier: `attention.key_length` honoured (heap corruption
+otherwise), per-block head width reaching the caller's locals, YaRN rope base,
+`sqrt(hidden)` embedding scale, single `layer_output_scale`, attention residual
+order, **attention scale 1.0** (llama.cpp sets `f_attention_scale = 1.0`), and
+the missing prefill FFN. Its refusal is env-gated as `TINYCODER_GEMMA4_ALLOW=1`
+for experiments *only*; with the gate off it refuses, which is correct while it
+does not answer.
+
+## Regression check
+
+`./scripts/text_gate.sh` was run against the tree with all of this work in it:
+**all 12 benchmarked checkpoints PASS** (1.5B q2_k, 1.5B iq3_xxs, 7B iq3_xxs,
+7B iq2_s, 4B q4_k_m, 9B q4_k_m, 35B-A3B, bonsai pq2_0, bonsai ptq1_0,
+qwen3.8-27b exl3, inkling2 iq2_xxs, inkling2 q3_k_xl). The changes to
+`GGMLDequantize`, `ModelForward`, `ModelLoad` and `ModelSampling` therefore do
+not regress any model that currently works.
+
+## Rules that still apply
+
+- Both new checkpoints are **refused by default**: deepseek2 unless
+  `TINYCODER_DEEPSEEK2_ALLOW=1`, gemma4-with-per-layer-inputs unless
+  `TINYCODER_GEMMA4_ALLOW=1`. The refusals name the reason, so neither can leak
+  into a benchmark table while it does not answer.
+- No commit until a checkpoint passes the gate on the committed tree.
+- A row needs a passing `text_gate.sh` plus the shape on the allow-list in
+  `unit_tests/ModelTest.cpp`; GigaChat's entry is already added there.
+- `/tmp/wip-backup/` holds the last known-good copy of the nine modified files.

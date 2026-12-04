@@ -670,6 +670,8 @@ namespace tinycoder {
                     // KV heads may be an array (per-layer) - use first element
                     // For now, just use the first value
                     config_.numKVHeads = std::stoul(metadata_[key]);
+                } else if (key == prefix + ".rope.freq_base_swa") {
+                    config_.ropeThetaSwa = std::stof(metadata_[key]);
                 } else if (key == prefix + ".rope.freq_base") {
                     config_.ropeTheta = std::stof(metadata_[key]);
                 } else if (key == prefix + ".vocab_size") {
@@ -678,6 +680,8 @@ namespace tinycoder {
                     config_.finalLogitSoftcapping = std::stof(metadata_[key]);
                 } else if (key == prefix + ".expert_count") {
                     config_.expertCount = std::stoul(metadata_[key]);
+                } else if (key == prefix + ".expert_gating_func") {
+                    config_.expertGatingFunc = static_cast<uint32_t>(std::stoul(metadata_[key]));
                 } else if (key == prefix + ".expert_used_count") {
                     config_.expertUsedCount = std::stoul(metadata_[key]);
                 } else if (key == prefix + ".expert_feed_forward_length") {

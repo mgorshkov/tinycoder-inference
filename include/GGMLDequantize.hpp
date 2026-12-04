@@ -2791,6 +2791,41 @@ namespace tinycoder {
             return static_cast<float>(dot);
         }
 
+        /// @brief Q6_K weights against a Q8_K-quantised activation vector, the
+        /// same arithmetic the reference uses (ggml_vec_dot_q6_K_q8_K).  Our
+        /// exact-float Q6_K dot differs from it by ~0.5% per call, which is
+        /// enough to flip near-ties in the DeepSeek router once it compounds.
+        static float dotProductQ6_K_Q8K(const uint8_t *blockData, const Q8KBlock *q8) {
+            const uint8_t *ql = blockData + 0;
+            const uint8_t *qh = blockData + 128;
+            const int8_t *sc = reinterpret_cast<const int8_t *>(blockData + 192);
+            const float d = halfToFloat(*(const uint16_t *) (blockData + 208)) * q8->d;
+            int32_t sum = 0;
+            int outIdx = 0;
+            for (int n = 0; n < 256; n += 128) {
+                for (int l = 0; l < 32; ++l) {
+                    const int is = l / 16;
+                    const int8_t q1 =
+                            (int8_t) ((ql[l + 0] & 0xF) | (((qh[l] >> 0) & 3) << 4)) - 32;
+                    const int8_t q2 =
+                            (int8_t) ((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) - 32;
+                    const int8_t q3 =
+                            (int8_t) ((ql[l + 0] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32;
+                    const int8_t q4 =
+                            (int8_t) ((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
+                    sum += sc[is + 0] * q1 * (int) q8->qs[outIdx + l + 0];
+                    sum += sc[is + 2] * q2 * (int) q8->qs[outIdx + l + 32];
+                    sum += sc[is + 4] * q3 * (int) q8->qs[outIdx + l + 64];
+                    sum += sc[is + 6] * q4 * (int) q8->qs[outIdx + l + 96];
+                }
+                outIdx += 128;
+                ql += 64;
+                qh += 32;
+                sc += 8;
+            }
+            return d * static_cast<float>(sum);
+        }
+
         /// @brief Fused dot product for Q8_0 block (32 weights, 34 bytes).
         static float dotProductQ8_0(const uint8_t *blockData, const float *x) {
             float d_val = halfToFloat(*(const uint16_t *) (blockData + 0));
@@ -3847,7 +3882,10 @@ namespace tinycoder {
                 }
                 const float iscale = -127.0f / max;
                 for (uint32_t j = 0; j < BLOCK_SIZE; ++j) {
-                    int v = static_cast<int>(std::lrintf(iscale * xb[j]));
+                    // ggml's nearest_int uses roundf (half away from zero);
+                    // lrintf rounds half to even, which differs on exact .5
+                    // values and adds noise to every quantised activation.
+                    int v = static_cast<int>(std::round(iscale * xb[j]));
                     blk.qs[j] = static_cast<int8_t>(std::min(127, v));
                 }
                 for (uint32_t j = 0; j < BLOCK_SIZE / 16; ++j) {

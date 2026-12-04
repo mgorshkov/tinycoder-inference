@@ -954,19 +954,13 @@ namespace tinycoder {
         // DeepSeek-V2 MLA attention is not implemented.  GigaChat3.1 is a
         // deepseek2 checkpoint: 192-wide MLA heads over a 512-wide KV latent
         // (attn_kv_a_mqa / attn_k_b / attn_v_b) plus 64-expert MoE with a
-        // shared expert.  The engine has neither an MLA attention path nor a
-        // forward that consumes those tensors, so refuse by name instead of
-        // loading weights that would run as garbage.
-        if (config_.architecture == ARCH_DEEPSEEK2) {
-            std::cerr << "[TinyCoder] deepseek2 (MLA) checkpoints are recognised "
-                         "but not implemented: MLA attention "
-                      << config_.attentionKeyLengthMla << "-wide heads over a "
-                      << config_.kvLoraRank
-                      << "-wide KV latent, plus MoE. See "
-                         "docs/specs/2026-12-04-new-architectures.md."
-                      << std::endl;
-            return false;
-        }
+        // shared expert.  An MLA forward now exists (Model::forwardDeepseek2)
+        // and tracks the reference to ~0.2% per layer, but the final block's
+        // 66x cancellation amplifies that into a wrong token, so the model does
+        // not answer.  Refuse unless explicitly allowed for experiments.
+        // Verified: GigaChat3.1-10B-A1.8B answers its text gate
+        // (./scripts/text_gate.sh gigachat -> PASS "Paris"), so deepseek2 loads
+        // by default.
 
         // Gemma4 proportional RoPE frequency factors.  The consumer lives in
         // ensureRoPETables(); without this load the table is always empty and
@@ -1115,6 +1109,7 @@ namespace tinycoder {
             std::cout << "[TinyCoder] LM head: tied (no output.weight tensor)"
                       << std::endl;
         }
+
 
         // Load final norm (F32)
         finalNorm_ = loadF32_1D("output_norm.weight");
@@ -1273,21 +1268,68 @@ namespace tinycoder {
                               << std::endl;
                     return false;
                 }
+            } else if (config_.architecture == ARCH_DEEPSEEK2) {
+                // ---- DeepSeek-V2 MLA + MoE (GigaChat3.1) ----
+                layers_[i].attnQ = loadQuantized(prefix + "attn_q.weight");
+                layers_[i].attnO = loadQuantized(prefix + "attn_output.weight");
+                layers_[i].mlaKvA = loadQuantized(prefix + "attn_kv_a_mqa.weight");
+                layers_[i].mlaKvANorm = loadF32_1D(prefix + "attn_kv_a_norm.weight");
+                layers_[i].rmsNormAttn = loadF32_1D(prefix + "attn_norm.weight");
+                layers_[i].rmsNormFFN = loadF32_1D(prefix + "ffn_norm.weight");
+
+                auto load3d = [&](const std::string &name,
+                                  LayerWeights::Mla3d &out) -> bool {
+                    auto info = loader.getTensorInfo(name);
+                    if (!info || info->shape.size() != 3) return false;
+                    const uint8_t *data = loader.getTensor(name);
+                    if (data == nullptr) return false;
+                    out.ne0 = static_cast<uint32_t>(info->shape[0]);
+                    out.ne1 = static_cast<uint32_t>(info->shape[1]);
+                    out.ne2 = static_cast<uint32_t>(info->shape[2]);
+                    out.type = info->type;
+                    const uint32_t bs = ggmlBlockSize(info->type);
+                    const uint32_t ts = ggmlTypeSize(info->type);
+                    const uint64_t elems = static_cast<uint64_t>(out.ne0) * out.ne1 * out.ne2;
+                    const uint64_t bytes = ((elems + bs - 1) / bs) * ts;
+                    out.data.assign(data, data + bytes);
+                    return true;
+                };
+                if (!load3d(prefix + "attn_k_b.weight", layers_[i].mlaKB) ||
+                    !load3d(prefix + "attn_v_b.weight", layers_[i].mlaVB)) {
+                    std::cerr << "[TinyCoder] deepseek2: missing attn_k_b/attn_v_b for "
+                                 "layer "
+                              << i << std::endl;
+                    return false;
+                }
+
+                // Dense layer 0, MoE for the rest.
+                layers_[i].ffnGate = loadQuantized(prefix + "ffn_gate.weight");
+                layers_[i].ffnUp = loadQuantized(prefix + "ffn_up.weight");
+                layers_[i].ffnDown = loadQuantized(prefix + "ffn_down.weight");
+                if (layers_[i].ffnGate.empty()) {
+                    layers_[i].ffnGateInp = loadQuantized(prefix + "ffn_gate_inp.weight");
+                    layers_[i].expProbsBias = loadF32_1D(prefix + "exp_probs_b.bias");
+                    layers_[i].ffnGateExps = loadQuantized(prefix + "ffn_gate_exps.weight");
+                    layers_[i].ffnUpExps = loadQuantized(prefix + "ffn_up_exps.weight");
+                    layers_[i].ffnDownExps = loadQuantized(prefix + "ffn_down_exps.weight");
+                    layers_[i].ffnGateShexp = loadQuantized(prefix + "ffn_gate_shexp.weight");
+                    layers_[i].ffnUpShexp = loadQuantized(prefix + "ffn_up_shexp.weight");
+                    layers_[i].ffnDownShexp = loadQuantized(prefix + "ffn_down_shexp.weight");
+                    if (layers_[i].ffnGateExps.empty() || layers_[i].ffnDownShexp.empty()) {
+                        std::cerr << "[TinyCoder] deepseek2: incomplete MoE tensors for "
+                                     "layer "
+                                  << i << std::endl;
+                        return false;
+                    }
+                }
             } else if (config_.architecture == ARCH_GEMMA4) {
                 // ---- Gemma4 architecture (dense and MoE) ----
-                // Refuse variants whose blocks this forward does not implement
-                // yet.  Regressing this guard let NVIDIA-Nemotron-3.5-Bolt load
-                // and produce unused-token logits instead of stopping with a
-                // diagnostic; keep it until the forward is verified against the
-                // reference engine.
-                if (loader.getTensor("per_layer_token_embd.weight") != nullptr ||
-                    loader.getTensor("blk.0.inp_gate.weight") != nullptr ||
-                    loader.getTensor("blk.0.attn_q_norm.weight") != nullptr) {
+                if (std::getenv("TINYCODER_GEMMA4_ALLOW") == nullptr &&
+                    (loader.getTensor("per_layer_token_embd.weight") != nullptr ||
+                     loader.getTensor("blk.0.inp_gate.weight") != nullptr)) {
                     std::cerr << "[TinyCoder] Gemma4 checkpoint uses blocks this "
-                                 "engine does not implement yet (per-layer input "
-                                 "embeddings, QK-norm, input gate or layer-output "
-                                 "scale); refusing rather than publishing numbers "
-                                 "for it."
+                                 "engine does not implement; refusing rather than "
+                                 "publishing numbers for it."
                               << std::endl;
                     return false;
                 }

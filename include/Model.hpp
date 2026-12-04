@@ -212,6 +212,13 @@ namespace tinycoder {
         /// partially offloaded session cannot hand a CPU layer the wrong slot.
         uint32_t hostKvSlot(uint32_t layer) const;
 
+        /// @brief DeepSeek-V2 MLA forward (absorbed form) used by deepseek2
+        /// checkpoints such as GigaChat3.1.  Separate from forward() because the
+        /// attention is a latent-space contraction rather than per-head K/V.
+        tinycoder::Array<float> forwardDeepseek2(const std::vector<int32_t> &tokens,
+                                                 bool computeAllLogits);
+        std::vector<float> mlaKvCache_;///< per layer, position: latent + rope
+
         /// @brief Run a forward pass on the GPU (see GPUCompute.hpp).
         /// @param logitsOut Host buffer: vocabSize floats when computeAllLogits is
         ///        false, else seqLen*vocabSize.
@@ -287,6 +294,22 @@ namespace tinycoder {
         /// @brief Per-layer weights (stored in native quantized format).
         struct LayerWeights {
             // ---- Common attention weights ----
+            // ---- DeepSeek-V2 MLA (absorbed form) -----------------------------
+            // attn_kv_a_mqa: hidden -> (kvLoraRank + rope), one 512+64 vector
+            // per token; attn_k_b / attn_v_b are per-head 128->512 and 512->192
+            // maps stored as 3-D GGUF tensors.
+            QuantizedMatrix mlaKvA;              // hidden x (lora + rope)
+            tinycoder::Array<float> mlaKvANorm;  // lora
+            tinycoder::Array<float> expProbsBias;// expertCount (router bias)
+            struct Mla3d {
+                std::vector<uint8_t> data;
+                uint32_t type = 0;
+                uint32_t ne0 = 0, ne1 = 0, ne2 = 0;
+                bool empty() const { return data.empty(); }
+            };
+            Mla3d mlaKB;// ne0=nope, ne1=lora, ne2=heads
+            Mla3d mlaVB;// ne0=lora, ne1=v,    ne2=heads
+
             QuantizedMatrix attnQ;// hiddenSize x (nHeads * headDim)
             QuantizedMatrix attnK;// hiddenSize x (nKVHeads * headDim)
             QuantizedMatrix attnV;// hiddenSize x (nKVHeads * headDim)
