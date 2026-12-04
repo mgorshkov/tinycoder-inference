@@ -321,6 +321,62 @@ namespace tinycoder {
             }
         }
 
+        // Gemma4 per-layer inputs (Nemotron-3.5-Bolt).  One vector of
+        // nEmbdPerLayer per layer per token, built once from a second token
+        // embedding table and a projection of the block input hidden state, as
+        // the reference graph does: scale the token row, project, RMS over each
+        // slice, then add the two.
+        std::vector<float> perLayerInputs;
+        float *perLayerInputsData = nullptr;
+        if (nEmbdPerLayer > 0 && !perLayerTokEmbd.empty() &&
+            !perLayerModelProj.empty()) {
+            perLayerInputs.assign(static_cast<size_t>(seqLen) * nLayers *
+                                          nEmbdPerLayer,
+                                  0.0f);
+            perLayerInputsData = perLayerInputs.data();
+            const float tokScale =
+                    std::sqrt(static_cast<float>(nEmbdPerLayer)) / std::sqrt(2.0f);
+            const float normScale = 1.0f / std::sqrt(2.0f);
+            std::vector<float> proj(static_cast<size_t>(nLayers) * nEmbdPerLayer);
+            for (uint32_t s = 0; s < seqLen; ++s) {
+                const int32_t tok = tokens[s];
+                if (tok < 0 ||
+                    tok >= static_cast<int32_t>(perLayerTokEmbd.rows))
+                    continue;
+                // QuantizedMatrix has no per-row accessor; dequantise the
+                // token's row from its block-aligned offset instead.
+                const uint32_t plBs = ggmlBlockSize(perLayerTokEmbd.type);
+                const uint32_t plTs = ggmlTypeSize(perLayerTokEmbd.type);
+                const uint64_t plRowBytes =
+                        static_cast<uint64_t>((perLayerTokEmbd.cols + plBs - 1) / plBs) * plTs;
+                const uint8_t *plRowPtr = perLayerTokEmbd.data.data() +
+                                          static_cast<uint64_t>(tok) * plRowBytes;
+                std::vector<float> row(perLayerTokEmbd.cols);
+                const uint32_t plBlocks =
+                        (perLayerTokEmbd.cols + plBs - 1) / plBs;
+                for (uint32_t b = 0; b < plBlocks; ++b) {
+                    GGMLDequantize::dequantizeBlock(
+                            perLayerTokEmbd.type, plRowPtr + static_cast<uint64_t>(b) * plTs,
+                            row.data() + static_cast<size_t>(b) * plBs, plBs);
+                }
+                perLayerModelProj.matMulVec(hiddenData + s * hiddenSize,
+                                            proj.data());
+                for (uint32_t l = 0; l < nLayers; ++l) {
+                    float *slice = proj.data() + static_cast<size_t>(l) * nEmbdPerLayer;
+                    float *dst = perLayerInputsData +
+                                 (static_cast<size_t>(s) * nLayers + l) *
+                                         nEmbdPerLayer;
+                    rmsNormSIMD(slice, slice, perLayerProjNorm.data(),
+                                nEmbdPerLayer);
+                    for (uint32_t i = 0; i < nEmbdPerLayer; ++i) {
+                        dst[i] = slice[i] * perLayerProjNorm.data()[i] * normScale +
+                                 row[static_cast<size_t>(l) * nEmbdPerLayer + i] *
+                                         tokScale;
+                    }
+                }
+            }
+        }
+
         // Pre-allocate per-layer buffers (reused across layers)
         // attnNorm: [seqLen, hiddenSize]
         scratch.attnNorm.resize(static_cast<size_t>(seqLen) * hiddenSize);
@@ -922,9 +978,32 @@ namespace tinycoder {
 
                 // FFN residual + post-FFN processing
                 if (config_.architecture == ARCH_GEMMA4 && !w.postFFWNorm.empty()) {
+                    std::vector<float> plGate;
+                    std::vector<float> plProj(hiddenSize);
+                    if (perLayerInputsData != nullptr &&
+                        !w.perLayerInpGate.empty()) {
+                        plGate.resize(nEmbdPerLayer);
+                    }
                     for (uint32_t s = 0; s < seqLen; ++s) {
                         float *hPtr = hiddenData + s * hiddenSize;
                         rmsNormSIMD(hPtr, hPtr, w.postFFWNorm.data(), hiddenSize);
+                        // Per-layer input block: gate the layer's slice, project
+                        // back to hidden, norm, and add to the residual.  This
+                        // runs after the FFN and before the output scale, which
+                        // is the order the reference graph uses.
+                        if (!plGate.empty()) {
+                            w.perLayerInpGate.matMulVec(hPtr, plGate.data());
+                            geluInPlace(plGate.data(), nEmbdPerLayer);
+                            const float *pe = perLayerInputsData +
+                                              (static_cast<size_t>(s) * nLayers + layer) *
+                                                      nEmbdPerLayer;
+                            for (uint32_t i = 0; i < nEmbdPerLayer; ++i)
+                                plGate[i] *= pe[i];
+                            w.perLayerProj.matMulVec(plGate.data(), plProj.data());
+                            rmsNormSIMD(plProj.data(), plProj.data(),
+                                        w.perLayerPostNorm.data(), hiddenSize);
+                            addSIMD(hPtr, plProj.data(), hiddenSize);
+                        }
                         if (!w.layerOutputScale.empty()) {
                             scaleSIMD(hPtr, w.layerOutputScale.data()[0], hiddenSize);
                         }
