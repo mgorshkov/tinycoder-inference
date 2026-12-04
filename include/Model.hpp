@@ -940,17 +940,18 @@ namespace tinycoder {
         // GPU offload runtime state (opaque).  Only alive when USE_CUDA and the
         // GPU is enabled (default ON; TINYCODER_GPU=0 opts out); the adapter is
         // created lazily on first use.
+        // Gemma4 per-layer input tables (Nemotron-3.5-Bolt).  These belong to
+        // the CPU forward and must exist in non-CUDA builds too -- placing them
+        // inside the USE_CUDA block broke `-DENABLE_CUDA=OFF`.
+        QuantizedMatrix perLayerTokEmbd;         // nEmbdPerLayer*numLayers x vocab
+        QuantizedMatrix perLayerModelProj;       // nEmbdPerLayer*numLayers x hidden
+        tinycoder::Array<float> perLayerProjNorm;// nEmbdPerLayer
+        uint32_t nEmbdPerLayer = 0;
         ModelGPUState *gpuState_ = nullptr;
 #ifdef USE_CUDA
         // Hybrid Inkling path: device-cached weights for the projections while
         // the CPU keeps the loop/conv/attention glue.  Null unless
         // TINYCODER_INKLING_GPU=1 and the device is usable.
-        // Gemma4 per-layer input tables (Nemotron-3.5-Bolt).  nEmbdPerLayer is
-        // the width of one layer's slice; the token table has numLayers of them.
-        QuantizedMatrix perLayerTokEmbd;         // nEmbdPerLayer*numLayers x vocab
-        QuantizedMatrix perLayerModelProj;       // nEmbdPerLayer*numLayers x hidden
-        tinycoder::Array<float> perLayerProjNorm;// nEmbdPerLayer
-        uint32_t nEmbdPerLayer = 0;
         std::shared_ptr<gpu::InklingGPU> inklingGpu_;
         // Set once the full-device Inkling graph has completed a forward.  The
         // dense GPU model never uploads these weights, so gpuPathActive() has
