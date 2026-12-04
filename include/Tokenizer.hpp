@@ -156,6 +156,9 @@ namespace tinycoder {
 
         // Regex pattern for pre-tokenization (GPT-2 pattern)
         std::string pretokenizeRegex_;
+        /// Gemma/SentencePiece vocabularies use UTF-8 character symbols with U+2581
+        /// as the word boundary, not the GPT-2 byte-level mapping.
+        bool usesSentencePieceMarker_ = false;
 
         // Cache for BPE encodings
         mutable std::unordered_map<std::string, std::vector<int32_t>> bpeCache_;
