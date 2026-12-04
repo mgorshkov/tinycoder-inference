@@ -61,6 +61,7 @@ namespace tinycoder {
             imStartId_ = -1;// Not used for Gemma4
             imEndId_ = -1;  // Not used for Gemma4
             pretokenizeRegex_ = GEMMA4_PATTERN;
+            usesSentencePieceMarker_ = true;
 
             // Gemma4 special tokens for encode()
             specialTokenTexts_ = {
@@ -993,6 +994,24 @@ namespace tinycoder {
         return symbols;
     }
 
+    // SentencePiece vocabularies key their word-boundary merges on U+2581
+    // ("\u2581is" = 563 in Nemotron-3.5-Bolt), while the pretokenizer keeps a
+    // literal space and the GPT-2 byte path would turn it into U+0120 ("\u0120"
+    // = 245237 there).  Both marker forms exist in that vocabulary, so the
+    // lookup has to be made with the SentencePiece one or the word splits into
+    // [boundary][word] -- which is not what the model was trained on.
+    std::string Tokenizer::vocabKey(const std::string &piece) const {
+        if (!usesSentencePieceMarker_) return piece;
+        std::string out;
+        out.reserve(piece.size() + 8);
+        for (char c: piece) {
+            if (c == ' ') out += "\xE2\x96\x81";
+            else
+                out += c;
+        }
+        return out;
+    }
+
     std::vector<int32_t> Tokenizer::encode(const std::string &text) const {
         // ---- Scan for special tokens before BPE encoding ----
         // Special tokens like <|im_start|> (151644), <|im_end|> (151645),
@@ -1040,7 +1059,8 @@ namespace tinycoder {
                 // Emit text up to the special token
                 std::string segment = text.substr(pos, bestMatch - pos);
                 auto pretokens = pretokenize(segment);
-                for (const auto &pretoken: pretokens) {
+                for (const auto &raw: pretokens) {
+                    const std::string pretoken = vocabKey(raw);
                     auto revIt = reverseVocab_.find(pretoken);
                     if (revIt != reverseVocab_.end()) {
                         result.push_back(revIt->second);
@@ -1054,7 +1074,8 @@ namespace tinycoder {
                 // No more special tokens - encode remaining text
                 std::string segment = text.substr(pos);
                 auto pretokens = pretokenize(segment);
-                for (const auto &pretoken: pretokens) {
+                for (const auto &raw: pretokens) {
+                    const std::string pretoken = vocabKey(raw);
                     auto revIt = reverseVocab_.find(pretoken);
                     if (revIt != reverseVocab_.end()) {
                         result.push_back(revIt->second);
