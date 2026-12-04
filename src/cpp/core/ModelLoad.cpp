@@ -1218,6 +1218,25 @@ namespace tinycoder {
                 }
             } else if (config_.architecture == ARCH_GEMMA4) {
                 // ---- Gemma4 architecture (dense and MoE) ----
+                // Gemma4 checkpoints differ in which optional blocks they carry,
+                // and this loader implements only the plain transformer set:
+                // attn_q/k/v/output, ffn gate/up/down and the RMS norms.  A
+                // checkpoint that adds per-layer input embeddings, QK-norms,
+                // input gating or layer-output scales would otherwise run with
+                // those tensors ignored -- NVIDIA-Nemotron-3.5-Bolt-E4B has all
+                // of them and crashed with a stack smash instead of a
+                // diagnostic.  Refuse loudly until the blocks are implemented.
+                if (loader.getTensor("per_layer_token_embd.weight") != nullptr ||
+                    loader.getTensor("blk.0.inp_gate.weight") != nullptr ||
+                    loader.getTensor("blk.0.attn_q_norm.weight") != nullptr) {
+                    std::cerr << "[TinyCoder] Gemma4 checkpoint uses blocks this "
+                                 "engine does not implement (per-layer input "
+                                 "embeddings, QK-norm, input gate or layer-output "
+                                 "scale); refusing rather than running them as "
+                                 "zero."
+                              << std::endl;
+                    return false;
+                }
                 // Quantized attention weights (no biases)
                 layers_[i].attnQ = loadQuantized(prefix + "attn_q.weight");
                 layers_[i].attnK = loadQuantized(prefix + "attn_k.weight");
