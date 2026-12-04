@@ -132,6 +132,16 @@ namespace tinycoder {
         // per-block full/SWA pattern selects which source they read.
         uint32_t nLayerKvFromStart = 0;
         std::vector<bool> swaPattern;
+        // Gemma4 variants can give SWA blocks a narrower head than full blocks
+        // (Nemotron-3.5-Bolt: 512 full, 256 SWA).  Zero means "same as headDim".
+        uint32_t attentionKeyLengthSwa = 0;
+        uint32_t attentionValueLengthSwa = 0;
+        uint32_t headDimForLayer(uint32_t layer) const {
+            if (attentionKeyLengthSwa == 0 || attentionKeyLength == 0)
+                return headDim;
+            const bool swa = layer < swaPattern.size() && swaPattern[layer];
+            return swa ? attentionKeyLengthSwa : attentionKeyLength;
+        }
         uint32_t nextnPredictLayers = 0;
 
         // Qwen35 (dense) specific parameters
