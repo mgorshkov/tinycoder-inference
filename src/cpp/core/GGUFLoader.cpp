@@ -721,6 +721,10 @@ namespace tinycoder {
                         if (comma == std::string::npos) break;
                         start = comma + 1;
                     }
+                } else if (key == prefix + ".attention.key_length_mla") {
+                    config_.attentionKeyLengthMla = std::stoul(metadata_[key]);
+                } else if (key == prefix + ".attention.kv_lora_rank") {
+                    config_.kvLoraRank = std::stoul(metadata_[key]);
                 } else if (key == prefix + ".attention.key_length_swa") {
                     config_.attentionKeyLengthSwa = std::stoul(metadata_[key]);
                 } else if (key == prefix + ".attention.value_length_swa") {
@@ -804,6 +808,7 @@ namespace tinycoder {
             parseArchKey("qwen35");
             parseArchKey("inkling2");
             parseArchKey("inkling2_loop");
+            parseArchKey("deepseek2");
         }
 
         // ---- Inkling-2-Mini looped layout -------------------------------

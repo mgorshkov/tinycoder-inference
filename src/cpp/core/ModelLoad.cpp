@@ -951,6 +951,23 @@ namespace tinycoder {
             return out;
         };
 
+        // DeepSeek-V2 MLA attention is not implemented.  GigaChat3.1 is a
+        // deepseek2 checkpoint: 192-wide MLA heads over a 512-wide KV latent
+        // (attn_kv_a_mqa / attn_k_b / attn_v_b) plus 64-expert MoE with a
+        // shared expert.  The engine has neither an MLA attention path nor a
+        // forward that consumes those tensors, so refuse by name instead of
+        // loading weights that would run as garbage.
+        if (config_.architecture == ARCH_DEEPSEEK2) {
+            std::cerr << "[TinyCoder] deepseek2 (MLA) checkpoints are recognised "
+                         "but not implemented: MLA attention "
+                      << config_.attentionKeyLengthMla << "-wide heads over a "
+                      << config_.kvLoraRank
+                      << "-wide KV latent, plus MoE. See "
+                         "docs/specs/2026-12-04-new-architectures.md."
+                      << std::endl;
+            return false;
+        }
+
         // Load token embeddings (keep quantized)
         {
             auto info = loader.getTensorInfo("token_embd.weight");

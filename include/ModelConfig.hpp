@@ -46,6 +46,9 @@ namespace tinycoder {
     // loop_res_query / loop_kv_res_query rows).  Both are accepted.
     static constexpr const char *ARCH_INKLING2 = "inkling2";
     static constexpr const char *ARCH_INKLING2_LOOP = "inkling2_loop";
+    // DeepSeek-V2 style MLA attention (GigaChat3.1): recognised so the loader
+    // can name what is missing instead of reporting an unknown architecture.
+    static constexpr const char *ARCH_DEEPSEEK2 = "deepseek2";
 
     /// @brief Check if an architecture string is supported.
     inline bool isSupportedArchitecture(const std::string &arch) {
@@ -54,7 +57,8 @@ namespace tinycoder {
                arch == ARCH_QWEN35MOE ||
                arch == ARCH_QWEN35 ||
                arch == ARCH_INKLING2 ||
-               arch == ARCH_INKLING2_LOOP;
+               arch == ARCH_INKLING2_LOOP ||
+               arch == ARCH_DEEPSEEK2;
     }
 
     /// @brief Check if a model name is in the supported list.
@@ -135,6 +139,9 @@ namespace tinycoder {
         // Gemma4 variants can give SWA blocks a narrower head than full blocks
         // (Nemotron-3.5-Bolt: 512 full, 256 SWA).  Zero means "same as headDim".
         uint32_t attentionKeyLengthSwa = 0;
+        // DeepSeek-V2 MLA: per-head latent width and the low-rank KV dimension.
+        uint32_t attentionKeyLengthMla = 0;
+        uint32_t kvLoraRank = 0;
         uint32_t attentionValueLengthSwa = 0;
         uint32_t headDimForLayer(uint32_t layer) const {
             if (attentionKeyLengthSwa == 0 || attentionKeyLength == 0)
