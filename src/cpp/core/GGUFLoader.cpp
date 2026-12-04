@@ -862,10 +862,16 @@ namespace tinycoder {
         // attention.value_length = 256 for Qwen3.6-27B / Qwen3.6-35B-A3B).
         // Using hiddenSize/numAttentionHeads (5120/24 = 213, 2048/16 = 128)
         // would be wrong, so honor the explicit lengths when present.
+        // Gemma4 checkpoints declare head widths too, and they differ from
+        // hidden/heads: NVIDIA-Nemotron-3.5-Bolt declares key_length 512 with a
+        // 2560 hidden and 8 heads (320 if derived), and its SWA blocks use 256.
+        // Deriving 320 there under-sized every Q/K/V buffer -- the Q projection
+        // wrote 4096 values per token into a 2560-wide buffer.
         if ((config_.architecture == ARCH_QWEN35 ||
              config_.architecture == ARCH_QWEN35MOE ||
              config_.architecture == ARCH_INKLING2 ||
-             config_.architecture == ARCH_INKLING2_LOOP) &&
+             config_.architecture == ARCH_INKLING2_LOOP ||
+             config_.architecture == ARCH_GEMMA4) &&
             config_.attentionKeyLength > 0) {
             config_.headDim = config_.attentionKeyLength;
         } else {
