@@ -61,6 +61,7 @@ namespace tinycoder {
             imStartId_ = -1;// Not used for Gemma4
             imEndId_ = -1;  // Not used for Gemma4
             pretokenizeRegex_ = GEMMA4_PATTERN;
+            usesSentencePieceMarker_ = true;
 
             // Gemma4 special tokens for encode()
             specialTokenTexts_ = {
@@ -915,9 +916,44 @@ namespace tinycoder {
         // We use the pre-built byteToTokenId_ array to find the correct
         // token ID for each byte.
         std::vector<int32_t> symbols;
-        for (size_t i = 0; i < token.size(); ++i) {
-            unsigned char c = static_cast<unsigned char>(token[i]);
-            symbols.push_back(byteToTokenId_[c]);
+        if (usesSentencePieceMarker_) {
+            // SentencePiece vocabularies are not byte-level: their base symbols
+            // are UTF-8 characters, and the word-boundary marker U+2581 is one
+            // symbol, not three bytes.  Splitting by byte here made every
+            // "\u2581word" start from the three byte tokens E2 96 81, which
+            // no merge rule can turn into "\u2581word" -- measured on
+            // Nemotron-3.5-Bolt, where " is" came out as 245237 + 511 against
+            // 563 in the reference.
+            std::string spm;
+            for (char c: token) {
+                if (c == ' ') spm += "\xE2\x96\x81";
+                else
+                    spm += c;
+            }
+            for (size_t i = 0; i < spm.size();) {
+                const unsigned char lead = static_cast<unsigned char>(spm[i]);
+                size_t len = 1;
+                if ((lead & 0xE0) == 0xC0) len = 2;
+                else if ((lead & 0xF0) == 0xE0)
+                    len = 3;
+                else if ((lead & 0xF8) == 0xF0)
+                    len = 4;
+                if (i + len > spm.size()) len = 1;
+                auto it = reverseVocab_.find(spm.substr(i, len));
+                if (it != reverseVocab_.end()) {
+                    symbols.push_back(it->second);
+                } else {
+                    for (size_t b = 0; b < len; ++b)
+                        symbols.push_back(
+                                byteToTokenId_[static_cast<unsigned char>(spm[i + b])]);
+                }
+                i += len;
+            }
+        } else {
+            for (size_t i = 0; i < token.size(); ++i) {
+                unsigned char c = static_cast<unsigned char>(token[i]);
+                symbols.push_back(byteToTokenId_[c]);
+            }
         }
 
         if (symbols.empty())
