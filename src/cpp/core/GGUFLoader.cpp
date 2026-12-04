@@ -682,6 +682,25 @@ namespace tinycoder {
                     config_.expertUsedCount = std::stoul(metadata_[key]);
                 } else if (key == prefix + ".expert_feed_forward_length") {
                     config_.expertFeedForwardLength = std::stoul(metadata_[key]);
+                } else if (key == prefix + ".attention.shared_kv_layers") {
+                    config_.nLayerKvFromStart = std::stoul(metadata_[key]);
+                } else if (key == prefix + ".attention.sliding_window_pattern") {
+                    // Stored as a comma-separated UINT32 array, the same shape
+                    // dimension_sections arrives in.  One entry per block; true
+                    // means the block uses sliding-window attention and reads a
+                    // different shared-KV source than a full-attention block.
+                    config_.swaPattern.clear();
+                    const std::string &v = metadata_[key];
+                    size_t p = 0;
+                    while (p < v.size()) {
+                        const size_t q = v.find(',', p);
+                        const std::string tok =
+                                v.substr(p, q == std::string::npos ? q : q - p);
+                        if (!tok.empty())
+                            config_.swaPattern.push_back(std::stoi(tok) != 0);
+                        if (q == std::string::npos) break;
+                        p = q + 1;
+                    }
                 } else if (key == prefix + ".expert_shared_feed_forward_length") {
                     config_.expertSharedFeedForwardLength = std::stoul(metadata_[key]);
                 } else if (key == prefix + ".rope.dimension_count") {

@@ -110,7 +110,9 @@ namespace tinycoder {
         ropeSinTable_.resize(static_cast<size_t>(neededPos) * pairs);
 
         // freq[d2] = theta^(-2*d2/headDim) = 1/pow(theta, 2*d2/headDim)
-        float freq[128];// max headDim/2 is 64
+        // headDim/2 pairs; Gemma4 checkpoints reach 256 pairs (headDim 512),
+        // which overflowed the old 128-entry buffer.
+        std::vector<float> freq(pairs);
         for (uint32_t d2 = 0; d2 < pairs; ++d2) {
             freq[d2] = 1.0f / std::pow(theta,
                                        static_cast<float>(2 * d2) /
@@ -248,8 +250,11 @@ namespace tinycoder {
 
         float invSqrtHeadDim = 1.0f / std::sqrt(static_cast<float>(headDim));
         constexpr float LOG2E = 1.4426950408889634f;
-        // Fixed stack max for headDim (headDim <= 128 for the supported models).
-        constexpr uint32_t MAX_HEAD_DIM = 128;
+        // Fixed stack max for headDim.  Gemma4 checkpoints such as
+        // Nemotron-3.5-Bolt use 512 (and 256 for their SWA blocks), so the old
+        // 128 silently overflowed `o[]` and aborted the process with a stack
+        // smash on the first forward.
+        constexpr uint32_t MAX_HEAD_DIM = 512;
         // Cache positions per block processed before the next rescale. Blocking
         // amortises the (rare) rescale of the o accumulator across several
         // positions and improves cache reuse of K/V.

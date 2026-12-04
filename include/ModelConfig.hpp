@@ -127,6 +127,11 @@ namespace tinycoder {
         uint32_t ssmGroupCount = 0;
         uint32_t ssmTimeStepRank = 0;
         uint32_t expertSharedFeedForwardLength = 0;
+        // Gemma4 shared-KV: blocks at or after this index read another block's
+        // K/V instead of computing their own (Nemotron-3.5-Bolt: 18), and the
+        // per-block full/SWA pattern selects which source they read.
+        uint32_t nLayerKvFromStart = 0;
+        std::vector<bool> swaPattern;
         uint32_t nextnPredictLayers = 0;
 
         // Qwen35 (dense) specific parameters

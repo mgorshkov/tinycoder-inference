@@ -653,13 +653,27 @@ namespace tinycoder {
 
                 // Store K, V in cache (K-RoPE fused into the K write, P3).
                 uint32_t cachePos = static_cast<uint32_t>(kvCache_.pos);
+                // Gemma4 shared-KV: blocks at or after nLayerKvFromStart do not
+                // keep their own cache.  They read the source block's K/V --
+                // n_kv_from_start - (SWA ? 2 : 1), per the reference -- and
+                // write nothing, so the source's slots stay authoritative.
+                uint32_t kvSrcLayer = layer;
+                if (config_.nLayerKvFromStart > 0 &&
+                    layer >= config_.nLayerKvFromStart) {
+                    const bool isSwa = layer < config_.swaPattern.size() &&
+                                       config_.swaPattern[layer];
+                    const uint32_t back = isSwa ? 2u : 1u;
+                    kvSrcLayer = config_.nLayerKvFromStart - back;
+                }
                 float *kCacheLayer =
-                        kvCache_.k.data() + static_cast<size_t>(hostKvSlot(layer)) * maxSeqLen * nKVHeads * headDim;
+                        kvCache_.k.data() + static_cast<size_t>(hostKvSlot(kvSrcLayer)) * maxSeqLen * nKVHeads * headDim;
                 float *vCacheLayer =
-                        kvCache_.v.data() + static_cast<size_t>(hostKvSlot(layer)) * maxSeqLen * nKVHeads * headDim;
+                        kvCache_.v.data() + static_cast<size_t>(hostKvSlot(kvSrcLayer)) * maxSeqLen * nKVHeads * headDim;
 
-                storeKVWithRoPE(kData, vData, kCacheLayer, vCacheLayer, seqLen,
-                                cachePos, nKVHeads);
+                if (kvSrcLayer == layer) {
+                    storeKVWithRoPE(kData, vData, kCacheLayer, vCacheLayer, seqLen,
+                                    cachePos, nKVHeads);
+                }
 
                 // Attention with cached K, V
                 uint32_t totalCacheLen = cachePos + seqLen;
