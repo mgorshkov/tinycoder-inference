@@ -117,6 +117,12 @@ namespace tinycoder {
             freq[d2] = 1.0f / std::pow(theta,
                                        static_cast<float>(2 * d2) /
                                                static_cast<float>(headDim));
+            // Proportional RoPE (gemma4): ggml multiplies the inverse frequency
+            // by freq_factors[pair], so the angle becomes
+            // pos * theta^(-2d/dim) * factor.
+            if (d2 < ropeFreqs.size()) {
+                freq[d2] *= ropeFreqs[d2];
+            }
         }
         for (uint32_t p = oldRows; p < neededPos; ++p) {
             for (uint32_t d2 = 0; d2 < pairs; ++d2) {
