@@ -131,6 +131,33 @@ expert gate/up, router from the un-normalised hidden (NaN), router temperature
 (no effect), `roundf` vs `lrintf` in the Q8_K quantiser (no effect), and the
 attention scale, which is **inert** because the softmax is saturated.
 
+## Nemotron-3.5-Bolt-E4B — where it stands (round 76-77)
+
+Two real bugs were found and the second is committed (`5e41b71`):
+
+1. the per-block head width now reaches the caller's locals (earlier rounds);
+2. `per_layer_proj_norm` was applied **twice** — `rmsNormSIMD` already applies
+   the weights and the code multiplied by them again, squaring order-8 weights.
+   After the fix `per_layer_embd_out-0` = 13.545 against the reference's 14.279.
+
+A fresh `llama-eval-callback` dump for `-p "The capital of France is"` gives the
+current, unfixed picture at layer 0:
+
+| node | ours | reference | ratio |
+|---|---|---|---|
+| `inp_scaled` | -59.49 | -90.44 | 0.66x |
+| `attn_norm-0` | 1604.92 | 1033.24 | 1.55x |
+| `Qcur-0` | -185.37 | -3583.14 | 0.052x |
+| `Vcur-0` | 100.31 | 2860.38 | 0.035x |
+
+`headDim` is correctly 256 for this SWA layer and both head 0 (`q[0] = -6.48`) and
+head 1 (`q[headDim] = -3.46`) are populated, so it is not the GigaChat stride
+bug. Note that a pure input-scale error would cancel inside the RMS norm, yet
+`attn_norm` moves the opposite way to `inp_scaled` — so the **norm weights or
+eps** are the next thing to check (compare the loaded `blk.N.attn_norm.weight`
+RMS against the file), followed by the Q/V projection path, which is
+`matMulVecBatchQuantized` on the generic path (no f16 copy).
+
 ## Nemotron-3.5-Bolt-E4B (gemma4, per-layer inputs, SWA/shared-KV)
 
 Loads and runs on CPU; top-1 for "What is the capital of France?" is
