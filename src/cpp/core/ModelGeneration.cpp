@@ -122,6 +122,27 @@ namespace tinycoder {
             return result;
         }
 
+        // Gemma4-family checkpoints in this collection carry a 20 KB Jinja
+        // template for a protocol this engine does not implement (`<|"|>`,
+        // `<|think|>`, `<|channel>thought ... <channel|>`, `<turn|>`) and their
+        // vocabulary has no `<start_of_turn>` / `<end_of_turn>` at all --
+        // emitting those markers produced literal text, then unused tokens,
+        // then an empty answer.  Send the question as plain text instead, which
+        // is what the reference CLI's -p does and what the model actually
+        // answers to: "The capital of France is **Paris**".
+        if (config_.architecture == ARCH_GEMMA4) {
+            std::string systemText;
+            std::string userText;
+            for (const auto &msg: messages) {
+                if (msg.first == "system") systemText += msg.second + "\n\n";
+                else
+                    userText += msg.second;
+            }
+            std::string result = systemText + userText;
+            if (addGenerationPrompt) result += "\n";
+            return result;
+        }
+
         // If no chat template is available, fall back to architecture-specific default
         if (config_.chatTemplate.empty()) {
             if (config_.architecture == ARCH_GEMMA4) {
