@@ -527,7 +527,16 @@ namespace tinycoder {
     }
 
     std::vector<int32_t> Model::tokenize(const std::string &prompt) {
-        return tokenizer_.encode(prompt);
+        auto tokens = tokenizer_.encode(prompt);
+        // Gemma checkpoints require a leading <bos>; llama.cpp prepends it and
+        // the model answers "The capital of France is **Paris**" there.  Without
+        // it the very first sampled token is wrong while the forward still runs,
+        // which is what we saw (a Bengali token instead of "The").
+        if (config_.architecture == ARCH_GEMMA4 && !tokens.empty() &&
+            tokenizer_.bosTokenId() >= 0 && tokens.front() != tokenizer_.bosTokenId()) {
+            tokens.insert(tokens.begin(), tokenizer_.bosTokenId());
+        }
+        return tokens;
     }
 
 }// namespace tinycoder
