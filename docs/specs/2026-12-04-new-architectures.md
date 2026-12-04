@@ -59,3 +59,26 @@ checkpoints, so every step above has a reference for logits and a baseline for t
 No row may enter `BENCHMARKS-2080TI.md` or `BENCHMARKS-3090.md` until `text_gate.sh` passes on the
 checkpoint in this engine — the rule that exists because a 9B row once ran for weeks on a path that
 emitted noise.
+
+## Reference semantics, read from llama.cpp `src/models/gemma4.cpp`
+
+The per-layer input path is not a minor extra; it changes what the block input *is*:
+
+1. `inp_per_layer` is built from a **separate** token-embedding table `per_layer_token_embd`
+   (`n_embd_per_layer * n_layer` rows by `n_vocab`), scaled by `sqrt(n_embd_per_layer) / sqrt(2)`.
+2. It is reshaped to `[n_embd_per_layer, n_layer, n_tokens]` and projected by
+   `project_per_layer_inputs()` using `per_layer_model_proj` (`[n_embd, n_embd_per_layer*n_layer]`)
+   plus the `per_layer_proj_norm` RMS over each slice.
+3. Each block then applies `per_layer_inp_gate` (`[n_embd, n_embd_per_layer]`), `per_layer_proj`
+   (`[n_embd_per_layer, n_embd]`) and `per_layer_post_norm`, and adds the result into its input.
+4. The block itself adds `attn_q_norm`/`attn_k_norm` (per-head RMS), `post_attention_norm`,
+   `post_ffw_norm`, `layer_output_scale`, and alternates full attention with a sliding-window
+   attention whose head length is `key_length_swa` (256 here, against 512 for full layers).
+5. `shared_kv_layers = 18` means the first 18 layers write the KV cache and later layers read it
+   (`kv_source_impl[il] = n_layer_kv_from_start - (is_swa(il) ? 2 : 1)`), so the cache is indexed by
+   *source* layer, not by the block being executed.
+
+Each of those five points exists in the CPU forward and again in the CUDA forward, and the CUDA graph
+captures the whole token step, so a per-layer input that is only implemented on the CPU leaves the GPU
+path wrong rather than slow. That is why this lands as a feature branch with its own parity targets
+rather than as a patch to the gemma4 loader.
