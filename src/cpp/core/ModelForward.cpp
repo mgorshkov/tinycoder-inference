@@ -653,6 +653,27 @@ namespace tinycoder {
                     }
                 }
 
+                // Gemma4 normalises V with no learned weight before attention:
+                // the reference calls ggml_rms_norm(Vcur, eps) per head.  This
+                // engine did not, which leaves the value path scaled per token
+                // and collapses the output logits to a near-constant pattern.
+                if (config_.architecture == ARCH_GEMMA4) {
+                    constexpr float kVNormEps = 1e-6f;
+                    runParallel([&](uint32_t s) {
+                        float *vRow = vData +
+                                      static_cast<size_t>(s) * nKVHeads * headDim;
+                        for (uint32_t h = 0; h < nKVHeads; ++h) {
+                            float *v = vRow + static_cast<size_t>(h) * headDim;
+                            double ss = 0.0;
+                            for (uint32_t d = 0; d < headDim; ++d)
+                                ss += static_cast<double>(v[d]) * v[d];
+                            const float inv = 1.0f / std::sqrt(
+                                                             static_cast<float>(ss / headDim) + kVNormEps);
+                            for (uint32_t d = 0; d < headDim; ++d) v[d] *= inv;
+                        }
+                    });
+                }
+
                 // Apply RoPE (P3: K rotation fused into the store below, so
                 // skip the separate K-rotation pass here).
                 applyRoPE(qData, kData, seqLen, seqLen, nHeads, nKVHeads,
