@@ -947,6 +947,11 @@ namespace tinycoder {
         QuantizedMatrix perLayerModelProj;       // nEmbdPerLayer*numLayers x hidden
         tinycoder::Array<float> perLayerProjNorm;// nEmbdPerLayer
         uint32_t nEmbdPerLayer = 0;
+        // Gemma4 "proportional RoPE": an explicit per-pair frequency factor
+        // table (rope_freqs.weight, n_embd_head/2 entries).  ggml multiplies its
+        // inverse frequencies by these, so the engine must too -- ignoring them
+        // gave the model sharp but meaningless logits.
+        std::vector<float> ropeFreqs;
         ModelGPUState *gpuState_ = nullptr;
 #ifdef USE_CUDA
         // Hybrid Inkling path: device-cached weights for the projections while
