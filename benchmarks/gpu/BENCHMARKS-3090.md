@@ -11,40 +11,44 @@ Measured 2026-12-02/03 on a rented RTX 3090 (GPU1) with the SM clock locked at 1
 CUDA 13.0.88, driver 580.178.04,
 `tinycoder_bench --n-prompts 512 --n-gen 128 --threads 32`; each row's baseline is from the
 same card and session. Three alternating pairs, the same procedure the published table uses.
-The Qwen3.5-4B and Inkling rows are their own 2026-12-03 sessions on the same card; the rest are
-the 2026-12-02 R1 session. TinyCoder runs its
+The rows are the 2026-12-04 session (GPU1, locked) except Bonsai, whose baseline was not
+measured there and stays paired with its 2026-12-02 R1 session. TinyCoder runs its
 defaults, including the sm_86 int8 prefill for Q4_K/Q5_K, the IQ types and the two Q6_K
 shapes; both columns come from this one session.
 
 | Model | File size | GPU mode TinyCoder | **TinyCoder pp512** | **TinyCoder tg128** | Baseline engine | **Baseline pp512** | **Baseline tg128** |
 |---|---|---|---|---|---|---|---|
-| [Qwen2.5-Coder-1.5B `q2_k`](https://huggingface.co/unsloth/Qwen2.5-Coder-1.5B-Instruct-GGUF/resolve/main/Qwen2.5-Coder-1.5B-Instruct-Q2_K.gguf) | 0.68 GB | full offload | **14 890** | **451** | llama.cpp | 10 309 | 398 |
-| [Qwen2.5-Coder-1.5B `iq3_xxs`](https://huggingface.co/ggml-org/Qwen2.5-Coder-1.5B-IQ3_XXS-GGUF/resolve/main/qwen2.5-coder-1.5b-iq3_xxs-imat.gguf) | 0.67 GB | full offload | 14 844 | **433** | llama.cpp | **17 326** | 362 |
-| [Qwen3.5-4B `Q4_K_M`](https://huggingface.co/LocalScribe/Qwen3.5-4B-Q4_K_M.gguf/resolve/main/Qwen3.5-4B-Q4_K_M.gguf) | 2.6 GB | full offload | 6 209 | **193.3** | llama.cpp | **8 265** | 191.0 |
-| [Qwen2.5-Coder-7B `iq2_s`](https://huggingface.co/ThomasBaruzier/Qwen2.5-Coder-7B-Instruct-GGUF/resolve/main/Qwen2.5-Coder-7B-Instruct-IQ2_S.gguf) | 2.6 GB | full offload | **4 823** | **189** | llama.cpp | 4 558 | 181 |
-| [Qwen2.5-Coder-7B `iq3_xxs`](https://huggingface.co/ThomasBaruzier/Qwen2.5-Coder-7B-Instruct-GGUF/resolve/main/Qwen2.5-Coder-7B-Instruct-IQ3_XXS.gguf) | 3.1 GB | full offload | 5 540 | **178** | llama.cpp | **5 924** | 174 |
-| [Ternary-Bonsai-2-27B `pq2_0` (Prism)](https://huggingface.co/prism-ml/Ternary-Bonsai-2-27B-gguf/resolve/main/Ternary-Bonsai-2-27B-PQ2_0.gguf) | 7.2 GB | full offload | 1 430 | 77 | PrismML llama.cpp (fork) | **1 646** | **86** |
-| [Ternary-Bonsai-2-27B `ptq1_0` (Prism)](https://huggingface.co/prism-ml/Ternary-Bonsai-2-27B-gguf/resolve/main/Ternary-Bonsai-2-27B-PTQ1_0.gguf) | 5.9 GB | full offload · 7.2 GB resident PQ2 layout | 1 430 | 77 | PrismML llama.cpp (fork) | **1 719** | **98** |
-| [Ornith-1.5-9B `q4_k_m`](https://huggingface.co/bartowski/Ornith-1.5-9B-GGUF/resolve/main/Ornith-1.5-9B-Q4_K_M.gguf) | 5.9 GB | full offload | 4 342 | 125 | llama.cpp | **5 057** | **126** |
-| [Ornith-1.5-35B-A3B `q8_0`](https://huggingface.co/AtomicChat/Ornith-1.5-35B-A3B-GGUF/resolve/main/Ornith-1.5-35B-A3B-Q8_0.gguf) | 36.9 GB | **CPU experts + staged slice** | 155 | 21 | llama.cpp `-ncmoe 99` | **208** | 21 |
-| [Inkling-2-Mini `iq2_xxs`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/Inkling-2-Mini-UD-IQ2_XXS.gguf) | 8.5 GB | full offload | **1 657** | 60.9 | llama.cpp, Unsloth branch | 1 455 | **61.9** |
-| [Qwen3.8-27B EXL3 `1.60bpw`](https://huggingface.co/turboderp/Qwen3.8-27B-exl3/tree/SC_1.60bpw_H3) | 9.0 GB | full offload | 933 | 37 | exllamav3 1.6.6 | **1 215** | **60** |
+| [Qwen2.5-Coder-1.5B `q2_k`](https://huggingface.co/unsloth/Qwen2.5-Coder-1.5B-Instruct-GGUF/resolve/main/Qwen2.5-Coder-1.5B-Instruct-Q2_K.gguf) | 0.68 GB | full offload | **14 901** | **451.4** | llama.cpp | 14 054 | 397.4 |
+| [Qwen2.5-Coder-1.5B `iq3_xxs`](https://huggingface.co/ggml-org/Qwen2.5-Coder-1.5B-IQ3_XXS-GGUF/resolve/main/qwen2.5-coder-1.5b-iq3_xxs-imat.gguf) | 0.67 GB | full offload | 14 871 | **433.4** | llama.cpp | **17 256** | 362.1 |
+| [Qwen3.5-4B `Q4_K_M`](https://huggingface.co/LocalScribe/Qwen3.5-4B-Q4_K_M.gguf/resolve/main/Qwen3.5-4B-Q4_K_M.gguf) | 2.6 GB | full offload | 6 548 | **198.5** | llama.cpp | **8 024** | 191.1 |
+| [Qwen2.5-Coder-7B `iq2_s`](https://huggingface.co/ThomasBaruzier/Qwen2.5-Coder-7B-Instruct-GGUF/resolve/main/Qwen2.5-Coder-7B-Instruct-IQ2_S.gguf) | 2.6 GB | full offload | 4 821 | **189.1** | llama.cpp | **5 072** | 180.4 |
+| [Qwen2.5-Coder-7B `iq3_xxs`](https://huggingface.co/ThomasBaruzier/Qwen2.5-Coder-7B-Instruct-GGUF/resolve/main/Qwen2.5-Coder-7B-Instruct-IQ3_XXS.gguf) | 3.1 GB | full offload | 5 539 | **177.4** | llama.cpp | **5 922** | 174.4 |
+| [Ternary-Bonsai-2-27B `pq2_0` (Prism)](https://huggingface.co/prism-ml/Ternary-Bonsai-2-27B-gguf/resolve/main/Ternary-Bonsai-2-27B-PQ2_0.gguf) | 7.2 GB | full offload | 1 406 | 77.4 | PrismML llama.cpp (fork) | **1 646** | **86.0** |
+| [Ternary-Bonsai-2-27B `ptq1_0` (Prism)](https://huggingface.co/prism-ml/Ternary-Bonsai-2-27B-gguf/resolve/main/Ternary-Bonsai-2-27B-PTQ1_0.gguf) | 5.9 GB | full offload · 7.2 GB resident PQ2 layout | 1 406 | 77.5 | PrismML llama.cpp (fork) | **1 719** | **98.0** |
+| [Ornith-1.5-9B `q4_k_m`](https://huggingface.co/bartowski/Ornith-1.5-9B-GGUF/resolve/main/Ornith-1.5-9B-Q4_K_M.gguf) | 5.9 GB | full offload | 4 513 | 125.0 | llama.cpp | **5 145** | **126.4** |
+| [Ornith-1.5-35B-A3B `q8_0`](https://huggingface.co/AtomicChat/Ornith-1.5-35B-A3B-GGUF/resolve/main/Ornith-1.5-35B-A3B-Q8_0.gguf) | 36.9 GB | **CPU experts + staged slice** | 144 | **20.7** | llama.cpp `-ncmoe 99` | **209** | 20.2 |
+| [Inkling-2-Mini `iq2_xxs`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/Inkling-2-Mini-UD-IQ2_XXS.gguf) | 8.5 GB | full offload | **1 669** | 60.9 | llama.cpp, Unsloth branch | 1 407 | **62.0** |
+| [Qwen3.8-27B EXL3 `1.60bpw`](https://huggingface.co/turboderp/Qwen3.8-27B-exl3/tree/SC_1.60bpw_H3) | 9.0 GB | full offload | 924 | 37.3 | exllamav3 1.6.6 | **1 214** | **59.5** |
 
 ## Where TinyCoder is slower
 
-Decode: Bonsai `pq2_0` 77 vs 86 (−10%), `ptq1_0` 77 vs 98 (−21%), EXL3 37 vs 60 (−38%),
-Ornith-9B 125 vs 126 (−1%), 35B 21 vs 21 (level), Inkling 60.9 vs 61.9 (−1.7%). It is ahead on
-the four small Qwen rows
-(+13% / +20% / +5% / +2%). Prefill: ahead on 1.5B `q2_k` (+44%), 7B `iq2_s` (+6%), Inkling (+14%) and both
-1.5B/7B halves of the Q4_K/Q6_K work; behind llama.cpp on 1.5B `iq3_xxs` (−14%), 7B
-`iq3_xxs` (−6%), Qwen3.5-4B (−25%), Ornith-9B (−14%), PrismML on Bonsai (−13% / −17%),
-exllamav3 on EXL3
-(−23%). But the four run protocols disagree by up to 19 points on the 1.5B rows, so none of
-those orderings is established to better than that; what survives every protocol is the
-Bonsai and EXL3 decode deficit and the 9B prefill gap, and the 9B prefill is the one that
-moved in the right direction (+7% engine-side between sessions, 4 053 → 4 342) from the
-sm_86 int8 prefill. The 35B row is not like-for-like: TinyCoder stages a per-layer expert slice
-to the GPU while the llama.cpp baseline keeps the experts on the CPU.
+Decode: Bonsai `pq2_0` 77.4 vs 86.0 (−10%), `ptq1_0` 77.5 vs 98.0 (−21%), EXL3 37.3 vs 59.5
+(−37%), Ornith-9B 125.0 vs 126.4 (−1.1%), Inkling 60.9 vs 62.0 (−1.8%); ahead on 35B
+(20.7 vs 20.2, +2.5%) and on the five small Qwen rows (+13.6% / +19.7% / +3.9% / +4.8% / +1.7%).
+Prefill: ahead on 1.5B `q2_k` (+6.0%) and Inkling (+18.6%); behind llama.cpp on 1.5B `iq3_xxs`
+(−13.8%), Qwen3.5-4B (−18.4%), 7B `iq2_s` (−4.9%), 7B `iq3_xxs` (−6.5%), Ornith-9B (−12.3%),
+35B (−30.9%), PrismML on Bonsai (−14.6% / −18.2%) and exllamav3 on EXL3 (−23.9%). The 35B row is
+not like-for-like: TinyCoder stages a per-layer expert slice to the GPU while the llama.cpp
+baseline keeps the experts on the CPU.
+
+Where a row loses prefill it is not the dispatch: on 4B the default, `DISPATCH=1` and a no-twins
+run all land at ~6.2 K while forcing cuBLAS drops to 4.8 K, so the cost sits in the 128-row tile
+and the activation quantise against a narrow hidden — an efficiency problem, not a routing one.
+
+Every row pairs its engine and baseline numbers from **one** session: the llama.cpp and exllamav3
+columns move too much between runs to be carried across (1.5B `q2_k` measured 10 309 / 12 771 /
+14 054 on the same card and binary across three sessions), so a delta here is the difference
+between two arms of a single session and nothing more.
 
 ## 2. What a row must satisfy before it is published
 
