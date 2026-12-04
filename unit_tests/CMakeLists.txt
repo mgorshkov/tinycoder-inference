@@ -72,6 +72,17 @@ add_executable(tiny_logits_probe
     ../tools/tiny_logits_probe.cpp
 )
 
+# Token-id dump: the reference engine prints its own ids, so a mismatch has to
+# be visible in this tree too instead of inferred from logits.
+add_executable(tok_probe
+    ../tools/tok_probe.cpp
+)
+
+target_link_libraries(tok_probe
+    PRIVATE
+    tinycoder_core
+)
+
 target_link_libraries(tiny_logits_probe
     PRIVATE
     tinycoder_core
