@@ -1022,6 +1022,26 @@ namespace tinycoder {
                       << (latent ? ", Prism latent)" : ")") << std::endl;
         }
 
+        // Gemma4 per-layer input tables (Nemotron-3.5-Bolt).  A second token
+        // embedding, a projection to the per-layer width and a norm over each
+        // slice; absent on checkpoints without per-layer inputs.
+        if (loader.getTensor("per_layer_token_embd.weight") != nullptr) {
+            perLayerTokEmbd = loadQuantized("per_layer_token_embd.weight");
+            perLayerModelProj =
+                    loadQuantizedBF16ToF32("per_layer_model_proj.weight");
+            perLayerProjNorm = loadF32_1D("per_layer_proj_norm.weight");
+            if (perLayerProjNorm.empty() || perLayerTokEmbd.empty()) {
+                std::cerr << "[TinyCoder] per-layer input tables are incomplete"
+                          << std::endl;
+                return false;
+            }
+            nEmbdPerLayer = static_cast<uint32_t>(perLayerProjNorm.size());
+            std::cout << "[TinyCoder] per-layer inputs: " << nEmbdPerLayer
+                      << " wide x " << perLayerTokEmbd.rows << " rows, model proj "
+                      << perLayerModelProj.rows << "x" << perLayerModelProj.cols
+                      << std::endl;
+        }
+
         // Check if LM head is tied (output.weight exists and has same pointer as
         // token_embd.weight)
         auto lmHeadInfo = loader.getTensorInfo("output.weight");
@@ -1255,6 +1275,15 @@ namespace tinycoder {
                 layers_[i].ffnUp = loadQuantized(prefix + "ffn_up.weight");
                 layers_[i].ffnDown = loadQuantized(prefix + "ffn_down.weight");
 
+                // Per-layer input blocks (Nemotron-3.5-Bolt): the gate, the
+                // projection back to hidden and the post-norm.  Only present
+                // when the checkpoint carries per-layer inputs.
+                if (loader.getTensor(prefix + "inp_gate.weight") != nullptr) {
+                    layers_[i].perLayerInpGate = loadQuantized(prefix + "inp_gate.weight");
+                    layers_[i].perLayerProj = loadQuantized(prefix + "proj.weight");
+                    layers_[i].perLayerPostNorm =
+                            loadF32_1D(prefix + "post_norm.weight");
+                }
                 // Dequantize ffnDown to FP16
                 {
                     auto &qm = layers_[i].ffnDown;

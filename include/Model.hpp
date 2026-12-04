@@ -328,8 +328,15 @@ namespace tinycoder {
             // post_ffw_norm, layer_output_scale) and Qwen35 full-attention
             // layers (attn_q_norm/attn_k_norm per-head RMSNorm before MRoPE,
             // post_attention_norm after the attention block).
-            tinycoder::Array<float> attnQNorm;       // headDim (QK RMSNorm before RoPE)
-            tinycoder::Array<float> attnKNorm;       // headDim (QK RMSNorm before RoPE)
+            tinycoder::Array<float> attnQNorm;// headDim (QK RMSNorm before RoPE)
+            tinycoder::Array<float> attnKNorm;// headDim (QK RMSNorm before RoPE)
+            // Gemma4 per-layer input (Nemotron-3.5-Bolt): gate over the
+            // per-layer embedding, its projection back to hidden, and a norm on
+            // the projected slice.  All three are empty on checkpoints without
+            // per-layer inputs.
+            QuantizedMatrix perLayerInpGate;         // nEmbdPerLayer x hiddenSize
+            QuantizedMatrix perLayerProj;            // hiddenSize x nEmbdPerLayer
+            tinycoder::Array<float> perLayerPostNorm;// hiddenSize
             tinycoder::Array<float> postAttnNorm;    // hiddenSize (post-attention norm)
             tinycoder::Array<float> postFFWNorm;     // hiddenSize (post-FFN norm)
             tinycoder::Array<float> layerOutputScale;// 1 (per-layer scaling factor)
@@ -938,6 +945,12 @@ namespace tinycoder {
         // Hybrid Inkling path: device-cached weights for the projections while
         // the CPU keeps the loop/conv/attention glue.  Null unless
         // TINYCODER_INKLING_GPU=1 and the device is usable.
+        // Gemma4 per-layer input tables (Nemotron-3.5-Bolt).  nEmbdPerLayer is
+        // the width of one layer's slice; the token table has numLayers of them.
+        QuantizedMatrix perLayerTokEmbd;         // nEmbdPerLayer*numLayers x vocab
+        QuantizedMatrix perLayerModelProj;       // nEmbdPerLayer*numLayers x hidden
+        tinycoder::Array<float> perLayerProjNorm;// nEmbdPerLayer
+        uint32_t nEmbdPerLayer = 0;
         std::shared_ptr<gpu::InklingGPU> inklingGpu_;
         // Set once the full-device Inkling graph has completed a forward.  The
         // dense GPU model never uploads these weights, so gpuPathActive() has
