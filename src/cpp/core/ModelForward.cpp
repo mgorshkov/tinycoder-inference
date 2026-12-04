@@ -435,6 +435,8 @@ namespace tinycoder {
             // with maxHd below, so a narrower block cannot overlap its
             // neighbour.
             const uint32_t maxHd = config_.headDim;
+            // Per-block hidden norm, for diffing against a reference dump.
+            const char *dumpNorm = std::getenv("TINYCODER_LAYER_NORMS");
             config_.headDim = config_.headDimForLayer(layer);
             // Cooperative cancellation: bail out between layers. The token
             // callback alone cannot interrupt a single long prefill/decode
@@ -797,6 +799,17 @@ namespace tinycoder {
                 }
                 // (else: attnResidualFused == true — the Q3_K batch kernel already
                 // applied hidden += attnO@attnOut in its store epilogue.)
+            }
+
+            if (dumpNorm != nullptr && dumpNorm[0] != '\0' && dumpNorm[0] != '0') {
+                double ss = 0.0;
+                for (uint32_t s = 0; s < seqLen; ++s)
+                    for (uint32_t i = 0; i < hiddenSize; ++i) {
+                        const double v = hiddenData[static_cast<size_t>(s) * hiddenSize + i];
+                        ss += v * v;
+                    }
+                std::fprintf(stderr, "[lnorm] blk %u pre-ffn %.6f\n", layer,
+                             std::sqrt(ss / (seqLen * hiddenSize)));
             }
 
             // ---- FFN block ----
