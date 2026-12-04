@@ -1444,3 +1444,26 @@ TEST_F(Qwen35Test, BatchVsSequentialCoherent) {
 // ---------------------------------------------------------------------------
 
 // Main function moved to ModelTestMain.cpp
+
+// GigaChat3.1 is a `deepseek2` (MLA) checkpoint the engine cannot run yet, but
+// its metadata must parse correctly before an MLA forward can be written
+// against it.  This pins the values the loader has to expose: 26 blocks, 32
+// heads of MLA width 192 over a 512-wide KV latent, and 64 experts (4 used).
+TEST(Deepseek2MetadataTest, ParsesMlaConfig) {
+    const std::string path =
+            "/data/models/gigachat/GigaChat3.1-10B-A1.8B-q6_K.gguf";
+    if (!std::filesystem::exists(path)) {
+        GTEST_SKIP() << "GigaChat checkpoint not present: " << path;
+    }
+    GGUFLoader loader;
+    ASSERT_TRUE(loader.loadMetadata(path));
+    const auto &cfg = loader.config();
+    EXPECT_EQ(cfg.architecture, ARCH_DEEPSEEK2);
+    EXPECT_EQ(cfg.numLayers, 26u);
+    EXPECT_EQ(cfg.hiddenSize, 1536u);
+    EXPECT_EQ(cfg.numAttentionHeads, 32u);
+    EXPECT_EQ(cfg.attentionKeyLengthMla, 192u);
+    EXPECT_EQ(cfg.kvLoraRank, 512u);
+    EXPECT_EQ(cfg.expertCount, 64u);
+    EXPECT_EQ(cfg.expertUsedCount, 4u);
+}
