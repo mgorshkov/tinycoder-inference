@@ -429,6 +429,13 @@ namespace tinycoder {
         }
 
         for (uint32_t layer = gpuContinueLayer; layer < nLayers; ++layer) {
+            // Gemma4 variants can switch head width per block (full vs SWA).
+            // The helpers all read config_.headDim, so set it for this block and
+            // keep the KV slot stride at the maximum width -- slots are spaced
+            // with maxHd below, so a narrower block cannot overlap its
+            // neighbour.
+            const uint32_t maxHd = config_.headDim;
+            config_.headDim = config_.headDimForLayer(layer);
             // Cooperative cancellation: bail out between layers. The token
             // callback alone cannot interrupt a single long prefill/decode
             // forward pass, so the abort predicate must be polled here too.
@@ -666,9 +673,9 @@ namespace tinycoder {
                     kvSrcLayer = config_.nLayerKvFromStart - back;
                 }
                 float *kCacheLayer =
-                        kvCache_.k.data() + static_cast<size_t>(hostKvSlot(kvSrcLayer)) * maxSeqLen * nKVHeads * headDim;
+                        kvCache_.k.data() + static_cast<size_t>(hostKvSlot(kvSrcLayer)) * maxSeqLen * nKVHeads * maxHd;
                 float *vCacheLayer =
-                        kvCache_.v.data() + static_cast<size_t>(hostKvSlot(kvSrcLayer)) * maxSeqLen * nKVHeads * headDim;
+                        kvCache_.v.data() + static_cast<size_t>(hostKvSlot(kvSrcLayer)) * maxSeqLen * nKVHeads * maxHd;
 
                 if (kvSrcLayer == layer) {
                     storeKVWithRoPE(kData, vData, kCacheLayer, vCacheLayer, seqLen,

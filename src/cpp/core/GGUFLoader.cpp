@@ -721,6 +721,10 @@ namespace tinycoder {
                         if (comma == std::string::npos) break;
                         start = comma + 1;
                     }
+                } else if (key == prefix + ".attention.key_length_swa") {
+                    config_.attentionKeyLengthSwa = std::stoul(metadata_[key]);
+                } else if (key == prefix + ".attention.value_length_swa") {
+                    config_.attentionValueLengthSwa = std::stoul(metadata_[key]);
                 } else if (key == prefix + ".attention.key_length") {
                     config_.attentionKeyLength = std::stoul(metadata_[key]);
                 } else if (key == prefix + ".attention.value_length") {
