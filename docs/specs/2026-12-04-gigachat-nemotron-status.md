@@ -239,3 +239,47 @@ text gate still passing. The remaining cost is the per-head absorbed MLA
 - A row needs a passing `text_gate.sh` plus the shape on the allow-list in
   `unit_tests/ModelTest.cpp`; GigaChat's entry is already added there.
 - `/tmp/wip-backup/` holds the last known-good copy of the nine modified files.
+
+## GPU path for deepseek2: design (round 82-83)
+
+The engine already has the kernels this needs. `launchQGemvQ81`
+(`include/gpu/GpuGemvIQInt8.hpp`) dispatches a quantised GEMV for **Q4_K, Q5_K,
+Q6_K, Q8_0**, Q2_K, Q3_K and the IQ types against a Q8_1-quantised activation.
+GigaChat is Q6_K everywhere except `attn_k_b` (Q8_0), and every big matrix
+satisfies its `cols % 256 == 0` requirement:
+
+| matrix | shape | cols % 256 |
+|---|---|---|
+| attn_q | 6144 x 1536 | ok |
+| attn_kv_a_mqa | 576 x 1536 | ok |
+| attn_output | 1536 x 6144 | ok |
+| expert gate/up | 1280 x 1536 | ok |
+| expert down | 1536 x 1280 | ok |
+| shared expert | 1280 x 1536 | ok |
+| attn_v_b (per head) | 192 x 512 | ok |
+| **attn_k_b (per head)** | 512 x **128** | **no — stays on CPU** |
+
+Plan, in order of payoff:
+
+1. A `Deepseek2Gpu` module that keeps persistent device copies of the big
+   matrices (upload once, keyed by host pointer) and exposes a single
+   `gemv(type, hostW, hostX, rows, cols, hostOut)`: quantise the activation to
+   Q8_1 (256-element blocks), launch, copy the `rows` floats back.  Per-token
+   traffic is then ~24 KB per projection instead of tens of MB of weights.
+2. Wire it behind `TINYCODER_DEEPSEEK2_GPU=1` for `attn_q`, `attn_kv_a_mqa`,
+   `attn_output`, the four routed experts and the shared expert — 17 calls per
+   layer, 442 per token.
+3. Keep the latent cache, softmax and the per-head `k_b` absorption on the CPU
+   until the above is measured; the MLA attention kernel is the second step, not
+   the first.
+4. Verify with the text gate (it must still answer "Paris") and the logit probe
+   against the CPU path, then measure with
+   `tinycoder_bench --n-prompts 512 --n-gen 128 --threads 36 --gpu`.
+
+CPU state at the time of writing: decode **1.966 t/s** (from 0.376 at the start
+of the performance work, a 5.2x improvement), gate passing, committed `2e2dc1e`.
+
+For a benchmark row, `benchmarks/gpu/BENCHMARKS-*.md` state that every row is a
+**CUDA build** measured with `pp512`/`tg128`; a CPU-only number does not belong
+in those tables, and only this box (RTX 2080 Ti) is available to measure on. So
+the row should be added once the GPU path exists, not before.
