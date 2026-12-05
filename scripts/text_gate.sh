@@ -55,6 +55,11 @@ MODELS=(
   # The MLA forward is new, so the flag is required until it is load-enabled by
   # default.
   "/data/models/gigachat/GigaChat3.1-10B-A1.8B-q6_K.gguf|Paris|gigachat deepseek2|"
+  # NVIDIA-Nemotron-3.5-Bolt-E4B: gemma4 with per-layer input embeddings, a
+  # per-block SWA/full attention pattern (head 256 vs 512), shared-KV blocks from
+  # block 24 and a final-logit softcap.  It has no GPU path (the CPU reference
+  # runs it), so it can gate but not publish a GPU row.
+  "/data/models/nemotron/NVIDIA-Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf|Paris|nemotron bolt e4b|"
 )
 
 fail=0

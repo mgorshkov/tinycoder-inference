@@ -1673,6 +1673,15 @@ namespace tinycoder {
             }
         }
 
+        {
+            // llama-eval-callback's "result_norm" is the post-final-norm hidden
+            // state and "result_output" the logits before the softcap.
+            char tag[48];
+            std::snprintf(tag, sizeof(tag), "result_norm");
+            sumDbg(tag, hiddenData, static_cast<size_t>(seqLen) * hiddenSize);
+            std::snprintf(tag, sizeof(tag), "result_output");
+            sumDbg(tag, logitsData, static_cast<size_t>(seqLen) * vocabSize);
+        }
         // Apply final logit softcapping (Gemma4 architecture)
         if (config_.architecture == ARCH_GEMMA4 && config_.finalLogitSoftcapping > 0.0f) {
             float cap = config_.finalLogitSoftcapping;
