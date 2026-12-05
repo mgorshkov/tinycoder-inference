@@ -4436,13 +4436,20 @@ namespace tinycoder::gpu {
                     // 128-row tiles to amortise its activation quantisation.
                     // Measured on this box: 1.5B (ffn rows 8,960) loses 6%,
                     // 7B (18,944) gains 4%; the threshold is set between them.
+                    // Re-measured 2026-12-04 on sm_86: the 1.5B shape now wins
+                    // (pp512 14,871 -> 16,901, +13.7%), so it gets a narrow
+                    // exception.  Other arches and shapes keep the old threshold.
                     const bool guFp16Faster =
                             w.ffnGate.f16Twin != nullptr &&
                             !int8GemmPreferred(static_cast<uint32_t>(w.ffnGate.type),
                                                w.ffnGate.rows, w.ffnGate.cols);
+                    const bool iqFfnSm86 =
+                            int8GemmIsSm86() && w.ffnGate.rows == 8960 &&
+                            w.ffnGate.cols == 1536;
                     bool gu8 = false;
                     if (iqGemmF && (H & 511) == 0 &&
-                        w.ffnGate.rows >= 16384 && !guFp16Faster) {
+                        (w.ffnGate.rows >= 16384 || iqFfnSm86) &&
+                        !guFp16Faster) {
                         gu8 = int8Gemm(static_cast<int>(w.ffnGate.type),
                                        w.ffnGate.q, s.norm, s.gate, seqLen,
                                        w.ffnGate.rows, w.ffnGate.cols,
