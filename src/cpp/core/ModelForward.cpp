@@ -1948,8 +1948,10 @@ namespace tinycoder {
                     std::fprintf(stderr, "[mlav] embed[%u] = %.6f %.6f %.6f\n", s, h[0], h[1],
                                  h[2]);
                 rmsNormSIMD(h, x.data(), w.rmsNormAttn.data(), H);
-                mlaQmv(w.attnQ.type, w.attnQ.data.data(), x.data(), w.attnQ.rows,
-                       w.attnQ.cols, q.data());
+                // QuantizedMatrix::matMulVec is the tuned AVX2 GEMV; the Q8_K
+                // helper used here previously was 13 ms per call (0.7 GFLOP/s,
+                // scalar) for a 6144x1536 projection.
+                w.attnQ.matMulVec(x.data(), q.data());
                 mlaQmv(w.mlaKvA.type, w.mlaKvA.data.data(), x.data(), w.mlaKvA.rows,
                        w.mlaKvA.cols, kvA.data());
                 if (layer == 1 && s == 0 && std::getenv("TINYCODER_DUMP_X") != nullptr) {
