@@ -54,6 +54,15 @@ namespace tinycoder::gemma4gpu {
 
         constexpr float kRmsEps = 1e-6f;
 
+        // Q4_K rows are 256 values (144 B) and int8Gemm needs 512 columns, so the
+        // per-layer projection back to hidden (2560 x 256) is uploaded as
+        // 2560 x 512 with a zero block appended to every row.  A zero block
+        // dequantises to 0, so the extra half contributes nothing; it exists only
+        // to satisfy the column contract, which turns 512 per-row GEMVs per layer
+        // into one GEMM.
+        const void *uploadPleProjPad(Resident &R, struct Uploader &U,
+                                     const QuantizedMatrix &q, uint32_t layer);
+
         // Q8_0: 32 values per block, fp16 scale, 32 int8.  Used only for the
         // per-layer model projection, which the checkpoint stores as BF16->f32 and
         // which therefore cannot go through int8Gemm as it arrives.
@@ -182,10 +191,30 @@ namespace tinycoder::gemma4gpu {
             freeOne(R.bPleModel);
             freeOne(R.bPleTok);
             freeOne(R.bPleGate);
+            freeOne(R.bPleProjIn);
             freeOne(R.dQ81);
             freeOne(R.dPos);
 
             R = Resident{};
+        }
+
+        const void *uploadPleProjPad(Resident &R, Uploader &U, const QuantizedMatrix &q,
+                                     uint32_t layer) {
+            if (q.empty() || q.type != 12 || q.cols % 256u != 0) {
+                U.failed = true;
+                U.why = "per-layer projection is not Q4_K with 256-aligned columns";
+                return nullptr;
+            }
+            const uint32_t srcBlocks = q.cols / 256u;// 1
+            const uint32_t dstBlocks = srcBlocks * 2u;
+            const size_t srcRow = static_cast<size_t>(srcBlocks) * 144u;
+            const size_t dstRow = static_cast<size_t>(dstBlocks) * 144u;
+            std::vector<uint8_t> buf(static_cast<size_t>(q.rows) * dstRow, 0);
+            for (uint32_t r = 0; r < q.rows; ++r)
+                std::memcpy(buf.data() + static_cast<size_t>(r) * dstRow,
+                            q.data.data() + static_cast<size_t>(r) * srcRow, srcRow);
+            const std::string what = "blk." + std::to_string(layer) + ".proj(padded)";
+            return U.up(buf.data(), buf.size(), what.c_str());
         }
 
     }// namespace
@@ -356,6 +385,7 @@ namespace tinycoder::gemma4gpu {
             allocF(R.bPleModel, M * ple, "chunk ple model");
             allocF(R.bPleTok, M * ple, "chunk ple tok");
             allocF(R.bPleGate, M * R.nEmbdPerLayer, "chunk ple gate");
+            allocF(R.bPleProjIn, M * 512u, "chunk ple proj in");
             // One Q8_1 row must fit the WIDEST activation this path quantises:
             // the ffn-down input is `ffn` wide (10240 here), not `hidden`.
             const size_t q81Bytes = std::max(
@@ -403,6 +433,7 @@ namespace tinycoder::gemma4gpu {
             b.ffnDown = U.qm(w.ffnDown, (p + "ffn_down").c_str());
             b.pleGate = U.qm(w.perLayerInpGate, (p + "inp_gate").c_str());
             b.pleProj = U.qm(w.perLayerProj, (p + "proj").c_str());
+            b.pleProjPad = uploadPleProjPad(R, U, w.perLayerProj, l);
             b.normAttn = U.f32(w.rmsNormAttn, (p + "attn_norm").c_str());
             b.normPostAttn = U.f32(w.postAttnNorm, (p + "post_attention_norm").c_str());
             b.normFfn = U.f32(w.rmsNormFFN, (p + "ffn_norm").c_str());
@@ -589,6 +620,15 @@ namespace tinycoder::gemma4gpu {
                                               cols, blocksPerRow, static_cast<void *>(st));
         }
 
+        // Same as gemm(), for a weight that was zero-padded to 512 columns: the
+        // block count comes from the padded width, not the original one.
+        bool gemm640(const QuantizedMatrix &w, const void *devW, const float *x, float *out,
+                     uint32_t m, uint32_t rows, uint32_t padCols, cudaStream_t st) {
+            if (w.empty() || w.type != 12 || padCols % 256u != 0) return false;
+            return ::tinycoder::gpu::int8Gemm(12, devW, x, out, m, rows, padCols,
+                                              padCols / 256u, static_cast<void *>(st));
+        }
+
         // Batched per-layer-input combine: `rows` tokens of `ple` values, the
         // per-256 layer slices inside each token row.
         bool launchPleCombineBatch(float *dstPe, const float *modelProj, const float *tokenRow,
@@ -599,11 +639,10 @@ namespace tinycoder::gemma4gpu {
                 return false;
             const uint32_t threads = 256;
             const size_t shBytes = static_cast<size_t>(threads) * sizeof(float);
-            for (uint32_t r = 0; r < rows; ++r)
-                kG4PleCombine<<<ple / nEmbd, threads, shBytes, st>>>(
-                        dstPe + static_cast<size_t>(r) * ple,
-                        modelProj + static_cast<size_t>(r) * ple,
-                        tokenRow + static_cast<size_t>(r) * ple, projNorm, nEmbd, eps);
+            const uint32_t layers = ple / nEmbd;
+            kG4PleCombine<<<layers * rows, threads, shBytes, st>>>(dstPe, modelProj, tokenRow,
+                                                                   projNorm, nEmbd, layers, rows,
+                                                                   eps);
             return cudaGetLastError() == cudaSuccess;
         }
 
@@ -613,6 +652,7 @@ namespace tinycoder::gemma4gpu {
             return Resident::mMax;
         }
 
+        // (definition follows the Uploader struct)
         inline const float *ropeCos(const Resident &R, bool swa) {
             return swa ? R.cosSwa : R.cosFull;
         }
@@ -662,7 +702,7 @@ namespace tinycoder::gemma4gpu {
                 return -1;
             }
             if (!launchPleCombine(R.dPlePe, R.dPleModel, R.dPleTok, R.pleProjNorm, R.nLayers,
-                                  R.nEmbdPerLayer, R.rmsEps, st)) {
+                                  R.nEmbdPerLayer, 1u, R.rmsEps, st)) {
                 err = "PLE combine launch failed";
                 return -1;
             }
@@ -1052,39 +1092,19 @@ namespace tinycoder::gemma4gpu {
                                        R.rmsEps, st))
                     return err = "post-ffn add", -1;
 
-                // Per-layer input block.  The gate is a 256-row GEMM; the projection
-                // back to hidden has only 256 columns, which int8Gemm's 512-column
-                // contract refuses, so it runs as 8-row GEMVs.
+                // Per-layer input block: one gate GEMM, one batched activation that
+                // writes the zero-padded 512-column form, then one projection GEMM
+                // (the padding is what lets int8Gemm take a 256-column matrix).
                 if (!gemm(lw.perLayerInpGate, b.pleGate, R.bHidden, R.bPleGate, m32,
                           R.nEmbdPerLayer, R.hidden, st))
                     return err = "PLE gate GEMM", -1;
-                for (uint32_t r = 0; r < m32; ++r) {
-                    if (!launchGeluMul(R.bPleGate + static_cast<size_t>(r) * R.nEmbdPerLayer,
-                                       R.bPlePe + static_cast<size_t>(r) * ple +
-                                               static_cast<size_t>(l) * R.nEmbdPerLayer,
-                                       R.nEmbdPerLayer, st))
-                        return err = "PLE gate activation", -1;
-                }
-                for (uint32_t r = 0; r < m32; r += 1u) {
-                    const uint32_t rows = 1u;
-                    if (!::tinycoder::gpu::int8Gemv(
-                                static_cast<int>(lw.perLayerProj.type), b.pleProj,
-                                R.bPleGate + static_cast<size_t>(r) * R.nEmbdPerLayer,
-                                R.bBranch + static_cast<size_t>(r) * R.hidden, rows,
-                                R.hidden, R.nEmbdPerLayer, st)) {
-                        if (std::getenv("TINYCODER_GEMMA4_DEBUG") != nullptr) {
-                            size_t fr = 0, tot = 0;
-                            cudaMemGetInfo(&fr, &tot);
-                            std::fprintf(stderr,
-                                         "[g4e] PLE proj refused at r=%u/%u layer=%u "
-                                         "(free %.0f MiB of %.0f, cuda %s)\n",
-                                         r, m32, l, fr / 1048576.0, tot / 1048576.0,
-                                         cudaGetErrorString(cudaGetLastError()));
-                        }
-                        err = "PLE proj GEMV refused";
-                        return -1;
-                    }
-                }
+                if (!launchPleGateMul(R.bPleGate, R.bPlePe, R.bPleProjIn, R.nEmbdPerLayer,
+                                      static_cast<uint32_t>(ple),
+                                      l * R.nEmbdPerLayer, 512u, m32, st))
+                    return err = "PLE gate activation", -1;
+                if (!gemm640(lw.perLayerProj, b.pleProjPad, R.bPleProjIn, R.bBranch, m32,
+                             R.hidden, 512u, st))
+                    return err = "PLE proj GEMM", -1;
                 if (!launchPostNormAdd(R.bHidden, R.bBranch, b.normPlePost, R.hidden, m32,
                                        R.rmsEps, st))
                     return err = "PLE post-norm add", -1;
@@ -1188,14 +1208,15 @@ namespace tinycoder::gemma4gpu {
 
     bool launchPleCombine(float *dstPe, const float *modelProj, const float *tokenRow,
                           const float *projNorm, uint32_t nLayers, uint32_t nEmbd,
-                          float eps, cudaStream_t st) {
+                          uint32_t rows, float eps, cudaStream_t st) {
         if (dstPe == nullptr || modelProj == nullptr || tokenRow == nullptr ||
-            projNorm == nullptr || nLayers == 0 || nEmbd == 0)
+            projNorm == nullptr || nLayers == 0 || nEmbd == 0 || rows == 0)
             return false;
         constexpr uint32_t kThreads = 256;
         const size_t shBytes = static_cast<size_t>(kThreads) * sizeof(float);
-        kG4PleCombine<<<nLayers, kThreads, shBytes, st>>>(dstPe, modelProj, tokenRow,
-                                                          projNorm, nEmbd, eps);
+        kG4PleCombine<<<nLayers * rows, kThreads, shBytes, st>>>(dstPe, modelProj, tokenRow,
+                                                                 projNorm, nEmbd, nLayers, rows,
+                                                                 eps);
         return cudaGetLastError() == cudaSuccess;
     }
 
@@ -1263,6 +1284,19 @@ namespace tinycoder::gemma4gpu {
         if (w == nullptr || x == nullptr || out == nullptr || rows == 0 || cols == 0)
             return false;
         kG4F32MatVec<<<rows, 128, 0, st>>>(w, x, out, rows, cols);
+        return cudaGetLastError() == cudaSuccess;
+    }
+
+    bool launchPleGateMul(const float *gate, const float *pe, float *dst, uint32_t nEmbd,
+                          uint32_t pleStride, uint32_t layerBase, uint32_t padCols,
+                          uint32_t rows, cudaStream_t st) {
+        if (gate == nullptr || pe == nullptr || dst == nullptr || nEmbd == 0 || rows == 0 ||
+            padCols < nEmbd)
+            return false;
+        const uint32_t total = rows * padCols;
+        const uint32_t threads = 256;
+        kG4PleGateMul<<<(total + threads - 1u) / threads, threads, 0, st>>>(
+                gate, pe, dst, nEmbd, pleStride, layerBase, padCols, rows);
         return cudaGetLastError() == cudaSuccess;
     }
 

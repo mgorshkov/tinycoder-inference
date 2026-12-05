@@ -292,7 +292,7 @@ TEST(Gemma4GpuTest, PleCombineMatchesCpu) {
     cudaMemcpy(dp, proj.data(), nLayers * nEmbd * 4, cudaMemcpyHostToDevice);
     cudaMemcpy(dt, tok.data(), nLayers * nEmbd * 4, cudaMemcpyHostToDevice);
     cudaMemcpy(dn, pn.data(), nEmbd * 4, cudaMemcpyHostToDevice);
-    ASSERT_TRUE(tinycoder::gemma4gpu::launchPleCombine(dd, dp, dt, dn, nLayers, nEmbd, eps, 0));
+    ASSERT_TRUE(tinycoder::gemma4gpu::launchPleCombine(dd, dp, dt, dn, nLayers, nEmbd, 1u, eps, 0));
     cudaStreamSynchronize(0);
     std::vector<float> got(nLayers * nEmbd);
     cudaMemcpy(got.data(), dd, nLayers * nEmbd * 4, cudaMemcpyDeviceToHost);

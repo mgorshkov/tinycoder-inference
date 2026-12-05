@@ -142,15 +142,44 @@ namespace tinycoder::gemma4gpu {
         gate[i] = g * up[i];
     }
 
+    /// Per-layer input gate, batched and zero-padded in one pass:
+    ///   dst[row][c] = gelu(gate[row][c]) * pe[row][layerBase + c]   for c < nEmbd
+    ///   dst[row][c] = 0                                             beyond nEmbd
+    /// The padding is what lets the 256-column projection back to hidden run as an
+    /// int8Gemm (which requires 512 columns).
+    __global__ void kG4PleGateMul(const float *__restrict__ gate, const float *__restrict__ pe,
+                                  float *__restrict__ dst, uint32_t nEmbd, uint32_t pleStride,
+                                  uint32_t layerBase, uint32_t padCols, uint32_t rows) {
+        const uint32_t total = rows * padCols;
+        const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+        if (i >= total) return;
+        const uint32_t row = i / padCols;
+        const uint32_t c = i - row * padCols;
+        if (c >= nEmbd) {
+            dst[i] = 0.0f;
+            return;
+        }
+        const float v = gate[static_cast<size_t>(row) * nEmbd + c];
+        const float g =
+                0.5f * v * (1.0f + tanhf(0.7978845608028654f * (v + 0.044715f * v * v * v)));
+        dst[i] = g * pe[static_cast<size_t>(row) * pleStride + layerBase + c];
+    }
+
     /// Per-layer inputs: for each layer slice,
     ///   pe = rms(modelProj_slice) * projNorm / sqrt(2) + tokenRow * sqrt(nEmbd)/sqrt(2)
     __global__ void kG4PleCombine(float *__restrict__ dstPe, const float *__restrict__ modelProj,
                                   const float *__restrict__ tokenRow,
                                   const float *__restrict__ projNorm, uint32_t nEmbd,
-                                  float eps) {
+                                  uint32_t layers, uint32_t rows, float eps) {
         extern __shared__ float sh[];
-        const uint32_t l = blockIdx.x;
-        const float *src = modelProj + static_cast<size_t>(l) * nEmbd;
+        // One block per (row, layer slice): the whole chunk is one launch.
+        const uint32_t idx = blockIdx.x;
+        if (idx >= layers * rows) return;
+        const uint32_t row = idx / layers;
+        const uint32_t l = idx - row * layers;
+        const size_t ple = static_cast<size_t>(layers) * nEmbd;
+        const float *src = modelProj + static_cast<size_t>(row) * ple +
+                           static_cast<size_t>(l) * nEmbd;
         float acc = 0.0f;
         for (uint32_t i = threadIdx.x; i < nEmbd; i += blockDim.x) {
             const float v = src[i];
@@ -165,8 +194,9 @@ namespace tinycoder::gemma4gpu {
         const float rms = rsqrtf(sh[0] / static_cast<float>(nEmbd) + eps);
         const float projScale = 0.70710678f;
         const float tokScale = sqrtf(static_cast<float>(nEmbd)) * projScale;
-        float *dst = dstPe + static_cast<size_t>(l) * nEmbd;
-        const float *tok = tokenRow + static_cast<size_t>(l) * nEmbd;
+        float *dst = dstPe + static_cast<size_t>(row) * ple + static_cast<size_t>(l) * nEmbd;
+        const float *tok = tokenRow + static_cast<size_t>(row) * ple +
+                           static_cast<size_t>(l) * nEmbd;
         for (uint32_t i = threadIdx.x; i < nEmbd; i += blockDim.x)
             dst[i] = src[i] * rms * projNorm[i] * projScale + tok[i] * tokScale;
     }
@@ -354,9 +384,12 @@ namespace tinycoder::gemma4gpu {
     bool launchPostNormAdd(float *residual, const float *branch, const float *w, uint32_t n,
                            uint32_t rows, float eps, cudaStream_t st);
     bool launchGeluMul(float *gate, const float *up, uint32_t n, cudaStream_t st);
+    bool launchPleGateMul(const float *gate, const float *pe, float *dst, uint32_t nEmbd,
+                          uint32_t pleStride, uint32_t layerBase, uint32_t padCols,
+                          uint32_t rows, cudaStream_t st);
     bool launchPleCombine(float *dstPe, const float *modelProj, const float *tokenRow,
-                          const float *projNorm, uint32_t nLayers, uint32_t nEmbd, float eps,
-                          cudaStream_t st);
+                          const float *projNorm, uint32_t nLayers, uint32_t nEmbd,
+                          uint32_t rows, float eps, cudaStream_t st);
     bool launchHeadNorm(float *x, const float *w, uint32_t heads, uint32_t headDim,
                         uint32_t rows, float eps, cudaStream_t st);
     bool launchSoftcap(float *logits, uint32_t n, float cap, cudaStream_t st);
