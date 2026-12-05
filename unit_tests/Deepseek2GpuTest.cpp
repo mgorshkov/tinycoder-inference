@@ -204,3 +204,103 @@ TEST(Deepseek2GpuTest, RefusesColumnCountNotMultipleOf256) {
     EXPECT_FALSE(tinycoder::deepseek2gpu::gemv(GGML_TYPE_Q8_0, weights.data(), 64, 128,
                                                x.data(), out.data()));
 }
+
+// MLA decode attention on the absorbed head geometry: Q/K 576 wide, V 512 wide,
+// one query per head against a cache of `positions` rows.  Reference is a plain
+// fp32 softmax attention; the kernel is float, so this is exact up to the order
+// of the float sums -- and finiteness is asserted first, because a tolerance
+// comparison cannot see NaN.
+TEST(Deepseek2GpuTest, MlaAttnDecodeMatchesCpuReference) {
+    if (!tinycoder::deepseek2gpu::available()) {
+        if (std::getenv("TINYCODER_REQUIRE_GPU") != nullptr)
+            FAIL() << "TINYCODER_REQUIRE_GPU is set but no GPU path is available";
+        GTEST_SKIP() << "no CUDA device in this build";
+    }
+    const uint32_t nHeads = 4, nKV = 1, positions = 5, QK = 576, V = 512;
+    const uint32_t cachePos = positions - 1;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(QK));
+
+    std::mt19937 rng(4242);
+    std::uniform_real_distribution<float> d(-1.0f, 1.0f);
+    std::vector<float> q(nHeads * QK), k(positions * nKV * QK), v(positions * nKV * V);
+    for (auto &x: q) x = d(rng);
+    for (auto &x: k) x = d(rng);
+    for (auto &x: v) x = d(rng);
+
+    std::vector<float> gpu(nHeads * V, 0.0f);
+    ASSERT_TRUE(tinycoder::deepseek2gpu::mlaAttnDecode(q.data(), nHeads, k.data(), v.data(),
+                                                       nKV, positions, cachePos, scale,
+                                                       gpu.data(), V));
+    for (uint32_t i = 0; i < nHeads * V; ++i)
+        ASSERT_TRUE(std::isfinite(gpu[i])) << "non-finite at " << i;
+
+    // CPU reference: causal (0..cachePos) softmax attention over one KV head.
+    double maxAbs = 0.0;
+    for (uint32_t h = 0; h < nHeads; ++h) {
+        std::vector<double> sc(cachePos + 1);
+        double mx = -1e30;
+        for (uint32_t p = 0; p <= cachePos; ++p) {
+            double acc = 0.0;
+            for (uint32_t e = 0; e < QK; ++e)
+                acc += static_cast<double>(q[h * QK + e]) * k[p * QK + e];
+            sc[p] = acc * scale;
+            mx = std::max(mx, sc[p]);
+        }
+        double sum = 0.0;
+        for (auto &x: sc) {
+            x = std::exp(x - mx);
+            sum += x;
+        }
+        for (uint32_t e = 0; e < V; ++e) {
+            double acc = 0.0;
+            for (uint32_t p = 0; p <= cachePos; ++p)
+                acc += sc[p] * static_cast<double>(v[p * V + e]);
+            const double ref = acc / sum;
+            maxAbs = std::max(maxAbs, std::fabs(static_cast<double>(gpu[h * V + e]) - ref));
+        }
+    }
+    EXPECT_LT(maxAbs, 1e-3) << "maxAbs vs CPU reference";
+    tinycoder::deepseek2gpu::clear();
+}
+
+// The resident path must agree with the one-shot launcher: same geometry, same
+// cache contents, one written per position through kvStoreRow vs one uploaded in
+// a single array.  This is the check that lets the decode loop switch to the
+// persistent cache without changing what the model computes.
+TEST(Deepseek2GpuTest, KvAttendMatchesOneShotLauncher) {
+    if (!tinycoder::deepseek2gpu::available()) {
+        if (std::getenv("TINYCODER_REQUIRE_GPU") != nullptr)
+            FAIL() << "TINYCODER_REQUIRE_GPU is set but no GPU path is available";
+        GTEST_SKIP() << "no CUDA device in this build";
+    }
+    const uint32_t nHeads = 4, positions = 6, QK = 576, V = 512;
+    const uint32_t cachePos = positions - 1, layer = 0;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(QK));
+    std::mt19937 rng(777);
+    std::uniform_real_distribution<float> d(-1.0f, 1.0f);
+    std::vector<float> q(nHeads * QK), k(positions * QK), v(positions * V);
+    for (auto &x: q) x = d(rng);
+    for (auto &x: k) x = d(rng);
+    // MLA's defining structure: V IS the 512-float latent half of each K row, so
+    // these two cannot be independent.  A test that made them independent would
+    // be asking the resident path to read two different things from one row.
+    for (uint32_t p = 0; p < positions; ++p)
+        for (uint32_t e = 0; e < V; ++e) v[p * V + e] = k[p * QK + e];
+
+    std::vector<float> oneShot(nHeads * V, 0.0f), resident(nHeads * V, 0.0f);
+    ASSERT_TRUE(tinycoder::deepseek2gpu::mlaAttnDecode(q.data(), nHeads, k.data(), v.data(), 1,
+                                                       positions, cachePos, scale,
+                                                       oneShot.data(), V));
+    ASSERT_TRUE(tinycoder::deepseek2gpu::kvInit(1, positions));
+    // Store each position's 576-float row ([512 latent | 64 rope]); V below reads
+    // the first 512 floats of that same row.
+    for (uint32_t p = 0; p < positions; ++p)
+        ASSERT_TRUE(tinycoder::deepseek2gpu::kvStoreRow(layer, p, k.data() + p * QK));
+    ASSERT_TRUE(tinycoder::deepseek2gpu::kvAttend(layer, q.data(), nHeads, positions, cachePos,
+                                                  scale, resident.data()));
+    for (uint32_t i = 0; i < nHeads * V; ++i) {
+        ASSERT_TRUE(std::isfinite(resident[i])) << "non-finite at " << i;
+        EXPECT_NEAR(resident[i], oneShot[i], 1e-4) << "element " << i;
+    }
+    tinycoder::deepseek2gpu::clear();
+}

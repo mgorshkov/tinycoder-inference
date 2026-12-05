@@ -17,6 +17,37 @@ namespace tinycoder::deepseek2gpu {
         return false;
     }
 
+    bool headBatchGemv(uint32_t /*type*/, const void * /*hostWeights*/,
+                       uint32_t /*nHeads*/, uint32_t /*rows*/, uint32_t /*cols*/,
+                       const float * /*hostX*/, float * /*hostOut*/) {
+        return false;
+    }
+
+    bool headBatchGemvPadded(uint32_t, const void *, uint32_t, uint32_t, uint32_t,
+                             uint32_t, const float *, float *) {
+        return false;
+    }
+
+    bool expertBatchGemv(uint32_t, const void *, uint32_t, uint32_t, const int32_t *,
+                         uint32_t, uint32_t, const float *, float *) {
+        return false;
+    }
+
+    bool mlaAttnDecode(const float *, uint32_t, const float *, const float *, uint32_t,
+                       uint32_t, uint32_t, float, float *, uint32_t) {
+        return false;
+    }
+
+    bool kvInit(uint32_t, uint32_t) { return false; }
+    bool kvStoreRow(uint32_t, uint32_t, const float *) { return false; }
+    bool kvAttend(uint32_t, const float *, uint32_t, uint32_t, uint32_t, float, float *) {
+        return false;
+    }
+
+    bool kvAttendDev(uint32_t, const float *, uint32_t, uint32_t, uint32_t, float, float *) {
+        return false;
+    }
+
     void clear() {}
 
 }// namespace tinycoder::deepseek2gpu

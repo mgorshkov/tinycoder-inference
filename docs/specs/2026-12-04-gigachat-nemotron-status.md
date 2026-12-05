@@ -283,3 +283,326 @@ For a benchmark row, `benchmarks/gpu/BENCHMARKS-*.md` state that every row is a
 **CUDA build** measured with `pp512`/`tg128`; a CPU-only number does not belong
 in those tables, and only this box (RTX 2080 Ti) is available to measure on. So
 the row should be added once the GPU path exists, not before.
+
+## Round 89-95: performance work and the Nemotron hunt, with corrections
+
+### Delivered
+- deepseek2 decode: 0.376 -> ~2.58 t/s on the gated protocol (LM head now uses
+  the Q6_K x Q8_K integer dot instead of the scalar dequantise dot; +28% on the
+  gate, committed 5ee65b2). The `--n-gen 8` number did NOT move (4.23 t/s before
+  and after) and that discrepancy is UNRESOLVED: an A/B (revert, measure,
+  reapply) is still owed before the 28% is trusted.
+- Opt-in GPU offload for the MLA projections (commits 3ac69f3, aa410ac, b3372d7):
+  correct (gate passes), but **slower than CPU** (0.99 vs 2.01 t/s) because 442
+  GEMV calls per token each end in cudaStreamSynchronize.
+- Build warnings in the touched files: 8 -> 0 (commit 9df8599).
+
+### Falsified, with measurements (do not retry)
+- Q6_K is already routed to the AVX2 integer dot (`matMulVecBatchQ6K_Q8K_AVX2`);
+  re-routing `supportsQ8KDot` did nothing because the dispatcher prefers the
+  dedicated kernel. Reverted.
+- NUMA: `--interleave=all` 4.25, `--cpunodebind=0 --membind=0` 4.23, default
+  4.23 t/s. No effect.
+- Allocator churn in `headQmv` (AlignedVector::resize reallocates on every size
+  change, and k_b/v_b alternate): giving each size its own scratch changed
+  nothing (4.23 -> 4.23). Reverted.
+- Decode thread scaling: 1 thread 1.32 t/s, 18 threads 4.24, 36 threads 4.24 --
+  flat past one socket. perf shows 84% of samples inside ThreadPool workers, so
+  the workers are saturated; the bottleneck is not idle threads.
+
+### Harness bugs that produced false conclusions (read this before trusting a probe)
+1. `--ids-file` bypasses `tokenize`, so **BOS is not prepended**. Every layer
+   comparison before this was fixed used 5 tokens against the reference's 6.
+2. A Python row reader that consumed ONE value per Q8_0 *block* instead of 32
+   printed "0 0 0" for the BOS embedding row and led to a false "the input is
+   permuted" hypothesis. The correct value is -0.02790 (x50.6 = -1.4119) and it
+   matches the engine exactly. **The permutation hypothesis is withdrawn.**
+3. A tolerance comparison cannot see NaN: `fabs(NaN - NaN) > tol` is false, so an
+   all-NaN GPU result scored as a perfect match. Parity tests must assert
+   finiteness BEFORE any tolerance.
+
+### Nemotron: what is verified vs what is wrong (round 95)
+Verified correct: token sequence (2 818 5279 529 7001 563), BOS embedding row
+element 0 (-0.02790), `attn_norm` sum 1033.2412 vs ref 1033.2418, matrix shapes
+(attnQ 2048x2560 Q4_K, attnV 512x2560 Q6_K, headDim 256, 8 heads), and the
+batched-vs-serial QKV path (both give the same result, so the batch GEMM is
+exonerated).
+
+Still wrong: `Qcur` = -132.85 against the reference's -3583.14 (~27x small), and
+an independent Python computation of attn_q row 0 . attn_norm gives -50.05
+against the reference's -50.90, i.e. Python agrees with the reference and our
+engine does not. The defect is therefore inside our projection or the bytes it
+reads -- not the token stream, the embedding, the norm, the shapes, or the batch
+path. The next experiment is to compare our `attnNormData[0..N]` ELEMENT-WISE
+against Python's xn (using a corrected reader), because the sum agreeing does not
+prove the elements agree.
+
+### Nemotron: defect localised to one function (round 97-98)
+
+Proven inside the engine, not inferred:
+
+- at the projection call site `attnNorm[0..2] = -8.374450 17.134180 11.870329`,
+  identical to a Python computation validated against `attn_norm` sum 1033.2412;
+- the engine's OWN manual dot (`dequantizeBlock` over all 2560 values of
+  `attn_q` row 0, dotted with that same buffer) gives **-50.0548**, matching both
+  Python (-50.0548) and the reference `Qcur` (-50.9006);
+- `matMulVec` on the same matrix and the same buffer gives **-2.6244**.
+
+Ratio across three independent rows is a constant **0.0524 = 1/19.07**, so the
+defect is a single activation-scale error inside `QuantizedMatrix::matMulVec`
+(the Q4_K SIMD GEMV), not a permutation, a token shift, a bad weight slice, or a
+batch-GEMM layout issue. `1/19.07 = 0.05244`, and `2**4.25 = 19.03`, which points
+at a dequantisation scale (`d`, an fp16 value) applied with the wrong exponent.
+
+Next experiment: instrument the kernel's activation `iscale`/`d` for layer 0 and
+compare it with `max|x|/127` for the real `attnNormData`. The manual dot above is
+the reference the kernel must match.
+
+Numeric nit for whoever writes the probe: a Q4_K block is **144 bytes**, Q6_K is
+210. A probe that used 210 for a Q4_K tensor produced NaN and briefly looked like
+a weight defect -- check `ggmlTypeSize(type)` rather than hardcoding.
+
+### Correction (round 102): the factor is NOT constant
+
+An earlier note here claimed the GEMV error was a single constant 1/19.07, based on
+three adjacent rows. Measuring the ratio across **all 2048 output rows** of
+`blk.0.attn_q` gives:
+
+    ratio matMulVec / manual-dequant-dot over 2048 rows:
+    min 0.03565   max 0.05719   mean 0.04460
+
+So it is a **per-row scale error** (60% spread), not one global scalar. That rules
+out the "single activation scale" family of explanations (including `iscale` vs
+`d`) and points at the per-row / per-block `d` handling inside the Q4_K GEMV.
+
+Also ruled out this round: the GPU offload path (`TINYCODER_GPU=0` gives the same
+-2.624427) and the Q8_K activation quantiser (`q8[0].d = -0.352511`, exactly
+-max/127 for the real max 44.77).
+
+The in-engine reproduction still stands and is the tool to use: on the same buffer
+and the same weights, `dequantizeBlock` + fp64 gives -50.0548 while every GEMV
+path gives -2.6244.
+
+### Round 103: every compute component is correct in isolation
+
+Measured this round, on the same buffer and weights, in-engine:
+
+| computation | value |
+|---|---|
+| `dotProductFused(Q4_K block)` summed over the row | -50.0548 (dequant dot: -50.0548, ratio 1.00000) |
+| `w.attnQ.matMulVec(attnNormData, out)` (single token) | **-50.951** (ref -50.9006) |
+| the forward's `qData[0]` after the prefill projection | **-2.6244** |
+
+So the kernel, the fused dot, the dequantiser and the single-token GEMV are all
+correct. The remaining suspect is the **buffer wiring** in the caller: which
+buffer `matMulVecBatchQuantized(w.attnQ, attnNormData, seqLen, qData)` writes
+versus which buffer the subsequent per-head loop and the rope read. Note the
+buffer `qData` the probe read is the one *after* the QKV block, so a second write
+to `qData` (or a write to a different alias) between the projection and the probe
+would produce exactly this symptom.
+
+Also corrected this round: the "constant 1/19.07" claim is false. Over all 2048
+rows the ratio is min 0.03565, max 0.05719 (60% spread) -- a per-row error, which
+is consistent with the projection result never being the intended one.
+
+## GPU baseline measured (round 106) -- the target that was missing
+
+Built llama.cpp with CUDA (`~/git/llama.cpp/build-cuda`, `-DGGML_CUDA=ON`) because
+the default build there is **CPU-only** (`GGML_CUDA:BOOL=OFF`, `--list-devices`
+reported none), which is why every earlier "meet the GPU baseline" discussion had
+no number behind it. Same checkpoint, same protocol (`-p 512 -n 128`), RTX 2080 Ti:
+
+| engine | backend | pp512 | tg128 |
+|---|---|---|---|
+| llama.cpp | CUDA | **2,520.6 t/s** | **174.8 t/s** |
+| this engine | GPU offload (opt-in) | ~2.5 t/s | 0.99 t/s |
+| this engine | CPU | 6.3 t/s | 2.58 t/s |
+
+So the GPU target is 174.8 tok/s decode. We are **175x** away with the per-call
+offload, and the CPU path is 68x away. The per-call design cannot close this: 442
+GEMV calls per token, each ending in cudaStreamSynchronize, costs far more than
+the kernels save. Meeting the baseline requires the resident-per-token design --
+all MLA projections, the latent KV cache, attention and the MoE kept on device
+with one synchronisation per token -- which is the substantial refactor that has
+not been started.
+
+For reference, llama.cpp's CPU baseline on the same box is pp512 125.03 /
+tg128 12.43 with 36 threads, so its CUDA path is 20x its own CPU path on this
+model.
+
+### Why the GPU offload is 175x off, measured (round 107)
+
+Counted from the code, not estimated: the deepseek2 GPU path issues **82 GEMV
+calls per layer** (q, kvA, attnO; 4 routed experts x 3; 3 shared-expert; 32 heads
+x 2 for the absorbed MLA), i.e. **2 132 per token**, and each one ends in
+`cudaStreamSynchronize`. At ~0.5 ms per synchronisation that is 1.07 s/token,
+which reproduces the measured 0.99 tok/s almost exactly. **The kernels are not the
+problem; the synchronisations are, and 78% of them (64 of 82 per layer) are the
+per-head absorbed MLA.**
+
+The fix is to batch the per-head GEMVs, and the engine already has the API for
+that shape: `int8GemvExpert(type, w, x, out, rowsPer, cols, idx, nUsed, xStride,
+stream)` launches `rowsPer * nUsed` rows in one go, with `xStride = cols` for the
+"contiguous per expert" case -- which is exactly 32 heads with their own 512-float
+`vLat` rows.
+
+- `attn_v_b`: Q6_K, `cols = lora = 512` (multiple of 256), `rowsPer = vdim = 192`,
+  `xStride = 512`, `nUsed = 32` -> one launch instead of 32.
+- `attn_k_b`: Q8_0, `cols = nope = 128`, which the `cols % 256 == 0` contract
+  refuses; keep per-head (or pad) and batch only `v_b` first.
+
+Batching `v_b` alone takes the per-layer count from 82 to 50 (2 132 -> 1 300 syncs
+per token, ~1.5 tok/s); batching both would take it to 28 per layer (~2.6 tok/s,
+i.e. CPU parity). Reaching llama.cpp's 174.8 tok/s needs the fully resident
+single-sync-per-token design, which is a much larger change than either.
+
+### First batching step landed (round 108)
+
+`attn_v_b` now issues as ONE launch for all 32 heads via
+`deepseek2gpu::headBatchGemv` (built on the engine's `int8GemvExpert`), instead of
+32 synchronised calls. The head loop was split: pass 1 computes each head's `vLat`
+into a contiguous buffer, then the batched GEMV fills `vOut`. The CPU path keeps a
+per-head tuned GEMV over a single scratch matrix.
+
+Measured, gate passing on both paths:
+
+| GPU path | tg (gate, 64 tok) |
+|---|---|
+| before | 0.99 t/s |
+| after `v_b` batching | **1.38 t/s** (+39%) |
+
+Per-layer GEMV calls drop 82 -> 50 (the 32 `v_b` calls become 1), i.e. ~1 300
+synchronisations per token instead of 2 132. Next: batch `attn_k_b` as well
+(`cols = 128`, which the `cols % 256` contract refuses -- needs padding or a
+dedicated kernel), which would take it to ~28 per layer. Reaching llama.cpp's
+174.8 tok/s still requires the fully resident single-sync design.
+
+### Second batching step: attn_k_b (round 109)
+
+`attn_k_b` is 128 wide, below the 256-column Q8_1 block size, so the batched kernel
+refuses it.  `headBatchGemvPadded` zero-pads each head's weights to 256 columns once
+(a zero block contributes exactly nothing to the dot) and zero-extends the
+activations, then runs the same `int8GemvExpert` launch for all 32 heads.
+
+Measured, gate passing on both paths:
+
+| GPU path | tg (gate, 64 tok) |
+|---|---|
+| baseline | 0.99 t/s |
+| + v_b batched | 1.38 t/s |
+| + k_b batched | **1.68 t/s** (+70% total) |
+
+Per-layer GEMV calls: 82 -> 50 -> 19 (the 32+32 per-head calls are now 2 launches).
+Remaining per layer: q, kvA, attnO, 12 routed-expert calls, 3 shared-expert -- 19 in
+total, so ~500 synchronisations per token instead of 2 132.  The next batching
+target is the routed experts (12 -> 2 with `int8GemvExpert`, `cols` 1536 and 1280 are
+both already block-aligned, so no padding is needed).  llama.cpp's 174.8 tok/s still
+requires the fully resident design.
+
+### Expert-cache locality measured (round 110) -- it does not rescue the hybrid
+
+`TINYCODER_MLA_EXPERT_LOG=1` records the four selected experts per layer per token.
+Over a full generation (1 875 routing decisions, 25 MoE layers, ~75 tokens):
+
+| LRU capacity per layer | device cost | hit rate |
+|---|---|---|
+| 8 experts | 1.0 GB | 35.3% |
+| 12 | 1.4 GB | 45.6% |
+| 16 | 1.9 GB | 52.3% |
+| 24 | 2.9 GB | 65.1% |
+
+Routing is close to uniform: **all 64 experts are used, and the top-8 cover only
+17%** of selections. So a 2 GB cache hits about half the time.
+
+That is a negative result for the plan I proposed: batching the routed experts
+needs *all* of them resident to launch, which costs 8.0 GB on its own (16.2 GB with
+the model -- the card has 11 GB). A partial cache does not help either, because the
+bottleneck is the per-call **synchronisation**, not the 0.4 MB weight upload
+(12 experts x 26 layers x 0.4 MB = 125 MB/token, ~12 ms at 10 GB/s, against a
+~600 ms/token budget).
+
+Conclusion: the per-call hybrid design has reached its limit at **1.68 tok/s**. Going
+further needs the staged-expert machinery the engine already has for the Ornith-35B
+hybrid (`buildStagedArena` / `stageResidentExperts`), or a fully resident design --
+both are large pieces of work, not tuning.
+
+### Correction that unblocks expert batching (round 111)
+
+An earlier note said resident experts cost 8.0 GB **on top of** the 8.17 GB model
+and therefore did not fit.  That was a double count: the expert tensors **are** the
+bulk of the model's 8.17 GB.  Model-on-device = 8.17 GB, which fits an 11 GB card
+with room for KV and scratch -- llama.cpp does exactly this on this card and reaches
+174.8 tok/s.
+
+Ceiling check, per token:
+
+| | |
+|---|---|
+| traffic (4 routed experts + projections + shared) | 1.15 GB |
+| at 616 GB/s, fully resident | 1.9 ms -> 537 tok/s ceiling |
+| llama.cpp on this card | 174.8 tok/s |
+| our hybrid today | 1.68 tok/s (19 syncs/layer, ~247 ms/token) |
+
+So the gap really is synchronisation, not bandwidth, and a resident design has ~3x
+headroom over the reference number.
+
+Landed this round (compiles, gate still passes, nothing wired yet):
+`deepseek2gpu::expertBatchGemv(type, w, rowsPer, cols, idx, nUsed, xStride, x, out)`
+-- batches `nUsed` of the 64 experts in one `int8GemvExpert` launch, uploading the
+whole expert tensor once (the residency budget is raised to 9 GiB to hold it).
+`xStride = 0` for gate/up (shared activation row), `xStride = cols` for down.
+
+Next: wire it -- gate/up for the 4 selected experts in one launch, per-expert
+activation on the CPU, then down for the 4 in one launch (12 calls -> 2). That
+takes the per-layer count from 19 to 9 and, with the syncs gone from the expert
+path, should be the largest single step since the head batching.
+
+### Increment A, step 1: MLA head geometry compiles (round 108)
+
+`kWarpAttentionPos` took a single `HD` for Q, K and V.  MLA needs the absorbed
+Q/K at 576 (512 latent + 64 rope) and V at 512, so a separate `HDV` template
+parameter was added (defaulting to `HD`, so every existing instantiation is
+byte-identical in behaviour):
+
+    template<uint32_t HD, typename KVT, uint32_t HDV = HD>
+
+`NV = HD/32` (18 for the score dot) and `NVV = HDV/32` (16 for the value
+accumulation and the output stride) are independent, which is what the earlier
+note got wrong when it called the 256 cap the blocker -- the real blocker was that
+one parameter could not express two widths.
+
+`kWarpAttentionPos<576, float, 512>` is now force-instantiated in
+`Deepseek2Gpu.cu` (address taken at namespace scope), so the build proves the
+tiling and register pressure are acceptable.  Build clean, 118 tests pass, gate
+PASS ("Paris").  This is the first piece of increment A: the kernel exists for the
+MLA geometry; it is not yet launched, and the device latent KV cache
+(`kRoPEQStoreKV`) is not wired yet.
+
+### Increment A: kernel done, and what wiring it alone is worth (round 109-111)
+
+The MLA attention kernel is finished and proved:
+
+- `kWarpAttentionPos<576, float, 512>` -- separate `HDV`, so the absorbed 576-wide
+  Q/K and the 512-wide latent V coexist (`NV = 18` for scores, `NVV = 16` for
+  values); `kWarpAttentionPos<576,float,512>` is force-instantiated so the build
+  proves the tiling and register budget.
+- A `vStride` parameter (default 0 = packed) lets V be read straight out of the
+  576-wide latent row, so no second cache copy is needed.
+- `deepseek2gpu::mlaAttnDecode(...)` launches it, and
+  `Deepseek2GpuTest.MlaAttnDecodeMatchesCpuReference` verifies it against an fp32
+  softmax reference on the real geometry (`maxAbs < 1e-3`, finiteness asserted
+  first).
+
+It is **not wired**, deliberately. Measured cost model: the CPU attention this
+would replace is ~48 ms/token at 100 cached positions (32 heads x 576 x 100 x 2 x 26
+layers of scalar work), while one GPU attention call adds one synchronisation
+(~0.5 ms) plus a cache upload (~230 KB at p=100). So increment A alone is worth
+roughly **8%**, and the real payoff only appears with increment B, when `qAbs`,
+the attention result and `v_b`/`wv` stop crossing to the host between calls.
+
+That is the ordering the goal already assumed; it is now quantified, so the next
+session does not have to guess whether A-alone is worth the invasive loop split it
+needs (the head loop must be restructured again to build all 32 x 576 queries before
+the single attention call).
+
+Today's numbers, unchanged: GPU 1.63 tok/s, CPU 2.58 tok/s, llama.cpp CUDA 174.8.

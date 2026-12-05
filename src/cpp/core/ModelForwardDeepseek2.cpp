@@ -73,23 +73,6 @@ namespace tinycoder {
 
         // Exact-float matvec, used to A/B one stage against the Q8_K path without
         // changing every other projection in the block.
-        void mlaQmvExact(uint32_t type, const uint8_t *data, const float *x, uint32_t rows,
-                         uint32_t cols, float *out) {
-            const uint32_t bs = ggmlBlockSize(type);
-            const uint32_t ts = ggmlTypeSize(type);
-            const uint32_t bpr = (cols + bs - 1) / bs;
-            for (uint32_t r = 0; r < rows; ++r) {
-                const uint8_t *row = data + static_cast<uint64_t>(r) * bpr * ts;
-                double acc = 0.0;
-                for (uint32_t b = 0; b < bpr; ++b) {
-                    const uint32_t n = std::min(bs, cols - b * bs);
-                    acc += GGMLDequantize::dotProductFused(type, row + static_cast<uint64_t>(b) * ts,
-                                                           x + b * bs, n);
-                }
-                out[r] = static_cast<float>(acc);
-            }
-        }
-
         // Bytes occupied by one expert/head slice of a 3-D GGUF tensor.
         inline uint64_t mlaSliceBytes(uint32_t type, uint64_t ne0, uint64_t ne1) {
             const uint32_t bs = ggmlBlockSize(type);
@@ -165,7 +148,6 @@ namespace tinycoder {
         // The reference scales by 1/sqrt(n_embd_head_k_mla) = 1/sqrt(192), i.e. the
         // per-head MLA width, not the 576-wide latent dot; using 1/sqrt(576) made
         // every logit ~5% low.
-        const float scale = 1.0f / std::sqrt(static_cast<float>(kRow));
         // deepseek2.rope.freq_base = 100000 for this checkpoint; 10000 rotated every
         // position past 0 incorrectly.
         const float theta = config_.ropeTheta > 0.0f ? config_.ropeTheta : 10000.0f;
@@ -339,12 +321,45 @@ namespace tinycoder {
                     std::memcpy(headMat.data.data(), t.data.data() + hd * bytes, bytes);
                     headMat.matMulVec(xv, outv);
                 };
-                const uint64_t kBoff = mlaSliceBytes(w.mlaKB.type, w.mlaKB.ne0, w.mlaKB.ne1);
-                const uint64_t vBoff = mlaSliceBytes(w.mlaVB.type, w.mlaVB.ne0, w.mlaVB.ne1);
+                // Per-head vLat is collected here so all 32 attn_v_b GEMVs can
+                // issue as ONE launch: they were 32 of the 64 per-head calls, each
+                // ending in a stream synchronisation (see the GPU note in the
+                // design doc).  vOut is filled after the loop.
+                std::vector<float> vLatAll(static_cast<size_t>(NH) * lora);
+                // attn_k_b for all heads in one launch.  Its 128-wide rows are
+                // below the 256-column block size, so the weights are
+                // zero-padded once (inside the module) and the activations
+                // zero-extended -- a zero block contributes nothing to the dot.
+                std::vector<float> qNopeAll(static_cast<size_t>(NH) * nope);
+                std::vector<float> qAbsAll(static_cast<size_t>(NH) * lora);
+                for (uint32_t hd = 0; hd < NH; ++hd)
+                    std::memcpy(qNopeAll.data() + static_cast<size_t>(hd) * nope,
+                                q.data() + static_cast<size_t>(hd) * (nope + rope),
+                                nope * sizeof(float));
+                if (!(ds2GpuTag("kb") &&
+                      deepseek2gpu::headBatchGemvPadded(w.mlaKB.type, w.mlaKB.data.data(), NH,
+                                                        lora, nope, 256, qNopeAll.data(),
+                                                        qAbsAll.data()))) {
+                    QuantizedMatrix kbScratch;
+                    const uint64_t kbBytes =
+                            mlaSliceBytes(w.mlaKB.type, w.mlaKB.ne0, w.mlaKB.ne1);
+                    kbScratch.type = w.mlaKB.type;
+                    kbScratch.rows = lora;
+                    kbScratch.cols = nope;
+                    kbScratch.data.resize(kbBytes);
+                    for (uint32_t hd = 0; hd < NH; ++hd) {
+                        std::memcpy(kbScratch.data.data(),
+                                    w.mlaKB.data.data() + static_cast<size_t>(hd) * kbBytes,
+                                    kbBytes);
+                        kbScratch.matMulVec(qNopeAll.data() + static_cast<size_t>(hd) * nope,
+                                            qAbsAll.data() + static_cast<size_t>(hd) * lora);
+                    }
+                }
                 for (uint32_t hd = 0; hd < NH; ++hd) {
                     const uint32_t qStride = nope + rope;// 192, not lora+rope (576)
                     const float *qNope = q.data() + static_cast<size_t>(hd) * qStride;
-                    headQmv(w.mlaKB, hd, lora, nope, qNope, qAbs.data());
+                    std::memcpy(qAbs.data(), qAbsAll.data() + static_cast<size_t>(hd) * lora,
+                                lora * sizeof(float));
                     if (layer == 0 && s <= 1 && hd == 0)
                         std::fprintf(stderr, "[mlav] q_rope_roped[s=%u] = %.6f %.6f %.6f\n", s,
                                      qVec[lora], qVec[lora + 1], qVec[lora + 2]);
@@ -416,14 +431,36 @@ namespace tinycoder {
                         const float *cr = cache + static_cast<size_t>(j) * kRow;
                         for (uint32_t d = 0; d < lora; ++d) vLat[d] += wj * cr[d];
                     }
-                    headQmv(w.mlaVB, hd, vdim, lora, vLat.data(),
-                            vOut.data() + static_cast<size_t>(hd) * vdim);
+                    std::memcpy(vLatAll.data() + static_cast<size_t>(hd) * lora, vLat.data(),
+                                lora * sizeof(float));
                     if (dumpLayer) {
                         for (uint32_t i = 0; i < lora; ++i) accQA += qAbs[i];
                         for (uint32_t i = lora; i < kRow; ++i) accQP += qVec[i];
-                        for (uint32_t i = 0; i < vdim; ++i)
-                            accAtt += vOut[static_cast<size_t>(hd) * vdim + i];
                     }
+                }
+
+                // attn_v_b for all heads: one batched launch on the GPU, or a
+                // per-head tuned GEMV on the CPU.
+                if (!(ds2GpuTag("vb") &&
+                      deepseek2gpu::headBatchGemv(w.mlaVB.type, w.mlaVB.data.data(), NH,
+                                                  vdim, lora, vLatAll.data(), vOut.data()))) {
+                    QuantizedMatrix vbScratch;
+                    const uint64_t vbBytes =
+                            mlaSliceBytes(w.mlaVB.type, w.mlaVB.ne0, w.mlaVB.ne1);
+                    vbScratch.type = w.mlaVB.type;
+                    vbScratch.rows = vdim;
+                    vbScratch.cols = lora;
+                    vbScratch.data.resize(vbBytes);
+                    for (uint32_t hd = 0; hd < NH; ++hd) {
+                        std::memcpy(vbScratch.data.data(),
+                                    w.mlaVB.data.data() + static_cast<size_t>(hd) * vbBytes,
+                                    vbBytes);
+                        vbScratch.matMulVec(vLatAll.data() + static_cast<size_t>(hd) * lora,
+                                            vOut.data() + static_cast<size_t>(hd) * vdim);
+                    }
+                }
+                if (dumpLayer) {
+                    for (uint32_t i = 0; i < vdim * NH; ++i) accAtt += vOut[i];
                 }
                 if (layer == 1 && s < 2 && std::getenv("TINYCODER_DUMP_ATT") != nullptr)
                     std::fprintf(stderr, "[mlav] L1 attn[%u] = %.6f %.6f %.6f\n", s, vOut[0],
@@ -540,6 +577,14 @@ namespace tinycoder {
                                      "e48=%.4f (top4 %u %u %u %u)\n",
                                      logits[1], logits[5], logits[29], logits[30], logits[48],
                                      idx[0], idx[1], idx[2], idx[3]);
+                    // Routing log for the expert-cache locality measurement.
+                    static const bool expLog =
+                            std::getenv("TINYCODER_MLA_EXPERT_LOG") != nullptr;
+                    if (expLog) {
+                        std::fprintf(stderr, "[exp] L%u", layer);
+                        for (uint32_t k = 0; k < topK; ++k) std::fprintf(stderr, " %u", idx[k]);
+                        std::fprintf(stderr, "\n");
+                    }
                     for (uint32_t k = 0; k < topK; ++k) mx = std::max(mx, logits[idx[k]]);
                     double fullSum = 0.0;
                     float mxAll = -1e30f;
@@ -572,20 +617,10 @@ namespace tinycoder {
                     std::fill(ffnOut.begin(), ffnOut.end(), 0.0f);
                     const uint32_t eFF = config_.expertFeedForwardLength;
 
-                    const uint64_t slice = mlaSliceBytes(w.ffnGateExps.type, eFF, H);
                     std::vector<float> eg(eFF), eu(eFF), ea(eFF), ed(H);
                     // Per-stage switches: the two hidden elements respond
                     // oppositely to the Q8_K and exact-float expert paths, so the
                     // combination that matches the reference has to be found.
-                    static const bool fGate =
-                            std::getenv("TINYCODER_MLA_EXPF_GATE") != nullptr;
-                    static const bool fUp =
-                            std::getenv("TINYCODER_MLA_EXPF_UP") != nullptr;
-                    static const bool fDown =
-                            std::getenv("TINYCODER_MLA_EXPF_DOWN") != nullptr;
-                    const bool exactGate = fGate;
-                    const bool exactUp = fUp;
-                    const bool exactDown = fDown;
                     // The reference's ffn_moe_weights_norm sums to exactly one per
                     // token, so the selected weights ARE renormalised; the
                     // full-denominator variant (tested) is not what this file does.

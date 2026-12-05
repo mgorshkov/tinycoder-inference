@@ -28,6 +28,58 @@ namespace tinycoder::deepseek2gpu {
     bool gemv(uint32_t type, const void *hostWeights, uint32_t rows, uint32_t cols,
               const float *hostX, float *hostOut);
 
+    /// Batched per-head GEMV: `nHeads` independent matrices of `rows` x `cols`,
+    /// weights contiguous per head (the 3-D MLA tensors), inputs and outputs
+    /// contiguous per head.  This collapses the 32 per-head `attn_v_b` calls of
+    /// the decode loop into ONE launch: the loop issued 64 of the 82 GEMV calls
+    /// per layer, each ending in a stream synchronisation, which is why the GPU
+    /// path measured 0.99 tok/s.
+    bool headBatchGemv(uint32_t type, const void *hostWeights, uint32_t nHeads,
+                       uint32_t rows, uint32_t cols, const float *hostX, float *hostOut);
+
+    /// As headBatchGemv, for a matrix narrower than the 256-column block size
+    /// (attn_k_b is 128 wide): weights are zero-padded to `padCols` once and the
+    /// activation zero-extended, which leaves the dot unchanged.
+    bool headBatchGemvPadded(uint32_t type, const void *hostWeights, uint32_t nHeads,
+                             uint32_t rows, uint32_t cols, uint32_t padCols,
+                             const float *hostX, float *hostOut);
+
+    /// Batched routed-expert GEMV over `nUsed` of the 64 experts of one tensor.
+    /// `xStride` is 0 when all experts share the activation row (gate/up) and
+    /// `cols` when each has its own (down).  The full expert tensor is uploaded
+    /// once and kept resident -- this is what turns 12 per-layer launches into 2.
+    bool expertBatchGemv(uint32_t type, const void *hostWeights, uint32_t rowsPer,
+                         uint32_t cols, const int32_t *hostIdx, uint32_t nUsed,
+                         uint32_t xStride, const float *hostX, float *hostOut);
+
+    /// MLA decode attention for the absorbed form: one query per head, Q/K 576
+    /// wide, V and the output 512 wide, against a device KV cache of `positions`
+    /// rows (cachePos is the last valid index).
+    bool mlaAttnDecode(const float *hostQ, uint32_t nHeads, const float *hostK,
+                       const float *hostV, uint32_t nKVHeads, uint32_t positions,
+                       uint32_t cachePos, float scale, float *hostOut,
+                       uint32_t vStride);
+
+    /// Persistent device latent-KV cache: `layers` x `maxPos` rows of 576 floats
+    /// ([512 latent | 64 rope]).  Written once per token per layer by the decode
+    /// loop, read by the attention kernel; nothing crosses the bus in between.
+    bool kvInit(uint32_t layers, uint32_t maxPos);
+
+    /// Upload one position's latent row (576 floats) for `layer`.
+    bool kvStoreRow(uint32_t layer, uint32_t pos, const float *hostRow);
+
+    /// Attention for one query per head against the device cache of `layer`.
+    /// `positions` rows are live; `cachePos` is the last valid index.  Q is
+    /// nHeads x 576 host floats, out is nHeads x 512 host floats.
+    bool kvAttend(uint32_t layer, const float *hostQ, uint32_t nHeads, uint32_t positions,
+                  uint32_t cachePos, float scale, float *hostOut);
+
+    /// Device-to-device attention against the resident cache: no upload, no
+    /// download, no synchronisation.  Used to chain the projections around the
+    /// attention; `qDev` is nHeads x 576, `outDev` is nHeads x 512.
+    bool kvAttendDev(uint32_t layer, const float *qDev, uint32_t nHeads,
+                     uint32_t positions, uint32_t cachePos, float scale, float *outDev);
+
     /// Drop every resident copy (test teardown, model unload).
     void clear();
 
