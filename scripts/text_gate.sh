@@ -59,7 +59,9 @@ MODELS=(
   # per-block SWA/full attention pattern (head 256 vs 512), shared-KV blocks from
   # block 24 and a final-logit softcap.  It has no GPU path (the CPU reference
   # runs it), so it can gate but not publish a GPU row.
-  "/data/models/nemotron/NVIDIA-Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf|Paris|nemotron bolt e4b|"
+  # Runs on the resident GPU path; TINYCODER_GEMMA4_GPU=0 keeps the CPU fallback,
+  # so the gate that passes here is the device path (check the log for path=gpu).
+  "/data/models/nemotron/NVIDIA-Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf|Paris|nemotron bolt e4b|TINYCODER_GEMMA4_GPU=1"
 )
 
 fail=0
