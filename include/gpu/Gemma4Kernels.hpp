@@ -201,6 +201,122 @@ namespace tinycoder::gemma4gpu {
             dst[i] = src[i] * rms * projNorm[i] * projScale + tok[i] * tokScale;
     }
 
+    /// Split-KV attention for a short batch: each (row, head) is scanned by
+    /// `kG4SplitChunks` warps over disjoint position ranges, and the partials are
+    /// merged afterwards.  One warp per (row, head) leaves 8 warps working in the
+    /// whole grid for a decode step, so a 512-position scan costs ~20 ms/token; the
+    /// split is what makes the scan parallel.
+    constexpr uint32_t kG4SplitChunks = 8u;
+
+    template<uint32_t HD>
+    __global__ void kG4AttentionSplit(const float *__restrict__ q,
+                                      const __half *__restrict__ kCache,
+                                      const __half *__restrict__ vCache,
+                                      float *__restrict__ part,// [rows][nHeads][chunks][HD+2]
+                                      uint32_t nHeads, uint32_t nKVHeads, uint32_t rowStride,
+                                      uint32_t pos0, uint32_t rows, float scale) {
+        constexpr uint32_t NV = HD / 32u;
+        const uint32_t s = blockIdx.x;
+        const uint32_t warps = blockDim.y;
+        const uint32_t wid = blockIdx.y * warps + threadIdx.y;
+        const uint32_t chunk = wid % kG4SplitChunks;
+        const uint32_t head = wid / kG4SplitChunks;
+        const uint32_t lane = threadIdx.x;
+        if (s >= rows || head >= nHeads) return;
+        const uint32_t pos = pos0 + s;
+        const uint32_t nPos = pos + 1u;
+        const uint32_t per = (nPos + kG4SplitChunks - 1u) / kG4SplitChunks;
+        const uint32_t lo = chunk * per;
+        const uint32_t hi = min(lo + per, nPos);
+        const uint32_t kvHead = head / (nHeads / nKVHeads);
+        const float *qPtr = q + (static_cast<size_t>(s) * nHeads + head) * HD;
+        float *out = part + ((static_cast<size_t>(s) * nHeads + head) * kG4SplitChunks +
+                             chunk) *
+                                    (HD + 2u);
+        if (lo >= hi) {
+            if (lane == 0u) {
+                out[HD] = -1e30f;
+                out[HD + 1u] = 0.0f;
+            }
+#pragma unroll
+            for (uint32_t i = 0; i < NV; ++i)
+                if (lane < 32u) out[lane + i * 32u] = 0.0f;
+            return;
+        }
+        float acc[NV];
+#pragma unroll
+        for (uint32_t i = 0; i < NV; ++i) acc[i] = 0.0f;
+        float m = -1e30f, l = 0.0f;
+        for (uint32_t cs = lo; cs < hi; ++cs) {
+            const __half *kRow = kCache + static_cast<size_t>(cs) * rowStride +
+                                 static_cast<size_t>(kvHead) * HD;
+            float sc = 0.0f;
+#pragma unroll
+            for (uint32_t i = 0; i < NV; ++i)
+                sc = fmaf(qPtr[lane + i * 32u], __half2float(kRow[lane + i * 32u]), sc);
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) sc += __shfl_xor_sync(0xffffffffu, sc, o);
+            sc *= scale;
+            const float mn = fmaxf(m, sc);
+            const float al = exp2f((m - mn) * 1.4426950408889634f);
+            if (al != 1.0f) {
+#pragma unroll
+                for (uint32_t i = 0; i < NV; ++i) acc[i] *= al;
+            }
+            l = l * al + exp2f((sc - mn) * 1.4426950408889634f);
+            m = mn;
+            const float p = exp2f((sc - m) * 1.4426950408889634f);
+            const __half *vRow = vCache + static_cast<size_t>(cs) * rowStride +
+                                 static_cast<size_t>(kvHead) * HD;
+#pragma unroll
+            for (uint32_t i = 0; i < NV; ++i)
+                acc[i] = fmaf(p, __half2float(vRow[lane + i * 32u]), acc[i]);
+        }
+#pragma unroll
+        for (uint32_t i = 0; i < NV; ++i) out[lane + i * 32u] = acc[i];
+        if (lane == 0u) {
+            out[HD] = m;
+            out[HD + 1u] = l;
+        }
+    }
+
+    /// Merge the split partials: out = sum_j exp(m_j - M) * acc_j / sum_j exp(m_j - M) * l_j.
+    template<uint32_t HD>
+    __global__ void kG4AttentionCombine(const float *__restrict__ part,
+                                        float *__restrict__ out, uint32_t nHeads,
+                                        uint32_t rows) {
+        constexpr uint32_t NV = HD / 32u;
+        const uint32_t s = blockIdx.x;
+        const uint32_t head = blockIdx.y * blockDim.y + threadIdx.y;
+        const uint32_t lane = threadIdx.x;
+        if (s >= rows || head >= nHeads) return;
+        float M = -1e30f;
+        for (uint32_t c = 0; c < kG4SplitChunks; ++c) {
+            const float *p = part + ((static_cast<size_t>(s) * nHeads + head) *
+                                             kG4SplitChunks +
+                                     c) * (HD + 2u);
+            // m is broadcast from lane 0 of the chunk's writer; read it redundantly.
+            M = fmaxf(M, p[HD]);
+        }
+        float acc[NV];
+#pragma unroll
+        for (uint32_t i = 0; i < NV; ++i) acc[i] = 0.0f;
+        float lSum = 0.0f;
+        for (uint32_t c = 0; c < kG4SplitChunks; ++c) {
+            const float *p = part + ((static_cast<size_t>(s) * nHeads + head) *
+                                             kG4SplitChunks +
+                                     c) * (HD + 2u);
+            const float w = exp2f((p[HD] - M) * 1.4426950408889634f);
+            lSum += w * p[HD + 1u];
+#pragma unroll
+            for (uint32_t i = 0; i < NV; ++i) acc[i] += w * p[lane + i * 32u];
+        }
+        const float inv = 1.0f / lSum;
+        float *o = out + (static_cast<size_t>(s) * nHeads + head) * HD;
+#pragma unroll
+        for (uint32_t i = 0; i < NV; ++i) o[lane + i * 32u] = acc[i] * inv;
+    }
+
     /// Per-head RMS norm in place.  `w` null means weightless (the value path).
     __global__ void kG4HeadNorm(float *__restrict__ x, const float *__restrict__ w,
                                 uint32_t heads, uint32_t headDim, uint32_t rows, float eps) {
@@ -404,6 +520,10 @@ namespace tinycoder::gemma4gpu {
                          uint32_t nHeads, uint32_t nKVHeads, uint32_t headDim,
                          uint32_t rowStride, uint32_t pos, uint32_t rows, float scale,
                          cudaStream_t st);
+    bool launchAttentionSplit(const float *q, const void *kCache, const void *vCache,
+                              float *out, float *part, uint32_t nHeads, uint32_t nKVHeads,
+                              uint32_t headDim, uint32_t rowStride, uint32_t pos,
+                              uint32_t rows, float scale, cudaStream_t st);
     bool launchF32MatVec(const float *w, const float *x, float *out, uint32_t rows,
                          uint32_t cols, cudaStream_t st);
 
