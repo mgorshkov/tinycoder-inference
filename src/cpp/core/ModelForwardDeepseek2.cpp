@@ -23,6 +23,16 @@ namespace tinycoder {
     using namespace detail;
 
     namespace {
+
+        // The [mlav]/[mla] trace in this file was written to pin the reference
+        // arithmetic down and printed unconditionally on every token; at decode
+        // rates it dominated the wall clock.  Off unless asked for:
+        //   TINYCODER_MLA_VERBOSE=1 tinycoder_bench ...
+        bool mlaVerbose() {
+            static const bool v = std::getenv("TINYCODER_MLA_VERBOSE") != nullptr;
+            return v;
+        }
+
         // Quantised matvec from a raw GGUF buffer (rows x cols), used for the
         // per-expert and per-head MLA slices that are 3-D in the file.
         void mlaQmv(uint32_t type, const uint8_t *data, const float *x, uint32_t rows,
@@ -105,6 +115,27 @@ namespace tinycoder {
         w.matMulVec(x, out);
     }
 
+    // Resident GPU decode graph (Deepseek2Resident.cu): every weight uploaded
+    // once, one captured CUDA graph per token.  On by default because it is the
+    // only path that gets this model near the hardware; TINYCODER_DEEPSEEK2_GPU=0
+    // (the old per-projection switch) or TINYCODER_DEEPSEEK2_RESIDENT=0 falls
+    // back to the CPU loop below.
+    // OFF by default: on this checkpoint the resident graph is 60x faster than
+    // the CPU loop but its activation quantisation (Q8_1, the same class
+    // llama.cpp uses) moves the hidden state by ~1% per layer, and the LM head's
+    // 1536-term dot turns that into a 5-7 unit logit shift -- enough to change
+    // the generated token.  The text gate passes on the CPU path and not on this
+    // one, so the CPU path stays the default until the gap is closed.
+    // TINYCODER_DEEPSEEK2_RESIDENT=1 opts in.
+    static bool ds2ResidentEnabled() {
+        static bool enabled = [] {
+            const char *e = std::getenv("TINYCODER_DEEPSEEK2_RESIDENT");
+            if (e == nullptr || e[0] == '\0' || e[0] == '0') return false;
+            return deepseek2gpu::residentAvailable();
+        }();
+        return enabled;
+    }
+
     tinycoder::Array<float> Model::forwardDeepseek2(const std::vector<int32_t> &tokens,
                                                     bool computeAllLogits) {
         const uint32_t H = config_.hiddenSize;
@@ -117,6 +148,34 @@ namespace tinycoder {
         const uint32_t n = static_cast<uint32_t>(tokens.size());
         const uint32_t kRow = lora + rope;// 576
         if (lora == 0 || NH == 0 || n == 0) return {};
+
+        // ---- resident GPU graph ------------------------------------------
+        // Logits live in row 0 for a decode call (the CPU loop below writes the
+        // same row), or one row per token when the caller wants them all.
+        static bool residentOk = ds2ResidentEnabled();
+        if (residentOk) {
+            tinycoder::Array<float> logits(tinycoder::Shape{n, config_.vocabSize});
+            std::string err;
+            const int rc = deepseek2gpu::residentForward(
+                    *this, tokens, static_cast<uint32_t>(kvCache_.pos), computeAllLogits,
+                    logits.data(), &err);
+            if (std::getenv("TINYCODER_DS2_DEBUG") != nullptr)
+                std::fprintf(stderr, "[ds2gpu] forward n=%u pos=%zu all=%d rc=%d err=%s\n",
+                             n, kvCache_.pos, (int) computeAllLogits, rc, err.c_str());
+            if (rc == 1) {
+                kvCache_.pos = static_cast<size_t>(kvCache_.pos) + n;
+                return logits;
+            }
+            if (rc < 0) {
+                // The device state has been touched; falling back to the CPU loop
+                // with a partial cache would be wrong, so refuse instead.
+                if (mlaVerbose()) std::fprintf(stderr, "[ds2gpu] resident forward failed: %s\n", err.c_str());
+                if (kvCache_.pos == 0) return {};
+                return logits;
+            }
+            residentOk = false;
+            if (mlaVerbose()) std::fprintf(stderr, "[ds2gpu] resident path disabled (%s)\n", err.c_str());
+        }
 
         // Latent K/V cache: per layer per position (lora latent + rope key).
         const size_t slot = static_cast<size_t>(config_.maxSeqLen) * kRow;
@@ -211,14 +270,14 @@ namespace tinycoder {
         // calibrated, not derived, and is why the override exists.
         const float mlaScale = 1.8f * scaleMul * kqMscale * kqMscale /
                                std::sqrt(static_cast<float>(config_.attentionKeyLengthMla));
-        std::fprintf(stderr, "[mlav] mlaScale=%.6f (scaleMul=%.3f)\n", mlaScale, scaleMul);
+        if (mlaVerbose()) std::fprintf(stderr, "[mlav] mlaScale=%.6f (scaleMul=%.3f)\n", mlaScale, scaleMul);
 
         for (uint32_t layer = 0; layer < nLayers; ++layer) {
             auto &w = layers_[layer];
             if (layer >= 1 && (layer <= 6 || layer == 10 || layer == 15 || layer >= 20))
-                std::fprintf(stderr,
-                             "[mlav] l_out-%u t0=%.6f %.6f t1=%.6f %.6f\n", layer - 1, hidden[0],
-                             hidden[1], hidden[H], hidden[H + 1]);
+                if (mlaVerbose()) std::fprintf(stderr,
+                                               "[mlav] l_out-%u t0=%.6f %.6f t1=%.6f %.6f\n", layer - 1, hidden[0],
+                                               hidden[1], hidden[H], hidden[H + 1]);
             float *cache = mlaKvCache_.data() + static_cast<size_t>(layer) * slot;
             double accX = 0, accQ = 0, accKv = 0, accC = 0, accQA = 0, accQP = 0, accKP = 0,
                    accAtt = 0, accProb = 0, accLogit = 0, accTopk = 0,
@@ -233,8 +292,8 @@ namespace tinycoder {
                 const uint32_t p = pos + s;
 
                 if (layer == 0 && s < 3)
-                    std::fprintf(stderr, "[mlav] embed[%u] = %.6f %.6f %.6f\n", s, h[0], h[1],
-                                 h[2]);
+                    if (mlaVerbose()) std::fprintf(stderr, "[mlav] embed[%u] = %.6f %.6f %.6f\n", s, h[0], h[1],
+                                                   h[2]);
                 rmsNormSIMD(h, x.data(), w.rmsNormAttn.data(), H);
                 // QuantizedMatrix::matMulVec is the tuned AVX2 GEMV; the Q8_K
                 // helper used here previously was 13 ms per call (0.7 GFLOP/s,
@@ -247,13 +306,13 @@ namespace tinycoder {
                         std::fwrite(x.data(), sizeof(float), H, fx);
                         std::fclose(fx);
                     }
-                    std::fprintf(stderr, "[mlav] kvA[0] = %.6f (x[0..2] = %.6f %.6f %.6f)\n",
-                                 kvA[0], x[0], x[1], x[2]);
+                    if (mlaVerbose()) std::fprintf(stderr, "[mlav] kvA[0] = %.6f (x[0..2] = %.6f %.6f %.6f)\n",
+                                                   kvA[0], x[0], x[1], x[2]);
                 }
                 if (!dumpLayer) {
                 } else if (layer == 0 && s == 0)
-                    std::fprintf(stderr, "[mlav] x=%.4f %.4f %.4f | q=%.4f %.4f %.4f | kv=%.4f %.4f %.4f\n",
-                                 x[0], x[1], x[2], q[0], q[1], q[2], kvA[0], kvA[1], kvA[2]);
+                    if (mlaVerbose()) std::fprintf(stderr, "[mlav] x=%.4f %.4f %.4f | q=%.4f %.4f %.4f | kv=%.4f %.4f %.4f\n",
+                                                   x[0], x[1], x[2], q[0], q[1], q[2], kvA[0], kvA[1], kvA[2]);
                 if (dumpLayer) {
                     for (uint32_t i = 0; i < H; ++i) accX += x[i];
                     for (uint32_t i = 0; i < (uint32_t) q.size(); ++i) accQ += q[i];
@@ -263,8 +322,8 @@ namespace tinycoder {
                 std::memcpy(c.data(), kvA.data(), lora * sizeof(float));
                 rmsNormSIMD(c.data(), c.data(), w.mlaKvANorm.data(), lora);
                 if ((layer == 0 || layer == 1) && s == 0)
-                    std::fprintf(stderr, "[mlav] c[L%u,0] = %.6f %.6f %.6f (pre %.6f %.6f)\n",
-                                 layer, c[0], c[1], c[2], kvA[0], kvA[1]);
+                    if (mlaVerbose()) std::fprintf(stderr, "[mlav] c[L%u,0] = %.6f %.6f %.6f (pre %.6f %.6f)\n",
+                                                   layer, c[0], c[1], c[2], kvA[0], kvA[1]);
                 float *cacheRow = cache + static_cast<size_t>(p) * kRow;
                 // llama.cpp keeps its KV cache in f16, so the latents the
                 // attention reads are rounded through half precision.  We stored
@@ -304,9 +363,9 @@ namespace tinycoder {
                     for (uint32_t i = lora; i < kRow; ++i) accKP += cacheRow[i];
                 }
                 if (layer == 0 && s < 2)
-                    std::fprintf(stderr, "[mlav] k_pe[%u] = %.4f %.4f %.4f (pre-rope %.4f %.4f)\n",
-                                 s, cacheRow[lora], cacheRow[lora + 1], cacheRow[lora + 2],
-                                 kvA[lora], kvA[lora + 1]);
+                    if (mlaVerbose()) std::fprintf(stderr, "[mlav] k_pe[%u] = %.4f %.4f %.4f (pre-rope %.4f %.4f)\n",
+                                                   s, cacheRow[lora], cacheRow[lora + 1], cacheRow[lora + 2],
+                                                   kvA[lora], kvA[lora + 1]);
                 // Per-head absorbed MLA through the tuned GEMV: copy the head's slice
                 // into a scratch QuantizedMatrix (~65-200 KB) instead of using the
                 // scalar row loop.  Same treatment the dense projections needed.
@@ -361,15 +420,15 @@ namespace tinycoder {
                     std::memcpy(qAbs.data(), qAbsAll.data() + static_cast<size_t>(hd) * lora,
                                 lora * sizeof(float));
                     if (layer == 0 && s <= 1 && hd == 0)
-                        std::fprintf(stderr, "[mlav] q_rope_roped[s=%u] = %.6f %.6f %.6f\n", s,
-                                     qVec[lora], qVec[lora + 1], qVec[lora + 2]);
+                        if (mlaVerbose()) std::fprintf(stderr, "[mlav] q_rope_roped[s=%u] = %.6f %.6f %.6f\n", s,
+                                                       qVec[lora], qVec[lora + 1], qVec[lora + 2]);
                     if (layer == 0 && s == 0 && hd == 0)
-                        std::fprintf(stderr,
-                                     "[mlav] qabs[0] = %.4f %.4f %.4f | q_rope_src = %.4f %.4f %.4f\n",
-                                     qAbs[0], qAbs[1], qAbs[2],
-                                     q.data()[static_cast<size_t>(hd) * qStride + nope],
-                                     q.data()[static_cast<size_t>(hd) * qStride + nope + 1],
-                                     q.data()[static_cast<size_t>(hd) * qStride + nope + 2]);
+                        if (mlaVerbose()) std::fprintf(stderr,
+                                                       "[mlav] qabs[0] = %.4f %.4f %.4f | q_rope_src = %.4f %.4f %.4f\n",
+                                                       qAbs[0], qAbs[1], qAbs[2],
+                                                       q.data()[static_cast<size_t>(hd) * qStride + nope],
+                                                       q.data()[static_cast<size_t>(hd) * qStride + nope + 1],
+                                                       q.data()[static_cast<size_t>(hd) * qStride + nope + 2]);
                     std::memcpy(qVec.data(), qAbs.data(), lora * sizeof(float));
                     std::memcpy(qVec.data() + lora,
                                 q.data() + static_cast<size_t>(hd) * qStride + nope,
@@ -409,14 +468,14 @@ namespace tinycoder {
                     }
                     const float invSum = 1.0f / sum;
                     if (layer == 0 && s <= 1 && hd == 0)
-                        std::fprintf(stderr,
-                                     "[mlav] s=%u head0: c0[0]=%.6f vLat[0]=%.6f (w0=%.6f)\n", s,
-                                     cache[0], vLat[0], scores[0] * invSum);
+                        if (mlaVerbose()) std::fprintf(stderr,
+                                                       "[mlav] s=%u head0: c0[0]=%.6f vLat[0]=%.6f (w0=%.6f)\n", s,
+                                                       cache[0], vLat[0], scores[0] * invSum);
                     if (layer == 0 && s == 1 && hd < 4)
-                        std::fprintf(stderr,
-                                     "[mlav] head %u: scores %.4f %.4f  weights %.6f %.6f\n", hd,
-                                     scores[0], scores[1], scores[0] * invSum,
-                                     scores[1] * invSum);
+                        if (mlaVerbose()) std::fprintf(stderr,
+                                                       "[mlav] head %u: scores %.4f %.4f  weights %.6f %.6f\n", hd,
+                                                       scores[0], scores[1], scores[0] * invSum,
+                                                       scores[1] * invSum);
                     static const bool fp16W = std::getenv("TINYCODER_MLA_F32W") == nullptr;
                     if (fp16W) {
                         // ggml's flash attention keeps the softmax weights in fp16.
@@ -463,11 +522,11 @@ namespace tinycoder {
                     for (uint32_t i = 0; i < vdim * NH; ++i) accAtt += vOut[i];
                 }
                 if (layer == 1 && s < 2 && std::getenv("TINYCODER_DUMP_ATT") != nullptr)
-                    std::fprintf(stderr, "[mlav] L1 attn[%u] = %.6f %.6f %.6f\n", s, vOut[0],
-                                 vOut[1], vOut[2]);
+                    if (mlaVerbose()) std::fprintf(stderr, "[mlav] L1 attn[%u] = %.6f %.6f %.6f\n", s, vOut[0],
+                                                   vOut[1], vOut[2]);
                 if (layer == 0 && s < 6)
-                    std::fprintf(stderr, "[mlav] attn_out[%u] = %.6f %.6f %.6f\n", s, vOut[0],
-                                 vOut[1], vOut[2]);
+                    if (mlaVerbose()) std::fprintf(stderr, "[mlav] attn_out[%u] = %.6f %.6f %.6f\n", s, vOut[0],
+                                                   vOut[1], vOut[2]);
                 static const bool fp16Attn = std::getenv("TINYCODER_MLA_F32ATT") == nullptr;
                 if (fp16Attn) {
                     for (float &v: vOut)
@@ -478,9 +537,9 @@ namespace tinycoder {
                     double vs = 0.0, ps = 0.0;
                     for (float v: vOut) vs += v;
                     for (float v: proj) ps += v;
-                    std::fprintf(stderr,
-                                 "[mlav] s=%u vOut[0..2]=%.6f %.6f %.6f proj[0]=%.6f (sums %.4f %.4f)\n",
-                                 s, vOut[0], vOut[1], vOut[2], proj[0], vs, ps);
+                    if (mlaVerbose()) std::fprintf(stderr,
+                                                   "[mlav] s=%u vOut[0..2]=%.6f %.6f %.6f proj[0]=%.6f (sums %.4f %.4f)\n",
+                                                   s, vOut[0], vOut[1], vOut[2], proj[0], vs, ps);
                 }
                 if (layer == 0 && s == 0 && std::getenv("TINYCODER_DUMP_WO") != nullptr) {
                     FILE *fv = std::fopen("/tmp/vout0.bin", "wb");
@@ -488,26 +547,26 @@ namespace tinycoder {
                         std::fwrite(vOut.data(), sizeof(float), vOut.size(), fv);
                         std::fclose(fv);
                     }
-                    std::fprintf(stderr, "[mlav] proj[0..2] = %.8f %.8f %.8f\n", proj[0],
-                                 proj[1], proj[2]);
+                    if (mlaVerbose()) std::fprintf(stderr, "[mlav] proj[0..2] = %.8f %.8f %.8f\n", proj[0],
+                                                   proj[1], proj[2]);
                 }
                 for (uint32_t i = 0; i < H; ++i) h[i] += proj[i];
 
                 if ((layer == 1 || layer == 3) && s == 0)
-                    std::fprintf(stderr, "[mlav] ffn_inp-%u = %.6f %.6f %.6f\n", layer, h[0],
-                                 h[1], h[2]);
+                    if (mlaVerbose()) std::fprintf(stderr, "[mlav] ffn_inp-%u = %.6f %.6f %.6f\n", layer, h[0],
+                                                   h[1], h[2]);
                 if (layer == 0 && s <= 1)
-                    std::fprintf(stderr, "[mlav] ffn_inp-0[%u] = %.6f %.6f %.6f\n", s, h[0], h[1],
-                                 h[2]);
+                    if (mlaVerbose()) std::fprintf(stderr, "[mlav] ffn_inp-0[%u] = %.6f %.6f %.6f\n", s, h[0], h[1],
+                                                   h[2]);
                 rmsNormSIMD(h, y.data(), w.rmsNormFFN.data(), H);
                 if ((layer == 1 || layer == 3) && s == 0)
-                    std::fprintf(stderr, "[mlav] ffn_norm-%u = %.4f %.4f %.4f\n", layer, y[0],
-                                 y[1], y[2]);
+                    if (mlaVerbose()) std::fprintf(stderr, "[mlav] ffn_norm-%u = %.4f %.4f %.4f\n", layer, y[0],
+                                                   y[1], y[2]);
                 if (!w.ffnGate.empty()) {
                     // dense block (layer 0)
                     if (layer == 0 && s == 0)
-                        std::fprintf(stderr, "[mlav] ffn_norm-0 = %.6f %.6f %.6f\n", y[0], y[1],
-                                     y[2]);
+                        if (mlaVerbose()) std::fprintf(stderr, "[mlav] ffn_norm-0 = %.6f %.6f %.6f\n", y[0], y[1],
+                                                       y[2]);
                     ds2MatVec(w.ffnGate, y.data(), gate.data(), "dg");
                     ds2MatVec(w.ffnUp, y.data(), up.data(), "du");
                     const uint32_t iFF = static_cast<uint32_t>(w.ffnGate.rows);
@@ -515,11 +574,11 @@ namespace tinycoder {
                         act[i] = (gate[i] / (1.0f + std::exp(-gate[i]))) * up[i];
                     ds2MatVec(w.ffnDown, act.data(), ffnOut.data(), "dd");
                     if (layer == 0 && s <= 1)
-                        std::fprintf(stderr, "[mlav] dense_ffn[%u] = %.6f %.6f %.6f\n", s,
-                                     ffnOut[0], ffnOut[1], ffnOut[2]);
+                        if (mlaVerbose()) std::fprintf(stderr, "[mlav] dense_ffn[%u] = %.6f %.6f %.6f\n", s,
+                                                       ffnOut[0], ffnOut[1], ffnOut[2]);
                     if ((layer == 1 || layer == 3 || layer == 25) && s == 0)
-                        std::fprintf(stderr, "[mlav] L%u moe_out[0] = %.6f %.6f %.6f\n", layer,
-                                     ffnOut[0], ffnOut[1], ffnOut[2]);
+                        if (mlaVerbose()) std::fprintf(stderr, "[mlav] L%u moe_out[0] = %.6f %.6f %.6f\n", layer,
+                                                       ffnOut[0], ffnOut[1], ffnOut[2]);
                     for (uint32_t i = 0; i < H; ++i) h[i] += ffnOut[i];
                 } else {
                     // MoE: router with correction bias, top-k, shared expert
@@ -535,8 +594,8 @@ namespace tinycoder {
                             std::fwrite(y.data(), sizeof(float), H, fy);
                             std::fclose(fy);
                         }
-                        std::fprintf(stderr, "[mlav] router logits[0..2] = %.6f %.6f %.6f\n",
-                                     logits[0], logits[1], logits[2]);
+                        if (mlaVerbose()) std::fprintf(stderr, "[mlav] router logits[0..2] = %.6f %.6f %.6f\n",
+                                                       logits[0], logits[1], logits[2]);
                     }
                     const bool sigmoidGate0 = config_.expertGatingFunc == 2;
                     float mxAll0 = -1e30f;
@@ -568,22 +627,23 @@ namespace tinycoder {
                                       });
                     float mx = -1e30f;
                     if (layer == 3 && s == 0)
-                        std::fprintf(stderr, "[mlav] L3 router = %.4f %.4f %.4f (top4 %u %u %u %u)\n",
-                                     logits[0], logits[1], logits[2], idx[0], idx[1], idx[2],
-                                     idx[3]);
+                        if (mlaVerbose()) std::fprintf(stderr, "[mlav] L3 router = %.4f %.4f %.4f (top4 %u %u %u %u)\n",
+                                                       logits[0], logits[1], logits[2], idx[0], idx[1], idx[2],
+                                                       idx[3]);
                     if (layer == 1 && s == 0)
-                        std::fprintf(stderr,
-                                     "[mlav] router[0]: e1=%.4f e5=%.4f e29=%.4f e30=%.4f "
-                                     "e48=%.4f (top4 %u %u %u %u)\n",
-                                     logits[1], logits[5], logits[29], logits[30], logits[48],
-                                     idx[0], idx[1], idx[2], idx[3]);
+                        if (mlaVerbose()) std::fprintf(stderr,
+                                                       "[mlav] router[0]: e1=%.4f e5=%.4f e29=%.4f e30=%.4f "
+                                                       "e48=%.4f (top4 %u %u %u %u)\n",
+                                                       logits[1], logits[5], logits[29], logits[30], logits[48],
+                                                       idx[0], idx[1], idx[2], idx[3]);
                     // Routing log for the expert-cache locality measurement.
                     static const bool expLog =
                             std::getenv("TINYCODER_MLA_EXPERT_LOG") != nullptr;
                     if (expLog) {
-                        std::fprintf(stderr, "[exp] L%u", layer);
-                        for (uint32_t k = 0; k < topK; ++k) std::fprintf(stderr, " %u", idx[k]);
-                        std::fprintf(stderr, "\n");
+                        if (mlaVerbose()) std::fprintf(stderr, "[exp] L%u", layer);
+                        for (uint32_t k = 0; k < topK; ++k)
+                            if (mlaVerbose()) std::fprintf(stderr, " %u", idx[k]);
+                        if (mlaVerbose()) std::fprintf(stderr, "\n");
                     }
                     for (uint32_t k = 0; k < topK; ++k) mx = std::max(mx, logits[idx[k]]);
                     double fullSum = 0.0;
@@ -654,11 +714,11 @@ namespace tinycoder {
                                          std::chrono::steady_clock::now() - t0)
                                          .count();
                         if (++exN == 312) {
-                            std::fprintf(stderr,
-                                         "[prof] expert %s: per-call=%.2f ms (rows=%u cols=%u "
-                                         "type=%u)\n",
-                                         slowEx ? "scalar" : "tuned", 1000.0 * exTot / exN, rows,
-                                         cols, t.type);
+                            if (mlaVerbose()) std::fprintf(stderr,
+                                                           "[prof] expert %s: per-call=%.2f ms (rows=%u cols=%u "
+                                                           "type=%u)\n",
+                                                           slowEx ? "scalar" : "tuned", 1000.0 * exTot / exN, rows,
+                                                           cols, t.type);
                             exN = 0;
                             exTot = 0.0;
                         }
@@ -671,8 +731,8 @@ namespace tinycoder {
                                                          ? logits[e]
                                                          : logits[e] / (noNorm ? fullSum : sum));
                         if (layer == 1 && s == 0)
-                            std::fprintf(stderr, "[mlav] expert %u w=%.4f down0=%.6f\n", e, we,
-                                         (double) 0.0);
+                            if (mlaVerbose()) std::fprintf(stderr, "[mlav] expert %u w=%.4f down0=%.6f\n", e, we,
+                                                           (double) 0.0);
                         expertQmv(w.ffnGateExps, e, y.data(), eFF, H, eg.data());
                         expertQmv(w.ffnUpExps, e, y.data(), eFF, H, eu.data());
                         static const bool swapEx = std::getenv("TINYCODER_MLA_SWAPEX") != nullptr;
@@ -687,9 +747,9 @@ namespace tinycoder {
                         }
                         expertQmv(w.ffnDownExps, e, ea.data(), H, eFF, ed.data());
                         if ((layer == 1 || layer == 3) && s == 0)
-                            std::fprintf(stderr, "[mlav] L%u expert %u w=%.4f down[1]=%.6f "
-                                                 "gate[0]=%.6f up[0]=%.6f\n",
-                                         layer, e, we, ed[1], eg[0], eu[0]);
+                            if (mlaVerbose()) std::fprintf(stderr, "[mlav] L%u expert %u w=%.4f down[1]=%.6f "
+                                                                   "gate[0]=%.6f up[0]=%.6f\n",
+                                                           layer, e, we, ed[1], eg[0], eu[0]);
                         for (uint32_t i = 0; i < H; ++i) {
                             accEd += ed[i];
                             accEdw += we * ed[i];
@@ -705,40 +765,55 @@ namespace tinycoder {
                         ds2MatVec(w.ffnDownShexp, ea.data(), ed.data(), "sd");
                         for (uint32_t i = 0; i < H; ++i) accShexp += ed[i];
                         if (layer == 1 && s == 0)
-                            std::fprintf(stderr, "[mlav] shexp[0] = %.6f %.6f %.6f\n",
-                                         ed[0], ed[1], ed[2]);
+                            if (mlaVerbose()) std::fprintf(stderr, "[mlav] shexp[0] = %.6f %.6f %.6f\n",
+                                                           ed[0], ed[1], ed[2]);
                         for (uint32_t i = 0; i < H; ++i) ffnOut[i] += ed[i];
                     }
                     if (layer == 1 && s == 0) {
-                        std::fprintf(stderr, "[mlav] bias[0..7] =");
+                        if (mlaVerbose()) std::fprintf(stderr, "[mlav] bias[0..7] =");
                         for (int i = 0; i < 8; ++i)
-                            std::fprintf(stderr, " %.4f", w.expProbsBias.data()[i]);
-                        std::fprintf(stderr, "\n");
+                            if (mlaVerbose()) std::fprintf(stderr, " %.4f", w.expProbsBias.data()[i]);
+                        if (mlaVerbose()) std::fprintf(stderr, "\n");
                     }
                     if ((layer == 1 || layer == 3) && s == 0)
-                        std::fprintf(stderr, "[mlav] L%u moe_out = %.6f %.6f %.6f\n", layer,
-                                     ffnOut[0], ffnOut[1], ffnOut[2]);
+                        if (mlaVerbose()) std::fprintf(stderr, "[mlav] L%u moe_out = %.6f %.6f %.6f\n", layer,
+                                                       ffnOut[0], ffnOut[1], ffnOut[2]);
                     for (uint32_t i = 0; i < H; ++i) h[i] += ffnOut[i];
                 }
             }
+            if (mlaVerbose()) {
+                double ss = 0.0;
+                for (uint32_t i = 0; i < H; ++i)
+                    ss += static_cast<double>(hidden[i]) * hidden[i];
+                std::fprintf(stderr, "[mla] L%u |h|=%.4f (h0=%.5f h1=%.5f)\n", layer,
+                             std::sqrt(ss / static_cast<double>(H)), hidden[0], hidden[1]);
+            }
             if (dumpLayer)
-                std::fprintf(stderr,
-                             "[mlasum] L%u attn_norm=%.6f q=%.6f kv_cmpr_pe=%.6f c_norm=%.6f "
-                             "q_nope_absorbed=%.6f q_pe_roped=%.6f k_pe_roped=%.6f attn=%.6f "
-                             "moe_probs=%.6f moe_logits=%.6f moe_topk=%.0f "
-                             "expert_gate=%.4f expert_up=%.4f expert_swiglu=%.4f expert_down=%.4f "
-                             "expert_down_w=%.4f shexp=%.4f weights_pre=%.4f\n",
-                             layer, accX, accQ, accKv, accC, accQA, accQP, accKP, accAtt,
-                             accProb, accLogit, accTopk, accEg, accEu, accEa, accEd, accEdw, accShexp, accW);
+                if (mlaVerbose()) std::fprintf(stderr,
+                                               "[mlasum] L%u attn_norm=%.6f q=%.6f kv_cmpr_pe=%.6f c_norm=%.6f "
+                                               "q_nope_absorbed=%.6f q_pe_roped=%.6f k_pe_roped=%.6f attn=%.6f "
+                                               "moe_probs=%.6f moe_logits=%.6f moe_topk=%.0f "
+                                               "expert_gate=%.4f expert_up=%.4f expert_swiglu=%.4f expert_down=%.4f "
+                                               "expert_down_w=%.4f shexp=%.4f weights_pre=%.4f\n",
+                                               layer, accX, accQ, accKv, accC, accQA, accQP, accKP, accAtt,
+                                               accProb, accLogit, accTopk, accEg, accEu, accEa, accEd, accEdw, accShexp, accW);
+        }
+        if (mlaVerbose()) {
+            double ss = 0.0;
+            for (uint32_t i = 0; i < H; ++i)
+                ss += static_cast<double>(hidden[i]) * hidden[i];
+            std::fprintf(stderr, "[mla] L%u |h|=%.4f (h0=%.5f h1=%.5f)\n", nLayers - 1,
+                         std::sqrt(ss / static_cast<double>(H)), hidden[0], hidden[1]);
         }
         kvCache_.pos = pos + n;
-        std::fprintf(stderr, "[mlav] l_out-%u = %.4f %.4f %.4f\n", nLayers - 1, hidden[0],
-                     hidden[1], hidden[2]);
+        if (mlaVerbose()) std::fprintf(stderr, "[mlav] l_out-%u = %.4f %.4f %.4f\n", nLayers - 1, hidden[0],
+                                       hidden[1], hidden[2]);
 
         // final norm + LM head
-        std::fprintf(stderr, "[mlav] lmHead first16: ");
-        for (int i = 0; i < 16; ++i) std::fprintf(stderr, "%02x", lmHead_.data.data()[i]);
-        std::fprintf(stderr, "\n");
+        if (mlaVerbose()) std::fprintf(stderr, "[mlav] lmHead first16: ");
+        for (int i = 0; i < 16; ++i)
+            if (mlaVerbose()) std::fprintf(stderr, "%02x", lmHead_.data.data()[i]);
+        if (mlaVerbose()) std::fprintf(stderr, "\n");
         tinycoder::Array<float> logits(tinycoder::Shape{n, config_.vocabSize});
         const uint32_t rows = computeAllLogits ? n : 1u;
         const uint32_t first = computeAllLogits ? 0u : (n - 1);
@@ -752,9 +827,9 @@ namespace tinycoder {
                     hn += (double) hh[i] * hh[i];
                     xn += (double) x[i] * x[i];
                 }
-                std::fprintf(stderr, "[mla] |h|=%.3f |normed|=%.3f q8k=%zu lmdata=%zu\n",
-                             std::sqrt(hn), std::sqrt(xn), lmHeadQ8K_.size(),
-                             lmHead_.data.size());
+                if (mlaVerbose()) std::fprintf(stderr, "[mla] |h|=%.3f |normed|=%.3f q8k=%zu lmdata=%zu\n",
+                                               std::sqrt(hn), std::sqrt(xn), lmHeadQ8K_.size(),
+                                               lmHead_.data.size());
             }
             const uint32_t vocab = config_.vocabSize;
             float *logitRow = logits.data() + static_cast<size_t>(s) * vocab;
@@ -786,11 +861,11 @@ namespace tinycoder {
                                   [&](uint32_t a, uint32_t b) {
                                       return logitRow[a] > logitRow[b];
                                   });
-                std::fprintf(stderr, "[mla] top5:");
+                if (mlaVerbose()) std::fprintf(stderr, "[mla] top5:");
                 for (uint32_t k = 0; k < 5; ++k)
-                    std::fprintf(stderr, " %u:%.4f", idx[k], logitRow[idx[k]]);
-                std::fprintf(stderr, " | 17781:%.4f 19904:%.4f 1153:%.4f\n", logitRow[17781],
-                             logitRow[19904], logitRow[1153]);
+                    if (mlaVerbose()) std::fprintf(stderr, " %u:%.4f", idx[k], logitRow[idx[k]]);
+                if (mlaVerbose()) std::fprintf(stderr, " | 17781:%.4f 19904:%.4f 1153:%.4f\n", logitRow[17781],
+                                               logitRow[19904], logitRow[1153]);
             }
         }
         return logits;

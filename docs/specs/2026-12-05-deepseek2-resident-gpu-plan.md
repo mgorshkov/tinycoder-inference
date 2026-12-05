@@ -149,3 +149,84 @@ pass on both.
 `benchmarks/gpu/BENCHMARKS-2080TI.md` whose TinyCoder columns are no longer
 dashes. If the resident design lands but comes in below the reference, publish the
 measured number and say so — do not enter a row that mixes protocols or backends.
+
+---
+
+## 10. What was built (2026-12-05, second session)
+
+The resident graph in section 6 exists: `src/cpp/core/cuda/deepseek2/Deepseek2Resident.cu`
+plus `include/gpu/Deepseek2Kernels.hpp`. Every weight is uploaded once (8.4 GB,
+including a 304 MB saving by concatenating `attn_q`+`attn_kv_a` and each
+gate/up pair on the device at upload), the whole token runs on one stream, and the
+kernel sequence is captured into one CUDA graph per token. Measured on the
+canonical protocol (`--n-prompts 512 --n-gen 128 --threads 36 -r 1`):
+
+| path | pp512 | tg128 |
+|---|---|---|
+| llama.cpp CUDA (re-measured) | 2,491.0 | 174.54 (short prompt) |
+| resident graph, `TINYCODER_DEEPSEEK2_RESIDENT=1` | 190.5 | **178.2** (three runs, spread 0.1%) |
+| resident graph, `--n-prompts 8` | — | 187.8 |
+| CPU path (default) | 1.5 | 0.72 (O(context) attention) |
+
+That is 110x the 1.63 tok/s this document was written against, and it is at the
+roofline arithmetic's limit: 1.34 GB of weights per token against 616 GB/s is
+2.2 ms, and the token takes 5.6 ms, of which 1.3 ms is the routed experts
+(483 MB), 0.3 ms the LM head (162 MB, 558 GB/s), and ~0.8 ms the split-KV
+attention at 512+ positions.
+
+### What made the difference, in order of size
+
+1. **Residency.** The old path re-uploaded the 98 MB expert tensors per call and
+   synchronised 442 times per token.
+2. **Split-KV MLA attention.** One warp per head left 32 warps scanning 0..pos
+   serially: 0.82 ms/token at 64 positions, ~12 ms at 512. 32 windows per head
+   plus a combine kernel cut the 512-position decode from 54.5 to 156.8 tok/s.
+3. **fp16 absorption matrices.** `attn_k_b`/`attn_v_b` are per-head, short-row
+   (512x128, 192x512) and were read by the int8 expert GEMV at ~116 GB/s because
+   each 128-thread block fetched one 210-byte row. Dequantised to fp16 once at
+   upload and read with 16-byte loads they cost ~0.3 ms instead of 1.08 ms.
+4. **Fused norm/Q8_1 and silu/Q8_1 kernels**, and hoisting the activation
+   quantisation out of `int8Gemv` (`int8GemvQ8` / `int8GemvExpertQ8`) so five
+   projections share one quantised row.
+5. **CUDA graph.** 650 nodes at ~0.84 us of replay overhead each (measured with
+   `TINYCODER_DS2_NODE_PAD`), so the launch path is ~0.55 ms/token.
+
+### Why it is not the default: the text gate
+
+The gate fails on the resident path and passes on the CPU path. This is not a
+kernel defect:
+
+- Layer 1's MoE block (router weights, gate/up/down) matches the CPU reference to
+  ~1% element-wise (`TINYCODER_MLA_VERBOSE=1` prints the same line for both).
+- Per-layer hidden RMS tracks the CPU reference to 0.2% at layers 0-1 and
+  0.7-1.7% thereafter.
+- The LM head was checked in isolation: for the same device hidden row, the
+  device logit is 14.53830 and a host fp64 dot over the dequantised row is
+  14.52947 (`TINYCODER_DS2_LMCHECK=1`).
+
+The gap is the Q8_1 activation quantisation (the same class llama.cpp uses). It
+moves the hidden state ~1%, and the LM head's 1536-term dot amplifies that to
+1-6 logit units, which is enough to flip a greedy token in this checkpoint
+(`mlaScale` here is a calibrated 1.8x fudge, and the loss on the final block
+cancels ~66x -- see ModelLoad.cpp). A plain-continuation check shows the same
+sensitivity for the CPU path: llama.cpp answers "**Paris**" to "The capital of
+France is", this tree (CPU path) answers " Alpha".
+ 
+### Next steps, in order
+
+1. **Make the device projections float-activation** (no Q8_1) for the expert and
+   dense GEMMs. `inklingGemv`/`inklingGemvExpertAsync` already decode Q6_K from a
+   float activation; the experiment with them in this session produced garbage, so
+   the first task is a parity probe for those two entries on these shapes
+   (1280x1536 and 1536x1280 with nUsed=4), before wiring them here.
+2. **Or fix the reference first.** The CPU path does not reproduce llama.cpp on a
+   plain continuation, so a row measured against it is measured against a
+   miscalibrated reference. The `1.8f` in `mlaScale` is the first suspect: it is
+   calibrated on four tokens and applied at every position.
+3. **Prefill.** The resident graph processes prompt tokens one at a time, so
+   `pp512` is 190.5 against llama.cpp's 2,491. A batched path is a separate
+   project: `int8Gemm` for the dense projections (needs `attn_kv_a` padded from
+   576 to 640 rows and the expert `down` GEMM's 1280-wide k dimension handled),
+   `inklingGemvBatchedGroupedOffsetsAsync` (type 14 is supported) for the routed
+   experts with a per-expert gather/scatter, and `kWarpAttentionPos<576,float,512>`
+   as-is (it already loops causally when `seqLen > 1`).

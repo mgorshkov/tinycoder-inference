@@ -1,6 +1,12 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
+#include <vector>
+
+namespace tinycoder {
+    class Model;
+}
 
 // GPU GEMV for the deepseek2 (GigaChat3.1 MLA + MoE) decode path.
 //
@@ -82,5 +88,27 @@ namespace tinycoder::deepseek2gpu {
 
     /// Drop every resident copy (test teardown, model unload).
     void clear();
+
+    // -----------------------------------------------------------------------
+    // Resident decode graph: all weights uploaded once, one CUDA graph per
+    // token, no host round-trip inside it.  This replaces the per-projection
+    // entry points above for the decode path; see Deepseek2Resident.cu.
+    // -----------------------------------------------------------------------
+
+    /// True when the resident path can run at all (CUDA device present).
+    bool residentAvailable();
+
+    /// Run `tokens` through the resident graph, starting at position `startPos`,
+    /// and leave the logits in `logits` (n rows when `computeAllLogits`, else 1).
+    ///
+    /// @return 1 on success, 0 when the path is unsupported (nothing was run,
+    ///         the caller keeps the CPU path), -1 on a runtime failure after the
+    ///         device state was touched (the caller must NOT fall back).
+    int residentForward(const tinycoder::Model &model,
+                        const std::vector<int32_t> &tokens, uint32_t startPos,
+                        bool computeAllLogits, float *logits, std::string *outErr);
+
+    /// Release the resident weights, buffers and the captured graph.
+    void residentReset();
 
 }// namespace tinycoder::deepseek2gpu

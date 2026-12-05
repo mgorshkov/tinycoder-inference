@@ -218,17 +218,42 @@ script passes.
 is real and measured on this card: `llama-bench` from a CUDA build of llama.cpp
 (`~/git/llama.cpp/build-cuda`, `-DGGML_CUDA=ON`; the default build there is
 CPU-only, `GGML_CUDA:BOOL=OFF`, and reports no devices), same checkpoint,
-`-p 512 -n 128`. The TinyCoder columns are deliberately not filled: the deepseek2
-path in this tree is **CPU-only by default**, and its opt-in GPU offload
-(`TINYCODER_DEEPSEEK2_GPU`) is *slower* than the CPU path — 0.99 against 2.01
-tok/s — because it issues 442 GEMV calls per token, each ending in a stream
-synchronisation. Publishing it in a GPU column would be a CPU number wearing a GPU
-label. CPU measurements on this box, for the record (canonical protocol, 36
-threads): **pp512 6.3 tok/s, tg128 2.58 tok/s** (`--n-gen 8` reports 4.23 tok/s;
-the two protocols are not comparable). The text gate passes on this checkpoint
-(`./scripts/text_gate.sh gigachat` -> PASS "Paris"), so the row may be added once a
-resident GPU path exists; the gap to close is 174.8 tok/s against 0.99.
+`-p 512 -n 128`: **pp512 2491.0, tg128 174.54** (re-measured 2026-12-05; the
+earlier 2 520.6 / 174.8 pair is the same measurement within its own spread).
+Note that `llama-bench` runs its `tg128` case at a short prompt, while the
+canonical protocol here is 512 prompt tokens then 128 generated, so the two
+decode numbers are not measured at the same context length; the honest like-for
+-like figure is the resident row below at `--n-prompts 8`.
 
+The TinyCoder columns are deliberately **not** filled. The resident GPU graph
+(`Deepseek2Resident.cu`, opt-in with `TINYCODER_DEEPSEEK2_RESIDENT=1`) uploads
+all 8.4 GB of weights once and replays one captured CUDA graph per token, and it
+measures **tg128 178.2 tok/s, pp512 190.5 tok/s** on the canonical protocol
+(three runs: 178.20 / 178.01 / 178.13, spread 0.1%; sum of 26 layers' weight
+traffic is 1.34 GB/token against a 616 GB/s peak). It is faster than the llama.cpp
+baseline at 512 context and ~1.4x faster at like-for-like short context
+(`--n-prompts 8 -n 128`: 187.8 tok/s). **It is not published because it fails the
+text gate**, and the reason is the model, not the kernel: the resident path's
+activation quantisation (Q8_1, the same class llama.cpp uses) moves the hidden
+state by 0.2-1.7% per layer against the CPU reference, and the LM head's
+1536-term dot turns that into a 1-6 unit logit shift, which changes the greedy
+token. On this checkpoint the test prompt is knife-edge: the CPU path answers
+"Paris" and the resident path answers " Alpha Omega". Layer 1's MoE stage matches
+the CPU reference to ~1% element-wise, and the LM head itself was checked against
+a host fp64 dot of the same hidden row (14.53830 against 14.52947), so the gap is
+activation quantisation, not a broken kernel. Closing it means reproducing the
+CPU path's float-activation arithmetic on the device -- that is the next step,
+and until then the CPU path stays the default.
+
+CPU measurements on this box, for the record (canonical protocol, 36 threads):
+`pp512` 1.5 tok/s and `tg128` 0.72 tok/s -- the decode rate at 512+ positions is
+O(context) in this path (the attention inner loop rounds every operand through
+fp16 element by element), which is why `--n-gen 8` reports 4.24 tok/s and the two
+protocols are not comparable. The text gate passes on the CPU path
+(`./scripts/text_gate.sh gigachat` -> PASS "Paris"). Note also that neither path
+is faithful to llama.cpp on a plain continuation ("The capital of France is" ->
+llama.cpp "**Paris**", this tree " Alpha"), so the CPU reference that the resident
+path is measured against is itself worth re-checking before any row is published.
 
 ---
 

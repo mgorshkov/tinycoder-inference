@@ -95,6 +95,32 @@ namespace tinycoder::gpu {
     bool int8Gemv(int type, const void *w, const float *x, float *out,
                   uint32_t seqLen, uint32_t rows, uint32_t cols, void *stream);
 
+    /// @brief Bytes of one Q8_1 activation row: `cols` padded to 512, 36 B per
+    ///        32 values.  The buffer `int8GemvQuantize` writes and
+    ///        `int8GemvQ8` / `int8GemvExpertQ8` read.
+    uint32_t int8GemvQuantRowBytes(uint32_t cols);
+
+    /// @brief Quantize `rows` activation rows to the Q8_1 layout the GEMV reads.
+    ///        The decode path calls this ONCE per normalization site and then
+    ///        every projection over that activation shares the result, instead
+    ///        of each `int8Gemv` re-quantizing the same row.
+    void int8GemvQuantize(const float *x, void *q81, uint32_t cols, uint32_t rows,
+                          void *stream);
+
+    /// @brief `int8Gemv` with the activation already quantized by
+    ///        `int8GemvQuantize`.  Same kernel, same numerics; only the
+    ///        quantization is hoisted out.
+    bool int8GemvQ8(int type, const void *w, const void *q81, float *out,
+                    uint32_t rows, uint32_t cols, void *stream);
+
+    /// @brief `int8GemvExpert` with the activation already quantized.  `xStride`
+    ///        keeps its meaning (0 = one shared row, `cols` = contiguous rows,
+    ///        which requires `nUsed` quantized rows).
+    bool int8GemvExpertQ8(int type, const void *w, const void *q81,
+                          float *out, uint32_t rowsPer, uint32_t cols,
+                          const int32_t *idx, uint32_t nUsed, uint32_t xStride,
+                          void *stream);
+
     /// @brief Expert-indexed quantized mat-vec: rowsPer*nUsed output rows in one
     ///        launch, each expert's weight block reached through `idx` (a device
     ///        array of expert ids).  This is the routed-MoE decode path; the

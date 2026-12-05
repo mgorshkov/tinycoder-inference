@@ -50,4 +50,14 @@ namespace tinycoder::deepseek2gpu {
 
     void clear() {}
 
+    bool residentAvailable() { return false; }
+
+    int residentForward(const Model &, const std::vector<int32_t> &, uint32_t, bool,
+                        float *, std::string *outErr) {
+        if (outErr != nullptr) *outErr = "no CUDA build";
+        return 0;
+    }
+
+    void residentReset() {}
+
 }// namespace tinycoder::deepseek2gpu
