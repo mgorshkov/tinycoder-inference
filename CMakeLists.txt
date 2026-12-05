@@ -265,6 +265,11 @@ if(ENABLE_CUDA)
         ${CMAKE_CURRENT_SOURCE_DIR}/src/cpp/core/cuda/*.cu
     )
     list(APPEND TINYCODER_CORE_SOURCES ${TINYCODER_CUDA_SOURCES})
+    # Deepseek2GpuStub.cpp is the no-CUDA fallback for the deepseek2 GPU GEMV; the
+    # real definitions live in cuda/deepseek2/Deepseek2Gpu.cu, so drop the stub
+    # when CUDA is on to avoid duplicate symbols.
+    list(REMOVE_ITEM TINYCODER_CORE_SOURCES
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/cpp/core/Deepseek2GpuStub.cpp)
     # The CUDA runtime needs explicit cuBLAS (already found below) plus the
     # shared library path for nvcc device-linking.
     #
