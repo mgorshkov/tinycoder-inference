@@ -18,6 +18,12 @@ shapes; both columns come from this one session.
 
 | Model | File size | GPU mode TinyCoder | **TinyCoder pp512** | **TinyCoder tg128** | Baseline engine | **Baseline pp512** | **Baseline tg128** |
 |---|---|---|---|---|---|---|---|
+The Nemotron row is open on this card: the gemma4 resident GPU path exists and is
+published on the 2080 Ti (`pp512 3,055` / `tg128 93.96`, baseline `5,602.18` / `108.35`),
+but nothing has been measured here. The row is listed so the card's next session has the
+checkpoint in its list; by this file's own rule a cell may only be filled from a session on
+this card.
+
 | [Qwen2.5-Coder-1.5B `q2_k`](https://huggingface.co/unsloth/Qwen2.5-Coder-1.5B-Instruct-GGUF/resolve/main/Qwen2.5-Coder-1.5B-Instruct-Q2_K.gguf) | 0.68 GB | full offload | **14 901** | **451.4** | llama.cpp | 14 054 | 397.4 |
 | [Qwen2.5-Coder-1.5B `iq3_xxs`](https://huggingface.co/ggml-org/Qwen2.5-Coder-1.5B-IQ3_XXS-GGUF/resolve/main/qwen2.5-coder-1.5b-iq3_xxs-imat.gguf) | 0.67 GB | full offload | 14 871 | **433.4** | llama.cpp | **17 256** | 362.1 |
 | [Qwen3.5-4B `Q4_K_M`](https://huggingface.co/LocalScribe/Qwen3.5-4B-Q4_K_M.gguf/resolve/main/Qwen3.5-4B-Q4_K_M.gguf) | 2.6 GB | full offload | 6 548 | **198.5** | llama.cpp | **8 024** | 191.1 |
@@ -30,6 +36,7 @@ shapes; both columns come from this one session.
 | [Inkling-2-Mini `iq2_xxs`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/Inkling-2-Mini-UD-IQ2_XXS.gguf) | 8.5 GB | full offload | **1 669** | 60.9 | llama.cpp, Unsloth branch | 1 407 | **62.0** |
 | [Qwen3.8-27B EXL3 `1.60bpw`](https://huggingface.co/turboderp/Qwen3.8-27B-exl3/tree/SC_1.60bpw_H3) | 9.0 GB | full offload | 924 | 37.3 | exllamav3 1.6.6 | **1 214** | **59.5** |
 | [GigaChat3.1-10B-A1.8B `q6_K`](https://huggingface.co/ai-sage/GigaChat3.1-10B-A1.8B-GGUF) | 8.17 GB | — | — | — | llama.cpp CUDA | — | — |
+| [NVIDIA-Nemotron-3.5-Bolt-E4B `Q4_K_M`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-GGUF) | 5.8 GB | resident GPU path (gemma4) | — | — | llama.cpp | — | — |
 
 ## Where TinyCoder is slower
 

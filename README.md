@@ -2,7 +2,7 @@
 
 **High-performant local inference engine** behind the [TinyCoder AI](https://github.com/mgorshkov/tinycoder) VS Code extension and the [TinyCoder OpenAI](https://github.com/mgorshkov/tinycoder-openai) API. This repository holds **only the engine**: the C++/CUDA core, headers, tests and benchmarks.
 
-The engine runs the **Qwen2.5** (`qwen2`), **Qwen3.5**, **Qwen3.6** and **Qwen3.8** (`qwen35` dense, `qwen35moe` mixture-of-experts), **Ornith**, **Gemma 4**, **GigaChat3.1** (`deepseek2`, MLA + MoE), Prism **Ternary-Bonsai**, and **Inkling-2-Mini** (`inkling2` / `inkling2_loop`, looped MoE) model families from **GGUF** or **EXL3** (`trellis` / `mul1`) checkpoints — e.g. `Qwen3.5-27B` at 1.60 bpw — with **mixed quantization**, **AMX/AVX-512/AVX2 CPU acceleration** (runtime SIMD dispatch), and a **CUDA GPU offload engine**. It is designed to run efficiently on limited hardware.
+The engine runs the **Qwen2.5** (`qwen2`), **Qwen3.5**, **Qwen3.6** and **Qwen3.8** (`qwen35` dense, `qwen35moe` mixture-of-experts), **Ornith**, **Gemma 4** (including NVIDIA **Nemotron-3.5-Bolt** with its per-layer input embeddings, per-block sliding-window/full attention and shared-KV blocks), **GigaChat3.1** (`deepseek2`, MLA + MoE), Prism **Ternary-Bonsai**, and **Inkling-2-Mini** (`inkling2` / `inkling2_loop`, looped MoE) model families from **GGUF** or **EXL3** (`trellis` / `mul1`) checkpoints — e.g. `Qwen3.5-27B` at 1.60 bpw — with **mixed quantization**, **AMX/AVX-512/AVX2 CPU acceleration** (runtime SIMD dispatch), and a **CUDA GPU offload engine**. It is designed to run efficiently on limited hardware.
 
 **Written from scratch — no inference libraries or engines.** Every part of
 TinyCoder is original code in this repository: the C++/CUDA kernels, GEMV/GEMM
