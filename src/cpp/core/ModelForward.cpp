@@ -480,9 +480,7 @@ namespace tinycoder {
             // block's own width (256), so every head beyond the first was read
             // from the wrong offset.
             headDim = config_.headDim;
-            if (layer == 1)
-                std::fprintf(stderr, "[l0out] %.4f %.4f %.4f\n",
-                             hiddenData[0], hiddenData[1], hiddenData[2]);
+            if (layer == 1) sumDbg("l0out", hiddenData, 3);
             if (layer >= 1 && (layer <= 6 || layer == 11 || layer == 21)) {
                 char tag[32];
                 std::snprintf(tag, sizeof(tag), "l_out-%u", layer - 1);
