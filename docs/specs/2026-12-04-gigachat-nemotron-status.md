@@ -206,6 +206,29 @@ qwen3.8-27b exl3, inkling2 iq2_xxs, inkling2 q3_k_xl). The changes to
 `GGMLDequantize`, `ModelForward`, `ModelLoad` and `ModelSampling` therefore do
 not regress any model that currently works.
 
+## Deepseek2 performance profile (round 81)
+
+Baseline on this box, taken with llama.cpp CPU-only for the same checkpoint at 36
+threads: **pp512 125.03 t/s, tg128 12.43 t/s**. This engine's deepseek2 decode
+was **0.376 t/s**, i.e. ~33x slower.
+
+Measured breakdown, by disabling stages and by timing a single projection:
+
+| measurement | value |
+|---|---|
+| full forward, 6-token prefill | 11.7 s |
+| with routed experts disabled | 6.7 s (**experts are 43%**) |
+| with shared expert disabled | 11.1 s (shared is ~5%) |
+| `attnQ` projection (6144x1536) | **13.0 ms/layer** = 0.7 GFLOP/s, scalar |
+
+Root cause of the slow projections: the deepseek2 forward called the Q8_K helper
+`mlaQmv`, which loops row-by-row with the scalar double-accumulate dot, instead
+of `QuantizedMatrix::matMulVec`, which is the tuned AVX2 GEMV the dense models
+use. Switching `attnQ`, `mlaKvA` and `attnO` to `matMulVec` (and the routed
+experts to a scratch `QuantizedMatrix`) moved decode 0.376 -> 0.396 t/s with the
+text gate still passing. The remaining cost is the per-head absorbed MLA
+(`k_b` is Q8_0, `v_b` Q6_K, both still scalar) and the routed-expert matvecs.
+
 ## Rules that still apply
 
 - Both new checkpoints are **refused by default**: deepseek2 unless
