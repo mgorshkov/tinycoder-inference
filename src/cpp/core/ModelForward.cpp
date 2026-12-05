@@ -56,6 +56,14 @@ namespace tinycoder {
             return forwardDeepseek2(tokens, computeAllLogits);
         }
 
+        // gemma4 (NVIDIA-Nemotron-3.5-Bolt) keeps its whole network on the device;
+        // an empty result means the path is unavailable and the CPU loop below
+        // runs instead.
+        if (config_.architecture == ARCH_GEMMA4) {
+            auto gpuLogits = forwardGemma4Gpu(tokens, computeAllLogits);
+            if (!gpuLogits.empty()) return gpuLogits;
+        }
+
         // A request that would not fit the window is refused before anything
         // touches the cache.  This used to be unchecked: the position simply
         // grew past maxSeqLen and the K/V store wrote past its allocation.
