@@ -80,10 +80,6 @@ namespace tinycoder::deepseek2gpu {
         std::unordered_map<const void *, Cached> g_cache;
         size_t g_cachedBytes = 0;
 
-        uint8_t *g_q81 = nullptr;
-        size_t g_q81Bytes = 0;
-        float *g_out = nullptr;
-        size_t g_outBytes = 0;
         float *g_in = nullptr;// batched-GEMV activation buffer
         size_t g_inBytes = 0;
         float *g_outBatch = nullptr;// batched-GEMV output buffer
@@ -110,30 +106,6 @@ namespace tinycoder::deepseek2gpu {
 
         // Host-side Q8_1 quantisation: d = maxAbs/127, qs = round(x/d) clamped
         // to +/-127, s = sum(qs)*d (the fp16 second field some kernels read).
-        void quantizeQ8_1Host(const float *x, uint32_t n, uint8_t *out) {
-            for (uint32_t b = 0; b < n / kActBlock; ++b) {
-                const float *xb = x + static_cast<size_t>(b) * kActBlock;
-                uint8_t *dst = out + static_cast<size_t>(b) * kActBlockBytes;
-                float maxAbs = 0.0f;
-                for (uint32_t i = 0; i < kActBlock; ++i)
-                    maxAbs = std::max(maxAbs, std::fabs(xb[i]));
-                const float d = maxAbs / 127.0f;
-                const float id = d > 0.0f ? 1.0f / d : 0.0f;
-                int8_t qs[kActBlock];
-                int sum = 0;
-                for (uint32_t i = 0; i < kActBlock; ++i) {
-                    int q = static_cast<int>(std::lround(xb[i] * id));
-                    q = std::min(127, std::max(-127, q));
-                    qs[i] = static_cast<int8_t>(q);
-                    sum += q;
-                }
-                const __half dh = __float2half_rn(d);
-                const __half sh = __float2half_rn(static_cast<float>(sum) * d);
-                std::memcpy(dst, &dh, 2);
-                std::memcpy(dst + 2, &sh, 2);
-                std::memcpy(dst + 4, qs, kActBlock);
-            }
-        }
 
         bool growFor(size_t bytes, size_t &have, auto **ptr) {
             if (*ptr != nullptr && have >= bytes) return true;

@@ -82,10 +82,10 @@ namespace tinycoder::deepseek2gpu {
         // so an empty window costs one block and writes l = 0.
         constexpr uint32_t kDs2AttnChunks = 32u;
 
-        inline void launchMlaAttn(const float *q, const float *kv, float *out,
-                                  float *partAcc, float *partL, float *partM,
-                                  uint32_t nHeads, const uint32_t *dPos,
-                                  float scale, cudaStream_t st) {
+        [[maybe_unused]] inline void launchMlaAttn(const float *q, const float *kv, float *out,
+                                                   float *partAcc, float *partL, float *partM,
+                                                   uint32_t nHeads, const uint32_t *dPos,
+                                                   float scale, cudaStream_t st) {
             constexpr uint32_t kWarps = 4;
             const dim3 gs(kDs2AttnChunks, (nHeads + kWarps - 1) / kWarps);
             ::tinycoder::gpu::kDs2MlaAttnSplit<<<gs, dim3(32, kWarps), 0, st>>>(
@@ -99,10 +99,10 @@ namespace tinycoder::deepseek2gpu {
         // Batched (seqLen = m) MLA attention for the prefill, same reason as
         // above for living outside the host guard: the template only gets a body
         // where it is instantiated, and that is this launch.
-        inline void launchMlaAttnPrefill(const float *q, const float *kv, float *out,
-                                         uint32_t seqLen, uint32_t nHeads,
-                                         const uint32_t *dPos, float scale,
-                                         uint32_t vStride, cudaStream_t st) {
+        [[maybe_unused]] inline void launchMlaAttnPrefill(const float *q, const float *kv, float *out,
+                                                          uint32_t seqLen, uint32_t nHeads,
+                                                          const uint32_t *dPos, float scale,
+                                                          uint32_t vStride, cudaStream_t st) {
             static const bool refAttn = std::getenv("TINYCODER_DS2_REFATTN") != nullptr;
             if (refAttn) {
                 constexpr uint32_t kWarps = 4;
@@ -862,7 +862,8 @@ namespace tinycoder::deepseek2gpu {
             return true;
         }
 
-        [[maybe_unused]] void traceNorm(const Resident &R, uint32_t layer, const char *what) {
+        [[maybe_unused]] void traceNorm(const Resident &R, uint32_t layer,
+                                        [[maybe_unused]] const char *what) {
             if (std::getenv("TINYCODER_MLA_VERBOSE") == nullptr) return;
             std::vector<float> h(R.H);
             if (cudaMemcpyAsync(h.data(), R.dHidden, R.H * sizeof(float),
