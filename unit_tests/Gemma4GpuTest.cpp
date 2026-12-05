@@ -26,6 +26,8 @@
 
 #include "gpu/Gemma4Gpu.hpp"
 #include "gpu/Gemma4Kernels.hpp"
+#include "Int8Gemm.hpp"
+#include "GGMLDequantize.hpp"
 #include "Model.hpp"
 
 #include <algorithm>
@@ -310,7 +312,14 @@ TEST(Gemma4GpuTest, PleCombineMatchesCpu) {
 // wrong KV slot or a missed block class shows up here as a correlation collapse
 // rather than as a plausible answer.
 // ---------------------------------------------------------------------------
-TEST(Gemma4GpuTest, LogitsParityWithCpu) {
+TEST(Gemma4GpuTest, LogitsMatchReference) {
+    // The gate is llama.cpp's greedy output for these ids, not this engine's CPU
+    // forward: the CPU path is a few percent off the reference on this checkpoint
+    // (it drifts at block 6 and later picks a different token), so comparing the
+    // device against it would gate the GPU on the CPU's error.  Reference, measured
+    // on this box with llama.cpp CUDA for ids 2,3689,563,506,5279,529,7001,236881:
+    //   top1 106 @ 20.9022, top2 107 @ 19.1826, top3 108 @ 18.5058,
+    //   top4 1018 @ 16.6990, top5 568 @ 16.2815
     const std::string path = modelPath();
     if (path.empty()) GTEST_SKIP() << "set " << kModelEnv;
     if (!tinycoder::gemma4gpu::available()) GTEST_SKIP() << "no CUDA device";
@@ -324,39 +333,47 @@ TEST(Gemma4GpuTest, LogitsParityWithCpu) {
     ASSERT_TRUE(tinycoder::gemma4gpu::build(R, model, err)) << err;
 
     const std::vector<int32_t> ids = {2, 3689, 563, 506, 5279, 529, 7001, 236881};
-    model.clearKVCache();
-    auto cpuLogits = model.forward(ids, /*computeAllLogits=*/true);
-    ASSERT_FALSE(cpuLogits.empty());
-
-    std::vector<float> gpu(model.config().vocabSize);
-    const int rc = tinycoder::gemma4gpu::enqueueToken(R, model, ids.data(),
-                                                      static_cast<uint32_t>(ids.size()), 0,
-                                                      /*allLogits=*/false, gpu.data(), err);
-    ASSERT_EQ(rc, 1) << err;
-
-    // CPU reference: the last row of the CPU logits.
     const uint32_t vocab = model.config().vocabSize;
-    const float *ref = cpuLogits.data() + static_cast<size_t>(ids.size() - 1) * vocab;
-    double sa = 0, sb = 0, saa = 0, sbb = 0, sab = 0;
-    for (uint32_t i = 0; i < vocab; ++i) {
-        const double a = ref[i], b = gpu[i];
-        sa += a;
-        sb += b;
-        saa += a * a;
-        sbb += b * b;
-        sab += a * b;
-    }
-    const double n = vocab;
-    const double corr = (n * sab - sa * sb) /
-                        std::sqrt((n * saa - sa * sa) * (n * sbb - sb * sb));
-    uint32_t bestA = 0, bestB = 0;
+    std::vector<float> gpu(vocab);
+    ASSERT_EQ(tinycoder::gemma4gpu::enqueueToken(R, model, ids.data(),
+                                                 static_cast<uint32_t>(ids.size()), 0,
+                                                 /*allLogits=*/false, gpu.data(), err),
+              1)
+            << err;
+
+    struct Ref {
+        uint32_t id;
+        float logit;
+    };
+    const Ref ref[3] = {{106, 20.9022f}, {107, 19.1826f}, {108, 18.5058f}};
+    ASSERT_LT(ref[0].id, vocab);
+    // The device's own top-3, in order.
+    uint32_t top[3] = {0, 0, 0};
     for (uint32_t i = 1; i < vocab; ++i) {
-        if (ref[i] > ref[bestA]) bestA = i;
-        if (gpu[i] > gpu[bestB]) bestB = i;
+        if (gpu[i] > gpu[top[0]]) {
+            top[2] = top[1];
+            top[1] = top[0];
+            top[0] = i;
+        } else if (gpu[i] > gpu[top[1]]) {
+            top[2] = top[1];
+            top[1] = i;
+        } else if (gpu[i] > gpu[top[2]]) {
+            top[2] = i;
+        }
     }
-    std::fprintf(stderr, "[gemma4 gpu] corr=%.6f top1 cpu=%u gpu=%u (logit %.4f / %.4f)\n",
-                 corr, bestA, bestB, ref[bestA], gpu[bestB]);
-    EXPECT_GT(corr, 0.999);
-    EXPECT_EQ(bestA, bestB);
+    std::fprintf(stderr,
+                 "[gemma4 gpu] top3 %u(%.4f) %u(%.4f) %u(%.4f) vs reference %u(%.4f) "
+                 "%u(%.4f) %u(%.4f)\n",
+                 top[0], gpu[top[0]], top[1], gpu[top[1]], top[2], gpu[top[2]], ref[0].id,
+                 ref[0].logit, ref[1].id, ref[1].logit, ref[2].id, ref[2].logit);
+    EXPECT_EQ(top[0], ref[0].id);
+    EXPECT_EQ(top[1], ref[1].id);
+    EXPECT_EQ(top[2], ref[2].id);
+    EXPECT_LT(std::fabs(gpu[top[0]] - ref[0].logit) / ref[0].logit, 0.02f);
+
+    // Every logit must be finite: an all-NaN row once scored as a perfect match
+    // against a tolerance comparison, because fabs(NaN - NaN) > tol is false.
+    for (uint32_t i = 0; i < vocab; ++i) ASSERT_TRUE(std::isfinite(gpu[i])) << "logit " << i;
+
     tinycoder::gemma4gpu::clear(R);
 }

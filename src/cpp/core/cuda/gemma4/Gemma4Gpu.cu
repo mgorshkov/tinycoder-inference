@@ -148,7 +148,7 @@ namespace tinycoder::gemma4gpu {
             freeOne(R.dAttnOut);
             freeOne(R.dQ81);
             freeOne(R.dPos);
-            if (R.stream != nullptr) cudaStreamDestroy(static_cast<cudaStream_t>(R.stream));
+
             R = Resident{};
         }
 
@@ -205,12 +205,11 @@ namespace tinycoder::gemma4gpu {
         for (uint32_t l = 0; l < R.nLayers; ++l)
             R.headDimMax = std::max(R.headDimMax, cfg.headDimForLayer(l));
 
+        // The default stream, not a private one: int8Gemv/int8GemvQ8 share one
+        // global Q8_1 workspace (g_mvq) inside GemmDispatch, and running them on a
+        // private stream while anything else in the process touches that
+        // workspace leaves the GEMV reading a half-written activation.
         cudaStream_t st = nullptr;
-        if (cudaStreamCreate(&st) != cudaSuccess) {
-            cudaGetLastError();
-            err = "stream creation failed";
-            return false;
-        }
         R.stream = static_cast<void *>(st);
         R.blocks.resize(R.nLayers);
 
@@ -302,7 +301,13 @@ namespace tinycoder::gemma4gpu {
             allocF(R.dLogits, R.vocab, "logits");
             allocF(R.dPleGate, R.nEmbdPerLayer, "ple gate");
             allocF(R.dAttnOut, R.hidden, "attn out");
-            const size_t q81Bytes = ::tinycoder::gpu::int8GemvQuantRowBytes(R.hidden);
+            // One Q8_1 row must fit the WIDEST activation this path quantises:
+            // the ffn-down input is `ffn` wide (10240 here), not `hidden`.
+            const size_t q81Bytes = std::max(
+                    {static_cast<size_t>(::tinycoder::gpu::int8GemvQuantRowBytes(R.hidden)),
+                     static_cast<size_t>(::tinycoder::gpu::int8GemvQuantRowBytes(R.ffn)),
+                     static_cast<size_t>(
+                             ::tinycoder::gpu::int8GemvQuantRowBytes(R.nEmbdPerLayer))});
             if (cudaMalloc(&R.dQ81, q81Bytes) != cudaSuccess) {
                 cudaGetLastError();
                 U.failed = true;
@@ -663,6 +668,24 @@ namespace tinycoder::gemma4gpu {
                                        R.rmsEps, st)) {
                     err = "post-attention add failed";
                     return -1;
+                }
+
+                if (std::getenv("TINYCODER_GEMMA4_DEBUG") != nullptr && l == 0u && p >= 2u) {
+                    cudaStreamSynchronize(st);
+                    auto peek = [&](const float *dev, uint32_t idx) {
+                        float v = 0.0f;
+                        cudaMemcpy(&v, dev + idx, 4, cudaMemcpyDeviceToHost);
+                        return v;
+                    };
+                    const float upBefore = peek(R.dUp, 0);
+                    const bool ok = ::tinycoder::gpu::int8Gemv(
+                            static_cast<int>(m.debugGetLayers()[l].attnK.type), b.attnK,
+                            R.dNorm, R.dUp, 1, b.kvRows, R.hidden, st);
+                    cudaStreamSynchronize(st);
+                    std::fprintf(stderr,
+                                 "[g4x] p=%u ok=%d dK0=%.4f dK256=%.4f dK511=%.4f upB=%.4f upA=%.4f\n",
+                                 p, static_cast<int>(ok), peek(R.dK, 0), peek(R.dK, 256),
+                                 peek(R.dK, 511), upBefore, peek(R.dUp, 0));
                 }
 
                 // ---- FFN branch ----
