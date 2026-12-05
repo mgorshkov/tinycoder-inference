@@ -2,6 +2,7 @@
 // cache, a sigmoid-gated 64-expert MoE with a shared expert, and the dense
 // block.  Split out of ModelForward.cpp, which keeps the shared transformer
 // path (Qwen / Gemma4 / EXL3).
+#include "Deepseek2Gpu.hpp"
 #include "GGMLDequantize.hpp"
 #include "LMHead.hpp"
 #include "Model.hpp"
@@ -97,6 +98,29 @@ namespace tinycoder {
             return ((elems + bs - 1) / bs) * ts;
         }
     }// namespace
+
+    // GPU offload for the deepseek2 GEMVs.  Any non-empty
+    // TINYCODER_DEEPSEEK2_GPU enables it; a substring (e.g. "q,o") offloads only
+    // the tagged projections, which is how a single wrong matrix is isolated.
+    // The module falls back per call, so correctness never depends on the flag.
+    static bool ds2GpuTag(const char *tag) {
+        static const bool on = [] {
+            const char *e = std::getenv("TINYCODER_DEEPSEEK2_GPU");
+            return e != nullptr && e[0] != '\0' && deepseek2gpu::available();
+        }();
+        if (!on) return false;
+        const char *e = std::getenv("TINYCODER_DEEPSEEK2_GPU");
+        if (e[0] == '1' && e[1] == '\0') return true;
+        return std::strstr(e, tag) != nullptr;
+    }
+
+    static void ds2MatVec(const QuantizedMatrix &w, const float *x, float *out,
+                          const char *tag) {
+        if (ds2GpuTag(tag) && deepseek2gpu::gemv(w.type, w.data.data(), w.rows, w.cols, x,
+                                                 out))
+            return;
+        w.matMulVec(x, out);
+    }
 
     tinycoder::Array<float> Model::forwardDeepseek2(const std::vector<int32_t> &tokens,
                                                     bool computeAllLogits) {
@@ -233,8 +257,8 @@ namespace tinycoder {
                 // QuantizedMatrix::matMulVec is the tuned AVX2 GEMV; the Q8_K
                 // helper used here previously was 13 ms per call (0.7 GFLOP/s,
                 // scalar) for a 6144x1536 projection.
-                w.attnQ.matMulVec(x.data(), q.data());
-                w.mlaKvA.matMulVec(x.data(), kvA.data());
+                ds2MatVec(w.attnQ, x.data(), q.data(), "q");
+                ds2MatVec(w.mlaKvA, x.data(), kvA.data(), "kva");
                 if (layer == 1 && s == 0 && std::getenv("TINYCODER_DUMP_X") != nullptr) {
                     FILE *fx = std::fopen("/tmp/x1.bin", "wb");
                     if (fx) {
@@ -412,7 +436,7 @@ namespace tinycoder {
                     for (float &v: vOut)
                         v = GGMLDequantize::halfToFloat(GGMLDequantize::floatToHalf(v));
                 }
-                w.attnO.matMulVec(vOut.data(), proj.data());
+                ds2MatVec(w.attnO, vOut.data(), proj.data(), "o");
                 if (layer == 0 && s <= 1) {
                     double vs = 0.0, ps = 0.0;
                     for (float v: vOut) vs += v;
@@ -447,12 +471,12 @@ namespace tinycoder {
                     if (layer == 0 && s == 0)
                         std::fprintf(stderr, "[mlav] ffn_norm-0 = %.6f %.6f %.6f\n", y[0], y[1],
                                      y[2]);
-                    w.ffnGate.matMulVec(y.data(), gate.data());
-                    w.ffnUp.matMulVec(y.data(), up.data());
+                    ds2MatVec(w.ffnGate, y.data(), gate.data(), "dg");
+                    ds2MatVec(w.ffnUp, y.data(), up.data(), "du");
                     const uint32_t iFF = static_cast<uint32_t>(w.ffnGate.rows);
                     for (uint32_t i = 0; i < iFF; ++i)
                         act[i] = (gate[i] / (1.0f + std::exp(-gate[i]))) * up[i];
-                    w.ffnDown.matMulVec(act.data(), ffnOut.data());
+                    ds2MatVec(w.ffnDown, act.data(), ffnOut.data(), "dd");
                     if (layer == 0 && s <= 1)
                         std::fprintf(stderr, "[mlav] dense_ffn[%u] = %.6f %.6f %.6f\n", s,
                                      ffnOut[0], ffnOut[1], ffnOut[2]);
@@ -639,11 +663,11 @@ namespace tinycoder {
                     }
                     // shared expert
                     if (!w.ffnGateShexp.empty() && !noShared) {
-                        w.ffnGateShexp.matMulVec(y.data(), eg.data());
-                        w.ffnUpShexp.matMulVec(y.data(), eu.data());
+                        ds2MatVec(w.ffnGateShexp, y.data(), eg.data(), "sg");
+                        ds2MatVec(w.ffnUpShexp, y.data(), eu.data(), "su");
                         for (uint32_t i = 0; i < eFF; ++i)
                             ea[i] = (eg[i] / (1.0f + std::exp(-eg[i]))) * eu[i];
-                        w.ffnDownShexp.matMulVec(ea.data(), ed.data());
+                        ds2MatVec(w.ffnDownShexp, ea.data(), ed.data(), "sd");
                         for (uint32_t i = 0; i < H; ++i) accShexp += ed[i];
                         if (layer == 1 && s == 0)
                             std::fprintf(stderr, "[mlav] shexp[0] = %.6f %.6f %.6f\n",
