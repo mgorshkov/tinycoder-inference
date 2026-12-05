@@ -150,6 +150,24 @@ current, unfixed picture at layer 0:
 | `Qcur-0` | -185.37 | -3583.14 | 0.052x |
 | `Vcur-0` | 100.31 | 2860.38 | 0.035x |
 
+**Measurement flaw found (round 80).** `tiny_logits_probe --ids-file` bypasses
+`Model::tokenize`, so **BOS is not prepended** when ids are supplied directly,
+while `llama-eval-callback -p` always includes it. Every Nemotron/LLM
+layer comparison made with `--ids-file` therefore used 5 tokens against the
+reference's 6, and the "1.55x attn_norm" and "27x small Q/V" figures are
+artefacts of that. With the correct 6-token sequence (`2 818 5279 529 7001 563`;
+Nemotron's BOS is id 2):
+
+- Python, from the file, gives `inp_scaled` = -90.4419 (ref -90.4424) and
+  `attn_norm` = 1033.2412 (ref 1033.2418) — essentially exact;
+- the engine gives `attn_norm` = **1033.2412** too.
+
+So layer 0's norm is exact and the earlier apparent discrepancies were a
+tokenisation bug in the measurement harness. **Always include BOS in an
+--ids-file for gemma4.** With the correct 6 tokens the logits are also
+comparable in magnitude (ours 27.2 vs the reference's 28.2) although the token
+still differs, so a real defect remains downstream of layer 0.
+
 Two of those suspects are now eliminated (round 79): `blk.0.attn_norm.weight`
 loads **exactly** (`mean=10.1318 rms=11.1152`, matching the file) and the
 **Q8_0 embedding** matches an independent Python dequant element for element
