@@ -462,21 +462,9 @@ inline bool l2NormSmem() {
 // kernels are only COMPILED for the gencode arch list; this is the
 // runtime half (so a pre-Turing device never launches them).
 inline bool int8MmaOk() {
-    static const int v = [] {
-        int dev = 0;
-        if (cudaGetDevice(&dev) != cudaSuccess) return 0;
-        int major = 0, minor = 0;
-        if (cudaDeviceGetAttribute(
-                    &major, cudaDevAttrComputeCapabilityMajor, dev) !=
-            cudaSuccess)
-            return 0;
-        if (cudaDeviceGetAttribute(
-                    &minor, cudaDevAttrComputeCapabilityMinor, dev) !=
-            cudaSuccess)
-            return 0;
-        return (major > 7 || (major == 7 && minor >= 5)) ? 1 : 0;
-    }();
-    return v != 0;
+    // mma.s8.m8n8k16 needs sm_75; the capability record (gpu/GpuCaps.hpp)
+    // answers from one place, so a fake cc can exercise this off an sm_75 box.
+    return tinycoder::gpu::supportsInt8Mma(tinycoder::gpu::gpuCaps().cc);
 }
 
 // bytes in flight -- not a different inner loop. Dot values are the

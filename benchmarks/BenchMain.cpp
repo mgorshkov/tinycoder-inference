@@ -48,6 +48,13 @@
 #include "Model.hpp"
 #include "ModelConfig.hpp"
 #include "ThreadPool.hpp"
+#include "gpu/GpuCaps.hpp"
+
+#ifdef USE_CUDA
+#include <cuda_runtime.h>
+#endif
+
+#include <filesystem>
 
 namespace {
 
@@ -59,6 +66,8 @@ namespace {
         int32_t threads = 0;   // 0 = recommendedThreadCount()
         uint32_t ctx = 0;      // --ctx: requested window, 0 = auto (2048)
         int forceGpu = -1;     // --gpu = 1, --cpu/--no-gpu = 0, unset = -1
+        bool printCaps = false;// --print-caps: device + policy, then exit
+        double paramsB = 0.0;  // --params-b: model params (billions) for the TFLOPS check
     };
 
     double nowMs() {
@@ -250,6 +259,92 @@ namespace {
         return r;
     }
 
+    /// Device facts the check below needs.  A CUDA build fills them; a CPU-only
+    /// build leaves them zero and the checks say so instead of dividing by zero.
+    struct DeviceFacts {
+        bool have = false;
+        std::string name;
+        int cc = 0;
+        int sms = 0;
+        int roofGbps = 0;
+        int int8Tops = 0;
+        bool mig = false;
+        bool integrated = false;
+        int driverVer = 0;
+        int runtimeVer = 0;
+    };
+
+    DeviceFacts queryDevice() {
+        DeviceFacts d;
+#ifdef USE_CUDA
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) return d;
+        cudaDeviceProp props{};
+        if (cudaGetDeviceProperties(&props, dev) != cudaSuccess) return d;
+        d.have = true;
+        d.name = props.name;
+        d.cc = props.major * 100 + props.minor * 10;
+        d.sms = props.multiProcessorCount;
+        d.mig = std::strstr(props.name, "MIG") != nullptr;
+        {
+            int integ = 0;
+            if (cudaDeviceGetAttribute(&integ, cudaDevAttrIntegrated, dev) ==
+                cudaSuccess) {
+                d.integrated = integ != 0;
+            }
+        }
+        (void) cudaDriverGetVersion(&d.driverVer);
+        (void) cudaRuntimeGetVersion(&d.runtimeVer);
+        d.roofGbps = tinycoder::gpu::memoryRoofGbpsForName(props.name, d.cc);
+        d.int8Tops = tinycoder::gpu::archInt8Tops(d.cc);
+#endif
+        return d;
+    }
+
+    std::string cudaVersionText(int v) {
+        if (v <= 0) return "unknown";
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "%d.%d", v / 1000, (v % 1000) / 10);
+        return buf;
+    }
+
+    /// Bytes the checkpoint occupies on disk: a file's size, or the sum of a
+    /// checkpoint directory's files.  This is an UPPER BOUND on what a decode
+    /// step can stream, which is why the physics check only calls something
+    /// impossible above 2x (see AGENTS.md).
+    uint64_t checkpointBytes(const std::string &path) {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        if (fs::is_regular_file(path, ec)) {
+            const auto sz = fs::file_size(path, ec);
+            return ec ? 0ull : static_cast<uint64_t>(sz);
+        }
+        uint64_t total = 0;
+        if (fs::is_directory(path, ec)) {
+            for (const auto &e: fs::recursive_directory_iterator(path, ec)) {
+                if (ec) break;
+                if (e.is_regular_file(ec)) total += static_cast<uint64_t>(e.file_size(ec));
+            }
+        }
+        return total;
+    }
+
+    /// One line per measurement that says whether the number is physically
+    /// possible on THIS card.  Absolute tok/s cannot catch a forward that
+    /// skipped work (the 2 184 tok/s issue-16 run was 19x the card's roof); this
+    /// can.  Returns 2 for impossible, 1 for above-a-ceiling, 0 for ok.
+    int physicsVerdict(const char *what, double implied, int ceiling, bool hardTwice) {
+        if (ceiling <= 0) return 0;
+        const double pct = 100.0 * implied / ceiling;
+        const bool impossible = hardTwice ? implied > 2.0 * ceiling : implied > ceiling;
+        const bool warn = !impossible && implied > ceiling;
+        std::printf("[bench] physics: %s implied %.1f of %d (%0.0f%%) %s\n", what,
+                    implied, ceiling, pct,
+                    impossible ? "IMPOSSIBLE" : (warn ? "WARN" : "ok"));
+        if (impossible) return 2;
+        return warn ? 1 : 0;
+    }
+
     void printUsage(const char *argv0) {
         std::fprintf(stderr,
                      "Usage: %s [options]\n"
@@ -260,9 +355,16 @@ namespace {
                      "  --threads N      thread pool size (default: logical CPUs)\n"
                      "  --ctx N          context window in tokens (default 0 = auto, 2048;\n"
                      "                   granted = min(request, model max, what fits))\n"
+                     "  --params-b N     model parameters in billions (e.g. 9, 27). Enables\n"
+                     "                   the prefill TFLOPS check against the card's int8\n"
+                     "                   ceiling; without it only the decode check runs\n"
+                     "  --print-caps     print the device, the roof and the dispatch policy\n"
+                     "                   as one machine-readable line, then exit\n"
                      "  --gpu            use the CUDA offload engine (the default in a CUDA\n"
                      "                   build; overrides TINYCODER_GPU=0)\n"
                      "  --cpu, --no-gpu  force the CPU path (CPU baseline of the same run)\n"
+                     "  Exit 3           a number came out above this card's physical\n"
+                     "                   ceiling (no kernel did the work): not a result\n"
                      "  TINYCODER_TOKEN_TIMES=1  print per-token decode ms tagged\n"
                      "                   [tg-times] (cold/warm diagnosis: first tokens vs rest)\n"
 #ifndef USE_CUDA
@@ -298,6 +400,10 @@ int main(int argc, char **argv) {
             opt.reps = std::atoi(next().c_str());
         } else if (std::strcmp(argv[i], "--threads") == 0) {
             opt.threads = std::atoi(next().c_str());
+        } else if (std::strcmp(argv[i], "--print-caps") == 0) {
+            opt.printCaps = true;
+        } else if (std::strcmp(argv[i], "--params-b") == 0) {
+            opt.paramsB = std::atof(next().c_str());
         } else if (std::strcmp(argv[i], "--gpu") == 0) {
             // Accepted in every build on purpose: "unknown option: --gpu" is what
             // a CPU-only binary used to say, and it reads like a typo rather than
@@ -348,6 +454,65 @@ int main(int argc, char **argv) {
         setenv("TINYCODER_GPU", "0", 1);
     }
     if (opt.reps < 1) opt.reps = 1;
+
+    // What card is this, and what may it do differently?  A benchmark that does
+    // not say is a number nobody can reproduce: sm_75 alone is a 616 GB/s 2080 Ti
+    // and a 320 GB/s T4, and sm_80 is a 1 555 GB/s A100 40 GB and a 2 039 GB/s
+    // A100 80 GB.
+    const DeviceFacts dev = queryDevice();
+    if (dev.have) {
+        const tinycoder::gpu::GpuCaps caps = tinycoder::gpu::gpuCaps();
+        const tinycoder::gpu::ArchPolicy pol = tinycoder::gpu::archPolicyForCc(caps.cc);
+        std::fprintf(stderr,
+                     "[bench] device: %s | sm_%d.%d | %d SMs | %s%s | driver CUDA %s, "
+                     "runtime %s | roof %d GB/s | int8 ceiling %d TOPS\n",
+                     dev.name.c_str(), dev.cc / 100, (dev.cc % 100) / 10, dev.sms,
+                     dev.mig ? "MIG instance" : "full device",
+                     dev.integrated ? ", unified memory" : "",
+                     cudaVersionText(dev.driverVer).c_str(),
+                     cudaVersionText(dev.runtimeVer).c_str(), dev.roofGbps,
+                     dev.int8Tops);
+        std::fprintf(stderr,
+                     "[bench] policy: iq-int8=%d iq2xs-int8=%d twin-skip=%d "
+                     "sm86-table=%d (dispatch answers for sm_%d.%d)\n",
+                     pol.iqQuantInt8 ? 1 : 0, pol.iq2xsInt8 ? 1 : 0,
+                     pol.twinSkip ? 1 : 0, pol.sm86ShapeTable ? 1 : 0, caps.cc / 100,
+                     (caps.cc % 100) / 10);
+    } else {
+        std::fprintf(stderr, "[bench] device: none visible (CPU-only run)\n");
+    }
+
+    if (opt.printCaps) {
+        // One line, greppable, consumed by scripts/gpu_receipt.sh: the roof and
+        // the ceiling live in GpuCaps.hpp so the receipt does not carry a second
+        // copy of the table that can drift from the engine's.
+#ifdef TINYCODER_CUDA_ARCHS
+        const char *carried = TINYCODER_CUDA_ARCHS;
+#else
+        const char *carried = "unknown";
+#endif
+        const int cc = tinycoder::gpu::gpuCaps().cc;
+        const tinycoder::gpu::ArchPolicy pol = tinycoder::gpu::archPolicyForCc(cc);
+        std::printf(
+                "[bench] caps: name=\"%s\" cc=%d sms=%d driver=%s runtime=%s "
+                "arches=%s mig=%d integrated=%d roof_gbps=%d int8_tops=%d "
+                "policy=%d%d%d%d\n",
+                dev.name.c_str(), cc, dev.sms,
+                cudaVersionText(dev.driverVer).c_str(),
+                cudaVersionText(dev.runtimeVer).c_str(), carried, dev.mig ? 1 : 0,
+                dev.integrated ? 1 : 0, dev.roofGbps, dev.int8Tops,
+                pol.iqQuantInt8 ? 1 : 0, pol.iq2xsInt8 ? 1 : 0,
+                pol.twinSkip ? 1 : 0, pol.sm86ShapeTable ? 1 : 0);
+        return 0;
+    }
+
+    // Device bytes before the weights land, so the resident set can be reported
+    // (decode streams the resident set, not the file, when a model is partly
+    // offloaded).
+    size_t freeBeforeLoad = 0, totalDev = 0;
+#ifdef USE_CUDA
+    if (dev.have) (void) cudaMemGetInfo(&freeBeforeLoad, &totalDev);
+#endif
 
     size_t threads = opt.threads > 0
                              ? static_cast<size_t>(opt.threads)
@@ -478,6 +643,52 @@ int main(int argc, char **argv) {
                 opt.nGen, static_cast<int>(threads), mean, stdev, meanMs,
                 opt.nPrompts, meanPp, 0.0, meanPrefillMs);
 
+    // Physics.  Decode compares resident/checkpoint bytes against the card's
+    // memory roof; prefill (when --params-b is given) compares the implied
+    // TFLOPS against the int8 ceiling.  An impossible decode row is the issue-16
+    // signature -- 2 184 tok/s on a 15.7 GB model against a 1.8 TB/s card -- and
+    // it must not exit 0.
+    int physics = 0;
+    {
+        size_t freeAfter = freeBeforeLoad;
+#ifdef USE_CUDA
+        if (dev.have) {
+            size_t t = 0;
+            if (cudaMemGetInfo(&freeAfter, &t) == cudaSuccess) totalDev = t;
+        }
+#endif
+        const uint64_t resident =
+                freeBeforeLoad > freeAfter ? freeBeforeLoad - freeAfter : 0ull;
+        const uint64_t fileBytes = checkpointBytes(opt.modelPath);
+        // A decode step streams the WEIGHTS, and the checkpoint is an upper
+        // bound on those.  The device-resident set also holds the KV cache, the
+        // prefill fp16 twins and scratch, which decode does not stream -- using
+        // it made a 5.6 GB model on an 11 GB card with 2.5 GB of twins report
+        // 122% of roof when the weights were at 78%.  Report it, do not charge
+        // it.
+        const uint64_t bytes = fileBytes > 0 ? fileBytes : resident;
+        std::fprintf(stderr,
+                     "[bench] residency: %llu MiB device-resident, %llu MiB on disk "
+                     "(checkpoint), %llu MiB device total\n",
+                     static_cast<unsigned long long>(resident >> 20),
+                     static_cast<unsigned long long>(fileBytes >> 20),
+                     static_cast<unsigned long long>(totalDev >> 20));
+        if (bytes > 0 && dev.roofGbps > 0) {
+            const double implied = static_cast<double>(bytes) * mean / 1e9;
+            physics = std::max(physics, physicsVerdict("decode", implied,
+                                                       dev.roofGbps, true));
+        }
+        if (opt.paramsB > 0.0 && dev.int8Tops > 0 && meanPp > 0.0) {
+            const double tflops = 2.0 * opt.paramsB * 1e9 * meanPp / 1e12;
+            physics = std::max(physics, physicsVerdict("prefill", tflops,
+                                                       dev.int8Tops, false));
+        } else if (opt.paramsB <= 0.0) {
+            std::fprintf(stderr,
+                         "[bench] physics: prefill not checked (pass --params-b <N> "
+                         "with the model's parameter count in billions)\n");
+        }
+    }
+
     // Bench-parity summary: the two harnesses (this bench and the gtest
     // question tests) intentionally report the SAME quantity — decode-only
     // tg tok/s — with the cache state made explicit.  The question tests
@@ -490,5 +701,11 @@ int main(int argc, char **argv) {
             "%.2f +/- %.2f tok/s (warm reps)\n",
             opt.nPrompts, coldPp, meanPp, 0.0, opt.nGen, coldTg, mean, stdev);
 
+    if (physics >= 2) {
+        std::fprintf(stderr,
+                     "[bench] FATAL: a number above this card's physical ceiling. "
+                     "No kernel did the work; this row is not a result.\n");
+        return 3;
+    }
     return 0;
 }
