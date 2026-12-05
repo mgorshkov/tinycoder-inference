@@ -206,7 +206,7 @@ namespace tinycoder::gemma4gpu {
     /// merged afterwards.  One warp per (row, head) leaves 8 warps working in the
     /// whole grid for a decode step, so a 512-position scan costs ~20 ms/token; the
     /// split is what makes the scan parallel.
-    constexpr uint32_t kG4SplitChunks = 8u;
+    constexpr uint32_t kG4SplitChunks = 48u;
 
     template<uint32_t HD>
     __global__ void kG4AttentionSplit(const float *__restrict__ q,
