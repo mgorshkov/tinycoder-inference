@@ -393,7 +393,11 @@ PATH=/tmp/exl3venv/bin:$PATH /tmp/exl3venv/bin/python scripts/exl3_ask.py <check
 - Squash all changes for that feature into that single commit; do not leave a chain of WIP commits.
 - While the feature is unreleased, new changes are **amended** to the existing commit
   (`git commit --amend`) rather than added as a second commit.
-- **Commit messages are one line, subject only — no body, no paragraphs.** Short, true and
+- **Commit messages are one line, subject only — no body, no paragraphs.** This is a hard
+  requirement, and it is checkable: `./scripts/check_commit_msg.sh` (whole branch by default,
+  or `./scripts/check_commit_msg.sh <range|sha>`) exits non-zero for any commit that carries a
+  body. Run it before asking for a merge; a multi-line message is a squash-or-amend, not a
+  judgement call. Short, true and
   searchable: the number that changed with both sides of the comparison, the defect fixed (so
   `git log --grep` can find it), the gate that now exists. A reader judges the commit from
   `git log --oneline`. Everything else — cost models, negative results, per-file walkthroughs, the
