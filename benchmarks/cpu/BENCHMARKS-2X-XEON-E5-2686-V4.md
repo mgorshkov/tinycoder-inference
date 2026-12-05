@@ -33,7 +33,7 @@ All tok/s. `pp16` is 16 prompt tokens; `tg1` is one decoded token.
 The Nemotron row is the gemma4 path (`per_layer_token_embd`, per-block SWA/full head
 widths, shared-KV blocks). It has a resident CUDA path too, published in
 [`BENCHMARKS-2080TI.md`](../gpu/BENCHMARKS-2080TI.md#nvidia-nemotron-35-bolt-e4b-gemma4-the-rows-caveats)
-(pp512 3,055 / tg128 93.96 tok/s), so this row is the CPU fallback, not the engine's best.
+(pp512 3,002 / tg128 94.04 tok/s), so this row is the CPU fallback, not the engine's best.
 Its canonical-protocol CPU numbers here are pp512 3.9 / tg128 3.98 tok/s against llama.cpp
 CPU's 211.76 / 11.43.
 

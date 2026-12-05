@@ -97,9 +97,11 @@ namespace tinycoder {
         tinycoder::Array<float> logits(
                 tinycoder::Shape{computeAllLogits ? tokens.size() : size_t{1}, config_.vocabSize});
         // A prompt goes through the chunked prefill (whole 128-row tiles, int8Gemm
-        // for the wide projections); a single decode step goes through the token
-        // path.  computeAllLogits is only requested for a prompt.
-        const int rc = tokens.size() > 1
+        // for the wide projections); a single decode step, or a caller that wants a
+        // logit row per token, goes through the token path.  The prefill fills only
+        // the last row, so returning it for an all-logits request would hand back
+        // uninitialised rows.
+        const int rc = (tokens.size() > 1 && !computeAllLogits)
                                ? tinycoder::gemma4gpu::enqueuePrefill(
                                          R, *this, tokens.data(),
                                          static_cast<uint32_t>(tokens.size()),

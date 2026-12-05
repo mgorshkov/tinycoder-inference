@@ -63,8 +63,8 @@ namespace tinycoder::gemma4gpu {
         // dequantises to 0, so the extra half contributes nothing; it exists only
         // to satisfy the column contract, which turns 512 per-row GEMVs per layer
         // into one GEMM.
-        const void *uploadPleProjPad(Resident &R, struct Uploader &U,
-                                     const QuantizedMatrix &q, uint32_t layer);
+        const void *uploadPleProjPad(struct Uploader &U, const QuantizedMatrix &q,
+                                     uint32_t layer);
 
         // Q8_0: 32 values per block, fp16 scale, 32 int8.  Used only for the
         // per-layer model projection, which the checkpoint stores as BF16->f32 and
@@ -202,28 +202,7 @@ namespace tinycoder::gemma4gpu {
             R = Resident{};
         }
 
-        // Dequantise a whole quantised matrix to f32 on the host.
-        bool dequantToF32(const QuantizedMatrix &q, std::vector<float> &out) {
-            if (q.empty() || q.cols % tinycoder::ggmlBlockSize(q.type) != 0) return false;
-            const uint32_t bs = tinycoder::ggmlBlockSize(q.type);
-            const uint32_t ts = tinycoder::ggmlTypeSize(q.type);
-            const uint32_t blocks = q.cols / bs;
-            out.assign(static_cast<size_t>(q.rows) * q.cols, 0.0f);
-            for (uint32_t r = 0; r < q.rows; ++r) {
-                const uint8_t *rp = q.data.data() +
-                                    static_cast<size_t>(r) * blocks * ts;
-                for (uint32_t b = 0; b < blocks; ++b)
-                    tinycoder::GGMLDequantize::dequantizeBlock(
-                            q.type, rp + static_cast<size_t>(b) * ts,
-                            out.data() + static_cast<size_t>(r) * q.cols +
-                                    static_cast<size_t>(b) * bs,
-                            bs);
-            }
-            return true;
-        }
-
-        const void *uploadPleProjPad(Resident &R, Uploader &U, const QuantizedMatrix &q,
-                                     uint32_t layer) {
+        const void *uploadPleProjPad(Uploader &U, const QuantizedMatrix &q, uint32_t layer) {
             if (q.empty() || q.type != 12 || q.cols % 256u != 0) {
                 U.failed = true;
                 U.why = "per-layer projection is not Q4_K with 256-aligned columns";
@@ -300,16 +279,7 @@ namespace tinycoder::gemma4gpu {
         // workspace leaves the GEMV reading a half-written activation.
         cudaStream_t st = nullptr;
         R.stream = static_cast<void *>(st);
-        {
-            cublasHandle_t h = nullptr;
-            const cublasStatus_t cs = cublasCreate(&h);
-            if (cs == CUBLAS_STATUS_SUCCESS) {
-                cublasSetStream(h, st);
-                R.cublas = static_cast<void *>(h);
-            } else if (std::getenv("TINYCODER_GEMMA4_DEBUG") != nullptr) {
-                std::fprintf(stderr, "[g4c] cublasCreate failed: %d\n", static_cast<int>(cs));
-            }
-        }
+
         R.blocks.resize(R.nLayers);
 
         // ---- K/V cache, f16, one slot per KV-owning block ----
@@ -472,22 +442,7 @@ namespace tinycoder::gemma4gpu {
             b.ffnDown = U.qm(w.ffnDown, (p + "ffn_down").c_str());
             b.pleGate = U.qm(w.perLayerInpGate, (p + "inp_gate").c_str());
             b.pleProj = U.qm(w.perLayerProj, (p + "proj").c_str());
-            b.pleProjPad = uploadPleProjPad(R, U, w.perLayerProj, l);
-            {
-                std::vector<float> f32;
-                if (!dequantToF32(w.perLayerProj, f32) ||
-                    !dequantToF32(w.perLayerInpGate, f32)) {
-                    U.failed = true;
-                    U.why = "dequantising the per-layer projections failed";
-                } else {
-                    std::vector<float> g32;
-                    dequantToF32(w.perLayerInpGate, g32);
-                    b.projF32 = static_cast<float *>(U.up(
-                            f32.data(), f32.size() * sizeof(float), "proj(f32)"));
-                    b.pleGateF32 = static_cast<float *>(U.up(
-                            g32.data(), g32.size() * sizeof(float), "inp_gate(f32)"));
-                }
-            }
+            b.pleProjPad = uploadPleProjPad(U, w.perLayerProj, l);
             b.normAttn = U.f32(w.rmsNormAttn, (p + "attn_norm").c_str());
             b.normPostAttn = U.f32(w.postAttnNorm, (p + "post_attention_norm").c_str());
             b.normFfn = U.f32(w.rmsNormFFN, (p + "ffn_norm").c_str());
@@ -674,35 +629,6 @@ namespace tinycoder::gemma4gpu {
                                               cols, blocksPerRow, static_cast<void *>(st));
         }
 
-        // C[m][rows] = A[m][cols] * W[rows][cols]^T on cuBLAS, for the small-K
-        // projections where the int8 tile path is staging-bound.
-        bool sgemmNT(void *handle, const float *w, const float *x, float *out, uint32_t m,
-                     uint32_t rows, uint32_t cols, cudaStream_t st) {
-            if (handle == nullptr || w == nullptr || x == nullptr || out == nullptr || m == 0)
-                return false;
-            cublasHandle_t h = static_cast<cublasHandle_t>(handle);
-            cublasSetStream(h, st);
-            const float alpha = 1.0f, beta = 0.0f;
-            // Row-major [rows][cols] is column-major [cols][rows] with lda = cols; the
-            // row-major activation [m][cols] is column-major [cols][m] with lda = cols;
-            // the row-major output [m][rows] is column-major [rows][m] with lda = rows.
-            // out[t][r] = sum_c x[t][c] * w[r][c].  cuBLAS is column-major: `w` is
-            // [rows][cols] row-major, i.e. a [cols][rows] column-major matrix read
-            // with lda = cols, so it enters transposed; `x` is [m][cols] row-major,
-            // i.e. [cols][m] column-major with ldb = cols, so it enters as-is.
-            const cublasStatus_t rc = cublasSgemm(h, CUBLAS_OP_T, CUBLAS_OP_N,
-                                                  static_cast<int>(rows), static_cast<int>(m),
-                                                  static_cast<int>(cols), &alpha, w,
-                                                  static_cast<int>(cols), x,
-                                                  static_cast<int>(cols), &beta, out,
-                                                  static_cast<int>(rows));
-            if (rc != CUBLAS_STATUS_SUCCESS &&
-                std::getenv("TINYCODER_GEMMA4_DEBUG") != nullptr)
-                std::fprintf(stderr, "[g4c] sgemm failed: %d (m=%u rows=%u cols=%u)\n",
-                             static_cast<int>(rc), m, rows, cols);
-            return rc == CUBLAS_STATUS_SUCCESS;
-        }
-
         // Same as gemm(), for a weight that was zero-padded to 512 columns: the
         // block count comes from the padded width, not the original one.
         bool gemm640(const QuantizedMatrix &w, const void *devW, const float *x, float *out,
@@ -861,22 +787,6 @@ namespace tinycoder::gemma4gpu {
                     err = "q/k/v GEMV refused";
                     return -1;
                 }
-                if (std::getenv("TINYCODER_GEMMA4_DEBUG") != nullptr && l == 0u && p >= 3u) {
-                    auto chk = [&](const float *dev, uint32_t n, const char *what) {
-                        std::vector<float> h(n);
-                        cudaStreamSynchronize(st);
-                        cudaMemcpy(h.data(), dev, n * 4, cudaMemcpyDeviceToHost);
-                        uint32_t nan = 0;
-                        double sum = 0;
-                        for (float f: h) {
-                            if (!std::isfinite(f)) ++nan;
-                            else
-                                sum += f;
-                        }
-                        std::fprintf(stderr, "[g4k] p=%u %s nan=%u sum=%.3f\n", p, what, nan, sum);
-                    };
-                    chk(R.dK, R.nKVHeads * hd, "k-after-gemv");
-                }
                 prof.mark("qkv gemv");
                 if (!launchHeadNorm(R.dQ, b.qNorm, R.nHeads, hd, 1, R.rmsEps, st) ||
                     !launchHeadNorm(R.dK, b.kNorm, R.nKVHeads, hd, 1, R.rmsEps, st) ||
@@ -923,64 +833,12 @@ namespace tinycoder::gemma4gpu {
                     err = "attn_o GEMV refused";
                     return -1;
                 }
-                if (std::getenv("TINYCODER_GEMMA4_DEBUG") != nullptr && l < 2u) {
-                    auto sumOf = [&](const void *dev, uint32_t n, bool half) {
-                        double sum = 0.0;
-                        bool nan = false;
-                        cudaStreamSynchronize(st);
-                        if (half) {
-                            std::vector<__half> h(n);
-                            cudaMemcpy(h.data(), dev, n * 2, cudaMemcpyDeviceToHost);
-                            for (auto v: h) {
-                                const float f = __half2float(v);
-                                sum += f;
-                                if (!std::isfinite(f)) nan = true;
-                            }
-                        } else {
-                            std::vector<float> h(n);
-                            cudaMemcpy(h.data(), dev, n * 4, cudaMemcpyDeviceToHost);
-                            for (float f: h) {
-                                sum += f;
-                                if (!std::isfinite(f)) nan = true;
-                            }
-                        }
-                        return std::make_pair(sum, nan);
-                    };
-                    const auto q = sumOf(R.dQ, R.nHeads * hd, false);
-                    const auto k = sumOf(R.dK, R.nKVHeads * hd, false);
-                    const auto v = sumOf(R.dV, R.nKVHeads * hd, false);
-                    const auto a = sumOf(R.dAttnOut, R.hidden, false);
-                    const auto kc = sumOf(kvK, rowStride * (p + 1), true);
-                    std::fprintf(stderr,
-                                 "[g4d] L%u p=%u q=%.3f k=%.3f v=%.3f attn=%.3f cache=%.3f%s\n",
-                                 l, p, q.first, k.first, v.first, a.first, kc.first,
-                                 (q.second || k.second || v.second || a.second || kc.second)
-                                         ? " NaN"
-                                         : "");
-                }
                 if (!launchPostNormAdd(R.dHidden, R.dBranch, b.normPostAttn, R.hidden, 1,
                                        R.rmsEps, st)) {
                     err = "post-attention add failed";
                     return -1;
                 }
 
-                if (std::getenv("TINYCODER_GEMMA4_DEBUG") != nullptr && l == 0u && p >= 2u) {
-                    cudaStreamSynchronize(st);
-                    auto peek = [&](const float *dev, uint32_t idx) {
-                        float v = 0.0f;
-                        cudaMemcpy(&v, dev + idx, 4, cudaMemcpyDeviceToHost);
-                        return v;
-                    };
-                    const float upBefore = peek(R.dUp, 0);
-                    const bool ok = ::tinycoder::gpu::int8Gemv(
-                            static_cast<int>(m.debugGetLayers()[l].attnK.type), b.attnK,
-                            R.dNorm, R.dUp, 1, b.kvRows, R.hidden, st);
-                    cudaStreamSynchronize(st);
-                    std::fprintf(stderr,
-                                 "[g4x] p=%u ok=%d dK0=%.4f dK256=%.4f dK511=%.4f upB=%.4f upA=%.4f\n",
-                                 p, static_cast<int>(ok), peek(R.dK, 0), peek(R.dK, 256),
-                                 peek(R.dK, 511), upBefore, peek(R.dUp, 0));
-                }
 
                 // ---- FFN branch ----
                 prof.mark("attnO+postnorm");
@@ -1305,9 +1163,11 @@ namespace tinycoder::gemma4gpu {
         // Logits for the last token of the last chunk: one more LM head pass over
         // the final row.
         {
-            const uint32_t lastIdx = done - 1u;
-            const float *row = R.bHidden + static_cast<size_t>(lastIdx % Resident::mMax) *
-                                                   R.hidden;
+            // The last row of the LAST chunk, not `done - 1`: every chunk restarts
+            // bHidden at row 0, so for a prompt that is not a whole multiple of the
+            // chunk size `done - 1` would index rows the chunk never filled.
+            const uint32_t lastIdx = lastChunkRows - 1u;
+            const float *row = R.bHidden + static_cast<size_t>(lastIdx) * R.hidden;
             if (!launchNormQ81(row, R.finalNorm, R.dNorm, R.dQ81, R.hidden, 1, R.rmsEps, st))
                 return err = "final norm", -1;
             if (!::tinycoder::gpu::int8GemvQ8(static_cast<int>(R.lmHeadType), R.lmHead,
