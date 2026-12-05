@@ -1,3 +1,27 @@
+/*
+ ⚡ TinyCoder AI
+
+ Copyright (c) 2026 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
+
+ Permission is hereby granted, free of charge, to any person obtaining a copy
+ of this software and associated documentation files (the "Software"), to deal
+ in the Software without restriction, including without limitation the rights
+ to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ copies of the Software, and to permit persons to whom the Software is
+ furnished to do so, subject to the following conditions:
+
+ The above copyright notice and this permission notice shall be included in all
+ copies or substantial portions of the Software.
+
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ SOFTWARE.
+*/
+
 // GPU parity for the four Inkling GEMV types.  CPU reference is the engine's
 // GGMLDequantize block decoder; the GPU path is inklingGemv.
 #include "GGMLDequantize.hpp"
@@ -23,12 +47,15 @@ static bool testTensor(const char *path, const char *name, uint32_t expertRows,
     GGUFLoader loader;
     if (!loader.load(path)) return false;
     auto info = loader.getTensorInfo(name);
-    if (!info) { std::fprintf(stderr, "missing %s\n", name); return false; }
+    if (!info) {
+        std::fprintf(stderr, "missing %s\n", name);
+        return false;
+    }
     const uint8_t *weights = loader.getTensor(name);
     const uint32_t rowsPerExpert = static_cast<uint32_t>(info->shape[1]);
-    const uint32_t bs = (info->type == 40 || info->type == 42) ? 64u
-            : (info->type == 0 || info->type == 30 || info->type == 8) ? 32u
-                                                                      : 256u;
+    const uint32_t bs = (info->type == 40 || info->type == 42)                     ? 64u
+                        : (info->type == 0 || info->type == 30 || info->type == 8) ? 32u
+                                                                                   : 256u;
     const uint32_t typeSize = typeBlockBytes(info->type);
     const uint64_t blocksPerRow = (cols + bs - 1) / bs;
     const uint64_t rowBytes = blocksPerRow * typeSize;
@@ -65,8 +92,13 @@ static bool testTensor(const char *path, const char *name, uint32_t expertRows,
                                      nullptr);
     cudaMemcpy(gpu.data(), dy, testRows * sizeof(float),
                cudaMemcpyDeviceToHost);
-    cudaFree(dw); cudaFree(dx); cudaFree(dy);
-    if (!ok) { std::fprintf(stderr, "%s: launch failed\n", name); return false; }
+    cudaFree(dw);
+    cudaFree(dx);
+    cudaFree(dy);
+    if (!ok) {
+        std::fprintf(stderr, "%s: launch failed\n", name);
+        return false;
+    }
 
     double maxAbs = 0.0, maxRef = 0.0;
     for (uint32_t i = 0; i < testRows; ++i) {
@@ -91,20 +123,34 @@ static bool testTensor(const char *path, const char *name, uint32_t expertRows,
 // activation row is O(1) off, not 1e-2, so a 2e-2 gate is sharp.
 static uint32_t typeBlockBytes(uint32_t type) {
     switch (type) {
-        case 8: return 34;
-        case 12: return 144;
-        case 13: return 176;
-        case 14: return 210;
-        case 16: return 66;
-        case 17: return 74;
-        case 18: return 98;
-        case 19: return 50;
-        case 21: return 110;
-        case 22: return 82;
-        case 23: return 136;
-        case 40: return 36;
-        case 42: return 18;
-        default: return 0;
+        case 8:
+            return 34;
+        case 12:
+            return 144;
+        case 13:
+            return 176;
+        case 14:
+            return 210;
+        case 16:
+            return 66;
+        case 17:
+            return 74;
+        case 18:
+            return 98;
+        case 19:
+            return 50;
+        case 21:
+            return 110;
+        case 22:
+            return 82;
+        case 23:
+            return 136;
+        case 40:
+            return 36;
+        case 42:
+            return 18;
+        default:
+            return 0;
     }
 }
 
@@ -113,7 +159,10 @@ static bool testExpertGemv(const char *path, const char *name, uint32_t rowsPer,
     GGUFLoader loader;
     if (!loader.load(path)) return false;
     auto info = loader.getTensorInfo(name);
-    if (!info) { std::fprintf(stderr, "missing %s\n", name); return false; }
+    if (!info) {
+        std::fprintf(stderr, "missing %s\n", name);
+        return false;
+    }
     const uint8_t *weights = loader.getTensor(name);
     const uint32_t bs = (info->type == 40 || info->type == 42) ? 64u : 256u;
     const uint32_t typeSize = typeBlockBytes(info->type);
@@ -181,7 +230,10 @@ static bool testExpertGemv(const char *path, const char *name, uint32_t rowsPer,
             std::printf("  expert GEMV copy failed: %s\n",
                         cudaGetErrorString(e));
     }
-    cudaFree(dw); cudaFree(dx); cudaFree(dy); cudaFree(didx);
+    cudaFree(dw);
+    cudaFree(dx);
+    cudaFree(dy);
+    cudaFree(didx);
     if (!launched) {
         std::printf("%-42s expert GEMV: REFUSED (no int8 path)\n", name);
         return true;// not a failure: the caller falls back to the float decoder
@@ -220,12 +272,15 @@ static bool testMoeOps();
 static bool testMoeGroupSort();
 
 int main(int argc, char **argv) {
-    if (argc < 2) { std::fprintf(stderr, "usage: %s <iq2.gguf>\n", argv[0]); return 2; }
+    if (argc < 2) {
+        std::fprintf(stderr, "usage: %s <iq2.gguf>\n", argv[0]);
+        return 2;
+    }
     int fails = 0;
     fails += !testTensor(argv[1], "blk.0.ffn_gate_up_exps.weight", 2304, 2304, 32);
-    fails += !testTensor(argv[1], "blk.0.ffn_down_exps.weight",    2304, 1152, 32);
+    fails += !testTensor(argv[1], "blk.0.ffn_down_exps.weight", 2304, 1152, 32);
     fails += !testTensor(argv[1], "blk.5.ffn_gate_up_exps.weight", 2304, 2304, 32);
-    fails += !testTensor(argv[1], "blk.5.ffn_down_exps.weight",    2304, 1152, 32);
+    fails += !testTensor(argv[1], "blk.5.ffn_down_exps.weight", 2304, 1152, 32);
     fails += !testTensor(argv[1], "blk.10.ffn_gate_up_exps.weight", 2304, 2304, 32);
     // Expert GEMV: the four types this checkpoint's routed experts use.
     // IQ2_XS gate/up and Q2_0 down are covered by the int8 path; IQ2_XXS
@@ -254,19 +309,28 @@ int main(int argc, char **argv) {
 static bool testElementwise() {
     const uint32_t n = 2304;
     std::vector<float> x(n), w(n), ref(n), out(n);
-    for (uint32_t i = 0; i < n; ++i) { x[i] = 0.1f * (i % 7) - 0.3f; w[i] = 0.5f + 0.01f * (i % 5); }
-    double ss = 0.0; for (float v : x) ss += double(v) * v;
+    for (uint32_t i = 0; i < n; ++i) {
+        x[i] = 0.1f * (i % 7) - 0.3f;
+        w[i] = 0.5f + 0.01f * (i % 5);
+    }
+    double ss = 0.0;
+    for (float v: x) ss += double(v) * v;
     const float inv = 1.0f / std::sqrt(float(ss / n) + 1e-6f);
     for (uint32_t i = 0; i < n; ++i) ref[i] = x[i] * inv * w[i];
     void *dx, *dw, *dy;
-    cudaMalloc(&dx, n * 4); cudaMalloc(&dw, n * 4); cudaMalloc(&dy, n * 4);
+    cudaMalloc(&dx, n * 4);
+    cudaMalloc(&dw, n * 4);
+    cudaMalloc(&dy, n * 4);
     cudaMemcpy(dx, x.data(), n * 4, cudaMemcpyHostToDevice);
     cudaMemcpy(dw, w.data(), n * 4, cudaMemcpyHostToDevice);
     gpu::kInklingRmsNorm(static_cast<float *>(dx), static_cast<float *>(dw),
                          static_cast<float *>(dy), n, 1e-6f, nullptr);
     cudaMemcpy(out.data(), dy, n * 4, cudaMemcpyDeviceToHost);
-    float md = 0.0f; for (uint32_t i = 0; i < n; ++i) md = std::max(md, std::fabs(out[i] - ref[i]));
-    cudaFree(dx); cudaFree(dw); cudaFree(dy);
+    float md = 0.0f;
+    for (uint32_t i = 0; i < n; ++i) md = std::max(md, std::fabs(out[i] - ref[i]));
+    cudaFree(dx);
+    cudaFree(dw);
+    cudaFree(dy);
     std::printf("rmsnorm maxdiff=%.3e %s\n", md, md < 1e-5f ? "PASS" : "FAIL");
     if (md >= 1e-5f) return false;
 
@@ -293,14 +357,20 @@ static bool testElementwise() {
     // conv: 512 channels, 4 taps, 8 heads, zero history, residual
     const uint32_t ch = 512, nc = 4, nh = 8;
     std::vector<float> cur(ch), wt(ch * nc), hist((nc - 1) * ch, 0.0f), cref2(ch);
-    for (uint32_t i = 0; i < ch; ++i) { cur[i] = 0.01f * (i % 9); for (uint32_t k = 0; k < nc; ++k) wt[i * nc + k] = 0.1f + 0.001f * ((i + k) % 7); }
+    for (uint32_t i = 0; i < ch; ++i) {
+        cur[i] = 0.01f * (i % 9);
+        for (uint32_t k = 0; k < nc; ++k) wt[i * nc + k] = 0.1f + 0.001f * ((i + k) % 7);
+    }
     for (uint32_t c = 0; c < ch; ++c) {
-        float a = cur[c];// residual
+        float a = cur[c];            // residual
         a += wt[c * nc + 3] * cur[c];// only the current input has non-zero history
         cref2[c] = a / std::sqrt(5.0f);
     }
     void *dc, *dwt, *dh, *do2;
-    cudaMalloc(&dc, ch * 4); cudaMalloc(&dwt, ch * nc * 4); cudaMalloc(&dh, (nc - 1) * ch * 4); cudaMalloc(&do2, ch * 4);
+    cudaMalloc(&dc, ch * 4);
+    cudaMalloc(&dwt, ch * nc * 4);
+    cudaMalloc(&dh, (nc - 1) * ch * 4);
+    cudaMalloc(&do2, ch * 4);
     cudaMemcpy(dc, cur.data(), ch * 4, cudaMemcpyHostToDevice);
     cudaMemcpy(dwt, wt.data(), ch * nc * 4, cudaMemcpyHostToDevice);
     cudaMemset(dh, 0, (nc - 1) * ch * 4);
@@ -310,7 +380,10 @@ static bool testElementwise() {
     cudaMemcpy(cout.data(), do2, ch * 4, cudaMemcpyDeviceToHost);
     md = 0.0f;
     for (uint32_t c = 0; c < ch; ++c) md = std::max(md, std::fabs(cout[c] - cref2[c]));
-    cudaFree(dc); cudaFree(dwt); cudaFree(dh); cudaFree(do2);
+    cudaFree(dc);
+    cudaFree(dwt);
+    cudaFree(dh);
+    cudaFree(do2);
     std::printf("conv maxdiff=%.3e %s\n", md, md < 1e-4f ? "PASS" : "FAIL");
     if (md >= 1e-4f) return false;
 
@@ -350,9 +423,12 @@ static bool testElementwise() {
         cpuConv(c1, o1c);
         cpuConv(c2, o2c);
         void *d1, *d2, *dw2, *dh2, *do1, *do2b;
-        cudaMalloc(&d1, ch2 * 4); cudaMalloc(&d2, ch2 * 4);
-        cudaMalloc(&dw2, ch2 * nc2 * 4); cudaMalloc(&dh2, hl * ch2 * 4);
-        cudaMalloc(&do1, ch2 * 4); cudaMalloc(&do2b, ch2 * 4);
+        cudaMalloc(&d1, ch2 * 4);
+        cudaMalloc(&d2, ch2 * 4);
+        cudaMalloc(&dw2, ch2 * nc2 * 4);
+        cudaMalloc(&dh2, hl * ch2 * 4);
+        cudaMalloc(&do1, ch2 * 4);
+        cudaMalloc(&do2b, ch2 * 4);
         cudaMemcpy(d1, c1.data(), ch2 * 4, cudaMemcpyHostToDevice);
         cudaMemcpy(d2, c2.data(), ch2 * 4, cudaMemcpyHostToDevice);
         cudaMemcpy(dw2, w2.data(), ch2 * nc2 * 4, cudaMemcpyHostToDevice);
@@ -369,8 +445,12 @@ static bool testElementwise() {
         cudaMemcpy(o1g.data(), do1, ch2 * 4, cudaMemcpyDeviceToHost);
         cudaMemcpy(o2g.data(), do2b, ch2 * 4, cudaMemcpyDeviceToHost);
         cudaMemcpy(hgpu.data(), dh2, hl * ch2 * 4, cudaMemcpyDeviceToHost);
-        cudaFree(d1); cudaFree(d2); cudaFree(dw2); cudaFree(dh2);
-        cudaFree(do1); cudaFree(do2b);
+        cudaFree(d1);
+        cudaFree(d2);
+        cudaFree(dw2);
+        cudaFree(dh2);
+        cudaFree(do1);
+        cudaFree(do2b);
         float e1 = 0.0f, e2 = 0.0f;
         for (uint32_t c = 0; c < ch2; ++c) {
             e1 = std::max(e1, std::fabs(o1g[c] - o1c[c]));
@@ -399,8 +479,10 @@ static bool testAttentionOps() {
         }
     }
     void *dr, *db, *ds, *dt;
-    cudaMalloc(&dr, r.size() * 4); cudaMalloc(&db, bias.size() * 4);
-    cudaMalloc(&ds, H * 4); cudaMalloc(&dt, table.size() * 4);
+    cudaMalloc(&dr, r.size() * 4);
+    cudaMalloc(&db, bias.size() * 4);
+    cudaMalloc(&ds, H * 4);
+    cudaMalloc(&dt, table.size() * 4);
     cudaMemcpy(dr, r.data(), r.size() * 4, cudaMemcpyHostToDevice);
     cudaMemcpy(db, bias.data(), bias.size() * 4, cudaMemcpyHostToDevice);
     cudaMemcpy(ds, sink.data(), H * 4, cudaMemcpyHostToDevice);
@@ -409,7 +491,10 @@ static bool testAttentionOps() {
     cudaMemcpy(table.data(), dt, table.size() * 4, cudaMemcpyDeviceToHost);
     float md = 0.0f;
     for (size_t i = 0; i < table.size(); ++i) md = std::max(md, std::fabs(table[i] - refT[i]));
-    cudaFree(dr); cudaFree(db); cudaFree(ds); cudaFree(dt);
+    cudaFree(dr);
+    cudaFree(db);
+    cudaFree(ds);
+    cudaFree(dt);
     std::printf("relbias maxdiff=%.3e %s\n", md, md < 1e-5f ? "PASS" : "FAIL");
     if (md >= 1e-5f) return false;
 
@@ -420,23 +505,37 @@ static bool testAttentionOps() {
     for (uint32_t i = 0; i < NH; ++i) query[i] = 0.05f * (i + 1);
     float normed[2][8], sc[2], mx = -1e30f;
     for (uint32_t s = 0; s < NS; ++s) {
-        double ss = 0.0; for (uint32_t i = 0; i < NH; ++i) ss += double(states[s * NH + i]) * states[s * NH + i];
+        double ss = 0.0;
+        for (uint32_t i = 0; i < NH; ++i) ss += double(states[s * NH + i]) * states[s * NH + i];
         const float inv = 1.0f / std::sqrt(float(ss / NH) + 1e-6f);
         double dot = 0.0;
-        for (uint32_t i = 0; i < NH; ++i) { normed[s][i] = states[s * NH + i] * inv; dot += double(normed[s][i]) * query[i]; }
-        sc[s] = float(dot) / std::sqrt(float(NH)); mx = std::max(mx, sc[s]);
+        for (uint32_t i = 0; i < NH; ++i) {
+            normed[s][i] = states[s * NH + i] * inv;
+            dot += double(normed[s][i]) * query[i];
+        }
+        sc[s] = float(dot) / std::sqrt(float(NH));
+        mx = std::max(mx, sc[s]);
     }
-    double sum = 0.0; for (uint32_t s = 0; s < NS; ++s) { sc[s] = std::exp(sc[s] - mx); sum += sc[s]; }
+    double sum = 0.0;
+    for (uint32_t s = 0; s < NS; ++s) {
+        sc[s] = std::exp(sc[s] - mx);
+        sum += sc[s];
+    }
     for (uint32_t i = 0; i < NH; ++i) refM[i] = float(sc[0] / sum) * normed[0][i] + float(sc[1] / sum) * normed[1][i];
     void *dst, *dq, *dmo;
-    cudaMalloc(&dst, states.size() * 4); cudaMalloc(&dq, NH * 4); cudaMalloc(&dmo, NH * 4);
+    cudaMalloc(&dst, states.size() * 4);
+    cudaMalloc(&dq, NH * 4);
+    cudaMalloc(&dmo, NH * 4);
     cudaMemcpy(dst, states.data(), states.size() * 4, cudaMemcpyHostToDevice);
     cudaMemcpy(dq, query.data(), NH * 4, cudaMemcpyHostToDevice);
     gpu::kInklingMix(static_cast<float *>(dst), NS, static_cast<float *>(dq), 1, NH,
                      static_cast<float *>(dmo), nullptr);
     cudaMemcpy(outM.data(), dmo, NH * 4, cudaMemcpyDeviceToHost);
-    md = 0.0f; for (uint32_t i = 0; i < NH; ++i) md = std::max(md, std::fabs(outM[i] - refM[i]));
-    cudaFree(dst); cudaFree(dq); cudaFree(dmo);
+    md = 0.0f;
+    for (uint32_t i = 0; i < NH; ++i) md = std::max(md, std::fabs(outM[i] - refM[i]));
+    cudaFree(dst);
+    cudaFree(dq);
+    cudaFree(dmo);
     std::printf("mix maxdiff=%.3e %s\n", md, md < 1e-5f ? "PASS" : "FAIL");
     if (md >= 1e-5f) return false;
 
@@ -445,16 +544,23 @@ static bool testAttentionOps() {
     std::vector<float> q(HQ * HD), k(3 * HKV * HD), v(3 * HKV * HD), atab(HQ * (E + 1), 0.0f);
     std::vector<float> refA(HQ * HD), outA(HQ * HD);
     for (uint32_t i = 0; i < q.size(); ++i) q[i] = 0.1f * (i + 1);
-    for (uint32_t i = 0; i < k.size(); ++i) { k[i] = 0.05f * (i + 1); v[i] = 0.2f * (i + 1); }
+    for (uint32_t i = 0; i < k.size(); ++i) {
+        k[i] = 0.05f * (i + 1);
+        v[i] = 0.2f * (i + 1);
+    }
     for (uint32_t h = 0; h < HQ; ++h) {
         float sc[3], mx = 0.0f;
         for (uint32_t kk = 0; kk < 3; ++kk) {
             float d = 0.0f;
             for (uint32_t j = 0; j < HD; ++j) d += q[h * HD + j] * k[kk * HD + j];
-            sc[kk] = d / std::sqrt(float(HD)); mx = std::max(mx, sc[kk]);
+            sc[kk] = d / std::sqrt(float(HD));
+            mx = std::max(mx, sc[kk]);
         }
         double sum = std::exp(-mx);
-        for (uint32_t kk = 0; kk < 3; ++kk) { sc[kk] = std::exp(sc[kk] - mx); sum += sc[kk]; }
+        for (uint32_t kk = 0; kk < 3; ++kk) {
+            sc[kk] = std::exp(sc[kk] - mx);
+            sum += sc[kk];
+        }
         for (uint32_t j = 0; j < HD; ++j) {
             float a = 0.0f;
             for (uint32_t kk = 0; kk < 3; ++kk) a += float(sc[kk] / sum) * v[kk * HD + j];
@@ -462,8 +568,11 @@ static bool testAttentionOps() {
         }
     }
     void *dq2, *dk, *dv, *dt2, *da;
-    cudaMalloc(&dq2, q.size() * 4); cudaMalloc(&dk, k.size() * 4); cudaMalloc(&dv, v.size() * 4);
-    cudaMalloc(&dt2, atab.size() * 4); cudaMalloc(&da, outA.size() * 4);
+    cudaMalloc(&dq2, q.size() * 4);
+    cudaMalloc(&dk, k.size() * 4);
+    cudaMalloc(&dv, v.size() * 4);
+    cudaMalloc(&dt2, atab.size() * 4);
+    cudaMalloc(&da, outA.size() * 4);
     cudaMemcpy(dq2, q.data(), q.size() * 4, cudaMemcpyHostToDevice);
     cudaMemcpy(dk, k.data(), k.size() * 4, cudaMemcpyHostToDevice);
     cudaMemcpy(dv, v.data(), v.size() * 4, cudaMemcpyHostToDevice);
@@ -473,8 +582,13 @@ static bool testAttentionOps() {
                            HD, HQ, HKV, E, 1.0f / std::sqrt(float(HD)),
                            static_cast<float *>(da), nullptr);
     cudaMemcpy(outA.data(), da, outA.size() * 4, cudaMemcpyDeviceToHost);
-    md = 0.0f; for (size_t i = 0; i < outA.size(); ++i) md = std::max(md, std::fabs(outA[i] - refA[i]));
-    cudaFree(dq2); cudaFree(dk); cudaFree(dv); cudaFree(dt2); cudaFree(da);
+    md = 0.0f;
+    for (size_t i = 0; i < outA.size(); ++i) md = std::max(md, std::fabs(outA[i] - refA[i]));
+    cudaFree(dq2);
+    cudaFree(dk);
+    cudaFree(dv);
+    cudaFree(dt2);
+    cudaFree(da);
     std::printf("attention maxdiff=%.3e %s\n", md, md < 1e-4f ? "PASS" : "FAIL");
     return md < 1e-4f;
 }
@@ -504,9 +618,13 @@ static bool testMoeGroupSort() {
             gpos(n, -7), gexp(n, -7);
     std::vector<float> gwgt(n, -7.0f);
     void *di, *dw, *dc, *do_, *dt, *dp, *dwt, *de;
-    cudaMalloc(&di, n * 4); cudaMalloc(&dw, n * 4);
-    cudaMalloc(&dc, (NE + 1) * 4); cudaMalloc(&do_, (NE + 1) * 4);
-    cudaMalloc(&dt, n * 4); cudaMalloc(&dp, n * 4); cudaMalloc(&dwt, n * 4);
+    cudaMalloc(&di, n * 4);
+    cudaMalloc(&dw, n * 4);
+    cudaMalloc(&dc, (NE + 1) * 4);
+    cudaMalloc(&do_, (NE + 1) * 4);
+    cudaMalloc(&dt, n * 4);
+    cudaMalloc(&dp, n * 4);
+    cudaMalloc(&dwt, n * 4);
     cudaMalloc(&de, n * 4);
     cudaMemcpy(di, idx.data(), n * 4, cudaMemcpyHostToDevice);
     cudaMemcpy(dw, wgt.data(), n * 4, cudaMemcpyHostToDevice);
@@ -529,7 +647,11 @@ static bool testMoeGroupSort() {
     std::vector<float> rw(n, 0.0f);
     for (uint32_t p = 0; p < n; ++p) ++rc[idx[p]];
     int32_t acc = 0;
-    for (uint32_t e = 0; e < NE; ++e) { ro[e] = acc; cursor[e] = acc; acc += rc[e]; }
+    for (uint32_t e = 0; e < NE; ++e) {
+        ro[e] = acc;
+        cursor[e] = acc;
+        acc += rc[e];
+    }
     ro[NE] = acc;
     for (uint32_t p = 0; p < n; ++p) {
         const uint32_t e = static_cast<uint32_t>(idx[p]);
@@ -565,8 +687,14 @@ static bool testMoeGroupSort() {
     }
     std::printf("moe-group-build: n=%u experts=%u layout %s\n", n, NE,
                 same ? "BIT-IDENTICAL to the serial algorithm" : "DIFFERS");
-    cudaFree(di); cudaFree(dw); cudaFree(dc); cudaFree(do_); cudaFree(dt);
-    cudaFree(dp); cudaFree(dwt); cudaFree(de);
+    cudaFree(di);
+    cudaFree(dw);
+    cudaFree(dc);
+    cudaFree(do_);
+    cudaFree(dt);
+    cudaFree(dp);
+    cudaFree(dwt);
+    cudaFree(de);
     if (!same) return false;
 
     // Gather: gx[slot] = x[gtok[slot]], one block per slot.  Compare every
@@ -576,7 +704,8 @@ static bool testMoeGroupSort() {
     for (uint32_t i = 0; i < M * cols; ++i)
         x[i] = std::sin(0.001f * static_cast<float>(i)) * 3.0f + 0.25f;
     void *dx, *dt2, *dgx;
-    cudaMalloc(&dx, x.size() * 4); cudaMalloc(&dt2, n * 4);
+    cudaMalloc(&dx, x.size() * 4);
+    cudaMalloc(&dt2, n * 4);
     cudaMalloc(&dgx, gx.size() * 4);
     cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
     cudaMemcpy(dt2, gtok.data(), n * 4, cudaMemcpyHostToDevice);
@@ -593,7 +722,9 @@ static bool testMoeGroupSort() {
         gmd = std::max(gmd, std::fabs(gx[i] - ref[i]));
     std::printf("moe-gather: %u slots x %u cols maxdiff=%.3e %s\n", n, cols, gmd,
                 gmd == 0.0f ? "PASS" : "FAIL");
-    cudaFree(dx); cudaFree(dt2); cudaFree(dgx);
+    cudaFree(dx);
+    cudaFree(dt2);
+    cudaFree(dgx);
     return gmd == 0.0f;
 }
 
@@ -605,22 +736,37 @@ static bool testMoeOps() {
     std::vector<float> wgt(NU), rwgt(NU);
     // reference: selection = sigmoid + bias; weights = sigmoid of selected,
     // normalized, then x scale.
-    float p[4]; for (uint32_t e = 0; e < NE; ++e) p[e] = 1.0f / (1.0f + std::exp(-logits[e]));
-    int order[4] = {0,1,2,3};
+    float p[4];
+    for (uint32_t e = 0; e < NE; ++e) p[e] = 1.0f / (1.0f + std::exp(-logits[e]));
+    int order[4] = {0, 1, 2, 3};
     std::sort(order, order + 4, [&](int a, int b) { return p[a] + bias[a] > p[b] + bias[b]; });
-    float sum = 0.0f; for (uint32_t u = 0; u < NU; ++u) { ridx[u] = order[u]; sum += p[order[u]]; }
+    float sum = 0.0f;
+    for (uint32_t u = 0; u < NU; ++u) {
+        ridx[u] = order[u];
+        sum += p[order[u]];
+    }
     for (uint32_t u = 0; u < NU; ++u) rwgt[u] = p[ridx[u]] * 8.0f / sum;
     void *dl, *db, *di, *dw;
-    cudaMalloc(&dl, NE * 4); cudaMalloc(&db, NE * 4); cudaMalloc(&di, NU * 4); cudaMalloc(&dw, NU * 4);
+    cudaMalloc(&dl, NE * 4);
+    cudaMalloc(&db, NE * 4);
+    cudaMalloc(&di, NU * 4);
+    cudaMalloc(&dw, NU * 4);
     cudaMemcpy(dl, logits.data(), NE * 4, cudaMemcpyHostToDevice);
     cudaMemcpy(db, bias.data(), NE * 4, cudaMemcpyHostToDevice);
     gpu::kInklingRouter(static_cast<float *>(dl), static_cast<float *>(db),
                         static_cast<int32_t *>(di), static_cast<float *>(dw), NE, NU, 8.0f, nullptr);
     cudaMemcpy(idx.data(), di, NU * 4, cudaMemcpyDeviceToHost);
     cudaMemcpy(wgt.data(), dw, NU * 4, cudaMemcpyDeviceToHost);
-    float md = 0.0f; bool idok = true;
-    for (uint32_t u = 0; u < NU; ++u) { idok &= idx[u] == ridx[u]; md = std::max(md, std::fabs(wgt[u] - rwgt[u])); }
-    cudaFree(dl); cudaFree(db); cudaFree(di); cudaFree(dw);
+    float md = 0.0f;
+    bool idok = true;
+    for (uint32_t u = 0; u < NU; ++u) {
+        idok &= idx[u] == ridx[u];
+        md = std::max(md, std::fabs(wgt[u] - rwgt[u]));
+    }
+    cudaFree(dl);
+    cudaFree(db);
+    cudaFree(di);
+    cudaFree(dw);
     std::printf("router id=%s maxdiff=%.3e %s\n", idok ? "ok" : "BAD", md,
                 (idok && md < 1e-5f) ? "PASS" : "FAIL");
     if (!idok || md >= 1e-5f) return false;
@@ -638,28 +784,36 @@ static bool testMoeOps() {
     cudaMemcpy(dg, gu.data(), 2 * NS * 4, cudaMemcpyHostToDevice);
     gpu::kInklingSitu(static_cast<float *>(dg), NS, 4.0f, 25.0f, nullptr);
     cudaMemcpy(gu.data(), dg, NS * 4, cudaMemcpyDeviceToHost);
-    md = 0.0f; for (uint32_t i = 0; i < NS; ++i) md = std::max(md, std::fabs(gu[i] - refS[i]));
+    md = 0.0f;
+    for (uint32_t i = 0; i < NS; ++i) md = std::max(md, std::fabs(gu[i] - refS[i]));
     cudaFree(dg);
     std::printf("situ maxdiff=%.3e %s\n", md, md < 1e-5f ? "PASS" : "FAIL");
     if (md >= 1e-5f) return false;
 
     // expert accumulation: 2 experts x 4 hidden
     const uint32_t NH = 4;
-    std::vector<float> ex = {1.f,2.f,3.f,4.f, 10.f,20.f,30.f,40.f};
+    std::vector<float> ex = {1.f, 2.f, 3.f, 4.f, 10.f, 20.f, 30.f, 40.f};
     std::vector<float> aw = {0.25f, 0.5f}, asc = {2.0f, 0.5f}, outA(NH), refA(NH, 0.f);
     for (uint32_t u = 0; u < 2; ++u)
         for (uint32_t i = 0; i < NH; ++i)
             refA[i] += aw[u] * asc[u] * ex[u * NH + i];
     void *de, *daw, *dasc, *doa;
-    cudaMalloc(&de, ex.size() * 4); cudaMalloc(&daw, 2 * 4); cudaMalloc(&dasc, 2 * 4); cudaMalloc(&doa, NH * 4);
+    cudaMalloc(&de, ex.size() * 4);
+    cudaMalloc(&daw, 2 * 4);
+    cudaMalloc(&dasc, 2 * 4);
+    cudaMalloc(&doa, NH * 4);
     cudaMemcpy(de, ex.data(), ex.size() * 4, cudaMemcpyHostToDevice);
     cudaMemcpy(daw, aw.data(), 2 * 4, cudaMemcpyHostToDevice);
     cudaMemcpy(dasc, asc.data(), 2 * 4, cudaMemcpyHostToDevice);
     gpu::kInklingMoeAccum(static_cast<float *>(de), static_cast<float *>(daw),
                           static_cast<float *>(dasc), static_cast<float *>(doa), 2, NH, nullptr);
     cudaMemcpy(outA.data(), doa, NH * 4, cudaMemcpyDeviceToHost);
-    md = 0.0f; for (uint32_t i = 0; i < NH; ++i) md = std::max(md, std::fabs(outA[i] - refA[i]));
-    cudaFree(de); cudaFree(daw); cudaFree(dasc); cudaFree(doa);
+    md = 0.0f;
+    for (uint32_t i = 0; i < NH; ++i) md = std::max(md, std::fabs(outA[i] - refA[i]));
+    cudaFree(de);
+    cudaFree(daw);
+    cudaFree(dasc);
+    cudaFree(doa);
     std::printf("moe-accum maxdiff=%.3e %s\n", md, md < 1e-5f ? "PASS" : "FAIL");
     return md < 1e-5f;
 }

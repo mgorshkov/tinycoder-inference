@@ -1,25 +1,25 @@
 /*
-⚡ TinyCoder AI
+ ⚡ TinyCoder AI
 
-Copyright (c) 2026 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
+ Copyright (c) 2026 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+ Permission is hereby granted, free of charge, to any person obtaining a copy
+ of this software and associated documentation files (the "Software"), to deal
+ in the Software without restriction, including without limitation the rights
+ to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ copies of the Software, and to permit persons to whom the Software is
+ furnished to do so, subject to the following conditions:
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+ The above copyright notice and this permission notice shall be included in all
+ copies or substantial portions of the Software.
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ SOFTWARE.
 */
 
 // End-to-end parity gate for the Inkling-2-Mini CUDA decode graph (Task 5).
@@ -180,145 +180,149 @@ int main(int argc, char **argv) {
     model.clearKVCache();
     if (cpuDefault.size() != vocab || cpuExact.size() != vocab) {
         std::fprintf(stderr, "[inkling-gpu] CPU forward returned %zu/%zu logits, "
-                             "expected %u\n", cpuDefault.size(), cpuExact.size(),
+                             "expected %u\n",
+                     cpuDefault.size(), cpuExact.size(),
                      vocab);
         return 2;
     }
 
     bool parityPass = false;
     {
-    // ---- GPU graph -------------------------------------------------------
-    size_t free0 = 0, total = 0;
-    cudaMemGetInfo(&free0, &total);
-    gpu::InklingGPU engine;
-    if (!engine.available()) {
-        std::fprintf(stderr, "[inkling-gpu] no CUDA device\n");
-        return 2;
-    }
-    std::vector<float> gpuLogits(vocab, 0.0f);
-    const auto tg0 = std::chrono::steady_clock::now();
-    if (!engine.forward(model, tokens, false, gpuLogits.data(), err)) {
-        std::fprintf(stderr, "[inkling-gpu] GPU forward FAILED: %s\n",
-                     err.c_str());
-        return 3;
-    }
-    const auto tg1 = std::chrono::steady_clock::now();
-    size_t free1 = 0;
-    cudaMemGetInfo(&free1, &total);
-    const double gpuSec = std::chrono::duration<double>(tg1 - tg0).count();
-    std::printf("[inkling-gpu] GPU forward: %.3fs (first call includes the "
-                "weight upload)\n", gpuSec);
-
-    // clearKVCache must return the engine to the exact initial state.
-    {
-        engine.clearKVCache();
-        std::vector<float> again(vocab, 0.0f);
-        if (!engine.forward(model, tokens, false, again.data(), err)) {
-            std::fprintf(stderr, "[inkling-gpu] GPU forward after clearKVCache "
-                                 "FAILED: %s\n", err.c_str());
+        // ---- GPU graph -------------------------------------------------------
+        size_t free0 = 0, total = 0;
+        cudaMemGetInfo(&free0, &total);
+        gpu::InklingGPU engine;
+        if (!engine.available()) {
+            std::fprintf(stderr, "[inkling-gpu] no CUDA device\n");
+            return 2;
+        }
+        std::vector<float> gpuLogits(vocab, 0.0f);
+        const auto tg0 = std::chrono::steady_clock::now();
+        if (!engine.forward(model, tokens, false, gpuLogits.data(), err)) {
+            std::fprintf(stderr, "[inkling-gpu] GPU forward FAILED: %s\n",
+                         err.c_str());
             return 3;
         }
-        bool same = again.size() == gpuLogits.size();
-        for (size_t i = 0; same && i < again.size(); ++i)
-            same = again[i] == gpuLogits[i];
-        std::printf("[inkling-gpu] clearKVCache + rerun: %s (bit-identical "
-                    "logits)\n", same ? "OK" : "MISMATCH");
-        if (!same) return 1;
-    }
-    std::printf("[inkling-gpu] VRAM: free before %.1f MiB, after %.1f MiB, "
-                "used by graph %.1f MiB (uploaded weights %.2f GiB), total %.1f MiB\n",
-                free0 / 1048576.0, free1 / 1048576.0,
-                (free0 - free1) / 1048576.0,
-                engine.uploadedBytes() / 1073741824.0, total / 1048576.0);
-    // A live 1-token graph keeps ~8.8 GiB resident.  A CPU fallback leaves a few
-    // hundred MiB, so this is the cheap check that the GPU path really ran.
-    const double usedMiB = static_cast<double>(total - free1) / 1048576.0;
-    const bool graphResident = usedMiB > 8000.0;
-    std::printf("[inkling-gpu] graph resident: %.1f MiB: %s\n", usedMiB,
-                graphResident ? "OK (GPU path live)" : "FAIL (looks like CPU fallback)");
-    if (!graphResident) parityPass = false;
+        const auto tg1 = std::chrono::steady_clock::now();
+        size_t free1 = 0;
+        cudaMemGetInfo(&free1, &total);
+        const double gpuSec = std::chrono::duration<double>(tg1 - tg0).count();
+        std::printf("[inkling-gpu] GPU forward: %.3fs (first call includes the "
+                    "weight upload)\n",
+                    gpuSec);
 
-    // ---- Compare ---------------------------------------------------------
-    const auto report = [&](const char *label, const std::vector<float> &ref) {
-        const std::vector<Top> ct = topK(ref.data(), vocab, 5);
-        const std::vector<Top> gt = topK(gpuLogits.data(), vocab, 5);
-        std::printf("[inkling-gpu] %s top-5:", label);
-        for (const auto &t: ct) std::printf(" %d(%.4f)", t.id, t.logit);
-        std::printf("\n[inkling-gpu] GPU top-5:");
-        for (const auto &t: gt) std::printf(" %d(%.4f)", t.id, t.logit);
-        std::printf("\n");
-        const bool top1 = ct[0].id == gt[0].id;
-        std::vector<int32_t> cs, gs;
-        for (const auto &t: ct) cs.push_back(t.id);
-        for (const auto &t: gt) gs.push_back(t.id);
-        std::vector<int32_t> css = cs, gss = gs;
-        std::sort(css.begin(), css.end());
-        std::sort(gss.begin(), gss.end());
-        const bool sameSet = css == gss;
-        float maxBand = 0.0f;
-        std::vector<int32_t> uni = cs;
-        for (int32_t id: gs)
-            if (std::find(uni.begin(), uni.end(), id) == uni.end()) uni.push_back(id);
-        std::printf("[inkling-gpu] %s logit deltas (gpu-cpu):", label);
-        for (int32_t id: uni) {
-            const float d = gpuLogits[id] - ref[id];
-            maxBand = std::max(maxBand, std::fabs(d));
-            std::printf(" %d:%.5f", id, d);
+        // clearKVCache must return the engine to the exact initial state.
+        {
+            engine.clearKVCache();
+            std::vector<float> again(vocab, 0.0f);
+            if (!engine.forward(model, tokens, false, again.data(), err)) {
+                std::fprintf(stderr, "[inkling-gpu] GPU forward after clearKVCache "
+                                     "FAILED: %s\n",
+                             err.c_str());
+                return 3;
+            }
+            bool same = again.size() == gpuLogits.size();
+            for (size_t i = 0; same && i < again.size(); ++i)
+                same = again[i] == gpuLogits[i];
+            std::printf("[inkling-gpu] clearKVCache + rerun: %s (bit-identical "
+                        "logits)\n",
+                        same ? "OK" : "MISMATCH");
+            if (!same) return 1;
         }
-        double s2 = 0.0;
-        for (uint32_t i = 0; i < vocab; ++i) {
-            const double d = double(gpuLogits[i]) - ref[i];
-            s2 += d * d;
-        }
-        std::printf("\n[inkling-gpu] %s: top-1 %s (%d vs %d), top-5 set %s, "
-                    "max |delta| %.5f, all-vocab RMS %.5f\n",
-                    label, top1 ? "MATCH" : "MISMATCH", gt[0].id, ct[0].id,
-                    sameSet ? "MATCH" : "MISMATCH", maxBand,
-                    std::sqrt(s2 / vocab));
-        return std::make_tuple(top1, sameSet, maxBand);
-    };
+        std::printf("[inkling-gpu] VRAM: free before %.1f MiB, after %.1f MiB, "
+                    "used by graph %.1f MiB (uploaded weights %.2f GiB), total %.1f MiB\n",
+                    free0 / 1048576.0, free1 / 1048576.0,
+                    (free0 - free1) / 1048576.0,
+                    engine.uploadedBytes() / 1073741824.0, total / 1048576.0);
+        // A live 1-token graph keeps ~8.8 GiB resident.  A CPU fallback leaves a few
+        // hundred MiB, so this is the cheap check that the GPU path really ran.
+        const double usedMiB = static_cast<double>(total - free1) / 1048576.0;
+        const bool graphResident = usedMiB > 8000.0;
+        std::printf("[inkling-gpu] graph resident: %.1f MiB: %s\n", usedMiB,
+                    graphResident ? "OK (GPU path live)" : "FAIL (looks like CPU fallback)");
+        if (!graphResident) parityPass = false;
 
-    std::printf("[inkling-gpu] --- gate reference: exact (scalar) CPU path ---\n");
-    const auto exactRes = report("exact", cpuExact);
-    std::printf("[inkling-gpu] --- diagnostic: default (SIMD/Q8_K) CPU path ---\n");
-    const auto defaultRes = report("default", cpuDefault);
-    {
-        const std::vector<Top> a = topK(cpuDefault.data(), vocab, 5);
-        const std::vector<Top> b = topK(cpuExact.data(), vocab, 5);
-        double s2 = 0.0;
-        for (uint32_t i = 0; i < vocab; ++i) {
-            const double d = double(cpuDefault[i]) - cpuExact[i];
-            s2 += d * d;
-        }
-        std::printf("[inkling-gpu] CPU default-vs-exact: top-1 %d/%d, top-5 %s, "
-                    "all-vocab RMS %.5f (this is the reference's own ambiguity)\n",
-                    a[0].id, b[0].id, a[0].id == b[0].id ? "same top-1" : "diff",
-                    std::sqrt(s2 / vocab));
-    }
+        // ---- Compare ---------------------------------------------------------
+        const auto report = [&](const char *label, const std::vector<float> &ref) {
+            const std::vector<Top> ct = topK(ref.data(), vocab, 5);
+            const std::vector<Top> gt = topK(gpuLogits.data(), vocab, 5);
+            std::printf("[inkling-gpu] %s top-5:", label);
+            for (const auto &t: ct) std::printf(" %d(%.4f)", t.id, t.logit);
+            std::printf("\n[inkling-gpu] GPU top-5:");
+            for (const auto &t: gt) std::printf(" %d(%.4f)", t.id, t.logit);
+            std::printf("\n");
+            const bool top1 = ct[0].id == gt[0].id;
+            std::vector<int32_t> cs, gs;
+            for (const auto &t: ct) cs.push_back(t.id);
+            for (const auto &t: gt) gs.push_back(t.id);
+            std::vector<int32_t> css = cs, gss = gs;
+            std::sort(css.begin(), css.end());
+            std::sort(gss.begin(), gss.end());
+            const bool sameSet = css == gss;
+            float maxBand = 0.0f;
+            std::vector<int32_t> uni = cs;
+            for (int32_t id: gs)
+                if (std::find(uni.begin(), uni.end(), id) == uni.end()) uni.push_back(id);
+            std::printf("[inkling-gpu] %s logit deltas (gpu-cpu):", label);
+            for (int32_t id: uni) {
+                const float d = gpuLogits[id] - ref[id];
+                maxBand = std::max(maxBand, std::fabs(d));
+                std::printf(" %d:%.5f", id, d);
+            }
+            double s2 = 0.0;
+            for (uint32_t i = 0; i < vocab; ++i) {
+                const double d = double(gpuLogits[i]) - ref[i];
+                s2 += d * d;
+            }
+            std::printf("\n[inkling-gpu] %s: top-1 %s (%d vs %d), top-5 set %s, "
+                        "max |delta| %.5f, all-vocab RMS %.5f\n",
+                        label, top1 ? "MATCH" : "MISMATCH", gt[0].id, ct[0].id,
+                        sameSet ? "MATCH" : "MISMATCH", maxBand,
+                        std::sqrt(s2 / vocab));
+            return std::make_tuple(top1, sameSet, maxBand);
+        };
 
-    // Gate: the dense GEMVs run the engine's Q8_1 int8 path, the same
-    // quantization class as the shipped default CPU path.  The gate is
-    // therefore the default path's top-1, top-5 ordering and per-logit band.
-    //
-    // The exact scalar path is the float reference and is reported as a
-    // diagnostic: its *top-1* must still agree (a wrong answer is a wrong
-    // answer), but its top-5 tail may reorder.  The GPU uses Q8_1 activations
-    // while the exact path does not, and the reference's own default-vs-exact
-    // all-vocab RMS is 4.57 here because a near-tied router expert (selection
-    // gap ~3e-4 at block 0) is flipped by quantized activations -- a discrete
-    // trajectory change, not an arithmetic error.  Requiring the exact tail to
-    // match would gate on an accident of that split; requiring a loose ceiling
-    // on its band keeps a catastrophic regression a failure.
-    parityPass = std::get<0>(exactRes) && std::get<2>(exactRes) <= 8.0f &&
-                 std::get<0>(defaultRes) && std::get<1>(defaultRes) &&
-                 std::get<2>(defaultRes) <= 0.5f;
-    std::printf("[inkling-gpu] gate: default(top1=%d set=%d band=%.5f) is the "
-                "gate; exact(top1=%d set=%d band=%.5f) is a diagnostic\n",
-                std::get<0>(defaultRes), std::get<1>(defaultRes),
-                std::get<2>(defaultRes), std::get<0>(exactRes),
-                std::get<1>(exactRes), std::get<2>(exactRes));
-    std::printf("[inkling-gpu] parity %s\n",
-                parityPass ? "PASSED" : "FAILED");
+        std::printf("[inkling-gpu] --- gate reference: exact (scalar) CPU path ---\n");
+        const auto exactRes = report("exact", cpuExact);
+        std::printf("[inkling-gpu] --- diagnostic: default (SIMD/Q8_K) CPU path ---\n");
+        const auto defaultRes = report("default", cpuDefault);
+        {
+            const std::vector<Top> a = topK(cpuDefault.data(), vocab, 5);
+            const std::vector<Top> b = topK(cpuExact.data(), vocab, 5);
+            double s2 = 0.0;
+            for (uint32_t i = 0; i < vocab; ++i) {
+                const double d = double(cpuDefault[i]) - cpuExact[i];
+                s2 += d * d;
+            }
+            std::printf("[inkling-gpu] CPU default-vs-exact: top-1 %d/%d, top-5 %s, "
+                        "all-vocab RMS %.5f (this is the reference's own ambiguity)\n",
+                        a[0].id, b[0].id, a[0].id == b[0].id ? "same top-1" : "diff",
+                        std::sqrt(s2 / vocab));
+        }
+
+        // Gate: the dense GEMVs run the engine's Q8_1 int8 path, the same
+        // quantization class as the shipped default CPU path.  The gate is
+        // therefore the default path's top-1, top-5 ordering and per-logit band.
+        //
+        // The exact scalar path is the float reference and is reported as a
+        // diagnostic: its *top-1* must still agree (a wrong answer is a wrong
+        // answer), but its top-5 tail may reorder.  The GPU uses Q8_1 activations
+        // while the exact path does not, and the reference's own default-vs-exact
+        // all-vocab RMS is 4.57 here because a near-tied router expert (selection
+        // gap ~3e-4 at block 0) is flipped by quantized activations -- a discrete
+        // trajectory change, not an arithmetic error.  Requiring the exact tail to
+        // match would gate on an accident of that split; requiring a loose ceiling
+        // on its band keeps a catastrophic regression a failure.
+        parityPass = std::get<0>(exactRes) && std::get<2>(exactRes) <= 8.0f &&
+                     std::get<0>(defaultRes) && std::get<1>(defaultRes) &&
+                     std::get<2>(defaultRes) <= 0.5f;
+        std::printf("[inkling-gpu] gate: default(top1=%d set=%d band=%.5f) is the "
+                    "gate; exact(top1=%d set=%d band=%.5f) is a diagnostic\n",
+                    std::get<0>(defaultRes), std::get<1>(defaultRes),
+                    std::get<2>(defaultRes), std::get<0>(exactRes),
+                    std::get<1>(exactRes), std::get<2>(exactRes));
+        std::printf("[inkling-gpu] parity %s\n",
+                    parityPass ? "PASSED" : "FAILED");
     }// parity engine destroyed here, before the model's own engine allocates
 
     // ---- text-gate regression -------------------------------------------
@@ -412,7 +416,8 @@ int main(int argc, char **argv) {
                 tinycoder::Array<float> lg = model.forward(stepTokens, false);
                 if (lg.size() < vocab) {
                     std::printf("[inkling-gpu] dump-gen step %d: forward "
-                                "returned %zu logits\n", step, lg.size());
+                                "returned %zu logits\n",
+                                step, lg.size());
                     break;
                 }
                 const float *row = lg.data() + (lg.size() - vocab);
@@ -428,7 +433,8 @@ int main(int argc, char **argv) {
                 for (uint32_t i = 1; i < vocab; ++i)
                     if (row[i] > row[best]) best = static_cast<int32_t>(i);
                 std::printf("[inkling-gpu] dump-gen step %d: %zu new token(s), "
-                            "argmax %d\n", step, stepTokens.size(), best);
+                            "argmax %d\n",
+                            step, stepTokens.size(), best);
                 stepTokens.assign(1, best);
             }
         }

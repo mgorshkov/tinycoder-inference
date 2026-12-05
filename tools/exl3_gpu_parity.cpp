@@ -1,25 +1,25 @@
 /*
-⚡ TinyCoder AI
+ ⚡ TinyCoder AI
 
-Copyright (c) 2026 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
+ Copyright (c) 2026 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+ Permission is hereby granted, free of charge, to any person obtaining a copy
+ of this software and associated documentation files (the "Software"), to deal
+ in the Software without restriction, including without limitation the rights
+ to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ copies of the Software, and to permit persons to whom the Software is
+ furnished to do so, subject to the following conditions:
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+ The above copyright notice and this permission notice shall be included in all
+ copies or substantial portions of the Software.
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ SOFTWARE.
 */
 
 // EXL3 GPU kernel parity probe: builds a synthetic trellis, reconstructs it on
@@ -158,7 +158,7 @@ namespace {
             cudaMemcpy(xhDev, xh.data(), xh.size() * sizeof(__half), cudaMemcpyHostToDevice);
             std::string ferr;
             const bool fok = fusedGemm &&
-                    tinycoder::exl3gpu::gemmFusedRawLaunch(trellis, xhDev, yG, 16u, 0, ferr);
+                             tinycoder::exl3gpu::gemmFusedRawLaunch(trellis, xhDev, yG, 16u, 0, ferr);
             if (!fusedGemm) {
                 skip("fused gemm launch (K>3: unsupported by the fused GEMM)");
             } else {
@@ -199,7 +199,7 @@ namespace {
             cudaMemcpy(xhDev, xh.data(), xh.size() * sizeof(__half), cudaMemcpyHostToDevice);
             std::string ferr;
             const bool fok = fusedGemm &&
-                    tinycoder::exl3gpu::gemmFusedRawLaunch(trellis, xhDev, yG, mRows, 0, ferr);
+                             tinycoder::exl3gpu::gemmFusedRawLaunch(trellis, xhDev, yG, mRows, 0, ferr);
             if (!fusedGemm) {
                 skip("fused gemm multi-strip launch (K>3: unsupported by the fused GEMM)");
             } else {
@@ -306,8 +306,8 @@ namespace {
         if (signs) {
             suh.resize(k);
             svh.resize(n);
-            for (auto &v : suh) v = (rng() & 1u) ? -1.0f : 1.0f;
-            for (auto &v : svh) v = (rng() & 1u) ? -1.0f : 1.0f;
+            for (auto &v: suh) v = (rng() & 1u) ? -1.0f : 1.0f;
+            for (auto &v: svh) v = (rng() & 1u) ? -1.0f : 1.0f;
             suhP.assign((k + 15u) / 16u, 0u);
             svhP.assign((n + 15u) / 16u, 0u);
         }
@@ -356,7 +356,7 @@ namespace {
 
         // ---- GEMV parity: y = W @ x with W[row][col] = recon[col][row] ----
         std::vector<float> x(k);
-        for (auto &v : x) v = static_cast<float>(rng() % 1000u) / 250.0f - 2.0f;
+        for (auto &v: x) v = static_cast<float>(rng() % 1000u) / 250.0f - 2.0f;
         std::vector<float> yRef(n, 0.0f);
         for (uint32_t row = 0; row < n; ++row) {
             float acc = 0.0f;

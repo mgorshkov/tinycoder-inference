@@ -1,3 +1,27 @@
+/*
+ ⚡ TinyCoder AI
+
+ Copyright (c) 2026 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
+
+ Permission is hereby granted, free of charge, to any person obtaining a copy
+ of this software and associated documentation files (the "Software"), to deal
+ in the Software without restriction, including without limitation the rights
+ to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ copies of the Software, and to permit persons to whom the Software is
+ furnished to do so, subject to the following conditions:
+
+ The above copyright notice and this permission notice shall be included in all
+ copies or substantial portions of the Software.
+
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ SOFTWARE.
+*/
+
 // Batched-prefill GEMV gate for the Inkling hot block types.
 //
 // inklingGemvBatched exists so that a prefill batch of m tokens decodes every
@@ -76,21 +100,36 @@ namespace {
 
     uint32_t blockBytesFor(uint32_t type) {
         switch (type) {
-            case 0: return 128;  // F32, 32 weights
-            case 8: return 34;   // Q8_0
-            case 12: return 144; // Q4_K
-            case 13: return 176; // Q5_K
-            case 14: return 210; // Q6_K
-            case 16: return 66;  // IQ2_XXS
-            case 17: return 74;  // IQ2_XS
-            case 18: return 98;  // IQ3_XXS
-            case 19: return 50;  // IQ1_S
-            case 22: return 82;  // IQ2_S
-            case 23: return 136; // IQ4_XS
-            case 30: return 64;  // BF16, 32 weights
-            case 40: return 36;  // NVFP4
-            case 42: return 18;  // Q2_0
-            default: return 0;
+            case 0:
+                return 128;// F32, 32 weights
+            case 8:
+                return 34;// Q8_0
+            case 12:
+                return 144;// Q4_K
+            case 13:
+                return 176;// Q5_K
+            case 14:
+                return 210;// Q6_K
+            case 16:
+                return 66;// IQ2_XXS
+            case 17:
+                return 74;// IQ2_XS
+            case 18:
+                return 98;// IQ3_XXS
+            case 19:
+                return 50;// IQ1_S
+            case 22:
+                return 82;// IQ2_S
+            case 23:
+                return 136;// IQ4_XS
+            case 30:
+                return 64;// BF16, 32 weights
+            case 40:
+                return 36;// NVFP4
+            case 42:
+                return 18;// Q2_0
+            default:
+                return 0;
         }
     }
 
@@ -111,7 +150,7 @@ namespace {
         }
         Buf(const Buf &) = delete;
         Buf &operator=(const Buf &) = delete;
-        template <typename T>
+        template<typename T>
         T *as() const {
             return static_cast<T *>(p);
         }
@@ -258,9 +297,9 @@ namespace {
     struct Timing {
         double batchedMs = 0.0;
         double batchedMin = 0.0;
-        double singleMs = 0.0;      // 16 x inklingGemv (each with its own sync)
+        double singleMs = 0.0;// 16 x inklingGemv (each with its own sync)
         double singleMin = 0.0;
-        double singleAsyncMs = 0.0; // 16 launches + one sync
+        double singleAsyncMs = 0.0;// 16 launches + one sync
         double singleAsyncMin = 0.0;
         size_t weightBytes = 0;
         uint64_t flops = 0;
@@ -388,7 +427,8 @@ int main(int argc, char **argv) {
 
     // ---- parity: m=16 batched vs 16 single-token calls --------------------
     std::printf("[batched-gemv] --- parity: inklingGemvBatched(m=16) vs 16 x "
-                "inklingGemv, real weights, %u rows ---\n", kParityRows);
+                "inklingGemv, real weights, %u rows ---\n",
+                kParityRows);
     int fails = 0;
     for (const HotType &hot: kHot)
         fails += parityCase(loader, hot, kParityRows, kM, true) ? 0 : 1;
