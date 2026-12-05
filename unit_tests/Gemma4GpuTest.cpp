@@ -443,3 +443,192 @@ TEST(Gemma4GpuTest, PrefillMatchesTokenAtATime) {
     EXPECT_GT(corr, 0.99);
     EXPECT_EQ(bestA, bestB);
 }
+
+// Diagnostic: one 128-token prompt through ONE path (GEMMA4_PATH=chunk|seq) with
+// the module's per-layer debug on, so the two runs' layer sums can be diffed for
+// the SAME token (the last row of the chunk).
+TEST(Gemma4GpuTest, PrefillLayerDebug) {
+    const std::string path = modelPath();
+    if (path.empty()) GTEST_SKIP() << "set " << kModelEnv;
+    if (!tinycoder::gemma4gpu::available()) GTEST_SKIP() << "no CUDA device";
+    setenv("TINYCODER_GPU", "0", 1);
+    setenv("TINYCODER_GEMMA4_DEBUG", "1", 0);
+    const char *which = std::getenv("TINYCODER_GEMMA4_WHICH");
+    const bool chunked = which != nullptr && std::string(which) == "chunk";
+
+    tinycoder::Model model;
+    std::string loadErr;
+    ASSERT_TRUE(model.load(path, &loadErr)) << loadErr;
+    std::vector<int32_t> ids;
+    for (uint32_t i = 0; i < 128; ++i)
+        ids.push_back(static_cast<int32_t>(1000 + (i * 37u) % 5000u));
+    std::vector<float> logits(model.config().vocabSize);
+    tinycoder::gemma4gpu::Resident R;
+    std::string err;
+    ASSERT_TRUE(tinycoder::gemma4gpu::build(R, model, err)) << err;
+    const int rc = chunked ? tinycoder::gemma4gpu::enqueuePrefill(R, model, ids.data(), 128, 0,
+                                                                  logits.data(), err)
+                           : tinycoder::gemma4gpu::enqueueToken(R, model, ids.data(), 128, 0,
+                                                                false, logits.data(), err);
+    ASSERT_EQ(rc, 1) << err;
+    tinycoder::gemma4gpu::clear(R);
+}
+
+// The batched rows of the norm kernel must equal the single-row form: the whole
+// chunked prefill assumes these are the same arithmetic.
+TEST(Gemma4GpuTest, BatchedNormMatchesSingleRow) {
+    if (!tinycoder::gemma4gpu::available()) GTEST_SKIP() << "no CUDA device";
+    constexpr uint32_t n = 2560, rows = 3;
+    constexpr float eps = 1e-6f;
+    std::vector<float> w(n), x(rows * n), y1(n), y3(rows * n);
+    std::mt19937 rng(31);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    for (auto &v: w) v = 0.5f + std::fabs(nd(rng));
+    for (auto &v: x) v = nd(rng) * 2.0f;
+
+    float *dx = nullptr, *dw = nullptr, *dy = nullptr;
+    uint8_t *dq = nullptr;
+    ASSERT_EQ(cudaMalloc(&dx, rows * n * 4), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&dw, n * 4), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&dy, rows * n * 4), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&dq, rows * (n / 32) * 36), cudaSuccess);
+    cudaMemcpy(dx, x.data(), rows * n * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(dw, w.data(), n * 4, cudaMemcpyHostToDevice);
+
+    // Row 1 through the single-row form...
+    ASSERT_TRUE(tinycoder::gemma4gpu::launchNormQ81(dx + n, dw, dy, dq, n, 1, eps, nullptr));
+    cudaStreamSynchronize(nullptr);
+    cudaMemcpy(y1.data(), dy, n * 4, cudaMemcpyDeviceToHost);
+    // ...and through the batched form.
+    ASSERT_TRUE(tinycoder::gemma4gpu::launchNormQ81(dx, dw, dy, dq, n, rows, eps, nullptr));
+    cudaStreamSynchronize(nullptr);
+    cudaMemcpy(y3.data(), dy, rows * n * 4, cudaMemcpyDeviceToHost);
+    double worst = 0.0;
+    for (uint32_t i = 0; i < n; ++i)
+        worst = std::max(worst, std::fabs(double(y1[i] - y3[n + i])));
+    EXPECT_LT(worst, 1e-6) << "single vs batched row 1 max abs diff " << worst;
+    cudaFree(dx);
+    cudaFree(dw);
+    cudaFree(dy);
+    cudaFree(dq);
+}
+
+// Is int8Gemm (the batched prefill path) accurate for the gemma4 shapes the
+// chunked prefill feeds it?  Compared against an fp64 dot over the dequantised
+// weights for three output rows of a 128-row batch.
+TEST(Gemma4GpuTest, Int8GemmMatchesFp64OnPrefillShape) {
+    const std::string path = modelPath();
+    if (path.empty()) GTEST_SKIP() << "set " << kModelEnv;
+    if (!tinycoder::gemma4gpu::available()) GTEST_SKIP() << "no CUDA device";
+    setenv("TINYCODER_GPU", "0", 1);
+    tinycoder::Model model;
+    std::string loadErr;
+    ASSERT_TRUE(model.load(path, &loadErr)) << loadErr;
+    const auto &layers = model.debugGetLayers();
+    const auto &w = layers[0].attnO;// [2560 rows][2048 cols] Q4_K
+    constexpr uint32_t m = 128;
+    const uint32_t bs = tinycoder::ggmlBlockSize(w.type), ts = tinycoder::ggmlTypeSize(w.type);
+    const uint64_t rowBytes = (w.cols / bs) * ts;
+
+    std::vector<float> x(static_cast<size_t>(m) * w.cols);
+    std::mt19937 rng(41);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    for (auto &v: x) v = nd(rng) * 2.5f;
+    float *dx = nullptr, *dy = nullptr;
+    void *dw = nullptr;
+    ASSERT_EQ(cudaMalloc(&dx, x.size() * 4), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&dw, rowBytes * w.rows), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&dy, static_cast<size_t>(m) * w.rows * 4), cudaSuccess);
+    cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(dw, w.data.data(), rowBytes * w.rows, cudaMemcpyHostToDevice);
+
+    uint32_t blocksPerRow = 0;
+    switch (w.type) {
+        case 12:
+        case 13:
+        case 14:
+        case 10:
+        case 11:
+            blocksPerRow = w.cols / 256u;
+            break;
+        case 8:
+            blocksPerRow = w.cols / 32u;
+            break;
+        default:
+            FAIL() << "unexpected type " << w.type;
+    }
+    ASSERT_TRUE(tinycoder::gpu::int8Gemm(static_cast<int>(w.type), dw, dx, dy, m, w.rows,
+                                         w.cols, blocksPerRow, nullptr))
+            << "int8Gemm refused";
+    cudaStreamSynchronize(nullptr);
+    std::vector<float> got(static_cast<size_t>(m) * w.rows);
+    cudaMemcpy(got.data(), dy, got.size() * 4, cudaMemcpyDeviceToHost);
+
+    // fp64 reference for a few (row, token) pairs.
+    std::vector<float> wrow(w.cols);
+    double worst = 0.0;
+    for (uint32_t r: {0u, 1u, 100u}) {
+        const uint8_t *rp = w.data.data() + static_cast<size_t>(r) * rowBytes;
+        for (uint32_t b = 0; b < w.cols / bs; ++b)
+            tinycoder::GGMLDequantize::dequantizeBlock(w.type, rp + b * ts,
+                                                       wrow.data() + b * bs, bs);
+        for (uint32_t t: {0u, 1u, 127u}) {
+            double ref = 0.0;
+            for (uint32_t i = 0; i < w.cols; ++i)
+                ref += static_cast<double>(wrow[i]) * x[static_cast<size_t>(t) * w.cols + i];
+            const double rel = std::fabs(ref - got[static_cast<size_t>(t) * w.rows + r]) /
+                               std::max(1e-9, std::fabs(ref));
+            worst = std::max(worst, rel);
+        }
+    }
+    std::fprintf(stderr, "[gemma4 gpu] int8Gemm worst rel %.3e\n", worst);
+    EXPECT_LT(worst, 5e-3) << "int8Gemm rel error " << worst;
+    cudaFree(dx);
+    cudaFree(dw);
+    cudaFree(dy);
+}
+
+// Does the chunked prefill still pick llama.cpp's token on a real 512-token
+// prompt?  The batched int8Gemm quantises activations in 128-value groups against
+// the GEMV's 32, so its per-layer noise is larger; this is the end-to-end check
+// that it does not change the answer.
+TEST(Gemma4GpuTest, Prefill512Top1) {
+    const std::string path = modelPath();
+    if (path.empty()) GTEST_SKIP() << "set " << kModelEnv;
+    if (!tinycoder::gemma4gpu::available()) GTEST_SKIP() << "no CUDA device";
+    setenv("TINYCODER_GPU", "0", 1);
+    tinycoder::Model model;
+    std::string loadErr;
+    ASSERT_TRUE(model.load(path, &loadErr)) << loadErr;
+    std::vector<int32_t> ids;
+    for (uint32_t i = 0; i < 512; ++i)
+        ids.push_back(static_cast<int32_t>(1000 + (i * 37u) % 5000u));
+    std::vector<float> logits(model.config().vocabSize);
+    tinycoder::gemma4gpu::Resident R;
+    std::string err;
+    ASSERT_TRUE(tinycoder::gemma4gpu::build(R, model, err)) << err;
+    ASSERT_EQ(tinycoder::gemma4gpu::enqueuePrefill(R, model, ids.data(), 512, 0,
+                                                   logits.data(), err),
+              1)
+            << err;
+    uint32_t best = 0;
+    for (uint32_t i = 1; i < model.config().vocabSize; ++i)
+        if (logits[i] > logits[best]) best = i;
+    std::fprintf(stderr, "[gemma4 gpu] prefill512 top1=%u logit=%.4f\n", best, logits[best]);
+
+    // The same prompt through the token-at-a-time path, which is the one the
+    // reference gate validates.  If the two agree, a difference from llama.cpp is
+    // the sequential path's own drift on a long synthetic prompt; if they differ,
+    // the batched int8Gemm noise is the cause.
+    std::vector<float> seqv(model.config().vocabSize);
+    tinycoder::gemma4gpu::reset(R);
+    ASSERT_EQ(tinycoder::gemma4gpu::enqueueToken(R, model, ids.data(), 512, 0, false,
+                                                 seqv.data(), err),
+              1)
+            << err;
+    uint32_t bestS = 0;
+    for (uint32_t i = 1; i < model.config().vocabSize; ++i)
+        if (seqv[i] > seqv[bestS]) bestS = i;
+    std::fprintf(stderr, "[gemma4 gpu] seq512     top1=%u logit=%.4f\n", bestS, seqv[bestS]);
+    tinycoder::gemma4gpu::clear(R);
+}

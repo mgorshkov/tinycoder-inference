@@ -336,12 +336,17 @@ namespace tinycoder::gemma4gpu {
             allocF(R.dPleTok, ple, "ple tok");
             allocF(R.dLogits, R.vocab, "logits");
             allocF(R.dPleGate, R.nEmbdPerLayer, "ple gate");
-            allocF(R.dAttnOut, R.hidden, "attn out");
+            // The attention output is nHeads*headDimMax wide, which is WIDER than
+            // hidden for the 512-wide blocks (8*512 = 4096 > 2560): sizing it by
+            // hidden wrote 1.5 KB past the buffer per row.
+            const size_t attnRow = std::max<size_t>(R.hidden,
+                                                    static_cast<size_t>(R.nHeads) * R.headDimMax);
+            allocF(R.dAttnOut, attnRow, "attn out");
             const size_t M = Resident::mMax;
             allocF(R.bHidden, M * R.hidden, "chunk hidden");
             allocF(R.bNorm, M * R.hidden, "chunk norm");
             allocF(R.bBranch, M * R.hidden, "chunk branch");
-            allocF(R.bAttnOut, M * R.hidden, "chunk attn out");
+            allocF(R.bAttnOut, M * attnRow, "chunk attn out");
             allocF(R.bQ, M * R.nHeads * R.headDimMax, "chunk q");
             allocF(R.bK, M * R.nKVHeads * R.headDimMax, "chunk k");
             allocF(R.bV, M * R.nKVHeads * R.headDimMax, "chunk v");
@@ -915,6 +920,7 @@ namespace tinycoder::gemma4gpu {
         const auto &tokTable = m.debugPerLayerTokEmbd();
         const size_t ple = static_cast<size_t>(R.nLayers) * R.nEmbdPerLayer;
         uint32_t done = 0;
+        uint32_t lastChunkRows = 0;
         // Staging for one chunk: the widest of (hidden, nLayers*nEmbdPerLayer) per row.
         std::vector<float> host(static_cast<size_t>(M_cast(R)) * std::max<size_t>(R.hidden, ple));
         std::vector<float> pleTok;
@@ -923,7 +929,12 @@ namespace tinycoder::gemma4gpu {
         // per-token path, which keeps a padded int8Gemm from writing its tail rows
         // over the next buffer.
         while (done < n) {
-            const uint32_t m32 = std::min<uint32_t>(Resident::mMax, ((n - done) / 128u) * 128u);
+            static const uint32_t chunkCap = [] {
+                const char *e = std::getenv("TINYCODER_GEMMA4_CHUNK");
+                const uint32_t v = e != nullptr ? static_cast<uint32_t>(std::atoi(e)) : 0u;
+                return (v >= 128u && v <= Resident::mMax) ? v : Resident::mMax;
+            }();
+            const uint32_t m32 = std::min<uint32_t>(chunkCap, ((n - done) / 128u) * 128u);
             if (m32 < 128u) break;
             const uint32_t p0 = pos + done;
 
@@ -950,10 +961,17 @@ namespace tinycoder::gemma4gpu {
             }
             cudaMemcpyAsync(R.bPleTok, host.data(), static_cast<size_t>(m32) * ple * 4,
                             cudaMemcpyHostToDevice, st);
-            if (!::tinycoder::gpu::int8Gemm(
-                        8 /*Q8_0*/, R.pleModelProjQ8, R.bHidden, R.bPleModel, m32,
-                        R.pleModelProjRows, R.pleModelProjCols,
-                        R.pleModelProjCols / 32u, static_cast<void *>(st))) {
+            const bool f32ModelProj = std::getenv("TINYCODER_GEMMA4_PLEF32") != nullptr;
+            if (f32ModelProj) {
+                for (uint32_t r = 0; r < m32; ++r)
+                    launchF32MatVec(static_cast<const float *>(R.pleModelProj),
+                                    R.bHidden + static_cast<size_t>(r) * R.hidden,
+                                    R.bPleModel + static_cast<size_t>(r) * ple,
+                                    R.pleModelProjRows, R.pleModelProjCols, st);
+            } else if (!::tinycoder::gpu::int8Gemm(
+                               8 /*Q8_0*/, R.pleModelProjQ8, R.bHidden, R.bPleModel, m32,
+                               R.pleModelProjRows, R.pleModelProjCols,
+                               R.pleModelProjCols / 32u, static_cast<void *>(st))) {
                 // Q8_0 wants blocksPerRow = cols/32; int8Gemm's signature takes the
                 // block count, so this call is the Q8_0 form.
                 err = "per_layer_model_proj GEMM refused";
@@ -978,9 +996,23 @@ namespace tinycoder::gemma4gpu {
                                    R.rmsEps, st))
                     return err = "attn norm", -1;
                 const auto &lw = m.debugGetLayers()[l];
-                if (!gemm(lw.attnQ, b.attnQ, R.bNorm, R.bQ, m32, b.attnRows, R.hidden, st) ||
-                    !gemm(lw.attnK, b.attnK, R.bNorm, R.bK, m32, b.kvRows, R.hidden, st) ||
-                    !gemm(lw.attnV, b.attnV, R.bNorm, R.bV, m32, b.kvRows, R.hidden, st))
+                if (std::getenv("TINYCODER_GEMMA4_GEMVQKV") != nullptr) {
+                    for (uint32_t r = 0; r < m32; ++r) {
+                        const float *xr = R.bNorm + static_cast<size_t>(r) * R.hidden;
+                        if (!::tinycoder::gpu::int8Gemv(static_cast<int>(lw.attnQ.type),
+                                                        b.attnQ, xr, R.bQ + static_cast<size_t>(r) * b.attnRows,
+                                                        1, b.attnRows, R.hidden, st) ||
+                            !::tinycoder::gpu::int8Gemv(static_cast<int>(lw.attnK.type),
+                                                        b.attnK, xr, R.bK + static_cast<size_t>(r) * b.kvRows,
+                                                        1, b.kvRows, R.hidden, st) ||
+                            !::tinycoder::gpu::int8Gemv(static_cast<int>(lw.attnV.type),
+                                                        b.attnV, xr, R.bV + static_cast<size_t>(r) * b.kvRows,
+                                                        1, b.kvRows, R.hidden, st))
+                            return err = "q/k/v GEMV refused", -1;
+                    }
+                } else if (!gemm(lw.attnQ, b.attnQ, R.bNorm, R.bQ, m32, b.attnRows, R.hidden, st) ||
+                           !gemm(lw.attnK, b.attnK, R.bNorm, R.bK, m32, b.kvRows, R.hidden, st) ||
+                           !gemm(lw.attnV, b.attnV, R.bNorm, R.bV, m32, b.kvRows, R.hidden, st))
                     return err = "q/k/v GEMM", -1;
                 if (!launchHeadNorm(R.bQ, b.qNorm, R.nHeads, hd, m32, R.rmsEps, st) ||
                     !launchHeadNorm(R.bK, b.kNorm, R.nKVHeads, hd, m32, R.rmsEps, st) ||
@@ -1040,6 +1072,15 @@ namespace tinycoder::gemma4gpu {
                                 R.bPleGate + static_cast<size_t>(r) * R.nEmbdPerLayer,
                                 R.bBranch + static_cast<size_t>(r) * R.hidden, rows,
                                 R.hidden, R.nEmbdPerLayer, st)) {
+                        if (std::getenv("TINYCODER_GEMMA4_DEBUG") != nullptr) {
+                            size_t fr = 0, tot = 0;
+                            cudaMemGetInfo(&fr, &tot);
+                            std::fprintf(stderr,
+                                         "[g4e] PLE proj refused at r=%u/%u layer=%u "
+                                         "(free %.0f MiB of %.0f, cuda %s)\n",
+                                         r, m32, l, fr / 1048576.0, tot / 1048576.0,
+                                         cudaGetErrorString(cudaGetLastError()));
+                        }
                         err = "PLE proj GEMV refused";
                         return -1;
                     }
@@ -1050,7 +1091,25 @@ namespace tinycoder::gemma4gpu {
                 if (b.outScale != 1.0f &&
                     !launchScale(R.bHidden, m32 * R.hidden, b.outScale, st))
                     return err = "layer output scale", -1;
+                if (std::getenv("TINYCODER_GEMMA4_DEBUG") != nullptr) {
+                    std::vector<float> row(R.hidden);
+                    cudaStreamSynchronize(st);
+                    cudaMemcpy(row.data(),
+                               R.bHidden + static_cast<size_t>(m32 - 1) * R.hidden,
+                               R.hidden * 4, cudaMemcpyDeviceToHost);
+                    double sum = 0.0;
+                    bool nan = false;
+                    for (float v: row) {
+                        sum += v;
+                        if (!std::isfinite(v)) nan = true;
+                    }
+                    std::fprintf(stderr, "[g4p] L%u lastrow=%.4f%s\n", l, sum,
+                                 nan ? " NaN" : "");
+                }
             }
+            if (std::getenv("TINYCODER_GEMMA4_DEBUG") != nullptr)
+                std::fprintf(stderr, "[g4m] chunk m32=%u done=%u n=%u\n", m32, done, n);
+            lastChunkRows = m32;
             done += m32;
         }
 
