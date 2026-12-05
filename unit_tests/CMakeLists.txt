@@ -34,6 +34,7 @@ add_executable(tinycoder_test
     EmbeddingTableTest.cpp
     GPUCpuCompareTest.cpp
     Int8PackParityTest.cpp
+    Deepseek2GpuTest.cpp
     SharedTestEnv.cpp
 )
 
