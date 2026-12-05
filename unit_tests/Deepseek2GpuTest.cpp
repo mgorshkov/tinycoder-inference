@@ -99,6 +99,13 @@ TEST(Deepseek2GpuTest, Q8_0GemvMatchesFp64Reference) {
     runParity(GGML_TYPE_Q8_0, 64, 512, 2e-4);
 }
 
+// The real projection shape (attn_q is 6144 x 1536): a kernel that only works
+// for small row counts would pass the 64-row cases above and still be wrong
+// everywhere in the model.
+TEST(Deepseek2GpuTest, Q6KGemvMatchesAtModelShape) {
+    runParity(GGML_TYPE_Q6_K, 6144, 1536, 2e-4);
+}
+
 // attn_k_b is 128 wide, which is the one shape the Q8_1-block kernels cannot
 // take (cols % 256 != 0).  The contract is that it refuses rather than
 // computing something wrong, so the caller keeps it on the CPU.
