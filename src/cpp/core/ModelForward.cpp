@@ -576,6 +576,16 @@ namespace tinycoder {
                     } else {
                         matMulVecBatchQuantized(w.attnQ, attnNormData, seqLen, qData);
                     }
+                    if (std::getenv("TINYCODER_GEMM_DBG") != nullptr) {
+                        // Same matrix, same activation, single-token GEMV: this is
+                        // the reference the batch path has to match.
+                        std::vector<float> one(w.attnQ.rows);
+                        w.attnQ.matMulVec(attnNormData, one.data());
+                        std::fprintf(stderr,
+                                     "[qdbg] batch=%.5f single=%.5f (rows=%u cols=%u "
+                                     "seqLen=%u)\n",
+                                     qData[0], one[0], w.attnQ.rows, w.attnQ.cols, seqLen);
+                    }
                     // Route K through the register-tiled Q8_K batch GEMM (P1). The
                     // "known prepacked bug" was an unverified assumption: attnK's
                     // prepackedData is populated and its dims (rows=256 divisible by 8,
@@ -1096,11 +1106,16 @@ namespace tinycoder {
                     }
                 }
 
-                if (config_.architecture == ARCH_GEMMA4 && seqLen > 1) {
-                    // Prefill had NO down projection at all: the single-token
-                    // path fused it with the residual, and nothing computed it
-                    // for seqLen > 1, so the FFN contributed nothing while a
-                    // prompt was processed.
+                if (config_.architecture == ARCH_GEMMA4) {
+                    // The down projection is part of the GeGLU FFN for EVERY
+                    // sequence length.  It used to live under `seqLen > 1` on the
+                    // theory that the single-token path fused it, which the
+                    // qwen2/SwiGLU branch does -- the gemma4 branch above only
+                    // produces gelu(gate)*up and fuses nothing, so a single-token
+                    // forward ran the FFN with NO down projection at all.
+                    // Measured: `[sum] ffn_out-0 = 0.000000` for seqLen=1 while
+                    // the same layer at seqLen=6 was non-zero, i.e. every decode
+                    // token skipped its FFN (Nemotron-3.5-Bolt).
                     runParallel([&](uint32_t s) {
                         const float *ffnActPtr = gateData + s * intermediateSize;
                         float *downPtr = scratch.ffnOut.data() + s * hiddenSize;
@@ -1128,17 +1143,14 @@ namespace tinycoder {
                     for (uint32_t s = 0; s < seqLen; ++s) {
                         float *hPtr = hiddenData + s * hiddenSize;
                         float *fPtr = scratch.ffnOut.data() + s * hiddenSize;
-                        // A/B: the reference graph shows RMS_NORM(ffn_out, })
-                        // with an empty second argument, i.e. a WEIGHTLESS
-                        // normalisation; the weighted form made the block output
-                        // 1.5-6x too large.
-                        double ss = 0.0;
-                        for (uint32_t i = 0; i < hiddenSize; ++i)
-                            ss += static_cast<double>(fPtr[i]) * fPtr[i];
-                        const float inv =
-                                1.0f / std::sqrt(static_cast<float>(ss / hiddenSize) +
-                                                 1e-6f);
-                        for (uint32_t i = 0; i < hiddenSize; ++i) fPtr[i] *= inv;
+                        // ffn_post_norm is WEIGHTED: llama.cpp's gemma4 graph is
+                        // `build_norm(cur, ffn_post_norm, nullptr, LLM_NORM_RMS)`,
+                        // i.e. ggml_rms_norm followed by ggml_mul with that
+                        // weight vector, exactly like attn_post_norm above.  An
+                        // earlier note in this file read an eval-callback line
+                        // with an empty weight argument and dropped the weights;
+                        // that is a different tensor's line.
+                        rmsNormSIMD(fPtr, fPtr, w.postFFWNorm.data(), hiddenSize);
                         addSIMD(hPtr, fPtr, hiddenSize);
                         // Per-layer input block: gate the layer's slice, project
                         // back to hidden, norm, and add to the residual.  This
