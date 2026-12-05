@@ -2020,13 +2020,26 @@ namespace tinycoder {
                     std::fprintf(stderr, "[mlav] k_pe[%u] = %.4f %.4f %.4f (pre-rope %.4f %.4f)\n",
                                  s, cacheRow[lora], cacheRow[lora + 1], cacheRow[lora + 2],
                                  kvA[lora], kvA[lora + 1]);
+                // Per-head absorbed MLA through the tuned GEMV: copy the head's slice
+                // into a scratch QuantizedMatrix (~65-200 KB) instead of using the
+                // scalar row loop.  Same treatment the dense projections needed.
+                QuantizedMatrix headMat;
+                auto headQmv = [&](const Model::LayerWeights::Mla3d &t, uint32_t hd, uint32_t rows,
+                                   uint32_t cols, const float *xv, float *outv) {
+                    const uint64_t bytes = mlaSliceBytes(t.type, cols, rows);
+                    headMat.type = t.type;
+                    headMat.rows = rows;
+                    headMat.cols = cols;
+                    headMat.data.resize(bytes);
+                    std::memcpy(headMat.data.data(), t.data.data() + hd * bytes, bytes);
+                    headMat.matMulVec(xv, outv);
+                };
                 const uint64_t kBoff = mlaSliceBytes(w.mlaKB.type, w.mlaKB.ne0, w.mlaKB.ne1);
                 const uint64_t vBoff = mlaSliceBytes(w.mlaVB.type, w.mlaVB.ne0, w.mlaVB.ne1);
                 for (uint32_t hd = 0; hd < NH; ++hd) {
                     const uint32_t qStride = nope + rope;// 192, not lora+rope (576)
                     const float *qNope = q.data() + static_cast<size_t>(hd) * qStride;
-                    mlaQmv(w.mlaKB.type, w.mlaKB.data.data() + hd * kBoff, qNope, lora,
-                           nope, qAbs.data());
+                    headQmv(w.mlaKB, hd, lora, nope, qNope, qAbs.data());
                     if (layer == 0 && s <= 1 && hd == 0)
                         std::fprintf(stderr, "[mlav] q_rope_roped[s=%u] = %.6f %.6f %.6f\n", s,
                                      qVec[lora], qVec[lora + 1], qVec[lora + 2]);
@@ -2098,8 +2111,8 @@ namespace tinycoder {
                         const float *cr = cache + static_cast<size_t>(j) * kRow;
                         for (uint32_t d = 0; d < lora; ++d) vLat[d] += wj * cr[d];
                     }
-                    mlaQmv(w.mlaVB.type, w.mlaVB.data.data() + hd * vBoff, vLat.data(), vdim,
-                           lora, vOut.data() + static_cast<size_t>(hd) * vdim);
+                    headQmv(w.mlaVB, hd, vdim, lora, vLat.data(),
+                            vOut.data() + static_cast<size_t>(hd) * vdim);
                     if (dumpLayer) {
                         for (uint32_t i = 0; i < lora; ++i) accQA += qAbs[i];
                         for (uint32_t i = lora; i < kRow; ++i) accQP += qVec[i];
