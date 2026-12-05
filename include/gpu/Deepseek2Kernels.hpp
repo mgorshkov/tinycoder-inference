@@ -102,11 +102,18 @@ namespace tinycoder::gpu {
     // Zero-extend each head's `cols`-wide row into `padCols`.  attn_k_b is 128
     // wide and the int8 GEMV wants a 256-wide activation row; a zero block
     // contributes exactly nothing to the dot, so the result is unchanged.
+    // `src` is one row per head with stride `srcStride` floats (the q layout is
+    // [head][nope + rope] = 192, of which only the first `cols` = 128 are the
+    // nope part), `dst` is [head][padCols].  Getting srcStride wrong here reads
+    // the nope slice of the wrong offset for every head past the first, which is
+    // invisible at position 0 -- attention over a single position returns V
+    // regardless of Q -- and destroys the model from position 1 on.
     __global__ void kDs2PadHeads(const float *__restrict__ src,
                                  float *__restrict__ dst, uint32_t heads,
-                                 uint32_t cols, uint32_t padCols) {
+                                 uint32_t srcStride, uint32_t cols,
+                                 uint32_t padCols) {
         const uint32_t h = blockIdx.x;
-        const float *s = src + static_cast<size_t>(h) * cols;
+        const float *s = src + static_cast<size_t>(h) * srcStride;
         float *d = dst + static_cast<size_t>(h) * padCols;
         for (uint32_t i = threadIdx.x; i < padCols; i += blockDim.x)
             d[i] = i < cols ? s[i] : 0.0f;
@@ -313,11 +320,17 @@ namespace tinycoder::gpu {
     // -----------------------------------------------------------------------
     constexpr float kDs2Log2E = 1.4426950408889634f;
 
+    // Full-warp sum, broadcast to every lane.  The broadcast is the whole point:
+    // a down-shuffle alone leaves the total in lane 0 and a partial sum in every
+    // other lane, and every lane then feeds its own `sc` into the online-softmax
+    // rescale.  That error is invisible while a warp owns a single position (the
+    // softmax of one element is 1 whatever the score), which is why it survived
+    // the short-prompt checks and destroyed the model past `nChunks` positions.
     __device__ __forceinline__ float kDs2WarpSum(float v) {
 #pragma unroll
         for (uint32_t o = 16u; o > 0u; o >>= 1u)
             v += __shfl_down_sync(0xffffffffu, v, o);
-        return v;
+        return __shfl_sync(0xffffffffu, v, 0);
     }
 
     // One warp per (head, window).  HD = 576 (512 latent + 64 rope), HDV = 512.

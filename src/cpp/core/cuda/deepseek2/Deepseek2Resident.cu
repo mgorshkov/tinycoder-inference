@@ -384,11 +384,15 @@ namespace tinycoder::deepseek2gpu {
             const float corrLow = std::max(0.0f, std::floor(corrDim(32.0f)));
             const float corrHigh = std::min(static_cast<float>(kRopeDim) - 1.0f,
                                             std::ceil(corrDim(1.0f)));
-            const float kqMscale = 1.0f + 0.01f * std::log(1.0f / freqScale);
+            // Same derivation as the CPU reference (and llama.cpp): the YaRN
+            // cancel factor makes attn_factor_org 1, and yarn_log_mul is 1.0 after
+            // the convert-script cancellation, so mscale = 1 + 0.1*ln(1/freq_scale).
+            const float yarnLogMul = 1.0f;
+            const float kqMscale = 1.0f + 0.1f * yarnLogMul * std::log(1.0f / freqScale);
             float scaleMul = 1.0f;
             if (const char *e = std::getenv("TINYCODER_MLA_SCALE"))
                 scaleMul = std::strtof(e, nullptr);
-            R.scale = 1.8f * scaleMul * kqMscale * kqMscale /
+            R.scale = scaleMul * kqMscale * kqMscale /
                       std::sqrt(static_cast<float>(R.nope + kRopeDim));
 
             cudaError_t ce = cudaStreamCreateWithFlags(&R.stream, cudaStreamNonBlocking);
@@ -694,7 +698,8 @@ namespace tinycoder::deepseek2gpu {
                             R.dCosT, R.dSinT, R.dPos, R.eps);
                 if (!skipDense && !skip("kb")) {
                     // attn_k_b: [heads][512][128] fp16, columns padded to 256.
-                    kDs2PadHeads<<<R.NH, 128, 0, st>>>(R.dQ, R.dQPad, R.NH, R.nope,
+                    kDs2PadHeads<<<R.NH, 128, 0, st>>>(R.dQ, R.dQPad, R.NH,
+                                                       R.nope + kRopeDim, R.nope,
                                                        padCols);
                     const dim3 gk(R.NH, (R.lora + 3u) / 4u);
                     ::tinycoder::gpu::kDs2HeadMatVecF16<<<gk, dim3(32, 4), 0, st>>>(
