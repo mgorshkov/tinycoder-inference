@@ -122,7 +122,8 @@ namespace tinycoder::gemma4gpu {
         float *dPleGate = nullptr; // nEmbdPerLayer
         uint8_t *dQ81 = nullptr;   // one Q8_1 activation row (padded)
         uint32_t *dPos = nullptr;
-        float *dAttnOut = nullptr;// hidden, attention output before the o projection
+        float *dAttnOut = nullptr; // hidden, attention output before the o projection
+        float *dAttnPart = nullptr;// split-KV attention partials, [mMax][heads][chunks][HD+2]
         // Chunked-prefill scratch, [mMax][*]; one allocation per shape.
         static constexpr uint32_t mMax = 512;
         float *bHidden = nullptr;   // [m][hidden]

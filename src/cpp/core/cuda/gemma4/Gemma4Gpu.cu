@@ -36,7 +36,9 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <chrono>
 #include <cstring>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -178,6 +180,7 @@ namespace tinycoder::gemma4gpu {
             freeOne(R.dLogits);
             freeOne(R.dPleGate);
             freeOne(R.dAttnOut);
+            freeOne(R.dAttnPart);
             freeOne(R.bHidden);
             freeOne(R.bNorm);
             freeOne(R.bBranch);
@@ -371,6 +374,11 @@ namespace tinycoder::gemma4gpu {
             const size_t attnRow = std::max<size_t>(R.hidden,
                                                     static_cast<size_t>(R.nHeads) * R.headDimMax);
             allocF(R.dAttnOut, attnRow, "attn out");
+            // Split-KV partials: [rows][heads][chunks][headDimMax + 2].  Only a
+            // decode step (one row) uses them.
+            allocF(R.dAttnPart,
+                   static_cast<size_t>(R.nHeads) * kG4SplitChunks * (R.headDimMax + 2u),
+                   "attn partials");
             const size_t M = Resident::mMax;
             allocF(R.bHidden, M * R.hidden, "chunk hidden");
             allocF(R.bNorm, M * R.hidden, "chunk norm");
@@ -776,8 +784,11 @@ namespace tinycoder::gemma4gpu {
                         return -1;
                     }
                 }
-                if (!launchAttention(R.dQ, kvK, kvV, R.dAttnOut, R.nHeads, R.nKVHeads, hd,
-                                     rowStride, p, 1u, R.attnScale, st)) {
+                // A decode step has one row, i.e. 8 warps of attention work in the
+                // whole grid, so its 512-position scan is split across warps; a
+                // chunk of prompt rows already parallelises over rows.
+                if (!launchAttentionSplit(R.dQ, kvK, kvV, R.dAttnOut, R.dAttnPart, R.nHeads,
+                                          R.nKVHeads, hd, rowStride, p, 1u, R.attnScale, st)) {
                     err = "attention launch failed";
                     return -1;
                 }
@@ -950,6 +961,34 @@ namespace tinycoder::gemma4gpu {
         return 1;
     }
 
+    namespace {
+        struct StageProf {
+            bool on = std::getenv("TINYCODER_GEMMA4_PROF") != nullptr;
+            cudaStream_t st = nullptr;
+            std::map<std::string, double> ms;
+            std::string cur;
+            std::chrono::steady_clock::time_point t0;
+            void mark(const char *name) {
+                if (!on) return;
+                const auto now = std::chrono::steady_clock::now();
+                if (!cur.empty())
+                    ms[cur] += std::chrono::duration<double, std::milli>(now - t0).count();
+                cur = name;
+                t0 = now;
+            }
+            ~StageProf() {
+                if (!on) return;
+                mark("");
+                double total = 0.0;
+                for (auto &kv: ms) total += kv.second;
+                std::fprintf(stderr, "[g4prof] total %.1f ms\n", total);
+                for (auto &kv: ms)
+                    std::fprintf(stderr, "[g4prof] %-22s %7.1f ms  %5.1f%%\n", kv.first.c_str(),
+                                 kv.second, 100.0 * kv.second / total);
+            }
+        };
+    }// namespace
+
     int enqueuePrefill(Resident &R, const Model &m, const int32_t *tokens, uint32_t n,
                        uint32_t pos, float *logitsLast, std::string &err) {
         if (!R.built) {
@@ -957,6 +996,7 @@ namespace tinycoder::gemma4gpu {
             return 0;
         }
         cudaStream_t st = static_cast<cudaStream_t>(R.stream);
+        StageProf prof;
         const auto &tokTable = m.debugPerLayerTokEmbd();
         const size_t ple = static_cast<size_t>(R.nLayers) * R.nEmbdPerLayer;
         uint32_t done = 0;
@@ -1032,6 +1072,7 @@ namespace tinycoder::gemma4gpu {
                 const float *sinT = ropeSin(R, b.swa);
                 const uint32_t rowStride = R.nKVHeads * R.headDimMax;
 
+                prof.mark("attn norm");
                 if (!launchNormQ81(R.bHidden, b.normAttn, R.bNorm, nullptr, R.hidden, m32,
                                    R.rmsEps, st))
                     return err = "attn norm", -1;
@@ -1054,10 +1095,12 @@ namespace tinycoder::gemma4gpu {
                            !gemm(lw.attnK, b.attnK, R.bNorm, R.bK, m32, b.kvRows, R.hidden, st) ||
                            !gemm(lw.attnV, b.attnV, R.bNorm, R.bV, m32, b.kvRows, R.hidden, st))
                     return err = "q/k/v GEMM", -1;
+                prof.mark("qkv gemm");
                 if (!launchHeadNorm(R.bQ, b.qNorm, R.nHeads, hd, m32, R.rmsEps, st) ||
                     !launchHeadNorm(R.bK, b.kNorm, R.nKVHeads, hd, m32, R.rmsEps, st) ||
                     !launchHeadNorm(R.bV, nullptr, R.nKVHeads, hd, m32, R.rmsEps, st))
                     return err = "per-head norm", -1;
+                prof.mark("headnorm");
                 if (!launchRoPEQ(R.bQ, cosT, sinT, R.nHeads, hd, p0, m32, st))
                     return err = "rope(q)", -1;
                 const size_t slot = static_cast<size_t>(b.kvSlot) * R.maxSeqLen *
@@ -1068,9 +1111,11 @@ namespace tinycoder::gemma4gpu {
                     !launchStoreKV(R.bK, R.bV, kvK, kvV, R.nKVHeads, hd, rowStride, p0, m32,
                                    cosT, sinT, st))
                     return err = "KV store", -1;
+                prof.mark("kv+rope");
                 if (!launchAttention(R.bQ, kvK, kvV, R.bAttnOut, R.nHeads, R.nKVHeads, hd,
                                      rowStride, p0, m32, R.attnScale, st))
                     return err = "attention", -1;
+                prof.mark("attention");
                 if (!gemm(lw.attnO, b.attnO, R.bAttnOut, R.bBranch, m32, R.hidden, b.attnRows,
                           st))
                     return err = "attn_o GEMM", -1;
@@ -1078,14 +1123,17 @@ namespace tinycoder::gemma4gpu {
                                        R.rmsEps, st))
                     return err = "post-attention add", -1;
 
+                prof.mark("attnO gemm");
                 if (!launchNormQ81(R.bHidden, b.normFfn, R.bNorm, nullptr, R.hidden, m32,
                                    R.rmsEps, st))
                     return err = "ffn norm", -1;
                 if (!gemm(lw.ffnGate, b.ffnGate, R.bNorm, R.bGate, m32, R.ffn, R.hidden, st) ||
                     !gemm(lw.ffnUp, b.ffnUp, R.bNorm, R.bUp, m32, R.ffn, R.hidden, st))
                     return err = "ffn gate/up GEMM", -1;
+                prof.mark("ffn gate/up");
                 if (!launchGeluMul(R.bGate, R.bUp, m32 * R.ffn, st))
                     return err = "gelu-mul", -1;
+                prof.mark("gelu");
                 if (!gemm(lw.ffnDown, b.ffnDown, R.bGate, R.bBranch, m32, R.hidden, R.ffn, st))
                     return err = "ffn down GEMM", -1;
                 if (!launchPostNormAdd(R.bHidden, R.bBranch, b.normPostFfn, R.hidden, m32,
@@ -1095,12 +1143,19 @@ namespace tinycoder::gemma4gpu {
                 // Per-layer input block: one gate GEMM, one batched activation that
                 // writes the zero-padded 512-column form, then one projection GEMM
                 // (the padding is what lets int8Gemm take a 256-column matrix).
+                prof.mark("ffn down+adds");
                 if (!gemm(lw.perLayerInpGate, b.pleGate, R.bHidden, R.bPleGate, m32,
                           R.nEmbdPerLayer, R.hidden, st))
                     return err = "PLE gate GEMM", -1;
+                prof.mark("ple gate");
+                // The projection back to hidden is 2560 x 256: K is only 256 values,
+                // which makes int8Gemm's tile (a 128-row output tile over 2 blocks of
+                // K) dominated by staging rather than arithmetic — it measured 99 ms
+                // of a 158 ms chunk.  Eight activation rows per GEMV call is the shape
+                // that kernel is built for.
                 if (!launchPleGateMul(R.bPleGate, R.bPlePe, R.bPleProjIn, R.nEmbdPerLayer,
-                                      static_cast<uint32_t>(ple),
-                                      l * R.nEmbdPerLayer, 512u, m32, st))
+                                      static_cast<uint32_t>(ple), l * R.nEmbdPerLayer, 512u,
+                                      m32, st))
                     return err = "PLE gate activation", -1;
                 if (!gemm640(lw.perLayerProj, b.pleProjPad, R.bPleProjIn, R.bBranch, m32,
                              R.hidden, 512u, st))
@@ -1108,6 +1163,7 @@ namespace tinycoder::gemma4gpu {
                 if (!launchPostNormAdd(R.bHidden, R.bBranch, b.normPlePost, R.hidden, m32,
                                        R.rmsEps, st))
                     return err = "PLE post-norm add", -1;
+                prof.mark("ple proj+adds");
                 if (b.outScale != 1.0f &&
                     !launchScale(R.bHidden, m32 * R.hidden, b.outScale, st))
                     return err = "layer output scale", -1;
@@ -1297,6 +1353,34 @@ namespace tinycoder::gemma4gpu {
         const uint32_t threads = 256;
         kG4PleGateMul<<<(total + threads - 1u) / threads, threads, 0, st>>>(
                 gate, pe, dst, nEmbd, pleStride, layerBase, padCols, rows);
+        return cudaGetLastError() == cudaSuccess;
+    }
+
+    bool launchAttentionSplit(const float *q, const void *kCache, const void *vCache,
+                              float *out, float *part, uint32_t nHeads, uint32_t nKVHeads,
+                              uint32_t headDim, uint32_t rowStride, uint32_t pos,
+                              uint32_t rows, float scale, cudaStream_t st) {
+        if (q == nullptr || kCache == nullptr || vCache == nullptr || out == nullptr ||
+            part == nullptr || rows == 0 || nHeads == 0)
+            return false;
+        const uint32_t warpsPerBlock = 4u;
+        const uint32_t totalWarps = nHeads * kG4SplitChunks;
+        const dim3 gridS(rows, (totalWarps + warpsPerBlock - 1u) / warpsPerBlock);
+        const dim3 blockS(32, warpsPerBlock);
+        const dim3 gridC(rows, (nHeads + warpsPerBlock - 1u) / warpsPerBlock);
+        const __half *k = static_cast<const __half *>(kCache);
+        const __half *v = static_cast<const __half *>(vCache);
+        if (headDim == 256u) {
+            kG4AttentionSplit<256><<<gridS, blockS, 0, st>>>(q, k, v, part, nHeads, nKVHeads,
+                                                             rowStride, pos, rows, scale);
+            kG4AttentionCombine<256><<<gridC, blockS, 0, st>>>(part, out, nHeads, rows);
+        } else if (headDim == 512u) {
+            kG4AttentionSplit<512><<<gridS, blockS, 0, st>>>(q, k, v, part, nHeads, nKVHeads,
+                                                             rowStride, pos, rows, scale);
+            kG4AttentionCombine<512><<<gridC, blockS, 0, st>>>(part, out, nHeads, rows);
+        } else {
+            return false;
+        }
         return cudaGetLastError() == cudaSuccess;
     }
 
