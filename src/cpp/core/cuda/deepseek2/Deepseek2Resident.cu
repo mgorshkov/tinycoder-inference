@@ -36,8 +36,10 @@
 
 #include "Deepseek2Gpu.hpp"
 #include "Int8Gemm.hpp"
+#include "gpu/InklingGPU.hpp"
 #include "GPUComputeInternal.hpp"
 #include "gpu/Deepseek2Kernels.hpp"
+#include "gpu/Deepseek2PrefillKernels.hpp"
 
 // Host-only: the model whose layers are made resident.
 #ifndef __CUDA_ARCH__
@@ -69,6 +71,30 @@ namespace tinycoder::deepseek2gpu {
             ::tinycoder::gpu::kDs2MlaAttnCombine<<<gc, dim3(32, kWarps), 0, st>>>(
                     partAcc, partL, partM, out, nHeads, kDs2AttnChunks);
         }
+
+        // Batched (seqLen = m) MLA attention for the prefill, same reason as
+        // above for living outside the host guard: the template only gets a body
+        // where it is instantiated, and that is this launch.
+        inline void launchMlaAttnPrefill(const float *q, const float *kv, float *out,
+                                         uint32_t seqLen, uint32_t nHeads,
+                                         const uint32_t *dPos, float scale,
+                                         uint32_t vStride, cudaStream_t st) {
+            static const bool refAttn = std::getenv("TINYCODER_DS2_REFATTN") != nullptr;
+            if (refAttn) {
+                constexpr uint32_t kWarps = 4;
+                const dim3 grid(seqLen, (nHeads + kWarps - 1) / kWarps);
+                ::tinycoder::gpu::kWarpAttentionPos<576, float, 512>
+                        <<<grid, dim3(32, kWarps), 0, st>>>(q, kv, kv, out, seqLen, nHeads,
+                                                            1, dPos, scale, vStride);
+                return;
+            }
+            // Two heads per warp: half the K/V re-reads (see the kernel's note).
+            constexpr uint32_t kWarps = 4;
+            const uint32_t warps = (nHeads + 1u) / 2u;
+            const dim3 grid(seqLen, (warps + kWarps - 1) / kWarps);
+            ::tinycoder::gpu::kDs2eMlaAttn2H<<<grid, dim3(32, kWarps), 0, st>>>(
+                    q, kv, out, seqLen, nHeads, dPos, scale, vStride);
+        }
     }// namespace
 
 #ifndef __CUDA_ARCH__
@@ -82,6 +108,18 @@ namespace tinycoder::deepseek2gpu {
         using namespace ::tinycoder::gpu;
 
         constexpr uint32_t kQ6K = 14;
+
+        // int8Gemm's row tile for the chunk-wide projections.  The prefill's
+        // expert groups are ~chunk*topK/nExp rows (32 at chunk 512) and measure
+        // best at the 32-row tile, while the chunk-wide GEMMs (M = 512) want more;
+        // this is the "more", overridable for A/B.
+        const char *ds2XBig() {
+            static const char *v = [] {
+                const char *e = std::getenv("TINYCODER_DS2_XBIG");
+                return (e != nullptr && std::atoi(e) > 0) ? e : "64";
+            }();
+            return v;
+        }
         constexpr uint32_t kQ8_0 = 8;
         constexpr uint32_t kRopeDim = 64;
         constexpr uint32_t kKvRow = 576;// 512 latent + 64 rope
@@ -109,6 +147,14 @@ namespace tinycoder::deepseek2gpu {
             const void *gateUpDenseCat = nullptr;// [dense gate ; dense up]
             const void *kB = nullptr;            // fp16, zero-padded to 256 columns
             const void *vB = nullptr;            // fp16, 512 columns
+            // Raw quantised copies of the same two matrices: the batched prefill
+            // runs them through the grouped GEMV, which decodes Q8_0/Q6_K blocks
+            // itself (the fp16 copies above are the decode path's).
+            const void *kBq = nullptr;
+            const void *vBq = nullptr;
+            uint32_t kBqType = 0, vBqType = 0;
+            const void *vBp = nullptr;   // attn_v_b, rows padded 192 -> 256
+            const void *attnOp = nullptr;// attn_output widened to 32*256 columns
             const void *attnO = nullptr;
             const void *gateExps = nullptr;
             const void *upExps = nullptr;
@@ -192,7 +238,39 @@ namespace tinycoder::deepseek2gpu {
             float *pinnedEmb = nullptr;
 
             // graph
-            bool fusedNorm = false;// H == 1536 and the block mapping holds
+            // ---- batched prefill state -------------------------------------
+            // Chunk of prompt tokens processed per pass.  256 keeps every
+            // [m][...] buffer under ~150 MB and still amortises a whole layer's
+            // weight read over 256 tokens instead of one.
+            uint32_t chunk = 512;
+            float *dX = nullptr;      // [chunk][H] residual stream
+            float *dXnP = nullptr;    // [chunk][H] normalized
+            float *dQKV = nullptr;    // [chunk][attnQDim + kvRow + pad]
+            float *dQNopeT = nullptr; // [NH][chunk][nope]
+            float *dQAbsT = nullptr;  // [NH][chunk][lora]
+            float *dQVecP = nullptr;  // [chunk][NH][lora+rope]
+            float *dAttnP = nullptr;  // [chunk][NH][lora]
+            float *dAttnT = nullptr;  // [NH][chunk][lora]
+            float *dVOutT = nullptr;  // [NH][chunk][vdim]
+            float *dVOutP = nullptr;  // [chunk][NH*vdim]
+            float *dProjP = nullptr;  // [chunk][H]
+            float *dRouterP = nullptr;// [chunk][nExp]
+            int32_t *dIdxP = nullptr; // [chunk][topK]
+            float *dWP = nullptr;     // [chunk][topK]
+            int32_t *dPairPos = nullptr, *dPairRow = nullptr;
+            int32_t *dCounts = nullptr, *dOff = nullptr, *dCur = nullptr, *dTotal = nullptr;
+            int32_t *dHeadOff = nullptr, *dHeadCnt = nullptr;
+            float *dXg = nullptr;    // [chunk*topK][H]
+            float *dGateP = nullptr; // [chunk*topK][eFF]
+            float *dUpP = nullptr;   // [chunk*topK][eFF]
+            float *dActP = nullptr;  // [chunk*topK][eFF]
+            float *dDownP = nullptr; // [chunk*topK][H]
+            float *dGuP = nullptr;   // [chunk][max(2*eFF, 2*denseFF)]
+            float *dEaP = nullptr;   // [chunk][eFF]
+            float *dSdP = nullptr;   // [chunk][H]
+            float *dDenseP = nullptr;// [chunk][denseFF]
+            uint32_t prefillW = 0;   // rows of the q+kv_a concatenation
+            bool fusedNorm = false;  // H == 1536 and the block mapping holds
             bool graphReady = false;
             cudaGraph_t graph = nullptr;
             cudaGraphExec_t exec = nullptr;
@@ -285,6 +363,51 @@ namespace tinycoder::deepseek2gpu {
             return R.up(h.data(), h.size() * sizeof(__half), what);
         }
 
+        // attn_v_b padded from 192 to 256 rows per head with zero Q6_K row blocks,
+        // so the prefill can run it as a 128-row-tile GEMM; the padded rows decode
+        // to zeros, and the paired attn_output copy below ignores them.
+        const void *uploadVBpadded(Resident &R, const Model::LayerWeights::Mla3d &t,
+                                   const char *what) {
+            const uint32_t be = 256, bb = 210, srcRows = t.ne1, dstRows = 256u;
+            if (t.type != kQ6K || t.ne0 % be != 0) {
+                R.err = std::string("prefill needs a Q6_K ") + what;
+                return nullptr;
+            }
+            const size_t rowBytes = static_cast<size_t>(t.ne0 / be) * bb;
+            const size_t srcHead = static_cast<size_t>(srcRows) * rowBytes;
+            const size_t dstHead = static_cast<size_t>(dstRows) * rowBytes;
+            std::vector<uint8_t> out(dstHead * t.ne2, 0);
+            for (uint32_t h = 0; h < t.ne2; ++h)
+                std::memcpy(out.data() + static_cast<size_t>(h) * dstHead,
+                            t.data.data() + static_cast<size_t>(h) * srcHead,
+                            static_cast<size_t>(srcRows) * rowBytes);
+            return R.up(out.data(), out.size(), what);
+        }
+
+        // attn_output widened to the padded per-head width: row (h*256 + r) is the
+        // original row (h*192 + r) for r < 192 and zero for the padding, so the
+        // wider GEMM's input columns line up with the padded attn_v_b output.
+        const void *uploadAttnOPadded(Resident &R, const QuantizedMatrix &wo,
+                                      uint32_t vdim, uint32_t padVdim,
+                                      const char *what) {
+            const uint32_t be = 256, bb = 210;
+            if (wo.type != kQ6K || wo.cols % be != 0) {
+                R.err = std::string("prefill needs a Q6_K ") + what;
+                return nullptr;
+            }
+            const uint32_t heads = wo.rows / vdim;
+            const size_t rowBytes = static_cast<size_t>(wo.cols / be) * bb;
+            const size_t srcRow = rowBytes;
+            std::vector<uint8_t> out(static_cast<size_t>(heads) * padVdim * rowBytes, 0);
+            for (uint32_t h = 0; h < heads; ++h)
+                for (uint32_t r = 0; r < vdim; ++r)
+                    std::memcpy(out.data() + (static_cast<size_t>(h) * padVdim + r) * srcRow,
+                                wo.data.data() +
+                                        (static_cast<size_t>(h) * vdim + r) * srcRow,
+                                srcRow);
+            return R.up(out.data(), out.size(), what);
+        }
+
         // Zero-pad one 3-D per-head tensor to `padCols` columns.  attn_k_b is 128
         // wide and the int8 expert GEMV wants a 256-wide activation row; a zero
         // block contributes exactly nothing to the dot, so the result is
@@ -335,6 +458,29 @@ namespace tinycoder::deepseek2gpu {
             return R.up(buf.data(), buf.size(), what);
         }
 
+        // q and kv_a are one GEMM in the prefill: 6144 + 576 rows are not a whole
+        // 128-row tile (int8Gemm's write-back has no partial-tile clamp), so the
+        // concatenation carries 64 zero rows to reach 6784 = 53*128.  A zero Q6_K
+        // row block has d = 0 and decodes to zeros, so those rows contribute
+        // nothing.  The decode path keeps reading the first 6720 rows.
+        const void *concatQkv(Resident &R, const QuantizedMatrix &q,
+                              const QuantizedMatrix &kv, uint32_t &rowsOut) {
+            const uint32_t be = 256, bb = 210;
+            if (q.type != kQ6K || kv.type != kQ6K || q.cols != kv.cols ||
+                (kv.cols % be) != 0) {
+                R.err = "prefill needs Q6_K attn_q/attn_kv_a with the same width";
+                return nullptr;
+            }
+            const size_t rowBytes = static_cast<size_t>(kv.cols / be) * bb;
+            const uint32_t totalRows = q.rows + kv.rows;
+            const uint32_t padded = (totalRows + 127u) & ~127u;
+            std::vector<uint8_t> buf(static_cast<size_t>(padded) * rowBytes, 0);
+            std::memcpy(buf.data(), q.data.data(), q.data.size());
+            std::memcpy(buf.data() + q.data.size(), kv.data.data(), kv.data.size());
+            rowsOut = padded;
+            return R.up(buf.data(), buf.size(), "attn_q+kv_a(padded)");
+        }
+
         bool build(Resident &R, const Model &m) {
             const ModelConfig &cfg = m.config();
             const auto &layers = m.debugGetLayers();
@@ -356,6 +502,17 @@ namespace tinycoder::deepseek2gpu {
             R.nope = l0.mlaKB.ne0;
             R.vdim = l0.mlaVB.ne1;
             R.denseFF = l0.ffnGate.empty() ? 0u : l0.ffnGate.rows;
+            // The prefill's GEMM mix (many M<=64 expert projections plus a few
+            // chunk-wide ones) measures 9% faster at int8Gemm's 64-row tile than at
+            // the 128 the heuristic picks for seqLen >= 64.  The engine exposes the
+            // tile as an env knob; set it once for this process unless the caller
+            // asked for something else.
+            if (std::getenv("TINYCODER_INT8_GEMM_X") == nullptr)
+                setenv("TINYCODER_INT8_GEMM_X", ds2XBig(), 0);
+            if (const char *ch = std::getenv("TINYCODER_DS2_CHUNK")) {
+                const int v = std::atoi(ch);
+                if (v >= 8 && v <= 1024) R.chunk = static_cast<uint32_t>(v);
+            }
             if (R.denseFF == 0) R.denseFF = cfg.intermediateSize;
             if (R.H == 0 || R.nLayers == 0 || R.NH == 0 || R.lora == 0 || !R.maxPos) {
                 R.err = "incomplete deepseek2 geometry";
@@ -423,7 +580,7 @@ namespace tinycoder::deepseek2gpu {
                     return static_cast<const float *>(
                             R.up(a.data(), a.size() * sizeof(float), what));
                 };
-                d.attnQCat = concat2(R, w.attnQ, w.mlaKvA, "attn_q+kv_a");
+                d.attnQCat = concatQkv(R, w.attnQ, w.mlaKvA, R.prefillW);
                 d.attnQ = d.attnQCat;
                 d.kvA = d.attnQCat != nullptr
                                 ? static_cast<const uint8_t *>(d.attnQCat) +
@@ -432,6 +589,16 @@ namespace tinycoder::deepseek2gpu {
                 d.attnO = mat(w.attnO, "attn_o");
                 d.kB = uploadHeadsF16(R, w.mlaKB, padCols, "attn_k_b");
                 d.vB = uploadHeadsF16(R, w.mlaVB, R.lora, "attn_v_b");
+                d.kBq = R.up(w.mlaKB.data.data(), w.mlaKB.data.size(), "attn_k_b(q)");
+                d.vBq = R.up(w.mlaVB.data.data(), w.mlaVB.data.size(), "attn_v_b(q)");
+                // Q8_0 for attn_k_b and Q6_K for attn_v_b in this checkpoint; the
+                // grouped GEMV decodes the block layout its type argument names, so
+                // a wrong type reads past the tensor (it corrupts the heap, not
+                // just the numbers).
+                d.kBqType = w.mlaKB.type;
+                d.vBqType = w.mlaVB.type;
+                d.vBp = uploadVBpadded(R, w.mlaVB, "attn_v_b(padded)");
+
                 d.router = static_cast<const float *>(R.up(
                         w.ffnGateInp.data.data(), w.ffnGateInp.data.size(), "router"));
                 d.normAttn = arr(w.rmsNormAttn, "attn_norm");
@@ -439,7 +606,9 @@ namespace tinycoder::deepseek2gpu {
                 d.normKvA = arr(w.mlaKvANorm, "kv_a_norm");
                 d.expBias = arr(w.expProbsBias, "exp_bias");
                 if (d.attnQCat == nullptr || d.attnO == nullptr || d.kB == nullptr ||
-                    d.vB == nullptr || d.normAttn == nullptr || d.normFfn == nullptr ||
+                    d.vB == nullptr || d.kBq == nullptr || d.vBq == nullptr ||
+                    d.vBp == nullptr ||
+                    d.normAttn == nullptr || d.normFfn == nullptr ||
                     d.normKvA == nullptr)
                     return false;
                 if (d.dense) {
@@ -586,6 +755,74 @@ namespace tinycoder::deepseek2gpu {
                 return false;
             }
 
+            // ---- batched prefill buffers ---------------------------------
+            {
+                const uint32_t M = R.chunk;
+                const uint32_t pairs = M * R.topK;
+                auto pfl = [&](uint32_t n) {
+                    return static_cast<float *>(R.alloc(static_cast<size_t>(n) * sizeof(float)));
+                };
+                auto p32 = [&](uint32_t n) {
+                    return static_cast<int32_t *>(R.alloc(static_cast<size_t>(n) * sizeof(int32_t)));
+                };
+                R.dX = pfl(M * R.H);
+                R.dXnP = pfl(M * R.H);
+                R.dQKV = pfl(M * R.prefillW);
+                R.dQNopeT = pfl(R.NH * M * R.nope);
+                R.dQAbsT = pfl(R.NH * M * R.lora);
+                R.dQVecP = pfl(M * R.NH * kKvRow);
+                R.dAttnP = pfl(M * R.NH * R.lora);
+                R.dAttnT = pfl(R.NH * M * R.lora);
+                R.dVOutT = pfl(R.NH * M * 256u);
+                R.dVOutP = pfl(M * R.NH * 256u);
+                R.dProjP = pfl(M * R.H);
+                R.dRouterP = pfl(M * R.nExp);
+                R.dIdxP = p32(pairs);
+                R.dWP = pfl(pairs);
+                R.dPairPos = p32(pairs);
+                R.dPairRow = p32(pairs);
+                R.dCounts = p32(R.nExp);
+                R.dOff = p32(R.nExp);
+                R.dCur = p32(R.nExp);
+                R.dTotal = p32(1);
+                R.dHeadOff = p32(R.NH);
+                R.dHeadCnt = p32(R.NH);
+                // +8 rows of slack: a group whose count is below int8Gemm's
+                // 8-row floor is launched with seqLen = 8, which reads up to 7
+                // rows past that group (and past the last one).
+                R.dXg = pfl((pairs + 128u) * R.H);
+                R.dGateP = pfl((pairs + 128u) * R.eFF);
+                R.dUpP = pfl((pairs + 128u) * R.eFF);
+                R.dActP = pfl((pairs + 128u) * R.eFF);
+                R.dDownP = pfl((pairs + 128u) * R.H);
+                R.dGuP = pfl(M * std::max(2u * R.eFF, 2u * R.denseFF));
+                R.dEaP = pfl(M * std::max(R.eFF, R.denseFF));
+                R.dSdP = pfl(M * R.H);
+                R.dDenseP = pfl(M * R.denseFF);
+                if (R.dX == nullptr || R.dXnP == nullptr || R.dQKV == nullptr ||
+                    R.dQNopeT == nullptr || R.dQAbsT == nullptr || R.dQVec == nullptr ||
+                    R.dAttnP == nullptr || R.dAttnT == nullptr || R.dQVecP == nullptr ||
+                    R.dVOutT == nullptr ||
+                    R.dVOutP == nullptr || R.dProjP == nullptr || R.dRouterP == nullptr ||
+                    R.dIdxP == nullptr || R.dWP == nullptr || R.dPairPos == nullptr ||
+                    R.dPairRow == nullptr || R.dCounts == nullptr || R.dOff == nullptr ||
+                    R.dCur == nullptr || R.dTotal == nullptr || R.dHeadOff == nullptr ||
+                    R.dHeadCnt == nullptr || R.dXg == nullptr || R.dGateP == nullptr ||
+                    R.dUpP == nullptr || R.dActP == nullptr || R.dDownP == nullptr ||
+                    R.dGuP == nullptr || R.dEaP == nullptr || R.dSdP == nullptr ||
+                    R.dDenseP == nullptr) {
+                    R.err = "prefill buffer allocation failed";
+                    return false;
+                }
+            }
+
+            if (const char *dbg = std::getenv("TINYCODER_DS2_DEBUG")) {
+                size_t fr = 0, tot = 0;
+                cudaMemGetInfo(&fr, &tot);
+                std::fprintf(stderr, "[ds2gpu] after weights+prefill buffers: %.0f MiB free of %.0f\n",
+                             fr / 1048576.0, tot / 1048576.0);
+                (void) dbg;
+            }
             std::vector<float> cosH, sinH;
             buildRopeTable(R.maxPos, theta, freqScale, corrLow, corrHigh, cosH, sinH);
             R.dCosT = static_cast<float *>(
@@ -696,6 +933,19 @@ namespace tinycoder::deepseek2gpu {
                     kDs2KvRow<<<1, 256, 256 * sizeof(float), st>>>(
                             R.dKvA, L.normKvA, L.kv, kKvRow, R.lora, kRopeDim,
                             R.dCosT, R.dSinT, R.dPos, R.eps);
+                if (layer == 0 && std::getenv("TINYCODER_DS2_KVDUMP") != nullptr) {
+                    std::vector<float> row(kKvRow);
+                    uint32_t p = 0;
+                    cudaStreamSynchronize(st);
+                    cudaMemcpy(&p, R.dPos, 4, cudaMemcpyDeviceToHost);
+                    cudaMemcpy(row.data(), L.kv + static_cast<size_t>(p) * kKvRow,
+                               kKvRow * 4, cudaMemcpyDeviceToHost);
+                    if (FILE *f = std::fopen(std::getenv("TINYCODER_DS2_KVDUMP"), "ab")) {
+                        std::fwrite(row.data(), 4, kKvRow, f);
+                        std::fclose(f);
+                    }
+                }
+
                 if (!skipDense && !skip("kb")) {
                     // attn_k_b: [heads][512][128] fp16, columns padded to 256.
                     kDs2PadHeads<<<R.NH, 128, 0, st>>>(R.dQ, R.dQPad, R.NH,
@@ -722,6 +972,19 @@ namespace tinycoder::deepseek2gpu {
                     if (!skip("attno") &&
                         !gemv(L.attnO, R.dQ8O, R.dProj, R.H, R.NH * R.vdim, "attn_o"))
                         return false;
+                    if (layer == 0 && std::getenv("TINYCODER_DS2_STAGE") != nullptr) {
+                        float h[4][8];
+                        cudaStreamSynchronize(st);
+                        cudaMemcpy(h[0], R.dQAbs, 32, cudaMemcpyDeviceToHost);
+                        cudaMemcpy(h[1], R.dAttn, 32, cudaMemcpyDeviceToHost);
+                        cudaMemcpy(h[2], R.dVOut, 32, cudaMemcpyDeviceToHost);
+                        cudaMemcpy(h[3], R.dProj, 32, cudaMemcpyDeviceToHost);
+                        std::fprintf(stderr,
+                                     "[stage] dec qabs=%.5f %.5f %.5f attn=%.5f %.5f %.5f "
+                                     "vout=%.5f %.5f %.5f proj=%.5f %.5f %.5f\n",
+                                     h[0][0], h[0][1], h[0][2], h[1][0], h[1][1], h[1][2],
+                                     h[2][0], h[2][1], h[2][2], h[3][0], h[3][1], h[3][2]);
+                    }
                 }
                 kAddResidual<<<(R.H + 255u) / 256u, 256, 0, st>>>(R.dHidden, R.dProj, R.H);
                 if (!skipNorm) {
@@ -895,6 +1158,503 @@ namespace tinycoder::deepseek2gpu {
             return le == cudaSuccess;
         }
 
+        // Per-layer |h| of the chunk's last row, the same line the decode path
+        // prints, for A/B against the token-at-a-time run.
+        void traceNormChunk(Resident &R, uint32_t m, uint32_t layer) {
+            if (std::getenv("TINYCODER_MLA_VERBOSE") == nullptr) return;
+            // Row 0 and the last row: row 0's attention sees a single position, so
+            // a mismatch there is a projection defect, while a match there with a
+            // mismatch at m-1 points at the attention.
+            const bool allRows = std::getenv("TINYCODER_DS2_TRACE_ALL") != nullptr && layer == 0;
+            for (uint32_t row: {0u, m - 1u}) {
+                std::vector<float> h(R.H);
+                cudaStreamSynchronize(R.stream);
+                if (cudaMemcpyAsync(h.data(), R.dX + static_cast<size_t>(row) * R.H,
+                                    R.H * sizeof(float), cudaMemcpyDeviceToHost,
+                                    R.stream) != cudaSuccess)
+                    return;
+                if (cudaStreamSynchronize(R.stream) != cudaSuccess) return;
+                double ss = 0.0;
+                for (uint32_t i = 0; i < R.H; ++i) ss += static_cast<double>(h[i]) * h[i];
+                std::fprintf(stderr, "[mla] %c%u |h|=%.4f (h0=%.5f h1=%.5f)\n",
+                             row == 0 ? 'A' : 'L', layer,
+                             std::sqrt(ss / static_cast<double>(R.H)), h[0], h[1]);
+            }
+            if (allRows) {
+                for (uint32_t row = 0; row + 1 < m; ++row) {
+                    std::vector<float> h(R.H);
+                    cudaStreamSynchronize(R.stream);
+                    if (cudaMemcpyAsync(h.data(), R.dX + static_cast<size_t>(row) * R.H,
+                                        R.H * sizeof(float), cudaMemcpyDeviceToHost,
+                                        R.stream) != cudaSuccess)
+                        return;
+                    if (cudaStreamSynchronize(R.stream) != cudaSuccess) return;
+                    double ss = 0.0;
+                    for (uint32_t i = 0; i < R.H; ++i)
+                        ss += static_cast<double>(h[i]) * h[i];
+                    std::fprintf(stderr, "[mla] R%u |h|=%.4f (h0=%.5f h1=%.5f)\n", row,
+                                 std::sqrt(ss / static_cast<double>(R.H)), h[0], h[1]);
+                }
+            }
+        }
+
+        bool enqueuePrefillChunk(Resident &R, uint32_t m, uint32_t pos0);
+
+        // Prefill a prompt in chunks: embeddings in, one batched pass per chunk,
+        // and the LM head only for the final token (a prefill call consumes just
+        // that row, so the other 255 rows of prompt logits are not computed).
+        int prefillChunked(Resident &R, const Model &model,
+                           const std::vector<int32_t> &tokens, uint32_t startPos,
+                           float *logits, std::string *outErr) {
+            const uint32_t n = static_cast<uint32_t>(tokens.size());
+            std::vector<float> emb(static_cast<size_t>(R.chunk) * R.H);
+            uint32_t done = 0, lastChunkM = 0;
+            bool logitsReady = false;
+            while (done < n) {
+                // Whole 128-row tiles only: int8Gemm's write-back has no per-row
+                // clamp, so an M that is not a tile multiple writes the zeroed
+                // activation tail past the output buffer (it corrupted the
+                // attention output at m=80 until this was pinned down).
+                const uint32_t m = std::min(R.chunk, ((n - done) / 128u) * 128u);
+                if (m < 128u) break;// the tail goes through the per-token graph
+                for (uint32_t s = 0; s < m; ++s) {
+                    const int32_t tok = tokens[done + s];
+                    float *row = emb.data() + static_cast<size_t>(s) * R.H;
+                    if (tok >= 0 && tok < static_cast<int32_t>(R.vocab)) {
+                        std::vector<float> e =
+                                model.debugGetEmbeddings().getRow(static_cast<uint32_t>(tok));
+                        if (e.size() != R.H) {
+                            if (outErr != nullptr) *outErr = "bad embedding row";
+                            return -1;
+                        }
+                        std::memcpy(row, e.data(), R.H * sizeof(float));
+                    } else {
+                        std::memset(row, 0, R.H * sizeof(float));
+                    }
+                }
+                if (cudaMemcpyAsync(R.dX, emb.data(), static_cast<size_t>(m) * R.H * 4,
+                                    cudaMemcpyHostToDevice, R.stream) != cudaSuccess) {
+                    cudaGetLastError();
+                    if (outErr != nullptr) *outErr = "prefill embedding upload failed";
+                    return -1;
+                }
+                if (!enqueuePrefillChunk(R, m, startPos + done)) {
+                    if (outErr != nullptr) *outErr = "prefill chunk failed";
+                    return -1;
+                }
+                lastChunkM = m;
+                done += m;
+            }
+            if (done < n) {
+                for (uint32_t si = done; si < n; ++si) {
+                    std::vector<float> e;
+                    const int32_t tok = tokens[si];
+                    if (tok >= 0 && tok < static_cast<int32_t>(R.vocab))
+                        e = model.debugGetEmbeddings().getRow(static_cast<uint32_t>(tok));
+                    if (e.size() != R.H) e.assign(R.H, 0.0f);
+                    std::memcpy(R.pinnedEmb, e.data(), R.H * sizeof(float));
+                    const uint32_t pos = startPos + si;
+                    if (cudaMemcpyAsync(R.dEmb, R.pinnedEmb, R.H * 4,
+                                        cudaMemcpyHostToDevice, R.stream) != cudaSuccess ||
+                        cudaMemcpyAsync(R.dPos, &pos, 4, cudaMemcpyHostToDevice,
+                                        R.stream) != cudaSuccess ||
+                        cudaMemcpyAsync(R.dHidden, R.dEmb, R.H * 4,
+                                        cudaMemcpyDeviceToDevice, R.stream) != cudaSuccess) {
+                        cudaGetLastError();
+                        if (outErr != nullptr) *outErr = "token input copy failed";
+                        return -1;
+                    }
+                    if (R.graphReady) {
+                        if (cudaGraphLaunch(R.exec, R.stream) != cudaSuccess) {
+                            cudaGetLastError();
+                            if (outErr != nullptr) *outErr = "cudaGraphLaunch failed";
+                            return -1;
+                        }
+                    } else if (!enqueueToken(R)) {
+                        if (outErr != nullptr) *outErr = "kernel launch refused";
+                        return -1;
+                    }
+                    if (si + 1 == n) {
+                        if (cudaMemcpyAsync(logits, R.dLogits, R.vocab * 4,
+                                            cudaMemcpyDeviceToHost, R.stream) != cudaSuccess) {
+                            cudaGetLastError();
+                            if (outErr != nullptr) *outErr = "logits copy failed";
+                            return -1;
+                        }
+                        logitsReady = true;
+                    }
+                }
+            }
+            if (!logitsReady && lastChunkM > 0) {
+                cudaStream_t st = R.stream;
+                kRMSNormRow<<<1, 256, 256 * sizeof(float), st>>>(
+                        R.dX + static_cast<size_t>(lastChunkM - 1) * R.H, R.dXn,
+                        R.finalNorm, R.H, 1, R.eps);
+                if (!::tinycoder::gpu::int8Gemv(kQ6K, R.lmHead, R.dXn, R.dLogits, 1,
+                                                R.vocab, R.H, static_cast<void *>(st))) {
+                    if (outErr != nullptr) *outErr = "lm head refused";
+                    return -1;
+                }
+                if (cudaMemcpyAsync(logits, R.dLogits, R.vocab * 4, cudaMemcpyDeviceToHost,
+                                    R.stream) != cudaSuccess) {
+                    cudaGetLastError();
+                    if (outErr != nullptr) *outErr = "logits copy failed";
+                    return -1;
+                }
+            }
+            return 1;
+        }
+
+        // ---- batched prefill: one chunk of m prompt tokens --------------------
+        //
+        // Every projection becomes a batched GEMM over the chunk, so a layer's
+        // weights (45 MB, of which 19.3 MB is the four routed experts) are read
+        // once per 256 tokens instead of once per token.  The attention is the
+        // same causal warp kernel the decode path uses, launched with seqLen = m.
+        bool enqueuePrefillChunk(Resident &R, uint32_t m, uint32_t pos0) {
+            cudaStream_t st = R.stream;
+            const uint32_t H = R.H, NH = R.NH, lora = R.lora, vdim = R.vdim;
+            const uint32_t headStride = R.nope + kRopeDim;
+            const uint32_t pairs = m * R.topK;
+            const uint32_t blocksPerRow = H / 256u;
+            auto gemm = [&](const void *w, const float *x, float *out, uint32_t rows,
+                            uint32_t cols, const char *what) {
+                if (::tinycoder::gpu::int8Gemm(kQ6K, w, x, out, m, rows, cols,
+                                               cols / 256u, static_cast<void *>(st)))
+                    return true;
+                std::fprintf(stderr,
+                             "[ds2pre] int8Gemm refused %s rows=%u cols=%u m=%u\n", what,
+                             rows, cols, m);
+                return false;
+            };
+            auto grouped = [&](uint32_t type, const void *w, const float *x, float *out,
+                               uint32_t rows, uint32_t cols, const int32_t *counts,
+                               const int32_t *off, uint32_t nGroups, const char *what) {
+                if (::tinycoder::gpu::inklingGemvBatchedGroupedOffsetsAsync(
+                            type, w, x, out, rows, cols, counts, off, nGroups,
+                            static_cast<void *>(st)))
+                    return true;
+                std::fprintf(stderr,
+                             "[ds2pre] grouped gemv refused %s rows=%u cols=%u groups=%u\n",
+                             what, rows, cols, nGroups);
+                return false;
+            };
+            (void) blocksPerRow;
+            static const bool pdbg = std::getenv("TINYCODER_DS2_DEBUG") != nullptr;
+            static const std::string pskip = [] {
+                const char *e = std::getenv("TINYCODER_DS2_PSKIP");
+                return std::string(e != nullptr ? e : "");
+            }();
+            auto psk = [&](const char *tag) { return pskip.find(tag) != std::string::npos; };
+            auto ck = [&](const char *what) {
+                if (!pdbg) return true;
+                const cudaError_t e = cudaGetLastError();
+                if (e == cudaSuccess) return true;
+                std::fprintf(stderr, "[ds2pre] launch %s failed: %s\n", what,
+                             cudaGetErrorString(e));
+                return false;
+            };
+            // Head groups: group h owns rows [h*m, (h+1)*m) of a head-major buffer.
+            {
+                std::vector<int32_t> cnt(NH, static_cast<int32_t>(m)), off(NH);
+                for (uint32_t h = 0; h < NH; ++h) off[h] = static_cast<int32_t>(h * m);
+                if (cudaMemcpyAsync(R.dHeadCnt, cnt.data(), NH * 4, cudaMemcpyHostToDevice,
+                                    st) != cudaSuccess ||
+                    cudaMemcpyAsync(R.dHeadOff, off.data(), NH * 4, cudaMemcpyHostToDevice,
+                                    st) != cudaSuccess)
+                    return false;
+            }
+            if (cudaMemcpyAsync(R.dPos, &pos0, sizeof(uint32_t), cudaMemcpyHostToDevice,
+                                st) != cudaSuccess)
+                return false;
+            const dim3 gm(1, m);     // one block per (head, token) pair for the
+            const dim3 gheads(NH, m);// transposes: grid (heads, tokens)
+
+            for (uint32_t layer = 0; layer < R.nLayers; ++layer) {
+                const DevLayer &L = R.layers[layer];
+                // ---- attention inputs
+                kRMSNormRow<<<m, 256, 256 * sizeof(float), st>>>(R.dX, R.dXnP, L.normAttn,
+                                                                 H, m, R.eps);
+                // q (6144) and kv_a (576) in one GEMM, plus 64 zero rows.
+                if (!psk("pq") && !gemm(L.attnQCat, R.dXnP, R.dQKV, R.prefillW, H,
+                                        "attn_q+kv_a"))
+                    return false;
+                kDs2eKvRows<<<m, 256, 256 * sizeof(float), st>>>(
+                        R.dQKV + R.NH * headStride, R.prefillW, L.normKvA, L.kv, kKvRow,
+                        lora, kRopeDim, R.dCosT, R.dSinT, R.dPos, R.eps);
+                if (layer == 0 && std::getenv("TINYCODER_DS2_KVDUMP") != nullptr) {
+                    std::vector<float> rows(static_cast<size_t>(m) * kKvRow);
+                    cudaStreamSynchronize(st);
+                    cudaMemcpy(rows.data(), L.kv + static_cast<size_t>(pos0) * kKvRow,
+                               rows.size() * 4, cudaMemcpyDeviceToHost);
+                    if (FILE *f = std::fopen(std::getenv("TINYCODER_DS2_KVDUMP"), "ab")) {
+                        std::fwrite(rows.data(), 4, rows.size(), f);
+                        std::fclose(f);
+                    }
+                }
+                if (!ck("kvrows")) return false;
+                // k_b: per-head absorption through the grouped GEMV (head-major
+                // activations), then the token-major query with rope on q_pe.
+                kDs2eQNopeToHeads<<<gheads, 128, 0, st>>>(R.dQKV, R.prefillW, headStride,
+                                                          R.dQNopeT, m, NH, R.nope);
+                if (!ck("qnope")) return false;
+                {
+                    // attn_k_b is 128 wide, so a per-head tensor-core GEMV works
+                    // directly (rows=512, cols=128, cols % 128 == 0): 32 launches.
+                    const size_t kbHead = static_cast<size_t>(lora) * (R.nope / 32u) * 34u;
+                    for (uint32_t h = 0; h < NH && !psk("pkb"); ++h) {
+                        if (!::tinycoder::gpu::int8Gemm(
+                                    kQ8_0, static_cast<const uint8_t *>(L.kBq) + h * kbHead,
+                                    R.dQNopeT + static_cast<size_t>(h) * m * R.nope,
+                                    R.dQAbsT + static_cast<size_t>(h) * m * lora, m, lora,
+                                    R.nope, R.nope / 32u, static_cast<void *>(st))) {
+                            std::fprintf(stderr, "[ds2pre] k_b gemm refused head %u\n", h);
+                            return false;
+                        }
+                    }
+                }
+                if (!ck("k_b gemm")) return false;
+                kDs2ePrepQBatch<<<gheads, 128, 0, st>>>(
+                        R.dQAbsT, R.dQKV, R.prefillW, headStride, R.dQVecP, m, NH, lora,
+                        R.nope, kRopeDim, R.dCosT, R.dSinT, R.dPos);
+                if (!ck("prepq")) return false;
+                if (!psk("pattn"))
+                    launchMlaAttnPrefill(R.dQVecP, L.kv, R.dAttnP, m, NH, R.dPos, R.scale,
+                                         kKvRow, st);
+                if (!ck("attention")) return false;
+                // v_b: same grouped form, head-major, then back to token-major.
+                {
+                    // attn_v_b: rows padded to 256 per head so the projection is a
+                    // 128-row-tile tensor-core GEMM like attn_k_b.  The fp16 form
+                    // measured 259 ms/token-batch: one block per head leaves 32 of
+                    // 68 SMs busy and is latency-bound, and the per-(head,row,token)
+                    // grid is 393k blocks of pure scheduling.
+                    if (!psk("pvb")) {
+                        // The attention writes head-major already ([h][m][lora]),
+                        // which is the layout this per-head GEMM wants.
+                        const size_t vbHead = static_cast<size_t>(256) * (lora / 256u) *
+                                              210u;
+                        for (uint32_t h = 0; h < NH; ++h) {
+                            if (!::tinycoder::gpu::int8Gemm(
+                                        kQ6K,
+                                        static_cast<const uint8_t *>(L.vBp) + h * vbHead,
+                                        R.dAttnP + static_cast<size_t>(h) * m * lora,
+                                        R.dVOutT + static_cast<size_t>(h) * m * 256u, m,
+                                        256u, lora, lora / 256u,
+                                        static_cast<void *>(st))) {
+                                std::fprintf(stderr, "[ds2pre] v_b gemm refused head %u\n",
+                                             h);
+                                return false;
+                            }
+                        }
+                    }
+                }
+                if (!ck("v_b gemm")) return false;
+                // Drop the 192->256 padding here so attn_output's K stays 6144.
+                kDs2eFromHeads<<<gheads, 128, 0, st>>>(R.dVOutT, R.dVOutP, m, NH, vdim,
+                                                       256u);
+                if (!ck("fromheads")) return false;
+                if (!psk("pattno") &&
+                    !gemm(L.attnO, R.dVOutP, R.dProjP, H, NH * vdim, "attn_output"))
+                    return false;
+                if (layer == 0 && std::getenv("TINYCODER_DS2_STAGE") != nullptr) {
+                    float h[4][8];
+                    cudaStreamSynchronize(st);
+                    cudaMemcpy(h[0], R.dQAbsT + static_cast<size_t>(m - 1) * lora, 32,
+                               cudaMemcpyDeviceToHost);
+                    cudaMemcpy(h[1], R.dAttnP + static_cast<size_t>(m - 1) * NH * lora, 32,
+                               cudaMemcpyDeviceToHost);
+                    cudaMemcpy(h[2], R.dVOutP + static_cast<size_t>(m - 1) * NH * 256u, 32,
+                               cudaMemcpyDeviceToHost);
+                    cudaMemcpy(h[3], R.dProjP + static_cast<size_t>(m - 1) * H, 32,
+                               cudaMemcpyDeviceToHost);
+                    std::fprintf(stderr,
+                                 "[stage] bat qabs=%.5f %.5f %.5f attn=%.5f %.5f %.5f "
+                                 "vout=%.5f %.5f %.5f proj=%.5f %.5f %.5f\n",
+                                 h[0][0], h[0][1], h[0][2], h[1][0], h[1][1], h[1][2],
+                                 h[2][0], h[2][1], h[2][2], h[3][0], h[3][1], h[3][2]);
+                }
+                kAddResidual<<<(m * H + 255u) / 256u, 256, 0, st>>>(R.dX, R.dProjP, m * H);
+
+                // ---- FFN
+                kRMSNormRow<<<m, 256, 256 * sizeof(float), st>>>(R.dX, R.dXnP, L.normFfn,
+                                                                 H, m, R.eps);
+                if (!L.dense) {
+                    // router + per-token top-k, then one grouped GEMM per expert
+                    // tensor over the gathered rows.
+                    kDs2eRouterBatch<<<dim3(R.nExp, (m + 7u) / 8u), dim3(32, 8), 0, st>>>(
+                            L.router, R.dXnP, R.dRouterP, H, R.nExp, m);
+                    cudaMemsetAsync(R.dCounts, 0, R.nExp * 4, st);
+                    kDs2eTopKBatch<<<m, 128, 2u * R.nExp * sizeof(float), st>>>(
+                            R.dRouterP, L.expBias, R.dIdxP, R.dWP, R.dCounts, R.nExp,
+                            R.topK);
+                    kDs2ePrefix<<<1, 32, 0, st>>>(R.dCounts, R.dOff, R.dCur, R.dTotal,
+                                                  R.nExp);
+                    kDs2ePairIndex<<<(pairs + 127u) / 128u, 128, 0, st>>>(
+                            R.dIdxP, R.dCur, R.dPairPos, R.dPairRow, m, R.topK,
+                            R.dTotal);
+                    {
+                        const dim3 gg(4, pairs);
+                        kDs2eGather<<<gg, 256, 0, st>>>(R.dXnP, R.dPairRow, R.dXg, H,
+                                                        pairs);
+                    }
+                    // Routed experts: one tensor-core GEMM per expert over the
+                    // rows gathered for it (llama.cpp's grouped matmul shape), not
+                    // one grouped dp4a call.  The grouped decoder is bound by int
+                    // ALU per weight -- it moved the same 309 MB/layer at
+                    // 31 GB/s (245 ms per chunk) against ~2,000 for the int8 MMA
+                    // path.  The counts have to reach the host to size each
+                    // launch, so this layer pays one 512-byte round trip.
+                    std::vector<int32_t> cnt(R.nExp), off(R.nExp);
+                    if (!psk("pmoe") &&
+                        (cudaMemcpyAsync(cnt.data(), R.dCounts, R.nExp * 4,
+                                         cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+                         cudaMemcpyAsync(off.data(), R.dOff, R.nExp * 4,
+                                         cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+                         cudaStreamSynchronize(st) != cudaSuccess)) {
+                        cudaGetLastError();
+                        return false;
+                    }
+                    if (!psk("pmoe")) {
+                        // An expert's token group is chunk*topK/nExp rows (32 at
+                        // chunk 512), so the 32-row tile is the one that wastes
+                        // nothing; the chunk-wide GEMMs keep the 64-row tile.
+                        setenv("TINYCODER_INT8_GEMM_X", "32", 1);
+                        const size_t expertBytes = static_cast<size_t>(R.eFF) *
+                                                   (H / 256u) * 210u;
+                        const size_t expertBytesDown = static_cast<size_t>(H) *
+                                                       (R.eFF / 256u) * 210u;
+                        uint32_t done = 0;
+                        for (uint32_t e = 0; e < R.nExp; ++e) {
+                            const uint32_t c = static_cast<uint32_t>(cnt[e]);
+                            if (c == 0) continue;
+                            const uint32_t cq = std::max(c, 8u);
+                            const size_t o = static_cast<size_t>(off[e]);
+                            const uint8_t *wg = static_cast<const uint8_t *>(L.gateExps) +
+                                                e * expertBytes;
+                            const uint8_t *wu = static_cast<const uint8_t *>(L.upExps) +
+                                                e * expertBytes;
+                            const uint8_t *wd = static_cast<const uint8_t *>(L.downExps) +
+                                                e * expertBytesDown;
+                            if (!::tinycoder::gpu::int8Gemm(kQ6K, wg, R.dXg + o * H,
+                                                            R.dGateP + o * R.eFF, cq, R.eFF,
+                                                            H, H / 256u,
+                                                            static_cast<void *>(st)) ||
+                                !::tinycoder::gpu::int8Gemm(kQ6K, wu, R.dXg + o * H,
+                                                            R.dUpP + o * R.eFF, cq, R.eFF,
+                                                            H, H / 256u,
+                                                            static_cast<void *>(st))) {
+                                std::fprintf(stderr, "[ds2pre] expert %u gemm refused (c=%u)\n",
+                                             e, c);
+                                return false;
+                            }
+                            done += c;
+                        }
+                        (void) done;
+                    }
+                    {
+                        const dim3 gs((R.eFF + 255u) / 256u, pairs);
+                        kDs2eSiluBatch<<<gs, 256, 0, st>>>(R.dGateP, R.dUpP, R.dActP,
+                                                           R.eFF, R.eFF, R.eFF);
+                    }
+                    if (!psk("pmoe")) {
+                        // Down projection: same grouping, counts already on the host.
+                        const size_t expertBytesDown = static_cast<size_t>(H) *
+                                                       (R.eFF / 256u) * 210u;
+                        for (uint32_t e = 0; e < R.nExp; ++e) {
+                            const uint32_t c = static_cast<uint32_t>(cnt[e]);
+                            if (c == 0) continue;
+                            const uint32_t cq = std::max(c, 8u);
+                            const size_t o = static_cast<size_t>(off[e]);
+                            const uint8_t *wd = static_cast<const uint8_t *>(L.downExps) +
+                                                e * expertBytesDown;
+                            if (!::tinycoder::gpu::int8Gemm(kQ6K, wd, R.dActP + o * R.eFF,
+                                                            R.dDownP + o * H, cq, H, R.eFF,
+                                                            R.eFF / 256u,
+                                                            static_cast<void *>(st))) {
+                                std::fprintf(stderr,
+                                             "[ds2pre] expert down %u refused (c=%u)\n", e,
+                                             c);
+                                return false;
+                            }
+                        }
+                    }
+                    // shared expert, batched over the chunk
+                    setenv("TINYCODER_INT8_GEMM_X", ds2XBig(), 1);
+                    if (!psk("pshexp") &&
+                        !gemm(L.gateUpShexpCat, R.dXnP, R.dGuP, 2u * R.eFF, H,
+                              "ffn_gate_shexp+up"))
+                        return false;
+                    {
+                        const dim3 gs((R.eFF + 255u) / 256u, m);
+                        kDs2eSiluBatch<<<gs, 256, 0, st>>>(R.dGuP, R.dGuP + R.eFF,
+                                                           R.dEaP, R.eFF, R.eFF,
+                                                           2u * R.eFF);
+                    }
+                    if (!psk("pshexp") &&
+                        !gemm(L.downShexp, R.dEaP, R.dSdP, H, R.eFF, "ffn_down_shexp"))
+                        return false;
+                    {
+                        const dim3 gf((H + 255u) / 256u, m);
+                        kDs2eMoeFinish<<<gf, 256, 0, st>>>(R.dX, R.dSdP, R.dDownP, R.dWP,
+                                                           R.dPairPos, R.topK, H);
+                    }
+                    if (layer == 1 && std::getenv("TINYCODER_MLA_VERBOSE") != nullptr) {
+                        const uint32_t t = m - 1;
+                        std::vector<int32_t> ix(R.topK), pp(R.topK);
+                        std::vector<float> wv(R.topK), gv(R.topK), uv(R.topK), dv(R.topK),
+                                sh(R.topK);
+                        cudaStreamSynchronize(st);
+                        cudaMemcpy(ix.data(), R.dIdxP + t * R.topK, R.topK * 4,
+                                   cudaMemcpyDeviceToHost);
+                        cudaMemcpy(pp.data(), R.dPairPos + t * R.topK, R.topK * 4,
+                                   cudaMemcpyDeviceToHost);
+                        cudaMemcpy(wv.data(), R.dWP + t * R.topK, R.topK * 4,
+                                   cudaMemcpyDeviceToHost);
+                        for (uint32_t k = 0; k < R.topK; ++k) {
+                            cudaMemcpy(&gv[k], R.dGateP + static_cast<size_t>(pp[k]) * R.eFF,
+                                       4, cudaMemcpyDeviceToHost);
+                            cudaMemcpy(&uv[k], R.dUpP + static_cast<size_t>(pp[k]) * R.eFF,
+                                       4, cudaMemcpyDeviceToHost);
+                            cudaMemcpy(&dv[k], R.dDownP + static_cast<size_t>(pp[k]) * R.H + 1,
+                                       4, cudaMemcpyDeviceToHost);
+                            cudaMemcpy(&sh[k], R.dSdP + static_cast<size_t>(t) * H, 4,
+                                       cudaMemcpyDeviceToHost);
+                        }
+                        for (uint32_t k = 0; k < R.topK; ++k)
+                            std::fprintf(stderr,
+                                         "[gpu-moe-bat] L1 expert %d w=%.4f down[1]=%.6f "
+                                         "gate[0]=%.6f up[0]=%.6f pair=%d\n",
+                                         ix[k], wv[k], dv[k], gv[k], uv[k], pp[k]);
+                        std::fprintf(stderr, "[gpu-moe-bat] L1 shexp[0]=%.6f\n", sh[0]);
+                    }
+                } else {
+                    if (!psk("pdense") &&
+                        !gemm(L.gateUpDenseCat, R.dXnP, R.dGuP, 2u * R.denseFF, H,
+                              "ffn_gate+up"))
+                        return false;
+                    {
+                        const dim3 gs((R.denseFF + 255u) / 256u, m);
+                        kDs2eSiluBatch<<<gs, 256, 0, st>>>(R.dGuP, R.dGuP + R.denseFF,
+                                                           R.dDenseP, R.denseFF,
+                                                           R.denseFF,
+                                                           2u * R.denseFF);
+                    }
+                    if (!gemm(L.denseDown, R.dDenseP, R.dSdP, H, R.denseFF, "ffn_down"))
+                        return false;
+                    kAddResidual<<<(m * H + 255u) / 256u, 256, 0, st>>>(R.dX, R.dSdP, m * H);
+                }
+                traceNormChunk(R, m, layer);
+            }
+            const cudaError_t le = cudaGetLastError();
+            if (le != cudaSuccess) {
+                std::fprintf(stderr, "[ds2pre] chunk enqueue error: %s\n",
+                             cudaGetErrorString(le));
+                return false;
+            }
+            return true;
+        }
+
         bool captureGraph(Resident &R) {
             if (cudaStreamSynchronize(R.stream) != cudaSuccess) {
                 cudaGetLastError();
@@ -991,6 +1751,47 @@ namespace tinycoder::deepseek2gpu {
         if (R->maxPos != 0 && startPos + n > R->maxPos) {
             if (outErr != nullptr) *outErr = "context window exceeded";
             return -1;
+        }
+        // A prompt of 8+ tokens goes through the batched path: one weight pass
+        // per chunk instead of per token.  `computeAllLogits` (the logits probe)
+        // still needs every row, so it keeps the per-token graph.
+        static const bool noBatch = std::getenv("TINYCODER_DS2_NOBATCH") != nullptr;
+        if (n >= 8 && !computeAllLogits && !noBatch) {
+            if (R->graph == nullptr && !R->graphReady &&
+                std::getenv("TINYCODER_DS2_NOGRAPH") == nullptr) {
+                captureGraph(*R);
+            }
+            const int rc = prefillChunked(*R, model, tokens, startPos, logits, outErr);
+            if (rc != 1) return rc;
+            if (const char *dd = std::getenv("TINYCODER_DS2_DUMP")) {
+                char path[512];
+                std::snprintf(path, sizeof(path), "%s/logits.f32", dd);
+                if (FILE *f = std::fopen(path, "wb")) {
+                    std::fwrite(logits, sizeof(float), R->vocab, f);
+                    std::fclose(f);
+                }
+            }
+            const cudaError_t ce = cudaStreamSynchronize(R->stream);
+            if (ce != cudaSuccess) {
+                cudaGetLastError();
+                if (outErr != nullptr)
+                    *outErr = std::string("sync failed: ") + cudaGetErrorString(ce);
+                return -1;
+            }
+            if (std::getenv("TINYCODER_MLA_VERBOSE") != nullptr) {
+                std::vector<uint32_t> idx(R->vocab);
+                for (uint32_t i = 0; i < R->vocab; ++i) idx[i] = i;
+                std::partial_sort(idx.begin(), idx.begin() + 5, idx.end(),
+                                  [&](uint32_t a, uint32_t b) {
+                                      return logits[a] > logits[b];
+                                  });
+                std::fprintf(stderr, "[mla] top5:");
+                for (uint32_t k = 0; k < 5; ++k)
+                    std::fprintf(stderr, " %u:%.4f", idx[k], logits[idx[k]]);
+                std::fprintf(stderr, " | 17781:%.4f 19904:%.4f 1153:%.4f\n", logits[17781],
+                             logits[19904], logits[1153]);
+            }
+            return 1;
         }
         static const bool dbgTok = std::getenv("TINYCODER_DS2_DEBUG") != nullptr;
         for (uint32_t si = 0; si < n; ++si) {

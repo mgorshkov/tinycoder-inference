@@ -286,6 +286,14 @@ namespace tinycoder::gpu {
             p = nullptr;
             cap = 0;
             if (cudaMalloc(&p, need) != cudaSuccess) {
+                if (const char *dbg = std::getenv("TINYCODER_INT8_DBG"); dbg != nullptr) {
+                    size_t fr = 0, tot = 0;
+                    cudaMemGetInfo(&fr, &tot);
+                    std::fprintf(stderr,
+                                 "[int8] ensure(%zu B) failed: %s [%.0f MiB free]\n", need,
+                                 cudaGetErrorString(cudaGetLastError()), fr / 1048576.0);
+                }
+                cudaGetLastError();
                 p = nullptr;
                 return false;
             }

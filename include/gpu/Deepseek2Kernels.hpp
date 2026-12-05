@@ -54,13 +54,13 @@ namespace tinycoder::gpu {
             __syncthreads();
         }
         const float rms = rsqrtf(ssum[0] / static_cast<float>(lora) + eps);
-        for (uint32_t i = threadIdx.x; i < lora; i += blockDim.x) {
-            // ggml stores f16; round through half exactly as the reference does.
+        // The cache IS f16 (llama.cpp keeps its KV in f16, and this is what the
+        // reference attention reads), so the rounding is the store, not a step
+        // before it.
+        for (uint32_t i = threadIdx.x; i < lora; i += blockDim.x)
             row[i] = __half2float(__float2half(kvA[i] * rms * kvNorm[i]));
-        }
-        for (uint32_t i = threadIdx.x; i < ropeDim; i += blockDim.x) {
+        for (uint32_t i = threadIdx.x; i < ropeDim; i += blockDim.x)
             row[lora + i] = __half2float(__float2half(kvA[lora + i]));
-        }
         __syncthreads();
         // Interleaved (NORM) pairs -- deepseek2 uses (2d, 2d+1), not NEOX.
         const float *c = cosT + static_cast<size_t>(p) * pairs;
@@ -364,7 +364,8 @@ namespace tinycoder::gpu {
             const float *kPtr = kv + static_cast<size_t>(cs) * HD;
             float sc = 0.0f;
 #pragma unroll
-            for (uint32_t i = 0; i < NV; ++i) sc = fmaf(qPtr[lane + i * 32u], kPtr[lane + i * 32u], sc);
+            for (uint32_t i = 0; i < NV; ++i)
+                sc = fmaf(qPtr[lane + i * 32u], kPtr[lane + i * 32u], sc);
             sc = kDs2WarpSum(sc) * scale;
             if (sc > m) {
                 const float alpha = exp2f((m - sc) * kDs2Log2E);
