@@ -23,6 +23,7 @@
 */
 
 #include "gpu/Gemma4Gpu.hpp"
+#include "gpu/Gemma4Kernels.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -334,6 +335,49 @@ namespace tinycoder::gemma4gpu {
 
     void clear(Resident &R) {
         releaseAll(R);
+    }
+
+    // ---- host launchers ----
+    // 256 threads with a full-width shared reduction tree; `n` floats of staging
+    // are needed for the norm kernels.
+    bool launchNormQ81(const float *x, const float *w, float *y, uint8_t *q81,
+                       uint32_t n, float eps, cudaStream_t st) {
+        if (x == nullptr || w == nullptr || y == nullptr || q81 == nullptr || n == 0 ||
+            n % 32u != 0)
+            return false;
+        constexpr uint32_t kThreads = 256;
+        const size_t shBytes = static_cast<size_t>(n) * sizeof(float);
+        kG4NormQ81<<<1, kThreads, shBytes, st>>>(x, w, y, q81, n, eps);
+        return cudaGetLastError() == cudaSuccess;
+    }
+
+    bool launchPostNormAdd(float *residual, const float *branch, const float *w,
+                           uint32_t n, float eps, cudaStream_t st) {
+        if (residual == nullptr || branch == nullptr || w == nullptr || n == 0) return false;
+        constexpr uint32_t kThreads = 256;
+        const size_t shBytes = static_cast<size_t>(kThreads) * sizeof(float);
+        kG4PostNormAdd<<<1, kThreads, shBytes, st>>>(residual, branch, w, n, eps);
+        return cudaGetLastError() == cudaSuccess;
+    }
+
+    bool launchGeluMul(float *gate, const float *up, uint32_t n, cudaStream_t st) {
+        if (gate == nullptr || up == nullptr || n == 0) return false;
+        const uint32_t threads = 256;
+        kG4GeluMul<<<(n + threads - 1u) / threads, threads, 0, st>>>(gate, up, n);
+        return cudaGetLastError() == cudaSuccess;
+    }
+
+    bool launchPleCombine(float *dstPe, const float *modelProj, const float *tokenRow,
+                          const float *projNorm, uint32_t nLayers, uint32_t nEmbd,
+                          float eps, cudaStream_t st) {
+        if (dstPe == nullptr || modelProj == nullptr || tokenRow == nullptr ||
+            projNorm == nullptr || nLayers == 0 || nEmbd == 0)
+            return false;
+        constexpr uint32_t kThreads = 256;
+        const size_t shBytes = static_cast<size_t>(kThreads) * sizeof(float);
+        kG4PleCombine<<<nLayers, kThreads, shBytes, st>>>(dstPe, modelProj, tokenRow,
+                                                          projNorm, nEmbd, eps);
+        return cudaGetLastError() == cudaSuccess;
     }
 
 }// namespace tinycoder::gemma4gpu
