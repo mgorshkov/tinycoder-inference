@@ -303,3 +303,60 @@ TEST(Gemma4GpuTest, PleCombineMatchesCpu) {
     cudaFree(dn);
     cudaFree(dd);
 }
+
+// ---------------------------------------------------------------------------
+// Task 4: the whole token path on the device against the CPU forward.
+// 8 ids reach every block class and the shared-KV region (blocks 24-41), so a
+// wrong KV slot or a missed block class shows up here as a correlation collapse
+// rather than as a plausible answer.
+// ---------------------------------------------------------------------------
+TEST(Gemma4GpuTest, LogitsParityWithCpu) {
+    const std::string path = modelPath();
+    if (path.empty()) GTEST_SKIP() << "set " << kModelEnv;
+    if (!tinycoder::gemma4gpu::available()) GTEST_SKIP() << "no CUDA device";
+    setenv("TINYCODER_GPU", "0", 1);
+
+    tinycoder::Model model;
+    std::string loadErr;
+    ASSERT_TRUE(model.load(path, &loadErr)) << loadErr;
+    tinycoder::gemma4gpu::Resident R;
+    std::string err;
+    ASSERT_TRUE(tinycoder::gemma4gpu::build(R, model, err)) << err;
+
+    const std::vector<int32_t> ids = {2, 3689, 563, 506, 5279, 529, 7001, 236881};
+    model.clearKVCache();
+    auto cpuLogits = model.forward(ids, /*computeAllLogits=*/true);
+    ASSERT_FALSE(cpuLogits.empty());
+
+    std::vector<float> gpu(model.config().vocabSize);
+    const int rc = tinycoder::gemma4gpu::enqueueToken(R, model, ids.data(),
+                                                      static_cast<uint32_t>(ids.size()), 0,
+                                                      /*allLogits=*/false, gpu.data(), err);
+    ASSERT_EQ(rc, 1) << err;
+
+    // CPU reference: the last row of the CPU logits.
+    const uint32_t vocab = model.config().vocabSize;
+    const float *ref = cpuLogits.data() + static_cast<size_t>(ids.size() - 1) * vocab;
+    double sa = 0, sb = 0, saa = 0, sbb = 0, sab = 0;
+    for (uint32_t i = 0; i < vocab; ++i) {
+        const double a = ref[i], b = gpu[i];
+        sa += a;
+        sb += b;
+        saa += a * a;
+        sbb += b * b;
+        sab += a * b;
+    }
+    const double n = vocab;
+    const double corr = (n * sab - sa * sb) /
+                        std::sqrt((n * saa - sa * sa) * (n * sbb - sb * sb));
+    uint32_t bestA = 0, bestB = 0;
+    for (uint32_t i = 1; i < vocab; ++i) {
+        if (ref[i] > ref[bestA]) bestA = i;
+        if (gpu[i] > gpu[bestB]) bestB = i;
+    }
+    std::fprintf(stderr, "[gemma4 gpu] corr=%.6f top1 cpu=%u gpu=%u (logit %.4f / %.4f)\n",
+                 corr, bestA, bestB, ref[bestA], gpu[bestB]);
+    EXPECT_GT(corr, 0.999);
+    EXPECT_EQ(bestA, bestB);
+    tinycoder::gemma4gpu::clear(R);
+}

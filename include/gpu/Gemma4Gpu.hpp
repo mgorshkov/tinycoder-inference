@@ -77,6 +77,7 @@ namespace tinycoder::gemma4gpu {
         uint32_t headDimMax = 0;
         uint32_t vocab = 0;
         uint32_t nEmbdPerLayer = 0;
+        uint32_t ffn = 0;
         uint32_t nKvSlots = 0;
         uint32_t maxSeqLen = 0;
         float rmsEps = 1e-6f;
@@ -95,6 +96,29 @@ namespace tinycoder::gemma4gpu {
         float *finalNorm = nullptr;// hidden
         void *kvK = nullptr;       // __half, [slots][maxSeqLen][kvHeads][headDimMax]
         void *kvV = nullptr;
+        // RoPE tables, one pair per head width (the two block classes rotate at
+        // different bases and widths).
+        float *cosFull = nullptr;
+        float *sinFull = nullptr;
+        float *cosSwa = nullptr;
+        float *sinSwa = nullptr;
+        // Per-token scratch, allocated once so the token loop allocates nothing.
+        float *dHidden = nullptr;
+        float *dNorm = nullptr;
+        float *dQ = nullptr;
+        float *dK = nullptr;
+        float *dV = nullptr;
+        float *dBranch = nullptr;
+        float *dGate = nullptr;
+        float *dUp = nullptr;
+        float *dPlePe = nullptr;   // nLayers * nEmbdPerLayer
+        float *dPleModel = nullptr;// nLayers * nEmbdPerLayer
+        float *dPleTok = nullptr;  // nLayers * nEmbdPerLayer
+        float *dLogits = nullptr;  // vocab
+        float *dPleGate = nullptr; // nEmbdPerLayer
+        uint8_t *dQ81 = nullptr;   // one Q8_1 activation row (padded)
+        uint32_t *dPos = nullptr;
+        float *dAttnOut = nullptr;// hidden, attention output before the o projection
         void *stream = nullptr;
         size_t bytes = 0;
         std::string err;
@@ -110,6 +134,11 @@ namespace tinycoder::gemma4gpu {
 
     /// Bytes held on the device (weights + cache + scratch).
     size_t deviceBytes(const Resident &R);
+
+    /// One token through the whole network; leaves `logits` (vocab floats).
+    /// Returns 1 on success, 0 when unavailable, -1 on a device error.
+    int enqueueToken(Resident &R, const Model &m, const int32_t *tokens, uint32_t n,
+                     uint32_t pos, bool allLogits, float *logits, std::string &err);
 
     bool hasBlockWeights(const Resident &R, uint32_t layer);
     uint32_t blockAttnRows(const Resident &R, uint32_t layer);
