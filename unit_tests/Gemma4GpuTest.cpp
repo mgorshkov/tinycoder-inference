@@ -25,10 +25,16 @@
 #include <gtest/gtest.h>
 
 #include "gpu/Gemma4Gpu.hpp"
+#include "gpu/Gemma4Kernels.hpp"
 #include "Model.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdlib>
+#include <cstring>
+#include <random>
 #include <string>
+#include <vector>
 
 // Gate for the gemma4 resident GPU path (Nemotron-3.5-Bolt).
 //
@@ -103,4 +109,197 @@ TEST(Gemma4GpuTest, RefusesWhenItCannotFit) {
     // Refusal must leave the path usable for a smaller request afterwards.
     EXPECT_TRUE(tinycoder::gemma4gpu::available());
     tinycoder::gemma4gpu::clear(R);
+}
+
+// ---------------------------------------------------------------------------
+// Task 2: the four gemma4-specific kernels, against an independent CPU formula.
+// The references below are written from the definition, not called from the
+// engine's helpers, so a matching bug in both would not hide.
+// ---------------------------------------------------------------------------
+namespace {
+    // IEEE-754 half -> float, independent of any engine helper (this test decodes the
+    // Q8_1 scale field out of a raw block).
+    float halfToFloatLocal(uint16_t h) {
+        const uint32_t sign = (h >> 15) & 1u, exp = (h >> 10) & 0x1Fu, mant = h & 0x3FFu;
+        float v = 0.0f;
+        if (exp == 0) {
+            v = mant == 0 ? 0.0f : std::ldexp(float(mant), -24);
+        } else if (exp == 31) {
+            v = mant == 0 ? INFINITY : NAN;
+        } else {
+            v = std::ldexp(1.0f + float(mant) / 1024.0f, int(exp) - 15);
+        }
+        return sign != 0 ? -v : v;
+    }
+
+    float refRms(const float *x, uint32_t n, float eps) {
+        double ss = 0.0;
+        for (uint32_t i = 0; i < n; ++i) ss += double(x[i]) * x[i];
+        return 1.0f / std::sqrt(float(ss / n) + eps);
+    }
+    float refGelu(float v) {
+        return 0.5f * v * (1.0f + std::tanh(0.7978845608028654f * (v + 0.044715f * v * v * v)));
+    }
+}// namespace
+
+TEST(Gemma4GpuTest, NormQ81MatchesCpu) {
+    if (!tinycoder::gemma4gpu::available()) GTEST_SKIP() << "no CUDA device";
+    constexpr uint32_t n = 2560;
+    constexpr float eps = 1e-6f;
+    std::vector<float> x(n), w(n), ref(n), got(n);
+    std::mt19937 rng(7);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    for (uint32_t i = 0; i < n; ++i) {
+        x[i] = nd(rng);
+        w[i] = 0.5f + 1.5f * std::fabs(nd(rng));
+    }
+    const float inv = refRms(x.data(), n, eps);
+    for (uint32_t i = 0; i < n; ++i) ref[i] = x[i] * inv * w[i];
+
+    float *dx = nullptr, *dw = nullptr, *dy = nullptr;
+    uint8_t *dq = nullptr;
+    ASSERT_EQ(cudaMalloc(&dx, n * 4), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&dw, n * 4), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&dy, n * 4), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&dq, (n / 32) * 36), cudaSuccess);
+    cudaMemcpy(dx, x.data(), n * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(dw, w.data(), n * 4, cudaMemcpyHostToDevice);
+    ASSERT_TRUE(tinycoder::gemma4gpu::launchNormQ81(dx, dw, dy, dq, n, eps, 0));
+    cudaStreamSynchronize(0);
+    cudaMemcpy(got.data(), dy, n * 4, cudaMemcpyDeviceToHost);
+    double worst = 0.0;
+    for (uint32_t i = 0; i < n; ++i) worst = std::max(worst, std::fabs(double(got[i] - ref[i])));
+    EXPECT_LT(worst, 2e-5) << "max abs diff " << worst;
+
+    // The Q8_1 blocks must reconstruct the same vector within 1/127 (the point of
+    // quantising it at all is that the GEMV sees this value).
+    std::vector<uint8_t> q((n / 32) * 36);
+    cudaMemcpy(q.data(), dq, q.size(), cudaMemcpyDeviceToHost);
+    // The invariant of Q8_1 is per-block, not absolute: d = amax/127 and every
+    // value must reconstruct within d/2.  An absolute tolerance would be a
+    // statement about this random draw, not about the quantiser.
+    double qerr = 0.0;// max |q*d - v| / d, in units of d
+    for (uint32_t b = 0; b < n / 32; ++b) {
+        uint16_t hd = 0;
+        std::memcpy(&hd, q.data() + b * 36, 2);
+        const float d = halfToFloatLocal(hd);
+        ASSERT_GT(d, 0.0f);
+        for (uint32_t l = 0; l < 32; ++l) {
+            const int8_t qv = reinterpret_cast<const int8_t *>(q.data() + b * 36 + 4)[l];
+            qerr = std::max(qerr, std::fabs(double(qv) * d - got[b * 32 + l]) / double(d));
+        }
+    }
+    // 0.5 d from rounding the quotient, plus up to 127 * 2^-11 d from storing the
+    // scale itself as fp16, i.e. 0.563 d in the worst case.
+    EXPECT_LE(qerr, 0.6) << "Q8_1 error is " << qerr
+                         << " d, expected <= 0.5 d (rounding) + 0.063 d (fp16 scale)";
+    cudaFree(dx);
+    cudaFree(dw);
+    cudaFree(dy);
+    cudaFree(dq);
+}
+
+TEST(Gemma4GpuTest, PostNormAddMatchesCpu) {
+    if (!tinycoder::gemma4gpu::available()) GTEST_SKIP() << "no CUDA device";
+    constexpr uint32_t n = 2560;
+    constexpr float eps = 1e-6f;
+    std::vector<float> res(n), branch(n), w(n), ref(n);
+    std::mt19937 rng(11);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    for (uint32_t i = 0; i < n; ++i) {
+        res[i] = nd(rng);
+        branch[i] = nd(rng);
+        w[i] = 0.5f + 1.5f * std::fabs(nd(rng));
+        ref[i] = res[i];
+    }
+    const float inv = refRms(branch.data(), n, eps);
+    for (uint32_t i = 0; i < n; ++i) ref[i] += branch[i] * inv * w[i];
+
+    float *dres = nullptr, *dbr = nullptr, *dw = nullptr;
+    ASSERT_EQ(cudaMalloc(&dres, n * 4), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&dbr, n * 4), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&dw, n * 4), cudaSuccess);
+    cudaMemcpy(dres, res.data(), n * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(dbr, branch.data(), n * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(dw, w.data(), n * 4, cudaMemcpyHostToDevice);
+    ASSERT_TRUE(tinycoder::gemma4gpu::launchPostNormAdd(dres, dbr, dw, n, eps, 0));
+    cudaStreamSynchronize(0);
+    std::vector<float> got(n);
+    cudaMemcpy(got.data(), dres, n * 4, cudaMemcpyDeviceToHost);
+    double worst = 0.0;
+    for (uint32_t i = 0; i < n; ++i) worst = std::max(worst, std::fabs(double(got[i] - ref[i])));
+    EXPECT_LT(worst, 2e-5) << "max abs diff " << worst;
+    cudaFree(dres);
+    cudaFree(dbr);
+    cudaFree(dw);
+}
+
+TEST(Gemma4GpuTest, GeluMulMatchesCpu) {
+    if (!tinycoder::gemma4gpu::available()) GTEST_SKIP() << "no CUDA device";
+    constexpr uint32_t n = 10240;
+    std::vector<float> gate(n), up(n), ref(n);
+    std::mt19937 rng(13);
+    std::normal_distribution<float> nd(0.0f, 2.0f);
+    for (uint32_t i = 0; i < n; ++i) {
+        gate[i] = nd(rng);
+        up[i] = nd(rng);
+        ref[i] = refGelu(gate[i]) * up[i];
+    }
+    float *dg = nullptr, *du = nullptr;
+    ASSERT_EQ(cudaMalloc(&dg, n * 4), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&du, n * 4), cudaSuccess);
+    cudaMemcpy(dg, gate.data(), n * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(du, up.data(), n * 4, cudaMemcpyHostToDevice);
+    ASSERT_TRUE(tinycoder::gemma4gpu::launchGeluMul(dg, du, n, 0));
+    cudaStreamSynchronize(0);
+    std::vector<float> got(n);
+    cudaMemcpy(got.data(), dg, n * 4, cudaMemcpyDeviceToHost);
+    double worst = 0.0;
+    for (uint32_t i = 0; i < n; ++i) worst = std::max(worst, std::fabs(double(got[i] - ref[i])));
+    EXPECT_LT(worst, 1e-5) << "max abs diff " << worst;
+    cudaFree(dg);
+    cudaFree(du);
+}
+
+TEST(Gemma4GpuTest, PleCombineMatchesCpu) {
+    if (!tinycoder::gemma4gpu::available()) GTEST_SKIP() << "no CUDA device";
+    constexpr uint32_t nEmbd = 256, nLayers = 42;
+    constexpr float eps = 1e-6f;
+    std::vector<float> proj(nLayers * nEmbd), tok(nLayers * nEmbd), pn(nEmbd);
+    std::mt19937 rng(17);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    for (auto &v: proj) v = nd(rng);
+    for (auto &v: tok) v = nd(rng);
+    for (auto &v: pn) v = 0.5f + std::fabs(nd(rng));
+
+    std::vector<float> ref(nLayers * nEmbd);
+    const float inv2 = 1.0f / std::sqrt(2.0f);
+    const float tokScale = std::sqrt(float(nEmbd)) * inv2;
+    for (uint32_t l = 0; l < nLayers; ++l) {
+        const float inv = refRms(proj.data() + l * nEmbd, nEmbd, eps);
+        for (uint32_t i = 0; i < nEmbd; ++i)
+            ref[l * nEmbd + i] = proj[l * nEmbd + i] * inv * pn[i] * inv2 +
+                                 tok[l * nEmbd + i] * tokScale;
+    }
+
+    float *dp = nullptr, *dt = nullptr, *dn = nullptr, *dd = nullptr;
+    ASSERT_EQ(cudaMalloc(&dp, nLayers * nEmbd * 4), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&dt, nLayers * nEmbd * 4), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&dn, nEmbd * 4), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&dd, nLayers * nEmbd * 4), cudaSuccess);
+    cudaMemcpy(dp, proj.data(), nLayers * nEmbd * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(dt, tok.data(), nLayers * nEmbd * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(dn, pn.data(), nEmbd * 4, cudaMemcpyHostToDevice);
+    ASSERT_TRUE(tinycoder::gemma4gpu::launchPleCombine(dd, dp, dt, dn, nLayers, nEmbd, eps, 0));
+    cudaStreamSynchronize(0);
+    std::vector<float> got(nLayers * nEmbd);
+    cudaMemcpy(got.data(), dd, nLayers * nEmbd * 4, cudaMemcpyDeviceToHost);
+    double worst = 0.0;
+    for (size_t i = 0; i < got.size(); ++i)
+        worst = std::max(worst, std::fabs(double(got[i] - ref[i])));
+    EXPECT_LT(worst, 2e-5) << "max abs diff " << worst;
+    cudaFree(dp);
+    cudaFree(dt);
+    cudaFree(dn);
+    cudaFree(dd);
 }
