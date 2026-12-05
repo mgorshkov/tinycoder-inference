@@ -31,6 +31,8 @@ not a result.
 | [Ornith-1.5-35B-A3B `q8_0`](https://huggingface.co/AtomicChat/Ornith-1.5-35B-A3B-GGUF/resolve/main/Ornith-1.5-35B-A3B-Q8_0.gguf) | 36.9 GB | full offload (every row fits, several times over) ¹ | — | — | llama.cpp `-ncmoe 99` | — | — | — | — |
 | [Inkling-2-Mini `iq2_xxs`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/Inkling-2-Mini-UD-IQ2_XXS.gguf) | 8.5 GB | full offload (`TINYCODER_INKLING_GPU=1`) | — | — | llama.cpp, Unsloth branch | — | — | — | — |
 | [Qwen3.8-27B EXL3 `1.60bpw`](https://huggingface.co/turboderp/Qwen3.8-27B-exl3/tree/SC_1.60bpw_H3) | 9.0 GB | full offload | — | — | exllamav3 1.6.6 | — | — | — | — |
+| [GigaChat3.1-10B-A1.8B `q6_K`](https://huggingface.co/ai-sage/GigaChat3.1-10B-A1.8B-GGUF) | 8.17 GB | full offload | — | — | llama.cpp CUDA | — | — | — | — |
+| [NVIDIA-Nemotron-3.5-Bolt-E4B `Q4_K_M`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB) | 5.8 GB | resident GPU path (gemma4, `TINYCODER_GEMMA4_GPU=1`) | — | — | llama.cpp | — | — | — | — |
 
 The last two columns are the reason this file exists. Absolute tok/s says nothing about whether
 the kernels are good on this card; the ratio against the card's **roof** does. 8 000 GB/s for B100/B200/GB200. GB200 NVL72 is 72 GPUs; the engine uses device 0, so a GB200 row is one GPU's row.
@@ -39,6 +41,20 @@ nominal-vs-measured gap was 5%, and clocks move it) and the percentages use the 
 number. Decode % = resident weight bytes × tg128 / measured GB/s; prefill % =
 2 × params × pp512 / measured TOPS. The int8 ceiling used is 4 500 TOPS (dense, the vendor figure that assumes tcgen05); a row far below it is
 normal, because the engine prefills with warp-level `mma.sync` on a base-target cubin.
+
+Two rows need a note on this card:
+
+- **GigaChat3.1-10B-A1.8B (`deepseek2`: MLA attention + 64-expert MoE)** fits every card in
+  this file (8.17 GB), so it is a full-offload row, and its MLA forward is the newest code path
+  in the table. If its text gate fails on this card, the row stays empty: a fast number from a
+  path that cannot answer is the most expensive kind.
+- **NVIDIA-Nemotron-3.5-Bolt-E4B (`gemma4`)** is measured on the resident GPU path
+  (`TINYCODER_GEMMA4_GPU=1`). Two of its properties matter to a comparison: its per-block
+  SWA/full attention pattern makes context length part of the number (the 2080 Ti row's
+  `tg128` runs at a 512-token context while llama-bench's `-n 128` runs short — say which in
+  the session log), and its prefill is int8-GEMM-bound rather than bandwidth-bound, so the
+  "prefill % of int8 roof" column is the meaningful one.
+
 
 **Read this before reporting a low prefill number.** The engine compiles base-target cubins
 (`sm_100`, not `sm_100a`/`sm_100f`), which is what keeps one binary running on B100, B200,
