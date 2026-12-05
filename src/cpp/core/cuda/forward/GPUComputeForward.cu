@@ -3374,7 +3374,8 @@ namespace tinycoder::gpu {
                 const uint8_t mask = phaseMarked.empty()
                                              ? 0xFFu
                                              : phaseMarked[li];
-                float t0 = 0.0f, t1 = 0.0f, ta = 0.0f, tt = 0.0f;
+                float t0 = 0.0f, t1 = 0.0f, ta = 0.0f;
+                [[maybe_unused]] float tt = 0.0f;
                 if ((mask & 0x1u) && (mask & 0x2u)) {// slots 0 and 1
                     cudaEventElapsedTime(&t0, phaseEv[li][0], phaseEv[li][1]);
                     devTrunk += t0;

@@ -403,16 +403,6 @@ namespace tinycoder {
                 // into a scratch QuantizedMatrix (~65-200 KB) instead of using the
                 // scalar row loop.  Same treatment the dense projections needed.
                 QuantizedMatrix headMat;
-                auto headQmv = [&](const Model::LayerWeights::Mla3d &t, uint32_t hd, uint32_t rows,
-                                   uint32_t cols, const float *xv, float *outv) {
-                    const uint64_t bytes = mlaSliceBytes(t.type, cols, rows);
-                    headMat.type = t.type;
-                    headMat.rows = rows;
-                    headMat.cols = cols;
-                    headMat.data.resize(bytes);
-                    std::memcpy(headMat.data.data(), t.data.data() + hd * bytes, bytes);
-                    headMat.matMulVec(xv, outv);
-                };
                 // Per-head vLat is collected here so all 32 attn_v_b GEMVs can
                 // issue as ONE launch: they were 32 of the 64 per-head calls, each
                 // ending in a stream synchronisation (see the GPU note in the
@@ -449,7 +439,6 @@ namespace tinycoder {
                 }
                 for (uint32_t hd = 0; hd < NH; ++hd) {
                     const uint32_t qStride = nope + rope;// 192, not lora+rope (576)
-                    const float *qNope = q.data() + static_cast<size_t>(hd) * qStride;
                     std::memcpy(qAbs.data(), qAbsAll.data() + static_cast<size_t>(hd) * lora,
                                 lora * sizeof(float));
                     if (layer == 0 && s <= 1 && hd == 0)
