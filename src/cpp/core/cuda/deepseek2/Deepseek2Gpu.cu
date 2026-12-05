@@ -27,6 +27,7 @@
 // is what gives them a single shared stream.  Including gpu/GpuCommon.hpp
 // directly fails because its entities expect that namespace and the globals
 // declared above it.
+#include "Int8Gemm.hpp"
 #include "GPUComputeInternal.hpp"
 
 namespace tinycoder::deepseek2gpu {
@@ -34,12 +35,11 @@ namespace tinycoder::deepseek2gpu {
     namespace {
 
         constexpr size_t kCacheBudget = 2ull * 1024 * 1024 * 1024;// 2 GiB resident
-        // The launchers read Q8_K activation blocks, not Q8_1: 292 bytes per
-        // 256 elements = {float d; int8 qs[256]; int16 bsums[16]}.  That is why
-        // they require cols % 256 == 0.  quantizeQ8K in GGMLDequantize.hpp is
-        // the reference for this layout and these roundings.
-        constexpr uint32_t kActBlock = 256;
-        constexpr uint32_t kActBlockBytes = 4 + 256 + 32;
+        // The launchers read Q8_1 activation blocks: 36 bytes per 32 elements =
+        // {fp16 d; fp16 s; int8 qs[32]}.  (Feeding Q8_K here yields NaN: the
+        // kernel strides 32-element blocks through 292-byte-spaced data.)
+        constexpr uint32_t kActBlock = 32;
+        constexpr uint32_t kActBlockBytes = 36;
 
         // GGML type ids (ggml.h): 14 = Q6_K, 8 = Q8_0.
         constexpr uint32_t kTypeQ6K = 14;
@@ -54,8 +54,8 @@ namespace tinycoder::deepseek2gpu {
         std::unordered_map<const void *, Cached> g_cache;
         size_t g_cachedBytes = 0;
 
-        uint8_t *g_q8k = nullptr;
-        size_t g_q8kBytes = 0;
+        uint8_t *g_q81 = nullptr;
+        size_t g_q81Bytes = 0;
         float *g_out = nullptr;
         size_t g_outBytes = 0;
         void *g_scratch = nullptr;// upload target for uncached matrices
@@ -76,39 +76,30 @@ namespace tinycoder::deepseek2gpu {
             }
         }
 
-        // Host-side Q8_K quantisation: iscale = -127/max (signed max), qs =
-        // round(iscale*x) clamped to 127, bsums = per-16 sums, d = 1/iscale.
-        void quantizeQ8KHost(const float *x, uint32_t n, uint8_t *out) {
+        // Host-side Q8_1 quantisation: d = maxAbs/127, qs = round(x/d) clamped
+        // to +/-127, s = sum(qs)*d (the fp16 second field some kernels read).
+        void quantizeQ8_1Host(const float *x, uint32_t n, uint8_t *out) {
             for (uint32_t b = 0; b < n / kActBlock; ++b) {
                 const float *xb = x + static_cast<size_t>(b) * kActBlock;
                 uint8_t *dst = out + static_cast<size_t>(b) * kActBlockBytes;
-                float max = 0.0f;
-                float amax = 0.0f;
+                float maxAbs = 0.0f;
+                for (uint32_t i = 0; i < kActBlock; ++i)
+                    maxAbs = std::max(maxAbs, std::fabs(xb[i]));
+                const float d = maxAbs / 127.0f;
+                const float id = d > 0.0f ? 1.0f / d : 0.0f;
+                int8_t qs[kActBlock];
+                int sum = 0;
                 for (uint32_t i = 0; i < kActBlock; ++i) {
-                    const float ax = std::fabs(xb[i]);
-                    if (ax > amax) {
-                        amax = ax;
-                        max = xb[i];
-                    }
+                    int q = static_cast<int>(std::lround(xb[i] * id));
+                    q = std::min(127, std::max(-127, q));
+                    qs[i] = static_cast<int8_t>(q);
+                    sum += q;
                 }
-                if (amax == 0.0f) {
-                    std::memset(dst, 0, kActBlockBytes);
-                    continue;
-                }
-                const float iscale = -127.0f / max;
-                int8_t *qs = reinterpret_cast<int8_t *>(dst + 4);
-                int16_t *bsums = reinterpret_cast<int16_t *>(dst + 4 + 256);
-                for (uint32_t i = 0; i < kActBlock; ++i) {
-                    int v = static_cast<int>(std::round(iscale * xb[i]));
-                    qs[i] = static_cast<int8_t>(std::min(127, v));
-                }
-                for (uint32_t g = 0; g < kActBlock / 16; ++g) {
-                    int sum = 0;
-                    for (uint32_t i = 0; i < 16; ++i) sum += qs[g * 16 + i];
-                    bsums[g] = static_cast<int16_t>(sum);
-                }
-                const float d = 1.0f / iscale;
-                std::memcpy(dst, &d, 4);
+                const __half dh = __float2half_rn(d);
+                const __half sh = __float2half_rn(static_cast<float>(sum) * d);
+                std::memcpy(dst, &dh, 2);
+                std::memcpy(dst + 2, &sh, 2);
+                std::memcpy(dst + 4, qs, kActBlock);
             }
         }
 
@@ -164,6 +155,9 @@ namespace tinycoder::deepseek2gpu {
         // The launchers read Q8_1 blocks over the whole row and require the
         // weight's k-block to divide the row; anything else is refused so the
         // caller keeps it on the CPU rather than getting a wrong answer.
+        // int8Gemv would pad a 128-wide row to 512 and run, but that padded path
+        // is not verified here; attn_k_b is the only such matrix and staying on
+        // the CPU keeps the contract testable.
         if ((cols & 255u) != 0 || (cols % kActBlock) != 0) return false;
 
         uint32_t blockElems = 0, blockBytes = 0;
@@ -172,8 +166,6 @@ namespace tinycoder::deepseek2gpu {
 
         const size_t weightBytes =
                 static_cast<size_t>(rows) * (cols / blockElems) * blockBytes;
-        const size_t actBytes = static_cast<size_t>(cols / kActBlock) * kActBlockBytes;
-        const size_t outBytes = static_cast<size_t>(rows) * sizeof(float);
 
         // Small matrices (the expert slices, which change every token) are
         // uploaded per call; the big shared projections are worth caching.
@@ -182,19 +174,14 @@ namespace tinycoder::deepseek2gpu {
         std::lock_guard<std::mutex> lock(g_mu);
         void *devW = deviceWeights(hostWeights, weightBytes, allowCache);
         if (devW == nullptr) return false;
-        if (!growFor(actBytes, g_q8kBytes, &g_q8k)) return false;
-        if (!growFor(outBytes, g_outBytes, &g_out)) return false;
 
-        std::vector<uint8_t> act(actBytes);
-        quantizeQ8KHost(hostX, cols, act.data());
-        if (cudaMemcpyAsync(g_q8k, act.data(), actBytes, cudaMemcpyHostToDevice,
-                            ::tinycoder::gpu::g_stream) != cudaSuccess)
-            return false;
-
-        if (!::tinycoder::gpu::launchQGemvQ81(type, devW, g_q8k, g_out, rows, cols)) return false;
-
-        if (cudaMemcpyAsync(hostOut, g_out, outBytes, cudaMemcpyDeviceToHost,
-                            ::tinycoder::gpu::g_stream) != cudaSuccess)
+        // int8Gemv is the engine's tested decode GEMV: it quantises the
+        // activation to block_q8_1 on the device and dispatches the per-type
+        // kernel, and gemv_decode_parity verifies it to 3e-8 for K-quants.  The
+        // hand-rolled launchQGemvQ81 call that preceded this fed it the wrong
+        // activation layout and produced NaN on real weights.
+        if (!::tinycoder::gpu::int8Gemv(type, devW, hostX, hostOut, 1, rows, cols,
+                                        static_cast<void *>(::tinycoder::gpu::g_stream)))
             return false;
         return cudaStreamSynchronize(::tinycoder::gpu::g_stream) == cudaSuccess;
     }
