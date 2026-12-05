@@ -654,3 +654,49 @@ Reference logits for the fixed id sequence, from llama.cpp on this box
 unrelated, and the logit magnitude suggests the residual stream is a few times too
 large -- worth checking the embedding scale and `layer_output_scale` against
 llama.cpp's dumps next.
+
+## Round 110: llama-eval-callback as the bisection tool, and three more gemma4 defects
+
+`~/git/llama.cpp/examples/eval-callback` builds against the CUDA tree once
+`-DLLAMA_BUILD_EXAMPLES=ON` is reconfigured, and it prints `name = ..., sum = ...`
+for every tensor in the graph. That is the reference this model needed: our
+`TINYCODER_SUM_DBG=1` tags were renamed to match its tensor names
+(`inp_scaled`, `attn_norm-N`, `q-N`/`k-N`/`v-N`, `attn_post_norm-N`,
+`ffn_post_norm-N`, `pe-N`, `plProj-N`, `l_out-N`), so a per-layer diff is one
+`paste`. Three defects fell out of it, all fixed:
+
+1. **The FFN residual was added twice.** In the `seqLen > 1` prefill branch the
+   raw down-projection output was added to the hidden state, and the gemma4
+   post-FFN block then added `norm(ffn_out)` again. Gemma4's residual is
+   `norm(ffn_out) + hidden` only — the raw add is the qwen/SwiGLU convention.
+   Measured at 8 tokens: `l_out-0` was `-87.1` against the reference's `1.367`,
+   `l_out-1` `149` against `1032.6`, and `l_out-2` diverged to `-686748`.
+   This is also why the batched and token-at-a-time paths disagreed: decode has
+   no raw add, prefill had one.
+2. **`attention.shared_kv_layers` was stored as the first shared index.** The key
+   counts the TRAILING blocks that share another block's cache; llama.cpp
+   computes `n_layer_kv_from_start = n_layer - n_kv_shared_layers` (`42 - 18 = 24`,
+   not `18`). Six blocks (18..23) were reading layer 16/17's cache instead of
+   their own.
+3. **The K/V slot stride used the previous block's head width.** `maxHd` was
+   captured at the top of the layer loop *before* `config_.headDim` was updated,
+   so a 256-wide SWA block following a 512-wide block addressed its slot with a
+   512 stride and read an empty row: the first shared-KV block's attention output
+   was exactly zero (`[kvdbg] L24 ... nz=0/16384`). It is now captured once,
+   before the loop, from the value the cache was allocated with.
+
+After (1) the two paths agree at every step (`--seq-gen`: AGREE at positions 5, 6
+and 7, where the pre-fix run differed from position 6 on), and the layer stack
+tracks the reference much further: `l_out-1..5` within 0.01-0.6% (they were
+5-1000% off), `l_out-0` within 9% on a value of 1.4. After (2) and (3), top-1
+matches the reference at 3 prompt tokens (`506`) and is one id away at 1 token
+(`236764` against `236782`).
+
+Still open: from layer 6 the per-layer sums drift (5%, then 3-26%, then >500% by
+layer 28) and the 6- and 8-token logits pick different tokens, so the model still
+does not answer and the refusal stays. The drift is present at ONE token, where
+attention is trivial, so it is not the attention kernel: the per-layer input block
+is the leading suspect (`plProj-0` is `-1797` against the reference's `-1675`, a
+7% difference, while its input `pe-0` matches to 0.003%). The next experiment is
+the same per-tensor diff at one token, which isolates the PLE block from
+everything positional.

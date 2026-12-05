@@ -687,7 +687,19 @@ namespace tinycoder {
                 } else if (key == prefix + ".expert_feed_forward_length") {
                     config_.expertFeedForwardLength = std::stoul(metadata_[key]);
                 } else if (key == prefix + ".attention.shared_kv_layers") {
-                    config_.nLayerKvFromStart = std::stoul(metadata_[key]);
+                    // The key counts the TRAILING blocks that share another
+                    // block's K/V (llama.cpp: `n_layer_kv_from_start = n_layer -
+                    // n_kv_shared_layers`), it is not the first sharing index.
+                    // Storing the raw count made 6 extra blocks (18..23 on
+                    // Nemotron) read layer 16/17's cache instead of their own,
+                    // which drove those layers' attention output to zero.
+                    const uint32_t shared = static_cast<uint32_t>(std::stoul(metadata_[key]));
+                    const uint32_t nLayers = config_.numLayers != 0
+                                                     ? config_.numLayers
+                                                     : static_cast<uint32_t>(std::stoul(
+                                                               metadata_[prefix + ".block_count"]));
+                    config_.nLayerKvFromStart =
+                            shared < nLayers ? nLayers - shared : 0u;
                 } else if (key == prefix + ".attention.sliding_window_pattern") {
                     // Stored as a comma-separated UINT32 array, the same shape
                     // dimension_sections arrives in.  One entry per block; true
