@@ -68,6 +68,23 @@ sm_75 constraints that repeatedly matter:
    cmake --build build --target tinycoder_core tiny_logits_probe tinycoder_bench -j 20
    ```
 
+4. **Every source file starts with the project header, byte-identical.** The MIT block at the top
+   of `include/AlignedVector.hpp` is the standard: `*.cpp`, `*.cu`, `*.cuh` and `*.hpp` all carry
+   it, before `#pragma once` and before any include. "Identical" is literal — a pass over this
+   tree found five variants that differed only by a leading space and by where one sentence
+   wrapped, which is enough to make "does this file have the header" unanswerable by inspection
+   and a license audit indistinguishable from a diff review. The check is runnable:
+
+   ```bash
+   ./scripts/check_headers.sh          # exit 0 only when all 166 start with it
+   ./scripts/check_headers.sh --fix    # prepend or normalise instead
+   ```
+
+   New files are born with it, not retrofitted: the two `deepseek2` kernels added in the prefill
+   work shipped without it and had to be swept later. Adding it is a comment-only change, so the
+   build stays green — but run the suite anyway, because a header inserted above `#pragma once`
+   or above a `#include` that the file's first line relied on is still a source change.
+
 ## Benchmarking
 
 **The only comparable protocol** (default environment, no env vars):

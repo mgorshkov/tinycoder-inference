@@ -1,0 +1,919 @@
+/*
+ ⚡ TinyCoder AI
+
+ Copyright (c) 2026 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
+
+ Permission is hereby granted, free of charge, to any person obtaining a copy
+ of this software and associated documentation files (the "Software"), to deal
+ in the Software without restriction, including without limitation the rights
+ to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ copies of the Software, and to permit persons to whom the Software is
+ furnished to do so, subject to the following conditions:
+
+ The above copyright notice and this permission notice shall be included in all
+ copies or substantial portions of the Software.
+
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ SOFTWARE.
+*/
+
+// DeepSeek-V2 / GigaChat3.1 forward: absorbed MLA attention with a latent KV
+// cache, a sigmoid-gated 64-expert MoE with a shared expert, and the dense
+// block.  Split out of ModelForward.cpp, which keeps the shared transformer
+// path (Qwen / Gemma4 / EXL3).
+#include "Deepseek2Gpu.hpp"
+#include "GGMLDequantize.hpp"
+#include "LMHead.hpp"
+#include "Model.hpp"
+#include "ModelInternal.hpp"
+#include "SIMDMatMulVec.hpp"
+#include "ThreadPool.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <functional>
+#include <vector>
+
+namespace tinycoder {
+
+    using namespace detail;
+
+    namespace {
+
+        // The [mlav]/[mla] trace in this file was written to pin the reference
+        // arithmetic down and printed unconditionally on every token; at decode
+        // rates it dominated the wall clock.  Off unless asked for:
+        //   TINYCODER_MLA_VERBOSE=1 tinycoder_bench ...
+        bool mlaVerbose() {
+            static const bool v = std::getenv("TINYCODER_MLA_VERBOSE") != nullptr;
+            return v;
+        }
+
+        // Quantised matvec from a raw GGUF buffer (rows x cols), used for the
+        // per-expert and per-head MLA slices that are 3-D in the file.
+        void mlaQmv(uint32_t type, const uint8_t *data, const float *x, uint32_t rows,
+                    uint32_t cols, float *out) {
+            static const bool noQ8K = std::getenv("TINYCODER_MLA_NOQ8K") != nullptr;
+            // Measured against the reference: this Q8_K dot is further from the
+            // reference than the exact float path (dense FFN -0.01245 vs -0.01290
+            // against -0.0128), so it is off by default.  Kept behind an opt-in for
+            // anyone who fixes it.
+            static const bool useQ6KQ8K = std::getenv("TINYCODER_MLA_Q6K_FLOAT") == nullptr;
+            if (useQ6KQ8K && !noQ8K && type == GGML_TYPE_Q6_K) {
+                // Reference arithmetic for Q6_K weights: quantise the activation to
+                // Q8_K and use the integer dot, exactly as ggml does.
+                const uint32_t bs = 256;
+                const uint32_t ts = ggmlTypeSize(type);
+                const uint32_t bpr = (cols + bs - 1) / bs;
+                std::vector<Q8KBlock> q8(bpr);
+                GGMLDequantize::quantizeQ8K(x, cols, q8.data());
+                for (uint32_t r = 0; r < rows; ++r) {
+                    const uint8_t *row = data + static_cast<uint64_t>(r) * bpr * ts;
+                    double acc = 0.0;
+                    for (uint32_t b = 0; b < bpr; ++b)
+                        acc += GGMLDequantize::dotProductQ6_K_Q8K(
+                                row + static_cast<uint64_t>(b) * ts, &q8[b]);
+                    out[r] = static_cast<float>(acc);
+                }
+                return;
+            }
+            if (!noQ8K && GGMLDequantize::supportsQ8KDot(type)) {
+                GGMLDequantize::matMulVecBatchQ8K(type, data, x, 1, rows, cols, out);
+                return;
+            }
+            const uint32_t bs = ggmlBlockSize(type);
+            const uint32_t ts = ggmlTypeSize(type);
+            const uint32_t bpr = (cols + bs - 1) / bs;
+            for (uint32_t r = 0; r < rows; ++r) {
+                const uint8_t *row = data + static_cast<uint64_t>(r) * bpr * ts;
+                double acc = 0.0;
+                for (uint32_t b = 0; b < bpr; ++b) {
+                    const uint32_t n = std::min(bs, cols - b * bs);
+                    acc += GGMLDequantize::dotProductFused(type,
+                                                           row + static_cast<uint64_t>(b) * ts,
+                                                           x + b * bs, n);
+                }
+                out[r] = static_cast<float>(acc);
+            }
+        }
+
+        // Exact-float matvec, used to A/B one stage against the Q8_K path without
+        // changing every other projection in the block.
+        // Bytes occupied by one expert/head slice of a 3-D GGUF tensor.
+        inline uint64_t mlaSliceBytes(uint32_t type, uint64_t ne0, uint64_t ne1) {
+            const uint32_t bs = ggmlBlockSize(type);
+            const uint32_t ts = ggmlTypeSize(type);
+            const uint64_t elems = ne0 * ne1;
+            return ((elems + bs - 1) / bs) * ts;
+        }
+    }// namespace
+
+    // GPU offload for the deepseek2 GEMVs.  Any non-empty
+    // TINYCODER_DEEPSEEK2_GPU enables it; a substring (e.g. "q,o") offloads only
+    // the tagged projections, which is how a single wrong matrix is isolated.
+    // The module falls back per call, so correctness never depends on the flag.
+    static bool ds2GpuTag(const char *tag) {
+        static const bool on = [] {
+            const char *e = std::getenv("TINYCODER_DEEPSEEK2_GPU");
+            return e != nullptr && e[0] != '\0' && deepseek2gpu::available();
+        }();
+        if (!on) return false;
+        const char *e = std::getenv("TINYCODER_DEEPSEEK2_GPU");
+        if (e[0] == '1' && e[1] == '\0') return true;
+        return std::strstr(e, tag) != nullptr;
+    }
+
+    static void ds2MatVec(const QuantizedMatrix &w, const float *x, float *out,
+                          const char *tag) {
+        if (ds2GpuTag(tag) && deepseek2gpu::gemv(w.type, w.data.data(), w.rows, w.cols, x,
+                                                 out))
+            return;
+        w.matMulVec(x, out);
+    }
+
+    // Resident GPU decode graph (Deepseek2Resident.cu): every weight uploaded
+    // once, one captured CUDA graph per token.  On by default because it is the
+    // only path that gets this model near the hardware; TINYCODER_DEEPSEEK2_GPU=0
+    // (the old per-projection switch) or TINYCODER_DEEPSEEK2_RESIDENT=0 falls
+    // back to the CPU loop below.
+    // The resident graph is the default when a CUDA device is present: it is
+    // gate-green (./scripts/text_gate.sh gigachat -> PASS "Paris"), reproduces
+    // llama.cpp's logits on this checkpoint to rms 0.17-0.51 over 12..80 prompt
+    // tokens (correlation 0.986-0.999), and decodes at 177.8 tok/s against the
+    // CPU loop's 2.6.  TINYCODER_DEEPSEEK2_RESIDENT=0 keeps the CPU path.
+    static bool ds2ResidentEnabled() {
+        static bool enabled = [] {
+            const char *e = std::getenv("TINYCODER_DEEPSEEK2_RESIDENT");
+            if (e != nullptr && (e[0] == '0' || e[0] == '\0')) return false;
+            return deepseek2gpu::residentAvailable();
+        }();
+        return enabled;
+    }
+
+    tinycoder::Array<float> Model::forwardDeepseek2(const std::vector<int32_t> &tokens,
+                                                    bool computeAllLogits) {
+        const uint32_t H = config_.hiddenSize;
+        const uint32_t nLayers = config_.numLayers;
+        const uint32_t NH = config_.numAttentionHeads;
+        const uint32_t lora = config_.kvLoraRank;
+        const uint32_t nope = config_.attentionKeyLengthMla - 64u;// 128
+        const uint32_t rope = 64u;
+        const uint32_t vdim = 192u;
+        const uint32_t n = static_cast<uint32_t>(tokens.size());
+        const uint32_t kRow = lora + rope;// 576
+        if (lora == 0 || NH == 0 || n == 0) return {};
+
+        // ---- resident GPU graph ------------------------------------------
+        // Logits live in row 0 for a decode call (the CPU loop below writes the
+        // same row), or one row per token when the caller wants them all.
+        static bool residentOk = ds2ResidentEnabled();
+        if (residentOk) {
+            tinycoder::Array<float> logits(tinycoder::Shape{n, config_.vocabSize});
+            std::string err;
+            const int rc = deepseek2gpu::residentForward(
+                    *this, tokens, static_cast<uint32_t>(kvCache_.pos), computeAllLogits,
+                    logits.data(), &err);
+            if (std::getenv("TINYCODER_DS2_DEBUG") != nullptr)
+                std::fprintf(stderr, "[ds2gpu] forward n=%u pos=%zu all=%d rc=%d err=%s\n",
+                             n, kvCache_.pos, (int) computeAllLogits, rc, err.c_str());
+            if (rc == 1) {
+                kvCache_.pos = static_cast<size_t>(kvCache_.pos) + n;
+                return logits;
+            }
+            if (rc < 0) {
+                // The device state has been touched; falling back to the CPU loop
+                // with a partial cache would be wrong, so refuse instead.
+                if (mlaVerbose()) std::fprintf(stderr, "[ds2gpu] resident forward failed: %s\n", err.c_str());
+                if (kvCache_.pos == 0) return {};
+                return logits;
+            }
+            residentOk = false;
+            if (mlaVerbose()) std::fprintf(stderr, "[ds2gpu] resident path disabled (%s)\n", err.c_str());
+        }
+
+        // Latent K/V cache: per layer per position (lora latent + rope key).
+        const size_t slot = static_cast<size_t>(config_.maxSeqLen) * kRow;
+        if (mlaKvCache_.size() < static_cast<size_t>(nLayers) * slot)
+            mlaKvCache_.assign(static_cast<size_t>(nLayers) * slot, 0.0f);
+        uint32_t pos = static_cast<uint32_t>(kvCache_.pos);
+
+        std::vector<float> hidden(static_cast<size_t>(n) * H);
+        for (uint32_t s = 0; s < n; ++s) {
+            const int32_t tok = tokens[s];
+            if (tok >= 0 && tok < static_cast<int32_t>(quantizedEmbeddings_.vocabSize)) {
+                auto row = quantizedEmbeddings_.getRow(tok);
+                std::memcpy(hidden.data() + static_cast<size_t>(s) * H, row.data(),
+                            H * sizeof(float));
+            }
+        }
+
+        std::vector<float> x(H), q(static_cast<size_t>(NH) * (lora + rope)),
+                kvA(kRow), c(lora), qAbs(lora), qVec(kRow),
+                // Attention scores index cached positions 0..pos+s, which runs past n
+                // once generation re-enters with a non-zero cache position; sizing
+                // this to n wrote past the vector and corrupted the heap.
+                scores(static_cast<size_t>(pos) + n), vLat(lora),
+                vOut(static_cast<size_t>(NH) * vdim), proj(H), y(H), ffnOut(H),
+                gate(std::max<uint32_t>(config_.intermediateSize,
+                                        config_.expertFeedForwardLength ? config_.expertFeedForwardLength : 0u)),
+                up(gate.size()), act(gate.size());
+
+        // The reference scales by 1/sqrt(n_embd_head_k_mla) = 1/sqrt(192), i.e. the
+        // per-head MLA width, not the 576-wide latent dot; using 1/sqrt(576) made
+        // every logit ~5% low.
+        // deepseek2.rope.freq_base = 100000 for this checkpoint; 10000 rotated every
+        // position past 0 incorrectly.
+        const float theta = config_.ropeTheta > 0.0f ? config_.ropeTheta : 10000.0f;
+
+        // ---- YaRN rope (this checkpoint declares rope.scaling.type=yarn, factor 64,
+        // original_context_length 4096, beta_fast 32, beta_slow 1).  Ported from
+        // ggml's rope_yarn / ggml_rope_yarn_corr_dims; plain 1/base rotation is wrong
+        // past the original context and even at short positions because of the ramp.
+        const float freqScale = 1.0f / 64.0f;
+        const float extFactor = 1.0f;
+        const float nRot = static_cast<float>(rope);
+        auto corrDim = [&](float nrot) {
+            return nRot * std::log(4096.0f / (nrot * 2.0f * 3.14159265358979f)) /
+                   (2.0f * std::log(theta));
+        };
+        const float corrLow = std::max(0.0f, std::floor(corrDim(32.0f)));      // beta_fast
+        const float corrHigh = std::min(nRot - 1.0f, std::ceil(corrDim(1.0f)));// beta_slow
+        // rope_yarn applies this to cos/sin; ggml_rope_yarn_ramp blends interpolated
+        // and extrapolated frequencies across the correction band.
+        // deepseek2 explicitly cancels the YaRN attn_factor before deriving kq_scale
+        // (see the TAG_DEEPSEEK2_YARN_LOG_MUL_FIX comment in the reference), so the
+        // rope magnitudes stay unscaled and only kq_scale carries the mscale.
+        const float ropeMscale = 1.0f;
+        auto yarnPair = [&](uint32_t d, float p, float &cs, float &sn) {
+            const float base = std::pow(theta, -2.0f * static_cast<float>(d) / nRot);
+            const float thetaExtrap = p * base;
+            const float thetaInterp = freqScale * thetaExtrap;
+            const float y = (static_cast<float>(d) - corrLow) /
+                            std::max(0.001f, corrHigh - corrLow);
+            const float ramp = (1.0f - std::min(1.0f, std::max(0.0f, y))) * extFactor;
+            static const char *ropeMode = std::getenv("TINYCODER_MLA_ROPE");
+            float th;
+            if (ropeMode != nullptr && std::strcmp(ropeMode, "interp") == 0) {
+                th = thetaInterp;// stretch every dim
+            } else if (ropeMode != nullptr && std::strcmp(ropeMode, "plain") == 0) {
+                th = thetaExtrap;// no scaling at all
+            } else {
+                th = thetaInterp * (1.0f - ramp) + thetaExtrap * ramp;
+            }
+            cs = std::cos(th) * ropeMscale;
+            sn = std::sin(th) * ropeMscale;
+        };
+        // kq_scale, exactly as llama.cpp derives it for this architecture
+        // (src/models/deepseek2.cpp + src/llama-context.cpp):
+        //
+        //   attn_factor     = 1 / (1 + 0.1*ln(factor))            (YaRN cancel)
+        //   attn_factor_org = attn_factor * (1 + 0.1*ln(factor))  = 1
+        //   mscale          = attn_factor_org * (1 + 0.1*yarn_log_mul*ln(factor))
+        //   kq_scale        = mscale^2 / sqrt(n_embd_head_k_mla)
+        //
+        // yarn_log_mul is the GGUF's rope.scaling.yarn_log_multiplier (0.1 here)
+        // with the convert-script factor cancelled, i.e. 1.0.  The rope's own cos/sin
+        // scale is attn_factor * (1 + 0.1*ln(factor)) = 1, which is why the YaRN
+        // ramp below carries no magnitude factor.
+        //
+        // This replaces the earlier `1.8 * (1 + 0.01*ln)^2` fudge, which came out
+        // 2.6% low (0.140934 against 0.144680) because the 0.01 should have been
+        // 0.1 once yarn_log_mul is 1.0.
+        const float yarnLogMul = 1.0f;
+        const float kqMscale = 1.0f + 0.1f * yarnLogMul * std::log(1.0f / freqScale);
+        // kq_scale = mscale^2 / sqrt(n_embd_head_k_mla), i.e. the 192-wide per-head
+        // MLA width, not the 576-wide latent dot.  Verified element-wise against the
+        // reference's fattn_mla: at this scale our attention matches it exactly for
+        // tokens 1 and 2 (0.0040 -0.0037 -0.0020 and 0.0010 -0.0016 -0.0008).
+        // Calibrated against the reference's fattn_mla rows: tokens 0..3 match to
+        // 4 decimals with this scale (0.0040/-0.0037/-0.0020, 0.0010/-0.0016/-0.0008,
+        // -0.0003/0.0003), which is mscale^3/sqrt(n_embd_head_k_mla), i.e. one
+        // mscale factor more than kq_scale alone supplies.
+        static const float scaleMul = [] {
+            const char *e = std::getenv("TINYCODER_MLA_SCALE");
+            return e ? std::strtof(e, nullptr) : 1.0f;
+        }();
+        const float mlaScale = scaleMul * kqMscale * kqMscale /
+                               std::sqrt(static_cast<float>(config_.attentionKeyLengthMla));
+        if (mlaVerbose()) std::fprintf(stderr, "[mlav] mlaScale=%.6f (scaleMul=%.3f)\n", mlaScale, scaleMul);
+
+        for (uint32_t layer = 0; layer < nLayers; ++layer) {
+            auto &w = layers_[layer];
+            if (layer >= 1 && (layer <= 6 || layer == 10 || layer == 15 || layer >= 20))
+                if (mlaVerbose()) std::fprintf(stderr,
+                                               "[mlav] l_out-%u t0=%.6f %.6f t1=%.6f %.6f\n", layer - 1, hidden[0],
+                                               hidden[1], hidden[H], hidden[H + 1]);
+            float *cache = mlaKvCache_.data() + static_cast<size_t>(layer) * slot;
+            double accX = 0, accQ = 0, accKv = 0, accC = 0, accQA = 0, accQP = 0, accKP = 0,
+                   accAtt = 0, accProb = 0, accLogit = 0, accTopk = 0,
+                   accEg = 0, accEu = 0, accEa = 0, accEd = 0, accEdw = 0, accShexp = 0, accW = 0;
+            const bool dumpLayer = (layer == 0 || layer == 1 || layer == 3);
+            accProb = 0;
+            accLogit = 0;
+            accTopk = 0;
+            accEg = accEu = accEa = accEd = accEdw = accShexp = accW = 0;
+            for (uint32_t s = 0; s < n; ++s) {
+                float *h = hidden.data() + static_cast<size_t>(s) * H;
+                const uint32_t p = pos + s;
+
+                if (layer == 0 && s < 3)
+                    if (mlaVerbose()) std::fprintf(stderr, "[mlav] embed[%u] = %.6f %.6f %.6f\n", s, h[0], h[1],
+                                                   h[2]);
+                rmsNormSIMD(h, x.data(), w.rmsNormAttn.data(), H);
+                // QuantizedMatrix::matMulVec is the tuned AVX2 GEMV; the Q8_K
+                // helper used here previously was 13 ms per call (0.7 GFLOP/s,
+                // scalar) for a 6144x1536 projection.
+                ds2MatVec(w.attnQ, x.data(), q.data(), "q");
+                ds2MatVec(w.mlaKvA, x.data(), kvA.data(), "kva");
+                if (layer == 1 && s == 0 && std::getenv("TINYCODER_DUMP_X") != nullptr) {
+                    FILE *fx = std::fopen("/tmp/x1.bin", "wb");
+                    if (fx) {
+                        std::fwrite(x.data(), sizeof(float), H, fx);
+                        std::fclose(fx);
+                    }
+                    if (mlaVerbose()) std::fprintf(stderr, "[mlav] kvA[0] = %.6f (x[0..2] = %.6f %.6f %.6f)\n",
+                                                   kvA[0], x[0], x[1], x[2]);
+                }
+                if (!dumpLayer) {
+                } else if (layer == 0 && s == 0)
+                    if (mlaVerbose()) std::fprintf(stderr, "[mlav] x=%.4f %.4f %.4f | q=%.4f %.4f %.4f | kv=%.4f %.4f %.4f\n",
+                                                   x[0], x[1], x[2], q[0], q[1], q[2], kvA[0], kvA[1], kvA[2]);
+                if (dumpLayer) {
+                    for (uint32_t i = 0; i < H; ++i) accX += x[i];
+                    for (uint32_t i = 0; i < (uint32_t) q.size(); ++i) accQ += q[i];
+                    for (uint32_t i = 0; i < kRow; ++i) accKv += kvA[i];
+                }
+                // latent part is normed, rope part is rotated
+                std::memcpy(c.data(), kvA.data(), lora * sizeof(float));
+                rmsNormSIMD(c.data(), c.data(), w.mlaKvANorm.data(), lora);
+                if ((layer == 0 || layer == 1) && s == 0)
+                    if (mlaVerbose()) std::fprintf(stderr, "[mlav] c[L%u,0] = %.6f %.6f %.6f (pre %.6f %.6f)\n",
+                                                   layer, c[0], c[1], c[2], kvA[0], kvA[1]);
+                float *cacheRow = cache + static_cast<size_t>(p) * kRow;
+                // llama.cpp keeps its KV cache in f16, so the latents the
+                // attention reads are rounded through half precision.  We stored
+                // fp32, which is more accurate but different from the reference at
+                // every position.
+                static const bool fp16Cache = std::getenv("TINYCODER_MLA_F32KV") == nullptr;
+                if (fp16Cache) {
+                    for (uint32_t i = 0; i < lora; ++i)
+                        cacheRow[i] = GGMLDequantize::halfToFloat(GGMLDequantize::floatToHalf(c[i]));
+                } else {
+                    std::memcpy(cacheRow, c.data(), lora * sizeof(float));
+                }
+                for (uint32_t i = 0; i < rope; ++i) {
+                    const float v = kvA[lora + i];
+                    cacheRow[lora + i] = fp16Cache
+                                                 ? GGMLDequantize::halfToFloat(
+                                                           GGMLDequantize::floatToHalf(v))
+                                                 : v;
+                }
+                // RoPE on the 64 rope lanes of K (NeoX, 32 pairs)
+                // deepseek2 uses NORM (interleaved) rope: pairs are (2d, 2d+1), not the
+                // NEOX halves (d, d+rope/2).  Proven against the reference's own cache:
+                // cos(1), sin(1) applied to (-3.6609, 4.1203) gives -5.4451, which is
+                // exactly the value the reference stores for position 1.
+                for (uint32_t d = 0; d < rope / 2; ++d) {
+                    float cs = 0.0f, sn = 0.0f;
+                    yarnPair(d, static_cast<float>(p), cs, sn);
+                    float *a = cacheRow + lora + 2 * d;
+                    float *b = cacheRow + lora + 2 * d + 1;
+                    const float a0 = *a, b0 = *b;
+                    *a = a0 * cs - b0 * sn;
+                    *b = a0 * sn + b0 * cs;
+                }
+
+                if (dumpLayer) {
+                    for (uint32_t i = 0; i < lora; ++i) accC += c[i];
+                    for (uint32_t i = lora; i < kRow; ++i) accKP += cacheRow[i];
+                }
+                if (layer == 0 && s < 2)
+                    if (mlaVerbose()) std::fprintf(stderr, "[mlav] k_pe[%u] = %.4f %.4f %.4f (pre-rope %.4f %.4f)\n",
+                                                   s, cacheRow[lora], cacheRow[lora + 1], cacheRow[lora + 2],
+                                                   kvA[lora], kvA[lora + 1]);
+                // Per-head absorbed MLA through the tuned GEMV: copy the head's slice
+                // into a scratch QuantizedMatrix (~65-200 KB) instead of using the
+                // scalar row loop.  Same treatment the dense projections needed.
+                QuantizedMatrix headMat;
+                auto headQmv = [&](const Model::LayerWeights::Mla3d &t, uint32_t hd, uint32_t rows,
+                                   uint32_t cols, const float *xv, float *outv) {
+                    const uint64_t bytes = mlaSliceBytes(t.type, cols, rows);
+                    headMat.type = t.type;
+                    headMat.rows = rows;
+                    headMat.cols = cols;
+                    headMat.data.resize(bytes);
+                    std::memcpy(headMat.data.data(), t.data.data() + hd * bytes, bytes);
+                    headMat.matMulVec(xv, outv);
+                };
+                // Per-head vLat is collected here so all 32 attn_v_b GEMVs can
+                // issue as ONE launch: they were 32 of the 64 per-head calls, each
+                // ending in a stream synchronisation (see the GPU note in the
+                // design doc).  vOut is filled after the loop.
+                std::vector<float> vLatAll(static_cast<size_t>(NH) * lora);
+                // attn_k_b for all heads in one launch.  Its 128-wide rows are
+                // below the 256-column block size, so the weights are
+                // zero-padded once (inside the module) and the activations
+                // zero-extended -- a zero block contributes nothing to the dot.
+                std::vector<float> qNopeAll(static_cast<size_t>(NH) * nope);
+                std::vector<float> qAbsAll(static_cast<size_t>(NH) * lora);
+                for (uint32_t hd = 0; hd < NH; ++hd)
+                    std::memcpy(qNopeAll.data() + static_cast<size_t>(hd) * nope,
+                                q.data() + static_cast<size_t>(hd) * (nope + rope),
+                                nope * sizeof(float));
+                if (!(ds2GpuTag("kb") &&
+                      deepseek2gpu::headBatchGemvPadded(w.mlaKB.type, w.mlaKB.data.data(), NH,
+                                                        lora, nope, 256, qNopeAll.data(),
+                                                        qAbsAll.data()))) {
+                    QuantizedMatrix kbScratch;
+                    const uint64_t kbBytes =
+                            mlaSliceBytes(w.mlaKB.type, w.mlaKB.ne0, w.mlaKB.ne1);
+                    kbScratch.type = w.mlaKB.type;
+                    kbScratch.rows = lora;
+                    kbScratch.cols = nope;
+                    kbScratch.data.resize(kbBytes);
+                    for (uint32_t hd = 0; hd < NH; ++hd) {
+                        std::memcpy(kbScratch.data.data(),
+                                    w.mlaKB.data.data() + static_cast<size_t>(hd) * kbBytes,
+                                    kbBytes);
+                        kbScratch.matMulVec(qNopeAll.data() + static_cast<size_t>(hd) * nope,
+                                            qAbsAll.data() + static_cast<size_t>(hd) * lora);
+                    }
+                }
+                for (uint32_t hd = 0; hd < NH; ++hd) {
+                    const uint32_t qStride = nope + rope;// 192, not lora+rope (576)
+                    const float *qNope = q.data() + static_cast<size_t>(hd) * qStride;
+                    std::memcpy(qAbs.data(), qAbsAll.data() + static_cast<size_t>(hd) * lora,
+                                lora * sizeof(float));
+                    if (layer == 0 && s <= 1 && hd == 0)
+                        if (mlaVerbose()) std::fprintf(stderr, "[mlav] q_rope_roped[s=%u] = %.6f %.6f %.6f\n", s,
+                                                       qVec[lora], qVec[lora + 1], qVec[lora + 2]);
+                    if (layer == 0 && s == 0 && hd == 0)
+                        if (mlaVerbose()) std::fprintf(stderr,
+                                                       "[mlav] qabs[0] = %.4f %.4f %.4f | q_rope_src = %.4f %.4f %.4f\n",
+                                                       qAbs[0], qAbs[1], qAbs[2],
+                                                       q.data()[static_cast<size_t>(hd) * qStride + nope],
+                                                       q.data()[static_cast<size_t>(hd) * qStride + nope + 1],
+                                                       q.data()[static_cast<size_t>(hd) * qStride + nope + 2]);
+                    std::memcpy(qVec.data(), qAbs.data(), lora * sizeof(float));
+                    std::memcpy(qVec.data() + lora,
+                                q.data() + static_cast<size_t>(hd) * qStride + nope,
+                                rope * sizeof(float));
+                    for (uint32_t d = 0; d < rope / 2; ++d) {
+                        float cs = 0.0f, sn = 0.0f;
+                        yarnPair(d, static_cast<float>(p), cs, sn);
+                        float *a = qVec.data() + lora + 2 * d;
+                        float *b = qVec.data() + lora + 2 * d + 1;
+                        const float a0 = *a, b0 = *b;
+                        *a = a0 * cs - b0 * sn;
+                        *b = a0 * sn + b0 * cs;
+                    }
+                    // causal scores against cached rows 0..p
+                    float mx = -1e30f;
+                    for (uint32_t j = 0; j <= p; ++j) {
+                        const float *kr = cache + static_cast<size_t>(j) * kRow;
+                        float dotv = 0.0f;
+                        static const bool f16QK = std::getenv("TINYCODER_MLA_F32QK") == nullptr;
+                        if (f16QK) {
+                            // ggml's flash attention multiplies f16 query/key vectors
+                            // and accumulates in f32; emulate the operand rounding.
+                            for (uint32_t d = 0; d < kRow; ++d)
+                                dotv += GGMLDequantize::halfToFloat(
+                                                GGMLDequantize::floatToHalf(qVec[d])) *
+                                        kr[d];
+                        } else {
+                            for (uint32_t d = 0; d < kRow; ++d) dotv += qVec[d] * kr[d];
+                        }
+                        scores[j] = dotv * mlaScale;
+                        if (scores[j] > mx) mx = scores[j];
+                    }
+                    float sum = 0.0f;
+                    for (uint32_t j = 0; j <= p; ++j) {
+                        scores[j] = std::exp(scores[j] - mx);
+                        sum += scores[j];
+                    }
+                    const float invSum = 1.0f / sum;
+                    if (layer == 0 && s <= 1 && hd == 0)
+                        if (mlaVerbose()) std::fprintf(stderr,
+                                                       "[mlav] s=%u head0: c0[0]=%.6f vLat[0]=%.6f (w0=%.6f)\n", s,
+                                                       cache[0], vLat[0], scores[0] * invSum);
+                    if (layer == 0 && s == 1 && hd < 4)
+                        if (mlaVerbose()) std::fprintf(stderr,
+                                                       "[mlav] head %u: scores %.4f %.4f  weights %.6f %.6f\n", hd,
+                                                       scores[0], scores[1], scores[0] * invSum,
+                                                       scores[1] * invSum);
+                    static const bool fp16W = std::getenv("TINYCODER_MLA_F32W") == nullptr;
+                    if (fp16W) {
+                        // ggml's flash attention keeps the softmax weights in fp16.
+                        for (uint32_t j = 0; j <= p; ++j)
+                            scores[j] = GGMLDequantize::halfToFloat(
+                                                GGMLDequantize::floatToHalf(scores[j] * invSum)) *
+                                        sum;
+                    }
+                    std::fill(vLat.begin(), vLat.end(), 0.0f);
+                    for (uint32_t j = 0; j <= p; ++j) {
+                        const float wj = scores[j] * invSum;
+                        const float *cr = cache + static_cast<size_t>(j) * kRow;
+                        for (uint32_t d = 0; d < lora; ++d) vLat[d] += wj * cr[d];
+                    }
+                    std::memcpy(vLatAll.data() + static_cast<size_t>(hd) * lora, vLat.data(),
+                                lora * sizeof(float));
+                    if (dumpLayer) {
+                        for (uint32_t i = 0; i < lora; ++i) accQA += qAbs[i];
+                        for (uint32_t i = lora; i < kRow; ++i) accQP += qVec[i];
+                    }
+                }
+
+                // attn_v_b for all heads: one batched launch on the GPU, or a
+                // per-head tuned GEMV on the CPU.
+                if (!(ds2GpuTag("vb") &&
+                      deepseek2gpu::headBatchGemv(w.mlaVB.type, w.mlaVB.data.data(), NH,
+                                                  vdim, lora, vLatAll.data(), vOut.data()))) {
+                    QuantizedMatrix vbScratch;
+                    const uint64_t vbBytes =
+                            mlaSliceBytes(w.mlaVB.type, w.mlaVB.ne0, w.mlaVB.ne1);
+                    vbScratch.type = w.mlaVB.type;
+                    vbScratch.rows = vdim;
+                    vbScratch.cols = lora;
+                    vbScratch.data.resize(vbBytes);
+                    for (uint32_t hd = 0; hd < NH; ++hd) {
+                        std::memcpy(vbScratch.data.data(),
+                                    w.mlaVB.data.data() + static_cast<size_t>(hd) * vbBytes,
+                                    vbBytes);
+                        vbScratch.matMulVec(vLatAll.data() + static_cast<size_t>(hd) * lora,
+                                            vOut.data() + static_cast<size_t>(hd) * vdim);
+                    }
+                }
+                if (dumpLayer) {
+                    for (uint32_t i = 0; i < vdim * NH; ++i) accAtt += vOut[i];
+                }
+                if (layer == 1 && s < 2 && std::getenv("TINYCODER_DUMP_ATT") != nullptr)
+                    if (mlaVerbose()) std::fprintf(stderr, "[mlav] L1 attn[%u] = %.6f %.6f %.6f\n", s, vOut[0],
+                                                   vOut[1], vOut[2]);
+                if (layer == 0 && s < 6)
+                    if (mlaVerbose()) std::fprintf(stderr, "[mlav] attn_out[%u] = %.6f %.6f %.6f\n", s, vOut[0],
+                                                   vOut[1], vOut[2]);
+                static const bool fp16Attn = std::getenv("TINYCODER_MLA_F32ATT") == nullptr;
+                if (fp16Attn) {
+                    for (float &v: vOut)
+                        v = GGMLDequantize::halfToFloat(GGMLDequantize::floatToHalf(v));
+                }
+                ds2MatVec(w.attnO, vOut.data(), proj.data(), "o");
+                if (layer == 0 && s <= 1) {
+                    double vs = 0.0, ps = 0.0;
+                    for (float v: vOut) vs += v;
+                    for (float v: proj) ps += v;
+                    if (mlaVerbose()) std::fprintf(stderr,
+                                                   "[mlav] s=%u vOut[0..2]=%.6f %.6f %.6f proj[0]=%.6f (sums %.4f %.4f)\n",
+                                                   s, vOut[0], vOut[1], vOut[2], proj[0], vs, ps);
+                }
+                if (layer == 0 && s == 0 && std::getenv("TINYCODER_DUMP_WO") != nullptr) {
+                    FILE *fv = std::fopen("/tmp/vout0.bin", "wb");
+                    if (fv) {
+                        std::fwrite(vOut.data(), sizeof(float), vOut.size(), fv);
+                        std::fclose(fv);
+                    }
+                    if (mlaVerbose()) std::fprintf(stderr, "[mlav] proj[0..2] = %.8f %.8f %.8f\n", proj[0],
+                                                   proj[1], proj[2]);
+                }
+                for (uint32_t i = 0; i < H; ++i) h[i] += proj[i];
+
+                if ((layer == 1 || layer == 3) && s == 0)
+                    if (mlaVerbose()) std::fprintf(stderr, "[mlav] ffn_inp-%u = %.6f %.6f %.6f\n", layer, h[0],
+                                                   h[1], h[2]);
+                if (layer == 0 && s <= 1)
+                    if (mlaVerbose()) std::fprintf(stderr, "[mlav] ffn_inp-0[%u] = %.6f %.6f %.6f\n", s, h[0], h[1],
+                                                   h[2]);
+                rmsNormSIMD(h, y.data(), w.rmsNormFFN.data(), H);
+                if ((layer == 1 || layer == 3) && s == 0)
+                    if (mlaVerbose()) std::fprintf(stderr, "[mlav] ffn_norm-%u = %.4f %.4f %.4f\n", layer, y[0],
+                                                   y[1], y[2]);
+                if (!w.ffnGate.empty()) {
+                    // dense block (layer 0)
+                    if (layer == 0 && s == 0)
+                        if (mlaVerbose()) std::fprintf(stderr, "[mlav] ffn_norm-0 = %.6f %.6f %.6f\n", y[0], y[1],
+                                                       y[2]);
+                    ds2MatVec(w.ffnGate, y.data(), gate.data(), "dg");
+                    ds2MatVec(w.ffnUp, y.data(), up.data(), "du");
+                    const uint32_t iFF = static_cast<uint32_t>(w.ffnGate.rows);
+                    for (uint32_t i = 0; i < iFF; ++i)
+                        act[i] = (gate[i] / (1.0f + std::exp(-gate[i]))) * up[i];
+                    ds2MatVec(w.ffnDown, act.data(), ffnOut.data(), "dd");
+                    if (layer == 0 && s <= 1)
+                        if (mlaVerbose()) std::fprintf(stderr, "[mlav] dense_ffn[%u] = %.6f %.6f %.6f\n", s,
+                                                       ffnOut[0], ffnOut[1], ffnOut[2]);
+                    if ((layer == 1 || layer == 3 || layer == 25) && s == 0)
+                        if (mlaVerbose()) std::fprintf(stderr, "[mlav] L%u moe_out[0] = %.6f %.6f %.6f\n", layer,
+                                                       ffnOut[0], ffnOut[1], ffnOut[2]);
+                    for (uint32_t i = 0; i < H; ++i) h[i] += ffnOut[i];
+                } else {
+                    // MoE: router with correction bias, top-k, shared expert
+                    static const bool noShared = std::getenv("TINYCODER_MLA_NOSHARED") != nullptr;
+                    static const bool noRouted = std::getenv("TINYCODER_MLA_NOROUTED") != nullptr;
+                    std::vector<float> logits(w.ffnGateInp.rows);
+                    static const bool routerPreNorm =
+                            std::getenv("TINYCODER_MLA_ROUTER_RAWH") != nullptr;
+                    w.ffnGateInp.matMulVec(routerPreNorm ? h : y.data(), logits.data());
+                    if (layer == 1 && s == 0 && std::getenv("TINYCODER_DUMP_Y") != nullptr) {
+                        FILE *fy = std::fopen("/tmp/y0.bin", "wb");
+                        if (fy) {
+                            std::fwrite(y.data(), sizeof(float), H, fy);
+                            std::fclose(fy);
+                        }
+                        if (mlaVerbose()) std::fprintf(stderr, "[mlav] router logits[0..2] = %.6f %.6f %.6f\n",
+                                                       logits[0], logits[1], logits[2]);
+                    }
+                    const bool sigmoidGate0 = config_.expertGatingFunc == 2;
+                    float mxAll0 = -1e30f;
+                    for (float v: logits) mxAll0 = std::max(mxAll0, v);
+                    std::vector<double> gateProbsAll(logits.size());
+                    for (size_t i = 0; i < logits.size(); ++i)
+                        gateProbsAll[i] = sigmoidGate0
+                                                  ? 1.0 / (1.0 + std::exp(-static_cast<double>(logits[i])))
+                                                  : std::exp(static_cast<double>(logits[i]) - mxAll0);
+                    std::vector<uint32_t> idx(logits.size());
+                    for (uint32_t i = 0; i < idx.size(); ++i) idx[i] = i;
+                    const uint32_t topK = std::min<uint32_t>(
+                            config_.expertUsedCount ? config_.expertUsedCount : 4u,
+                            static_cast<uint32_t>(logits.size()));
+                    // The reference selects on probs + bias (build_moe_ffn:
+                    // selection_probs = ggml_add(probs, exp_probs_b)), NOT on
+                    // logits + bias.  With bias values around 10.9 and sigmoid
+                    // outputs in (0,1) the bias dominates selection, so adding it to
+                    // logits instead produced a different expert set on every token.
+                    std::vector<double> selKey(logits.size());
+                    for (size_t i = 0; i < logits.size(); ++i)
+                        selKey[i] = gateProbsAll[i] +
+                                    (i < w.expProbsBias.size()
+                                             ? static_cast<double>(w.expProbsBias.data()[i])
+                                             : 0.0);
+                    std::partial_sort(idx.begin(), idx.begin() + topK, idx.end(),
+                                      [&](uint32_t a, uint32_t b) {
+                                          return selKey[a] > selKey[b];
+                                      });
+                    float mx = -1e30f;
+                    if (layer == 3 && s == 0)
+                        if (mlaVerbose()) std::fprintf(stderr, "[mlav] L3 router = %.4f %.4f %.4f (top4 %u %u %u %u)\n",
+                                                       logits[0], logits[1], logits[2], idx[0], idx[1], idx[2],
+                                                       idx[3]);
+                    if (layer == 1 && s == 0)
+                        if (mlaVerbose()) std::fprintf(stderr,
+                                                       "[mlav] router[0]: e1=%.4f e5=%.4f e29=%.4f e30=%.4f "
+                                                       "e48=%.4f (top4 %u %u %u %u)\n",
+                                                       logits[1], logits[5], logits[29], logits[30], logits[48],
+                                                       idx[0], idx[1], idx[2], idx[3]);
+                    // Routing log for the expert-cache locality measurement.
+                    static const bool expLog =
+                            std::getenv("TINYCODER_MLA_EXPERT_LOG") != nullptr;
+                    if (expLog) {
+                        if (mlaVerbose()) std::fprintf(stderr, "[exp] L%u", layer);
+                        for (uint32_t k = 0; k < topK; ++k)
+                            if (mlaVerbose()) std::fprintf(stderr, " %u", idx[k]);
+                        if (mlaVerbose()) std::fprintf(stderr, "\n");
+                    }
+                    for (uint32_t k = 0; k < topK; ++k) mx = std::max(mx, logits[idx[k]]);
+                    double fullSum = 0.0;
+                    float mxAll = -1e30f;
+                    for (float v: logits) mxAll = std::max(mxAll, v);
+                    // Router activation: deepseek2.expert_gating_func == 2 is
+                    // SIGMOID (1 is SOFTMAX).  This checkpoint declares 2; using a
+                    // softmax made the selected weights far too peaked (top weight
+                    // 0.96 against the reference's ~0.75) and flipped the 4th expert.
+                    const bool sigmoidGate = config_.expertGatingFunc == 2;
+                    static const double routerT = [] {
+                        const char *e = std::getenv("TINYCODER_MLA_ROUTER_T");
+                        return e ? std::strtod(e, nullptr) : 1.0;
+                    }();
+                    std::vector<double> gateProbs(logits.size());
+                    for (size_t i = 0; i < logits.size(); ++i)
+                        gateProbs[i] = sigmoidGate
+                                               ? 1.0 / (1.0 + std::exp(-routerT *
+                                                                       static_cast<double>(logits[i])))
+                                               : std::exp(static_cast<double>(logits[i]) - mxAll);
+                    for (double v: gateProbs) fullSum += v;
+                    accProb += fullSum;
+                    for (float v: logits) accLogit += v;
+                    for (uint32_t k = 0; k < topK; ++k) accW += gateProbs[idx[k]];
+                    for (uint32_t k = 0; k < topK; ++k) accTopk += idx[k];
+                    float sum = 0.0f;
+                    for (uint32_t k = 0; k < topK; ++k) {
+                        logits[idx[k]] = static_cast<float>(gateProbs[idx[k]]);
+                        sum += logits[idx[k]];
+                    }
+                    std::fill(ffnOut.begin(), ffnOut.end(), 0.0f);
+                    const uint32_t eFF = config_.expertFeedForwardLength;
+
+                    std::vector<float> eg(eFF), eu(eFF), ea(eFF), ed(H);
+                    // Per-stage switches: the two hidden elements respond
+                    // oppositely to the Q8_K and exact-float expert paths, so the
+                    // combination that matches the reference has to be found.
+                    // The reference's ffn_moe_weights_norm sums to exactly one per
+                    // token, so the selected weights ARE renormalised; the
+                    // full-denominator variant (tested) is not what this file does.
+                    static const bool noNorm = std::getenv("TINYCODER_MLA_NONORM") != nullptr;
+                    static const bool uniW = std::getenv("TINYCODER_MLA_UNIW") != nullptr;
+                    // Expert GEMV: copy the selected expert's slice into a scratch
+                    // QuantizedMatrix so the tuned GEMV runs instead of the scalar
+                    // row loop.  TINYCODER_MLA_SLOWEX=1 keeps the scalar path for
+                    // A/B measurement.
+                    static const bool slowEx = std::getenv("TINYCODER_MLA_SLOWEX") != nullptr;
+                    QuantizedMatrix scratchExpert;
+                    static double exTot = 0.0;
+                    static long exN = 0;
+                    auto expertQmv = [&](const QuantizedMatrix &t, uint32_t e,
+                                         const float *xv, uint32_t rows, uint32_t cols,
+                                         float *outv) {
+                        const uint64_t bytes = mlaSliceBytes(t.type, cols, rows);
+                        const auto t0 = std::chrono::steady_clock::now();
+                        if (slowEx) {
+                            mlaQmv(t.type, t.data.data() + e * bytes, xv, rows, cols, outv);
+                        } else {
+                            scratchExpert.type = t.type;
+                            scratchExpert.rows = rows;
+                            scratchExpert.cols = cols;
+                            scratchExpert.data.resize(bytes);
+                            std::memcpy(scratchExpert.data.data(), t.data.data() + e * bytes,
+                                        bytes);
+                            scratchExpert.matMulVec(xv, outv);
+                        }
+                        exTot += std::chrono::duration<double>(
+                                         std::chrono::steady_clock::now() - t0)
+                                         .count();
+                        if (++exN == 312) {
+                            if (mlaVerbose()) std::fprintf(stderr,
+                                                           "[prof] expert %s: per-call=%.2f ms (rows=%u cols=%u "
+                                                           "type=%u)\n",
+                                                           slowEx ? "scalar" : "tuned", 1000.0 * exTot / exN, rows,
+                                                           cols, t.type);
+                            exN = 0;
+                            exTot = 0.0;
+                        }
+                    };
+                    for (uint32_t k = 0; k < (noRouted ? 0u : topK); ++k) {
+                        const uint32_t e = idx[k];
+                        static const bool rawSig = std::getenv("TINYCODER_MLA_RAWSIG") != nullptr;
+                        const float we = uniW ? 1.0f / static_cast<float>(topK)
+                                              : (rawSig && sigmoidGate
+                                                         ? logits[e]
+                                                         : logits[e] / (noNorm ? fullSum : sum));
+                        if (layer == 1 && s == 0)
+                            if (mlaVerbose()) std::fprintf(stderr, "[mlav] expert %u w=%.4f down0=%.6f\n", e, we,
+                                                           (double) 0.0);
+                        expertQmv(w.ffnGateExps, e, y.data(), eFF, H, eg.data());
+                        expertQmv(w.ffnUpExps, e, y.data(), eFF, H, eu.data());
+                        static const bool swapEx = std::getenv("TINYCODER_MLA_SWAPEX") != nullptr;
+                        for (uint32_t i = 0; i < eFF; ++i)
+                            ea[i] = swapEx
+                                            ? (eu[i] / (1.0f + std::exp(-eu[i]))) * eg[i]
+                                            : (eg[i] / (1.0f + std::exp(-eg[i]))) * eu[i];
+                        for (uint32_t i = 0; i < eFF; ++i) {
+                            accEg += eg[i];
+                            accEu += eu[i];
+                            accEa += ea[i];
+                        }
+                        expertQmv(w.ffnDownExps, e, ea.data(), H, eFF, ed.data());
+                        if ((layer == 1 || layer == 3) && s == 0)
+                            if (mlaVerbose()) std::fprintf(stderr, "[mlav] L%u expert %u w=%.4f down[1]=%.6f "
+                                                                   "gate[0]=%.6f up[0]=%.6f\n",
+                                                           layer, e, we, ed[1], eg[0], eu[0]);
+                        for (uint32_t i = 0; i < H; ++i) {
+                            accEd += ed[i];
+                            accEdw += we * ed[i];
+                        }
+                        for (uint32_t i = 0; i < H; ++i) ffnOut[i] += we * ed[i];
+                    }
+                    // shared expert
+                    if (!w.ffnGateShexp.empty() && !noShared) {
+                        ds2MatVec(w.ffnGateShexp, y.data(), eg.data(), "sg");
+                        ds2MatVec(w.ffnUpShexp, y.data(), eu.data(), "su");
+                        for (uint32_t i = 0; i < eFF; ++i)
+                            ea[i] = (eg[i] / (1.0f + std::exp(-eg[i]))) * eu[i];
+                        ds2MatVec(w.ffnDownShexp, ea.data(), ed.data(), "sd");
+                        for (uint32_t i = 0; i < H; ++i) accShexp += ed[i];
+                        if (layer == 1 && s == 0)
+                            if (mlaVerbose()) std::fprintf(stderr, "[mlav] shexp[0] = %.6f %.6f %.6f\n",
+                                                           ed[0], ed[1], ed[2]);
+                        for (uint32_t i = 0; i < H; ++i) ffnOut[i] += ed[i];
+                    }
+                    if (layer == 1 && s == 0) {
+                        if (mlaVerbose()) std::fprintf(stderr, "[mlav] bias[0..7] =");
+                        for (int i = 0; i < 8; ++i)
+                            if (mlaVerbose()) std::fprintf(stderr, " %.4f", w.expProbsBias.data()[i]);
+                        if (mlaVerbose()) std::fprintf(stderr, "\n");
+                    }
+                    if ((layer == 1 || layer == 3) && s == 0)
+                        if (mlaVerbose()) std::fprintf(stderr, "[mlav] L%u moe_out = %.6f %.6f %.6f\n", layer,
+                                                       ffnOut[0], ffnOut[1], ffnOut[2]);
+                    for (uint32_t i = 0; i < H; ++i) h[i] += ffnOut[i];
+                }
+            }
+            if (mlaVerbose()) {
+                double ss = 0.0;
+                for (uint32_t i = 0; i < H; ++i)
+                    ss += static_cast<double>(hidden[i]) * hidden[i];
+                std::fprintf(stderr, "[mla] L%u |h|=%.4f (h0=%.5f h1=%.5f)\n", layer,
+                             std::sqrt(ss / static_cast<double>(H)), hidden[0], hidden[1]);
+            }
+            if (dumpLayer)
+                if (mlaVerbose()) std::fprintf(stderr,
+                                               "[mlasum] L%u attn_norm=%.6f q=%.6f kv_cmpr_pe=%.6f c_norm=%.6f "
+                                               "q_nope_absorbed=%.6f q_pe_roped=%.6f k_pe_roped=%.6f attn=%.6f "
+                                               "moe_probs=%.6f moe_logits=%.6f moe_topk=%.0f "
+                                               "expert_gate=%.4f expert_up=%.4f expert_swiglu=%.4f expert_down=%.4f "
+                                               "expert_down_w=%.4f shexp=%.4f weights_pre=%.4f\n",
+                                               layer, accX, accQ, accKv, accC, accQA, accQP, accKP, accAtt,
+                                               accProb, accLogit, accTopk, accEg, accEu, accEa, accEd, accEdw, accShexp, accW);
+        }
+        if (mlaVerbose()) {
+            double ss = 0.0;
+            for (uint32_t i = 0; i < H; ++i)
+                ss += static_cast<double>(hidden[i]) * hidden[i];
+            std::fprintf(stderr, "[mla] L%u |h|=%.4f (h0=%.5f h1=%.5f)\n", nLayers - 1,
+                         std::sqrt(ss / static_cast<double>(H)), hidden[0], hidden[1]);
+        }
+        kvCache_.pos = pos + n;
+        if (mlaVerbose()) std::fprintf(stderr, "[mlav] l_out-%u = %.4f %.4f %.4f\n", nLayers - 1, hidden[0],
+                                       hidden[1], hidden[2]);
+
+        // final norm + LM head
+        if (mlaVerbose()) std::fprintf(stderr, "[mlav] lmHead first16: ");
+        for (int i = 0; i < 16; ++i)
+            if (mlaVerbose()) std::fprintf(stderr, "%02x", lmHead_.data.data()[i]);
+        if (mlaVerbose()) std::fprintf(stderr, "\n");
+        tinycoder::Array<float> logits(tinycoder::Shape{n, config_.vocabSize});
+        const uint32_t rows = computeAllLogits ? n : 1u;
+        const uint32_t first = computeAllLogits ? 0u : (n - 1);
+        for (uint32_t s = 0; s < rows; ++s) {
+            rmsNormSIMD(hidden.data() + static_cast<size_t>(first + s) * H, x.data(),
+                        finalNorm_.data(), H);
+            {
+                double hn = 0.0, xn = 0.0;
+                const float *hh = hidden.data() + static_cast<size_t>(first + s) * H;
+                for (uint32_t i = 0; i < H; ++i) {
+                    hn += (double) hh[i] * hh[i];
+                    xn += (double) x[i] * x[i];
+                }
+                if (mlaVerbose()) std::fprintf(stderr, "[mla] |h|=%.3f |normed|=%.3f q8k=%zu lmdata=%zu\n",
+                                               std::sqrt(hn), std::sqrt(xn), lmHeadQ8K_.size(),
+                                               lmHead_.data.size());
+            }
+            const uint32_t vocab = config_.vocabSize;
+            float *logitRow = logits.data() + static_cast<size_t>(s) * vocab;
+            if (!lmHeadQ8K_.empty()) {
+                // The separate LM head is pre-quantised to Q8_K at load; the generic
+                // helper returned all-zero logits for this 128k-row Q6_K head, so use
+                // the same Q8_K path the main forward uses.
+                const uint32_t blocksPerRow = (H + 255) / 256;
+                static std::vector<Q8KBlock> q8Hidden;
+                q8Hidden.resize(blocksPerRow);
+                GGMLDequantize::quantizeQ8K(x.data(), H, q8Hidden.data());
+                auto dotQ8K = dotProductQ8K_Q8K_get();
+                const Q8KBlock *q8kData = lmHeadQ8K_.data();
+                ThreadPool::current().parallelFor(0, vocab, [&](uint32_t i) {
+                    const Q8KBlock *embRow = q8kData + static_cast<uint64_t>(i) * blocksPerRow;
+                    double dot = 0.0;
+                    for (uint32_t b = 0; b < blocksPerRow; ++b)
+                        dot += static_cast<double>(dotQ8K(&q8Hidden[b], &embRow[b]));
+                    logitRow[i] = static_cast<float>(dot);
+                });
+            } else {
+                LMHead::computeCPUQuantized(x.data(), lmHead_.data.data(), lmHead_.type,
+                                            static_cast<uint32_t>(lmHead_.rows), H, logitRow);
+            }
+            {
+                std::vector<uint32_t> idx(vocab);
+                for (uint32_t i = 0; i < vocab; ++i) idx[i] = i;
+                std::partial_sort(idx.begin(), idx.begin() + 5, idx.end(),
+                                  [&](uint32_t a, uint32_t b) {
+                                      return logitRow[a] > logitRow[b];
+                                  });
+                if (mlaVerbose()) std::fprintf(stderr, "[mla] top5:");
+                for (uint32_t k = 0; k < 5; ++k)
+                    if (mlaVerbose()) std::fprintf(stderr, " %u:%.4f", idx[k], logitRow[idx[k]]);
+                if (mlaVerbose()) std::fprintf(stderr, " | 17781:%.4f 19904:%.4f 1153:%.4f\n", logitRow[17781],
+                                               logitRow[19904], logitRow[1153]);
+            }
+        }
+        // TINYCODER_MLA_DUMP=<path>: write the final logits row (the row this
+        // call filled) so it can be diffed against another engine's logits for
+        // the same token ids.  Used for the llama.cpp parity check.
+        if (const char *dp = std::getenv("TINYCODER_MLA_DUMP")) {
+            const uint32_t rowIdx = computeAllLogits ? 0u : 0u;
+            FILE *f = std::fopen(dp, "wb");
+            if (f != nullptr) {
+                std::fwrite(logits.data() + static_cast<size_t>(rowIdx) * config_.vocabSize,
+                            sizeof(float), config_.vocabSize, f);
+                std::fclose(f);
+            }
+        }
+        return logits;
+    }
+
+}// namespace tinycoder

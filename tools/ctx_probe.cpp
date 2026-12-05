@@ -1,3 +1,27 @@
+/*
+ ⚡ TinyCoder AI
+
+ Copyright (c) 2026 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
+
+ Permission is hereby granted, free of charge, to any person obtaining a copy
+ of this software and associated documentation files (the "Software"), to deal
+ in the Software without restriction, including without limitation the rights
+ to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ copies of the Software, and to permit persons to whom the Software is
+ furnished to do so, subject to the following conditions:
+
+ The above copyright notice and this permission notice shall be included in all
+ copies or substantial portions of the Software.
+
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ SOFTWARE.
+*/
+
 // ctx_probe.cpp
 //
 // Needle-in-a-haystack probe for the context window.
@@ -35,23 +59,23 @@
 
 namespace {
 
-constexpr const char *kCode = "pineapple-7731";
+    constexpr const char *kCode = "pineapple-7731";
 
-std::string fillerLine(int32_t i) {
-    char buf[128];
-    // Deliberately varied: an identical line repeated 3600 times collapses a
-    // weak (ternary 2-bit) model into an immediate EOS -- Bonsai-2-27B answered
-    // "pineapple-7731" at 86 tokens and emitted only `|im_end|` at 3600 with the
-    // old constant filler, in BOTH the f32 and the int8 store, i.e. the prompt
-    // was the problem and not the KV path.
-    std::snprintf(buf, sizeof(buf),
-                  "Record %06d: maintenance log, unit %d, batch %d, shift %d, "
-                  "checked, no action taken.",
-                  i, i % 7 + 1, i % 13 + 1, i % 3 + 1);
-    return std::string(buf) + "\n";
-}
+    std::string fillerLine(int32_t i) {
+        char buf[128];
+        // Deliberately varied: an identical line repeated 3600 times collapses a
+        // weak (ternary 2-bit) model into an immediate EOS -- Bonsai-2-27B answered
+        // "pineapple-7731" at 86 tokens and emitted only `|im_end|` at 3600 with the
+        // old constant filler, in BOTH the f32 and the int8 store, i.e. the prompt
+        // was the problem and not the KV path.
+        std::snprintf(buf, sizeof(buf),
+                      "Record %06d: maintenance log, unit %d, batch %d, shift %d, "
+                      "checked, no action taken.",
+                      i, i % 7 + 1, i % 13 + 1, i % 3 + 1);
+        return std::string(buf) + "\n";
+    }
 
-}  // namespace
+}// namespace
 
 int main(int argc, char **argv) {
     const char *modelPath = nullptr;
@@ -134,7 +158,7 @@ int main(int argc, char **argv) {
     const std::string tail =
             "Question: repeat the first line of this document verbatim.\nFirst line: ";
     const int32_t perLine = std::max(1, static_cast<int32_t>(
-                                             model.tokenize(fillerLine(0)).size()));
+                                                model.tokenize(fillerLine(0)).size()));
     std::string prompt = head;
     const int32_t headToks = static_cast<int32_t>(model.tokenize(head + tail).size());
     // Two lines of slack: the per-line token count varies with the digits in the
@@ -149,7 +173,7 @@ int main(int argc, char **argv) {
     // Shrink until it fits: a prompt that does not fit its own granted window
     // must not be mistaken for a broken window.
     for (int32_t guard = 0; guard < 8 && static_cast<int32_t>(toks.size()) > window &&
-                           lines > 0;
+                            lines > 0;
          ++guard) {
         lines = std::max(0, lines - 8);
         prompt = head;

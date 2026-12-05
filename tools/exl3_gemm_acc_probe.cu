@@ -1,4 +1,28 @@
 /*
+ ⚡ TinyCoder AI
+
+ Copyright (c) 2026 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
+
+ Permission is hereby granted, free of charge, to any person obtaining a copy
+ of this software and associated documentation files (the "Software"), to deal
+ in the Software without restriction, including without limitation the rights
+ to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ copies of the Software, and to permit persons to whom the Software is
+ furnished to do so, subject to the following conditions:
+
+ The above copyright notice and this permission notice shall be included in all
+ copies or substantial portions of the Software.
+
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ SOFTWARE.
+*/
+
+/*
  * exl3_gemm_acc_probe -- is fp16 accumulate actually 2x on this card?
  *
  * Times the EXL3 prefill GEMM exactly as GPUComputeForward::gemmExl3Batch
@@ -25,14 +49,14 @@
 #include <vector>
 #include <algorithm>
 
-#define CK(expr)                                                                     \
-    do {                                                                             \
-        cudaError_t e_ = (expr);                                                     \
-        if (e_ != cudaSuccess) {                                                     \
-            std::fprintf(stderr, "%s:%d %s -> %s\n", __FILE__, __LINE__, #expr,      \
-                         cudaGetErrorString(e_));                                    \
-            std::exit(1);                                                            \
-        }                                                                            \
+#define CK(expr)                                                                \
+    do {                                                                        \
+        cudaError_t e_ = (expr);                                                \
+        if (e_ != cudaSuccess) {                                                \
+            std::fprintf(stderr, "%s:%d %s -> %s\n", __FILE__, __LINE__, #expr, \
+                         cudaGetErrorString(e_));                               \
+            std::exit(1);                                                       \
+        }                                                                       \
     } while (0)
 
 static float clockGHz() {
@@ -99,12 +123,12 @@ int main(int argc, char **argv) {
     const int seq = 512;
     // The 27B's per-layer linear geometries (k x n), k = contraction length.
     const int shapes[][2] = {
-            {17408, 5120},  // ffn_down
-            {5120, 17408},  // ffn_gate / ffn_up
-            {5120, 10240},  // in_proj_qkv (recurrent layers)
-            {5120, 12288},  // attn_q (full-attention layers)
-            {6144, 5120},   // attn_output / out_proj
-            {5120, 1024},   // attn_k / attn_v
+            {17408, 5120},// ffn_down
+            {5120, 17408},// ffn_gate / ffn_up
+            {5120, 10240},// in_proj_qkv (recurrent layers)
+            {5120, 12288},// attn_q (full-attention layers)
+            {6144, 5120}, // attn_output / out_proj
+            {5120, 1024}, // attn_k / attn_v
     };
     const int nShapes = (int) (sizeof(shapes) / sizeof(shapes[0]));
     const size_t maxW = (size_t) 17408 * 17408;

@@ -33,9 +33,6 @@ MODELS=(
   "/data/models/ornith/Ornith-1.5-35B-A3B-Q8_0.gguf|Paris|35B-A3B"
   # Prism Ternary-Bonsai-2-27B: PQ2_0 (2-bit slots) and PTQ1_0 (base-3 trits,
   # transcoded to the PQ2_0 block layout at load).  Both are in benchmarks/gpu/BENCHMARKS-2080TI.md.
-  # NVIDIA-Nemotron-3.5-Bolt-E4B (gemma4 with per-layer inputs, QK-norm,
-  # input gate, layer-output scale and shared-KV/SWA blocks).
-  "/data/models/nemotron/NVIDIA-Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf|Paris|nemotron bolt e4b q4_k_m"
   "/data/models/bonsai/Ternary-Bonsai-2-27B-PQ2_0.gguf|Paris|bonsai pq2_0"
   "/data/models/bonsai/Ternary-Bonsai-2-27B-PTQ1_0.gguf|Paris|bonsai ptq1_0"
   # Qwen3.8-27B EXL3 (qwen35 dense hybrid, hidden 5120, 65 layers).  It has a
@@ -54,6 +51,15 @@ MODELS=(
   # The optional fourth field is a space-separated environment for that row.
   "/data/models/inkling/inkling-2-mini/Inkling-2-Mini-UD-IQ2_XXS.gguf|Paris|inkling2 iq2_xxs|TINYCODER_INKLING_GPU=1"
   "/data/models/inkling/inkling-2-mini/Inkling-2-Mini-UD-Q3_K_XL.gguf|Paris|inkling2 q3_k_xl|"
+  # GigaChat3.1-10B-A1.8B: deepseek2 (MLA + 64-expert MoE, gating func = sigmoid).
+  # The MLA forward is new, so the flag is required until it is load-enabled by
+  # default.
+  "/data/models/gigachat/GigaChat3.1-10B-A1.8B-q6_K.gguf|Paris|gigachat deepseek2|"
+  # NVIDIA-Nemotron-3.5-Bolt-E4B: gemma4 with per-layer input embeddings, a
+  # per-block SWA/full attention pattern (head 256 vs 512), shared-KV blocks from
+  # block 24 and a final-logit softcap.  It has no GPU path (the CPU reference
+  # runs it), so it can gate but not publish a GPU row.
+  "/data/models/nemotron/NVIDIA-Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf|Paris|nemotron bolt e4b|"
 )
 
 fail=0

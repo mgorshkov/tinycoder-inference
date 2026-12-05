@@ -1,25 +1,25 @@
 /*
-⚡ TinyCoder AI
+ ⚡ TinyCoder AI
 
-Copyright (c) 2026 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
+ Copyright (c) 2026 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+ Permission is hereby granted, free of charge, to any person obtaining a copy
+ of this software and associated documentation files (the "Software"), to deal
+ in the Software without restriction, including without limitation the rights
+ to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ copies of the Software, and to permit persons to whom the Software is
+ furnished to do so, subject to the following conditions:
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+ The above copyright notice and this permission notice shall be included in all
+ copies or substantial portions of the Software.
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ SOFTWARE.
 */
 
 #include "ChatTemplateRenderer.hpp"
@@ -119,6 +119,57 @@ namespace tinycoder {
                     result += "<think>\n\n</think>\n\n";
                 }
             }
+            return result;
+        }
+
+        // GigaChat3.1 (deepseek2) carries a Jinja tool-rendering protocol that
+        // this engine cannot evaluate; rendering it produced 290 characters of
+        // raw macros and a nonsense continuation.  The reference CLI with -p
+        // sends the prompt as plain text and the model answers it directly
+        // ("The capital of France is Paris."), so do the same here.
+        if (config_.architecture == ARCH_DEEPSEEK2) {
+            std::string result;
+            for (const auto &msg: messages) {
+                if (!result.empty()) result += "\n";
+                result += msg.second;
+            }
+            if (std::getenv("TINYCODER_PROMPT_DBG") != nullptr)
+                std::fprintf(stderr, "[prompt] >>>%s<<<\n", result.c_str());
+            return result;
+        }
+
+        // Gemma4-family checkpoints in this collection carry a 20 KB Jinja
+        // template for a protocol this engine does not implement (`<|"|>`,
+        // `<|think|>`, `<|channel>thought ... <channel|>`, `<turn|>`) and their
+        // vocabulary has no `<start_of_turn>` / `<end_of_turn>` at all --
+        // emitting those markers produced literal text, then unused tokens,
+        // then an empty answer.  Send the question as plain text instead, which
+        // is what the reference CLI's -p does and what the model actually
+        // answers to: "The capital of France is **Paris**".
+        if (config_.architecture == ARCH_GEMMA4) {
+            // llama.cpp's built-in GEMMA template, which is the framing this
+            // checkpoint answers to: "<start_of_turn>user\n<system+question>
+            // <end_of_turn>\n<start_of_turn>model\n".  Gemma has no `system`
+            // role, so the system text is merged into the first user turn.  The
+            // markers are ordinary text in this vocabulary (they encode to 7
+            // and 6 pieces), not special tokens.
+            std::string systemText;
+            std::string result;
+            for (const auto &msg: messages) {
+                if (msg.first == "system") {
+                    systemText += msg.second;
+                    continue;
+                }
+                const std::string role =
+                        msg.first == "assistant" ? "model" : msg.first;
+                result += "<start_of_turn>" + role + "\n";
+                if (!systemText.empty() && role != "model") {
+                    result += systemText + "\n\n";
+                    systemText.clear();
+                }
+                result += msg.second + "<end_of_turn>\n";
+            }
+            if (addGenerationPrompt) result += "<start_of_turn>model\n";
             return result;
         }
 

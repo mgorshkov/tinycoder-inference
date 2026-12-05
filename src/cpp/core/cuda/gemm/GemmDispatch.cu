@@ -286,6 +286,14 @@ namespace tinycoder::gpu {
             p = nullptr;
             cap = 0;
             if (cudaMalloc(&p, need) != cudaSuccess) {
+                if (const char *dbg = std::getenv("TINYCODER_INT8_DBG"); dbg != nullptr) {
+                    size_t fr = 0, tot = 0;
+                    cudaMemGetInfo(&fr, &tot);
+                    std::fprintf(stderr,
+                                 "[int8] ensure(%zu B) failed: %s [%.0f MiB free]\n", need,
+                                 cudaGetErrorString(cudaGetLastError()), fr / 1048576.0);
+                }
+                cudaGetLastError();
                 p = nullptr;
                 return false;
             }
@@ -1369,6 +1377,127 @@ namespace tinycoder::gpu {
                 break;
             case kTypeIQ1S_:
                 gemvLaunchExpert4IQ1S(w, g_mvq, out, c, rows, idx, rp, s);
+                break;
+            default:
+                return false;
+        }
+        return checkCudaLaunch("int8 gemm/gemv launch") == cudaSuccess;
+    }
+
+    // ---- pre-quantized activation variants -------------------------------
+    //
+    // The decode graph runs six projections over the same normalized hidden row
+    // (q, kv_a, the routed gate/up and the shared expert's gate/up).  Each
+    // int8Gemv call re-quantizes that row; these entries let the caller
+    // quantize once and pay six launches instead of twelve.  Numerics are
+    // identical: same kernel, same Q8_1 buffer layout.
+    uint32_t int8GemvQuantRowBytes(uint32_t cols) {
+        const uint32_t colsPadded = (cols + 511u) & ~511u;
+        return (colsPadded / 32u) * 36u;
+    }
+
+    void int8GemvQuantize(const float *x, void *q81, uint32_t cols, uint32_t rows,
+                          void *stream) {
+        if (!int8GemmAvailable() || x == nullptr || q81 == nullptr || cols == 0 ||
+            rows == 0)
+            return;
+        const uint32_t colsPadded = (cols + 511u) & ~511u;
+        gemvLaunchQuantizeQ8F32(x, q81, static_cast<int>(cols),
+                                static_cast<int>(colsPadded), static_cast<int>(rows),
+                                stream);
+    }
+
+    bool int8GemvQ8(int type, const void *w, const void *q81, float *out,
+                    uint32_t rows, uint32_t cols, void *stream) {
+        if (!int8GemmAvailable() || w == nullptr || q81 == nullptr || rows == 0 ||
+            cols == 0)
+            return false;
+        if (type != kTypeQ4K_ && type != kTypeQ5K_ && type != kTypeQ6K_ &&
+            type != kTypeQ8_0_ && type != kTypeQ2K_ && type != kTypeQ3K_ &&
+            type != kTypeIQ2S_ && type != kTypeIQ2XS_ && type != kTypeIQ3S_ &&
+            type != kTypeIQ3XXS_)
+            return false;
+        if (type == kTypeQ6K_ && !q6kInt8Enabled()) return false;
+        cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+        const int c = static_cast<int>(cols);
+        const int r = static_cast<int>(rows);
+        const int strideY = static_cast<int>(int8GemvQuantRowBytes(cols) / 36u);
+        const int strideDst = r;
+        switch (type) {
+            case kTypeQ4K_:
+                gemvLaunchQ4KF32Plain(w, q81, out, c, r, strideY, strideDst, 1, s);
+                break;
+            case kTypeQ5K_:
+                gemvLaunchQ5KF32Plain(w, q81, out, c, r, strideY, strideDst, 1, s);
+                break;
+            case kTypeQ6K_:
+                gemvLaunchQ6KF32Plain(w, q81, out, c, r, strideY, strideDst, 1, s);
+                break;
+            case kTypeQ8_0_:
+                gemvLaunchQ80F32Plain(w, q81, out, c, r, strideY, strideDst, 1, s);
+                break;
+            case kTypeQ2K_:
+                gemvLaunchQ2KF32Plain(w, q81, out, c, r, strideY, strideDst, 1, s);
+                break;
+            case kTypeQ3K_:
+                gemvLaunchQ3KF32Plain(w, q81, out, c, r, strideY, strideDst, 1, s);
+                break;
+            case kTypeIQ2S_:
+                gemvLaunchIQ2SF32Plain(w, q81, out, c, r, strideY, strideDst, 1, s);
+                break;
+            case kTypeIQ2XS_:
+                gemvLaunchIQ2XSF32Plain(w, q81, out, c, r, strideY, strideDst, 1, s);
+                break;
+            case kTypeIQ3S_:
+                gemvLaunchIQ3SF32Plain(w, q81, out, c, r, strideY, strideDst, 1, s);
+                break;
+            case kTypeIQ3XXS_:
+                gemvLaunchIQ3XXSF32Plain(w, q81, out, c, r, strideY, strideDst, 1, s);
+                break;
+            default:
+                return false;
+        }
+        return checkCudaLaunch("int8 gemm/gemv launch") == cudaSuccess;
+    }
+
+    bool int8GemvExpertQ8(int type, const void *w, const void *q81, float *out,
+                          uint32_t rowsPer, uint32_t cols, const int32_t *idx,
+                          uint32_t nUsed, uint32_t xStride, void *stream) {
+        if (!int8GemmAvailable() || w == nullptr || q81 == nullptr ||
+            rowsPer == 0 || cols == 0 || nUsed == 0 || idx == nullptr)
+            return false;
+        if (xStride != 0 && xStride != cols) return false;
+        if (type == kTypeQ6K_ && !q6kInt8Enabled()) return false;
+        const uint32_t colsPadded = (cols + 511u) & ~511u;
+        cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+        const int strideY = (xStride == 0) ? 0 : static_cast<int>(colsPadded / 32u);
+        const int rows = static_cast<int>(rowsPer * nUsed);
+        const int c = static_cast<int>(cols);
+        const int rp = static_cast<int>(rowsPer);
+        switch (type) {
+            case kTypeQ4K_:
+                gemvLaunchExpertQ4K(w, q81, out, c, rows, strideY, idx, rp, s);
+                break;
+            case kTypeQ5K_:
+                gemvLaunchExpertQ5K(w, q81, out, c, rows, strideY, idx, rp, s);
+                break;
+            case kTypeQ6K_:
+                gemvLaunchExpertQ6K(w, q81, out, c, rows, strideY, idx, rp, s);
+                break;
+            case kTypeQ8_0_:
+                gemvLaunchExpertQ80(w, q81, out, c, rows, strideY, idx, rp, s);
+                break;
+            case kTypeIQ2S_:
+                gemvLaunchExpertIQ2S(w, q81, out, c, rows, strideY, idx, rp, s);
+                break;
+            case kTypeIQ2XS_:
+                gemvLaunchExpertIQ2XS(w, q81, out, c, rows, strideY, idx, rp, s);
+                break;
+            case kTypeIQ3S_:
+                gemvLaunchExpertIQ3S(w, q81, out, c, rows, strideY, idx, rp, s);
+                break;
+            case kTypeIQ3XXS_:
+                gemvLaunchExpertIQ3XXS(w, q81, out, c, rows, strideY, idx, rp, s);
                 break;
             default:
                 return false;

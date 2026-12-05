@@ -1,25 +1,25 @@
 /*
-⚡ TinyCoder AI
+ ⚡ TinyCoder AI
 
-Copyright (c) 2026 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
+ Copyright (c) 2026 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+ Permission is hereby granted, free of charge, to any person obtaining a copy
+ of this software and associated documentation files (the "Software"), to deal
+ in the Software without restriction, including without limitation the rights
+ to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ copies of the Software, and to permit persons to whom the Software is
+ furnished to do so, subject to the following conditions:
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+ The above copyright notice and this permission notice shall be included in all
+ copies or substantial portions of the Software.
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ SOFTWARE.
 */
 
 /**
@@ -676,13 +676,20 @@ TEST_P(SampleQuestionTest, AnswersQuestion) {
     const bool isInkling = ((cfg.architecture == ARCH_INKLING2 ||
                              cfg.architecture == ARCH_INKLING2_LOOP) &&
                             cfg.hiddenSize == 2304 && cfg.numLayers == 24);
-    // NVIDIA-Nemotron-3.5-Bolt-E4B: gemma4 with per-layer inputs, QK-norm,
-    // input gate, layer-output scale and shared-KV/SWA blocks.
+    // GigaChat3.1-10B-A1.8B: deepseek2 (MLA + MoE), hidden 1536, 26 blocks.
+    // Its question test must actually run rather than skip, or the row would
+    // have no gate at all.
+    const bool isGigaChat = (cfg.architecture == ARCH_DEEPSEEK2 &&
+                             cfg.hiddenSize == 1536 && cfg.numLayers == 26);
+    // NVIDIA-Nemotron-3.5-Bolt-E4B (gemma4 with per-layer input embeddings,
+    // per-block SWA/full head widths and shared-KV blocks): hidden 2560, 42
+    // blocks.  It answers "The capital of France is **Paris**." on the CPU path,
+    // so it joins the gate rather than skipping.
     const bool isNemotronBolt = (cfg.architecture == ARCH_GEMMA4 &&
                                  cfg.hiddenSize == 2560 && cfg.numLayers == 42);
     if (!isGptQwen025B && !isQwen25Coder7B && !isQwen25Coder15B &&
         !isQwen3527B && !isQwen354B && !isBonsai && !isQwen35MoE &&
-        !isOrnith9B && !isInkling && !isNemotronBolt) {
+        !isOrnith9B && !isInkling && !isGigaChat && !isNemotronBolt) {
         GTEST_SKIP() << "generation keyword assertions validated against the "
                         "IQ3_XXS Qwen2-0.5B and Qwen2.5-Coder-7B reference "
                         "models plus the Qwen3.6-27B (qwen35) model; loaded "
@@ -785,6 +792,7 @@ TEST_P(SampleQuestionTest, AnswersQuestion) {
     // ...") and emits EOS before the final code block.  For THIS checkpoint
     // only, accept the concept keyword from the preamble; every other model
     // still has to produce the code-output keyword.
+    std::fprintf(stderr, "[gen] >>>%s<<<\n", generatedText.c_str());
     std::string lowerOutput = generatedText;
     std::string lowerKeyword = qa.expectedKeyword;
     std::transform(lowerOutput.begin(), lowerOutput.end(), lowerOutput.begin(),
@@ -1448,3 +1456,26 @@ TEST_F(Qwen35Test, BatchVsSequentialCoherent) {
 // ---------------------------------------------------------------------------
 
 // Main function moved to ModelTestMain.cpp
+
+// GigaChat3.1 is a `deepseek2` (MLA) checkpoint the engine cannot run yet, but
+// its metadata must parse correctly before an MLA forward can be written
+// against it.  This pins the values the loader has to expose: 26 blocks, 32
+// heads of MLA width 192 over a 512-wide KV latent, and 64 experts (4 used).
+TEST(Deepseek2MetadataTest, ParsesMlaConfig) {
+    const std::string path =
+            "/data/models/gigachat/GigaChat3.1-10B-A1.8B-q6_K.gguf";
+    if (!std::filesystem::exists(path)) {
+        GTEST_SKIP() << "GigaChat checkpoint not present: " << path;
+    }
+    GGUFLoader loader;
+    ASSERT_TRUE(loader.loadMetadata(path));
+    const auto &cfg = loader.config();
+    EXPECT_EQ(cfg.architecture, ARCH_DEEPSEEK2);
+    EXPECT_EQ(cfg.numLayers, 26u);
+    EXPECT_EQ(cfg.hiddenSize, 1536u);
+    EXPECT_EQ(cfg.numAttentionHeads, 32u);
+    EXPECT_EQ(cfg.attentionKeyLengthMla, 192u);
+    EXPECT_EQ(cfg.kvLoraRank, 512u);
+    EXPECT_EQ(cfg.expertCount, 64u);
+    EXPECT_EQ(cfg.expertUsedCount, 4u);
+}

@@ -1,5 +1,5 @@
 /*
-⚡ TinyCoder AI
+ ⚡ TinyCoder AI
 
  Copyright (c) 2026 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
 
@@ -78,14 +78,14 @@ using tinycoder::SafetensorsReader;
 
 namespace {
 
-#define CKP(expr)                                                                     \
-    do {                                                                              \
-        cudaError_t e_ = (expr);                                                      \
-        if (e_ != cudaSuccess) {                                                      \
-            std::fprintf(stderr, "%s:%d cuda error %s\n", __FILE__, __LINE__,          \
-                         cudaGetErrorString(e_));                                     \
-            std::exit(2);                                                             \
-        }                                                                             \
+#define CKP(expr)                                                             \
+    do {                                                                      \
+        cudaError_t e_ = (expr);                                              \
+        if (e_ != cudaSuccess) {                                              \
+            std::fprintf(stderr, "%s:%d cuda error %s\n", __FILE__, __LINE__, \
+                         cudaGetErrorString(e_));                             \
+            std::exit(2);                                                     \
+        }                                                                     \
     } while (0)
 
     constexpr double kScale128 = 0.08838834764831845;// 1/sqrt(128)
@@ -343,7 +343,8 @@ int main(int argc, char **argv) {
     }
     int codebook = EXL3Codec::CB_3INST;
     if (st.find(base + ".mcg")) codebook = EXL3Codec::CB_MCG;
-    else if (st.find(base + ".mul1")) codebook = EXL3Codec::CB_MUL1;
+    else if (st.find(base + ".mul1"))
+        codebook = EXL3Codec::CB_MUL1;
 
     std::printf("tensor   %s\n", base.c_str());
     std::printf("geometry k=%u n=%u K=%u codebook=%d tileU16=%u  tag=%s\n", k, n, K,
@@ -451,8 +452,8 @@ int main(int argc, char **argv) {
                 s ^= s >> 7;
                 s ^= s << 17;
                 v[i] = static_cast<float>(static_cast<double>(s >> 11) /
-                                              static_cast<double>(1ull << 53) *
-                                              2.0 -
+                                                  static_cast<double>(1ull << 53) *
+                                                  2.0 -
                                           1.0);
             }
             addPat(rep == 0 ? "rand_a" : "rand_b", std::move(v));
@@ -576,9 +577,18 @@ int main(int argc, char **argv) {
                 double zmaxv = 0.0, gmaxv = 0.0, smaxv = 0.0;
                 int zi = -1, gi = -1, si = -1;
                 for (uint32_t i = 0; i < n; ++i) {
-                    if (std::fabs(zg[i]) > gmaxv) { gmaxv = std::fabs(zg[i]); gi = int(i); }
-                    if (std::fabs(yg[i]) > smaxv) { smaxv = std::fabs(yg[i]); si = int(i); }
-                    if (std::fabs(zref[i]) > zmaxv) { zmaxv = std::fabs(zref[i]); zi = int(i); }
+                    if (std::fabs(zg[i]) > gmaxv) {
+                        gmaxv = std::fabs(zg[i]);
+                        gi = int(i);
+                    }
+                    if (std::fabs(yg[i]) > smaxv) {
+                        smaxv = std::fabs(yg[i]);
+                        si = int(i);
+                    }
+                    if (std::fabs(zref[i]) > zmaxv) {
+                        zmaxv = std::fabs(zref[i]);
+                        zi = int(i);
+                    }
                 }
                 double direct = 0.0;
                 for (int i = 0; i < 128; ++i) {
@@ -598,7 +608,8 @@ int main(int argc, char **argv) {
                             }());
             }
             std::printf("      dbg |zref|=%.4f |zg|=%.4f |yref|=%.4f |yg|=%.4f "
-                        "involution_err=%.3e\n", std::sqrt(nz), std::sqrt(ng),
+                        "involution_err=%.3e\n",
+                        std::sqrt(nz), std::sqrt(ng),
                         std::sqrt(ny), std::sqrt(nyg), rt);
             std::printf("      dbg rms(what)=%.4f rms(xh)=%.4f z[0..3]=%.6f %.6f %.6f "
                         "%.6f | yref[0]=%.6f yg[0]=%.6f | zg[0..1]=%.6f %.6f\n",

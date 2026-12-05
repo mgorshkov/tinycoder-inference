@@ -1,25 +1,25 @@
 /*
-⚡ TinyCoder AI
+ ⚡ TinyCoder AI
 
-Copyright (c) 2026 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
+ Copyright (c) 2026 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+ Permission is hereby granted, free of charge, to any person obtaining a copy
+ of this software and associated documentation files (the "Software"), to deal
+ in the Software without restriction, including without limitation the rights
+ to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ copies of the Software, and to permit persons to whom the Software is
+ furnished to do so, subject to the following conditions:
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+ The above copyright notice and this permission notice shall be included in all
+ copies or substantial portions of the Software.
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ SOFTWARE.
 */
 
 #pragma once
@@ -46,6 +46,9 @@ namespace tinycoder {
     // loop_res_query / loop_kv_res_query rows).  Both are accepted.
     static constexpr const char *ARCH_INKLING2 = "inkling2";
     static constexpr const char *ARCH_INKLING2_LOOP = "inkling2_loop";
+    // DeepSeek-V2 style MLA attention (GigaChat3.1): recognised so the loader
+    // can name what is missing instead of reporting an unknown architecture.
+    static constexpr const char *ARCH_DEEPSEEK2 = "deepseek2";
 
     /// @brief Check if an architecture string is supported.
     inline bool isSupportedArchitecture(const std::string &arch) {
@@ -54,7 +57,8 @@ namespace tinycoder {
                arch == ARCH_QWEN35MOE ||
                arch == ARCH_QWEN35 ||
                arch == ARCH_INKLING2 ||
-               arch == ARCH_INKLING2_LOOP;
+               arch == ARCH_INKLING2_LOOP ||
+               arch == ARCH_DEEPSEEK2;
     }
 
     /// @brief Check if a model name is in the supported list.
@@ -110,12 +114,26 @@ namespace tinycoder {
         /// before load, or it arrives through tc_engine_load's max_seq_len.
         uint32_t maxSeqLen = 0;
         float ropeTheta = 1000000.0f;
+        // Gemma4 declares a second base for its sliding-window blocks
+        // (rope.freq_base_swa).  Using one base for both makes the 35 SWA
+        // blocks rotate at the wrong frequencies -- the whole model is then
+        // correct except for the answer.
+        float ropeThetaSwa = 0.0f;
+        float ropeThetaForLayer(uint32_t layer) const {
+            if (ropeThetaSwa <= 0.0f) return ropeTheta;
+            const bool swa = layer < swaPattern.size() && swaPattern[layer];
+            return swa ? ropeThetaSwa : ropeTheta;
+        }
         uint32_t headDim = 128;// hiddenSize / numAttentionHeads
 
         // Gemma4-specific parameters
-        float finalLogitSoftcapping = 0.0f;  // 0 = disabled
-        uint32_t expertCount = 0;            // 0 = dense (non-MoE)
-        uint32_t expertUsedCount = 0;        // 0 = dense (non-MoE)
+        float finalLogitSoftcapping = 0.0f;// 0 = disabled
+        uint32_t expertCount = 0;          // 0 = dense (non-MoE)
+        // DeepSeek router activation: 0 unset, 1 softmax, 2 sigmoid.  GigaChat3.1
+        // declares expert_gating_func = 2; using softmax made the selected
+        // weights far too peaked (top weight 0.96 against the reference's ~0.75).
+        uint32_t expertGatingFunc = 0;
+        uint32_t expertUsedCount = 0;        // top-k experts per token
         uint32_t expertFeedForwardLength = 0;// per-expert FFN size
         uint32_t ropeDimensionCount = 0;     // 0 = use headDim
 
@@ -132,6 +150,19 @@ namespace tinycoder {
         // per-block full/SWA pattern selects which source they read.
         uint32_t nLayerKvFromStart = 0;
         std::vector<bool> swaPattern;
+        // Gemma4 variants can give SWA blocks a narrower head than full blocks
+        // (Nemotron-3.5-Bolt: 512 full, 256 SWA).  Zero means "same as headDim".
+        uint32_t attentionKeyLengthSwa = 0;
+        // DeepSeek-V2 MLA: per-head latent width and the low-rank KV dimension.
+        uint32_t attentionKeyLengthMla = 0;
+        uint32_t kvLoraRank = 0;
+        uint32_t attentionValueLengthSwa = 0;
+        uint32_t headDimForLayer(uint32_t layer) const {
+            if (attentionKeyLengthSwa == 0 || attentionKeyLength == 0)
+                return headDim;
+            const bool swa = layer < swaPattern.size() && swaPattern[layer];
+            return swa ? attentionKeyLengthSwa : attentionKeyLength;
+        }
         uint32_t nextnPredictLayers = 0;
 
         // Qwen35 (dense) specific parameters

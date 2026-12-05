@@ -1,25 +1,25 @@
 /*
-⚡ TinyCoder AI
+ ⚡ TinyCoder AI
 
-Copyright (c) 2026 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
+ Copyright (c) 2026 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+ Permission is hereby granted, free of charge, to any person obtaining a copy
+ of this software and associated documentation files (the "Software"), to deal
+ in the Software without restriction, including without limitation the rights
+ to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ copies of the Software, and to permit persons to whom the Software is
+ furnished to do so, subject to the following conditions:
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+ The above copyright notice and this permission notice shall be included in all
+ copies or substantial portions of the Software.
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ SOFTWARE.
 */
 
 #include "Model.hpp"
@@ -527,7 +527,22 @@ namespace tinycoder {
     }
 
     std::vector<int32_t> Model::tokenize(const std::string &prompt) {
-        return tokenizer_.encode(prompt);
+        auto tokens = tokenizer_.encode(prompt);
+        // Gemma checkpoints require a leading <bos>; llama.cpp prepends it and
+        // the model answers "The capital of France is **Paris**" there.  Without
+        // it the very first sampled token is wrong while the forward still runs,
+        // which is what we saw (a Bengali token instead of "The").
+        // Gemma and DeepSeek both expect a leading BOS; the reference prepends
+        // it, and without it every token sits one position early.  Measured on
+        // GigaChat3.1: our layer-0 attn_norm matched the reference's SECOND row
+        // exactly, i.e. the whole prompt was shifted by one token.
+        if ((config_.architecture == ARCH_GEMMA4 ||
+             config_.architecture == ARCH_DEEPSEEK2) &&
+            !tokens.empty() && tokenizer_.bosTokenId() >= 0 &&
+            tokens.front() != tokenizer_.bosTokenId()) {
+            tokens.insert(tokens.begin(), tokenizer_.bosTokenId());
+        }
+        return tokens;
     }
 
 }// namespace tinycoder

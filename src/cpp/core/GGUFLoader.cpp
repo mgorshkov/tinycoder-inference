@@ -1,25 +1,25 @@
 /*
-⚡ TinyCoder AI
+ ⚡ TinyCoder AI
 
-Copyright (c) 2026 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
+ Copyright (c) 2026 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+ Permission is hereby granted, free of charge, to any person obtaining a copy
+ of this software and associated documentation files (the "Software"), to deal
+ in the Software without restriction, including without limitation the rights
+ to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ copies of the Software, and to permit persons to whom the Software is
+ furnished to do so, subject to the following conditions:
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+ The above copyright notice and this permission notice shall be included in all
+ copies or substantial portions of the Software.
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ SOFTWARE.
 */
 
 #include "GGUFLoader.hpp"
@@ -670,6 +670,8 @@ namespace tinycoder {
                     // KV heads may be an array (per-layer) - use first element
                     // For now, just use the first value
                     config_.numKVHeads = std::stoul(metadata_[key]);
+                } else if (key == prefix + ".rope.freq_base_swa") {
+                    config_.ropeThetaSwa = std::stof(metadata_[key]);
                 } else if (key == prefix + ".rope.freq_base") {
                     config_.ropeTheta = std::stof(metadata_[key]);
                 } else if (key == prefix + ".vocab_size") {
@@ -678,12 +680,26 @@ namespace tinycoder {
                     config_.finalLogitSoftcapping = std::stof(metadata_[key]);
                 } else if (key == prefix + ".expert_count") {
                     config_.expertCount = std::stoul(metadata_[key]);
+                } else if (key == prefix + ".expert_gating_func") {
+                    config_.expertGatingFunc = static_cast<uint32_t>(std::stoul(metadata_[key]));
                 } else if (key == prefix + ".expert_used_count") {
                     config_.expertUsedCount = std::stoul(metadata_[key]);
                 } else if (key == prefix + ".expert_feed_forward_length") {
                     config_.expertFeedForwardLength = std::stoul(metadata_[key]);
                 } else if (key == prefix + ".attention.shared_kv_layers") {
-                    config_.nLayerKvFromStart = std::stoul(metadata_[key]);
+                    // The key counts the TRAILING blocks that share another
+                    // block's K/V (llama.cpp: `n_layer_kv_from_start = n_layer -
+                    // n_kv_shared_layers`), it is not the first sharing index.
+                    // Storing the raw count made 6 extra blocks (18..23 on
+                    // Nemotron) read layer 16/17's cache instead of their own,
+                    // which drove those layers' attention output to zero.
+                    const uint32_t shared = static_cast<uint32_t>(std::stoul(metadata_[key]));
+                    const uint32_t nLayers = config_.numLayers != 0
+                                                     ? config_.numLayers
+                                                     : static_cast<uint32_t>(std::stoul(
+                                                               metadata_[prefix + ".block_count"]));
+                    config_.nLayerKvFromStart =
+                            shared < nLayers ? nLayers - shared : 0u;
                 } else if (key == prefix + ".attention.sliding_window_pattern") {
                     // Stored as a comma-separated UINT32 array, the same shape
                     // dimension_sections arrives in.  One entry per block; true
@@ -721,6 +737,14 @@ namespace tinycoder {
                         if (comma == std::string::npos) break;
                         start = comma + 1;
                     }
+                } else if (key == prefix + ".attention.key_length_mla") {
+                    config_.attentionKeyLengthMla = std::stoul(metadata_[key]);
+                } else if (key == prefix + ".attention.kv_lora_rank") {
+                    config_.kvLoraRank = std::stoul(metadata_[key]);
+                } else if (key == prefix + ".attention.key_length_swa") {
+                    config_.attentionKeyLengthSwa = std::stoul(metadata_[key]);
+                } else if (key == prefix + ".attention.value_length_swa") {
+                    config_.attentionValueLengthSwa = std::stoul(metadata_[key]);
                 } else if (key == prefix + ".attention.key_length") {
                     config_.attentionKeyLength = std::stoul(metadata_[key]);
                 } else if (key == prefix + ".attention.value_length") {
@@ -800,6 +824,7 @@ namespace tinycoder {
             parseArchKey("qwen35");
             parseArchKey("inkling2");
             parseArchKey("inkling2_loop");
+            parseArchKey("deepseek2");
         }
 
         // ---- Inkling-2-Mini looped layout -------------------------------
@@ -858,10 +883,16 @@ namespace tinycoder {
         // attention.value_length = 256 for Qwen3.6-27B / Qwen3.6-35B-A3B).
         // Using hiddenSize/numAttentionHeads (5120/24 = 213, 2048/16 = 128)
         // would be wrong, so honor the explicit lengths when present.
+        // Gemma4 checkpoints declare head widths too, and they differ from
+        // hidden/heads: NVIDIA-Nemotron-3.5-Bolt declares key_length 512 with a
+        // 2560 hidden and 8 heads (320 if derived), and its SWA blocks use 256.
+        // Deriving 320 there under-sized every Q/K/V buffer -- the Q projection
+        // wrote 4096 values per token into a 2560-wide buffer.
         if ((config_.architecture == ARCH_QWEN35 ||
              config_.architecture == ARCH_QWEN35MOE ||
              config_.architecture == ARCH_INKLING2 ||
-             config_.architecture == ARCH_INKLING2_LOOP) &&
+             config_.architecture == ARCH_INKLING2_LOOP ||
+             config_.architecture == ARCH_GEMMA4) &&
             config_.attentionKeyLength > 0) {
             config_.headDim = config_.attentionKeyLength;
         } else {

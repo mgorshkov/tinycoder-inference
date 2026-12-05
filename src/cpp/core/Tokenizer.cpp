@@ -1,25 +1,25 @@
 /*
-⚡ TinyCoder AI
+ ⚡ TinyCoder AI
 
-Copyright (c) 2026 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
+ Copyright (c) 2026 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+ Permission is hereby granted, free of charge, to any person obtaining a copy
+ of this software and associated documentation files (the "Software"), to deal
+ in the Software without restriction, including without limitation the rights
+ to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ copies of the Software, and to permit persons to whom the Software is
+ furnished to do so, subject to the following conditions:
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+ The above copyright notice and this permission notice shall be included in all
+ copies or substantial portions of the Software.
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ SOFTWARE.
 */
 
 #include "Tokenizer.hpp"
@@ -61,6 +61,7 @@ namespace tinycoder {
             imStartId_ = -1;// Not used for Gemma4
             imEndId_ = -1;  // Not used for Gemma4
             pretokenizeRegex_ = GEMMA4_PATTERN;
+            usesSentencePieceMarker_ = true;
 
             // Gemma4 special tokens for encode()
             specialTokenTexts_ = {
@@ -238,6 +239,19 @@ namespace tinycoder {
                 std::string modelType(strLen, '\0');
                 file.read(modelType.data(), strLen);
                 // Expected: "gpt2" for BPE tokenizer, "gemma4" or "sentencepiece" for SentencePiece
+            } else if (key == "tokenizer.ggml.pre") {
+                // The pre-tokenizer this checkpoint was trained with.  It decides
+                // how the text is split before BPE, and the wrong one changes the
+                // token stream for every prompt: "gigachat" (GigaChat3.1) is the
+                // plain GPT-2 pattern, where `_` is NOT part of a word, so
+                // "_start" is "_" + "start".  The Qwen2 pattern (underscore in the
+                // alpha class) produced 75 tokens for a prompt llama.cpp
+                // tokenizes to 79, i.e. a different prompt.
+                uint64_t strLen;
+                file.read(reinterpret_cast<char *>(&strLen), sizeof(uint64_t));
+                std::string pre(strLen, '\0');
+                file.read(pre.data(), strLen);
+                tokenizerPre_ = pre;
             } else if (key == "tokenizer.ggml.bos_token_id") {
                 // Read BOS token ID (UINT32 or INT32 — different GGUF writers
                 // use different scalar types for the same key)
@@ -412,9 +426,25 @@ namespace tinycoder {
             }
         };
 
-        // Special-token TEXT->ID mappings used by encode(). Build from the real
-        // vocab for the Qwen3 family (and any vocab that actually contains them).
-        if (specialTokenTexts_.empty() && !vocab_.empty()) {
+        // Pre-tokenizer pattern from tokenizer.ggml.pre.  Anything in the
+        // Qwen family keeps the underscore-in-word pattern; the plain GPT-2
+        // pattern ("gigachat", "gpt-2", "jina*", ...) does not.
+        if (!tokenizerPre_.empty()) {
+            const bool qwenFamily = tokenizerPre_.rfind("qwen", 0) == 0;
+            pretokenizeRegex_ = qwenFamily ? QWEN2_PATTERN : GEMMA4_PATTERN;
+        }
+
+        // Special-token TEXT->ID mappings used by encode().  REBUILT from the
+        // real vocabulary, unconditionally: configureForArchitecture() leaves
+        // Qwen2-era placeholder ids (151643-151645) behind, and a checkpoint
+        // whose vocabulary does not contain those tokens (GigaChat3.1 has 128256
+        // tokens and no <|im_start|>) then encodes every chat marker to an id past
+        // the embedding table.  The forward silently zeroes such a row, so the
+        // prompt "looks fine" and is not -- this made the GigaChat text gate
+        // measure a prompt llama.cpp never saw.  Keep only mappings this
+        // vocabulary actually contains, exactly as the HF-tokenizer path does.
+        if (!vocab_.empty()) {
+            specialTokenTexts_.clear();
             const char *qwenSpecials[] = {
                     "<|endoftext|>",
                     "<|im_start|>",
@@ -446,11 +476,12 @@ namespace tinycoder {
                     specialTokenTexts_.emplace_back(sp, id);
                 }
             }
-            if (!specialTokenTexts_.empty()) {
-                // Update imStart/imEnd from the real IDs (chat-template framing).
-                setSpecial("<|im_start|>", imStartId_);
-                setSpecial("<|im_end|>", imEndId_);
-            }
+            // Update imStart/imEnd from the real IDs; -1 when this vocabulary
+            // has no such token, so nothing downstream can emit the placeholder.
+            setSpecial("<|im_start|>", imStartId_);
+            setSpecial("<|im_end|>", imEndId_);
+            if (findTokenId("<|im_start|>") < 0) imStartId_ = -1;
+            if (findTokenId("<|im_end|>") < 0) imEndId_ = -1;
         }
 
         // Derive a conservative EOG set. The explicit eos_token_id (from
@@ -915,9 +946,44 @@ namespace tinycoder {
         // We use the pre-built byteToTokenId_ array to find the correct
         // token ID for each byte.
         std::vector<int32_t> symbols;
-        for (size_t i = 0; i < token.size(); ++i) {
-            unsigned char c = static_cast<unsigned char>(token[i]);
-            symbols.push_back(byteToTokenId_[c]);
+        if (usesSentencePieceMarker_) {
+            // SentencePiece vocabularies are not byte-level: their base symbols
+            // are UTF-8 characters, and the word-boundary marker U+2581 is one
+            // symbol, not three bytes.  Splitting by byte here made every
+            // "\u2581word" start from the three byte tokens E2 96 81, which
+            // no merge rule can turn into "\u2581word" -- measured on
+            // Nemotron-3.5-Bolt, where " is" came out as 245237 + 511 against
+            // 563 in the reference.
+            std::string spm;
+            for (char c: token) {
+                if (c == ' ') spm += "\xE2\x96\x81";
+                else
+                    spm += c;
+            }
+            for (size_t i = 0; i < spm.size();) {
+                const unsigned char lead = static_cast<unsigned char>(spm[i]);
+                size_t len = 1;
+                if ((lead & 0xE0) == 0xC0) len = 2;
+                else if ((lead & 0xF0) == 0xE0)
+                    len = 3;
+                else if ((lead & 0xF8) == 0xF0)
+                    len = 4;
+                if (i + len > spm.size()) len = 1;
+                auto it = reverseVocab_.find(spm.substr(i, len));
+                if (it != reverseVocab_.end()) {
+                    symbols.push_back(it->second);
+                } else {
+                    for (size_t b = 0; b < len; ++b)
+                        symbols.push_back(
+                                byteToTokenId_[static_cast<unsigned char>(spm[i + b])]);
+                }
+                i += len;
+            }
+        } else {
+            for (size_t i = 0; i < token.size(); ++i) {
+                unsigned char c = static_cast<unsigned char>(token[i]);
+                symbols.push_back(byteToTokenId_[c]);
+            }
         }
 
         if (symbols.empty())

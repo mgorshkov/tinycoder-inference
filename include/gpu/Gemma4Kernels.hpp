@@ -1,0 +1,349 @@
+/*
+ ⚡ TinyCoder AI
+
+ Copyright (c) 2026 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
+
+ Permission is hereby granted, free of charge, to any person obtaining a copy
+ of this software and associated documentation files (the "Software"), to deal
+ in the Software without restriction, including without limitation the rights
+ to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ copies of the Software, and to permit persons to whom the Software is
+ furnished to do so, subject to the following conditions:
+
+ The above copyright notice and this permission notice shall be included in all
+ copies or substantial portions of the Software.
+
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ SOFTWARE.
+*/
+
+#pragma once
+
+#include <cstdint>
+#include <cuda_runtime.h>
+
+#if defined(__CUDACC__)
+#include <cuda_fp16.h>
+#endif
+
+namespace tinycoder::gemma4gpu {
+
+#if defined(__CUDACC__)
+
+    // -----------------------------------------------------------------------
+    // Device kernels for the gemma4 token path.
+    //
+    // The forward normalises each branch's OUTPUT and then adds it to the
+    // residual, and its two block classes have different head widths (256 for the
+    // sliding-window blocks, 512 for the full-attention ones).  Everything below
+    // is sized for both, with the width as a template parameter where it matters.
+    // -----------------------------------------------------------------------
+
+    /// Emit one 32-value Q8_1 block (36 bytes: half d, half s, 32 int8), the
+    /// layout every GEMV in this engine reads.
+    __device__ __forceinline__ void kG4EmitQ81(float v, uint8_t *blk, uint32_t lane) {
+        float amax = fabsf(v), sum = v;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+            sum += __shfl_xor_sync(0xffffffffu, sum, o);
+        }
+        const float d = amax / 127.0f;
+        reinterpret_cast<int8_t *>(blk + 4)[lane] =
+                (amax == 0.0f) ? static_cast<int8_t>(0)
+                               : static_cast<int8_t>(roundf(v / d));
+        if (lane == 0u) {
+            __half *ds = reinterpret_cast<__half *>(blk);
+            ds[0] = __float2half(d);
+            ds[1] = __float2half(sum);
+        }
+    }
+
+    /// y = rmsNorm(x, w) and q81 = Q8_1(y), one launch.  Shared staging, so any n
+    /// that fits shared memory works (hidden is 2560 here).
+    __global__ void kG4NormQ81(const float *__restrict__ x, const float *__restrict__ w,
+                               float *__restrict__ y, uint8_t *__restrict__ q81, uint32_t n,
+                               float eps) {
+        extern __shared__ float sh[];
+        float acc = 0.0f;
+        for (uint32_t i = threadIdx.x; i < n; i += blockDim.x) {
+            const float v = x[i];
+            acc = fmaf(v, v, acc);
+        }
+        sh[threadIdx.x] = acc;
+        __syncthreads();
+        for (uint32_t s = blockDim.x / 2u; s > 0u; s >>= 1u) {
+            if (threadIdx.x < s) sh[threadIdx.x] += sh[threadIdx.x + s];
+            __syncthreads();
+        }
+        const float rms = rsqrtf(sh[0] / static_cast<float>(n) + eps);
+        __syncthreads();
+        for (uint32_t i = threadIdx.x; i < n; i += blockDim.x) {
+            const float v = x[i] * rms * w[i];
+            y[i] = v;
+            sh[i] = v;
+        }
+        __syncthreads();
+        const uint32_t lane = threadIdx.x & 31u;
+        const uint32_t warp = threadIdx.x >> 5u;
+        const uint32_t warps = blockDim.x >> 5u;
+        const uint32_t blocks = n / 32u;
+        for (uint32_t b = warp; b < blocks; b += warps)
+            kG4EmitQ81(sh[b * 32u + lane], q81 + static_cast<size_t>(b) * 36u, lane);
+    }
+
+    /// residual += rmsNorm(branch, w).
+    __global__ void kG4PostNormAdd(float *__restrict__ residual,
+                                   const float *__restrict__ branch,
+                                   const float *__restrict__ w, uint32_t n, float eps) {
+        extern __shared__ float sh[];
+        float acc = 0.0f;
+        for (uint32_t i = threadIdx.x; i < n; i += blockDim.x) {
+            const float v = branch[i];
+            acc = fmaf(v, v, acc);
+        }
+        sh[threadIdx.x] = acc;
+        __syncthreads();
+        for (uint32_t s = blockDim.x / 2u; s > 0u; s >>= 1u) {
+            if (threadIdx.x < s) sh[threadIdx.x] += sh[threadIdx.x + s];
+            __syncthreads();
+        }
+        const float rms = rsqrtf(sh[0] / static_cast<float>(n) + eps);
+        for (uint32_t i = threadIdx.x; i < n; i += blockDim.x)
+            residual[i] += branch[i] * rms * w[i];
+    }
+
+    /// gate = gelu(gate) * up, tanh form.  Also used for the per-layer input gate
+    /// with `up` pointing at that layer's slice of the per-layer vector.
+    __global__ void kG4GeluMul(float *__restrict__ gate, const float *__restrict__ up,
+                               uint32_t n) {
+        const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+        if (i >= n) return;
+        const float v = gate[i];
+        const float g =
+                0.5f * v * (1.0f + tanhf(0.7978845608028654f * (v + 0.044715f * v * v * v)));
+        gate[i] = g * up[i];
+    }
+
+    /// Per-layer inputs: for each layer slice,
+    ///   pe = rms(modelProj_slice) * projNorm / sqrt(2) + tokenRow * sqrt(nEmbd)/sqrt(2)
+    __global__ void kG4PleCombine(float *__restrict__ dstPe, const float *__restrict__ modelProj,
+                                  const float *__restrict__ tokenRow,
+                                  const float *__restrict__ projNorm, uint32_t nEmbd,
+                                  float eps) {
+        extern __shared__ float sh[];
+        const uint32_t l = blockIdx.x;
+        const float *src = modelProj + static_cast<size_t>(l) * nEmbd;
+        float acc = 0.0f;
+        for (uint32_t i = threadIdx.x; i < nEmbd; i += blockDim.x) {
+            const float v = src[i];
+            acc = fmaf(v, v, acc);
+        }
+        sh[threadIdx.x] = acc;
+        __syncthreads();
+        for (uint32_t s = blockDim.x / 2u; s > 0u; s >>= 1u) {
+            if (threadIdx.x < s) sh[threadIdx.x] += sh[threadIdx.x + s];
+            __syncthreads();
+        }
+        const float rms = rsqrtf(sh[0] / static_cast<float>(nEmbd) + eps);
+        const float projScale = 0.70710678f;
+        const float tokScale = sqrtf(static_cast<float>(nEmbd)) * projScale;
+        float *dst = dstPe + static_cast<size_t>(l) * nEmbd;
+        const float *tok = tokenRow + static_cast<size_t>(l) * nEmbd;
+        for (uint32_t i = threadIdx.x; i < nEmbd; i += blockDim.x)
+            dst[i] = src[i] * rms * projNorm[i] * projScale + tok[i] * tokScale;
+    }
+
+    /// Per-head RMS norm in place.  `w` null means weightless (the value path).
+    __global__ void kG4HeadNorm(float *__restrict__ x, const float *__restrict__ w,
+                                uint32_t heads, uint32_t headDim, float eps) {
+        extern __shared__ float sh[];
+        const uint32_t h = blockIdx.x;
+        if (h >= heads) return;
+        float *v = x + static_cast<size_t>(h) * headDim;
+        float acc = 0.0f;
+        for (uint32_t i = threadIdx.x; i < headDim; i += blockDim.x) {
+            const float t = v[i];
+            acc = fmaf(t, t, acc);
+        }
+        sh[threadIdx.x] = acc;
+        __syncthreads();
+        for (uint32_t s2 = blockDim.x / 2u; s2 > 0u; s2 >>= 1u) {
+            if (threadIdx.x < s2) sh[threadIdx.x] += sh[threadIdx.x + s2];
+            __syncthreads();
+        }
+        const float rms = rsqrtf(sh[0] / static_cast<float>(headDim) + eps);
+        for (uint32_t i = threadIdx.x; i < headDim; i += blockDim.x)
+            v[i] = w != nullptr ? v[i] * rms * w[i] : v[i] * rms;
+    }
+
+    /// out[i] = tanh(x[i] / cap) * cap, the final logit softcap.
+    __global__ void kG4Softcap(float *__restrict__ logits, uint32_t n, float cap) {
+        const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+        if (i >= n) return;
+        const float inv = 1.0f / cap;
+        logits[i] = tanhf(logits[i] * inv) * cap;
+    }
+
+    /// x[i] *= s over a whole row (the per-layer output scale).
+    __global__ void kG4Scale(float *__restrict__ x, uint32_t n, float s) {
+        const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+        if (i >= n) return;
+        x[i] *= s;
+    }
+
+    /// NEOX RoPE for one token's query heads: dim j rotates against j + headDim/2.
+    __global__ void kG4RoPEQ(float *__restrict__ q, const float *__restrict__ cosT,
+                             const float *__restrict__ sinT, uint32_t heads,
+                             uint32_t headDim, uint32_t pos) {
+        const uint32_t pairs = headDim / 2u;
+        const float *c = cosT + static_cast<size_t>(pos) * pairs;
+        const float *sn = sinT + static_cast<size_t>(pos) * pairs;
+        const uint32_t total = heads * pairs;
+        for (uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x; idx < total;
+             idx += blockDim.x * gridDim.x) {
+            const uint32_t h = idx / pairs;
+            const uint32_t j = idx - h * pairs;
+            float *head = q + static_cast<size_t>(h) * headDim;
+            const float x0 = head[j], x1 = head[j + pairs];
+            head[j] = fmaf(x0, c[j], -x1 * sn[j]);
+            head[j + pairs] = fmaf(x0, sn[j], x1 * c[j]);
+        }
+    }
+
+    /// Store one token's K (rotated) and V (as-is) at cache row `pos`, f16.
+    __global__ void kG4StoreKV(const float *__restrict__ kSrc, const float *__restrict__ vSrc,
+                               __half *__restrict__ kDst, __half *__restrict__ vDst,
+                               uint32_t nKVHeads, uint32_t headDim, uint32_t rowStride,
+                               uint32_t pos, const float *__restrict__ cosT,
+                               const float *__restrict__ sinT) {
+        const uint32_t pairs = headDim / 2u;
+        const float *c = cosT + static_cast<size_t>(pos) * pairs;
+        const float *sn = sinT + static_cast<size_t>(pos) * pairs;
+        const uint32_t total = nKVHeads * headDim;
+        for (uint32_t e = blockIdx.x * blockDim.x + threadIdx.x; e < total;
+             e += blockDim.x * gridDim.x) {
+            const uint32_t h = e / headDim;
+            const uint32_t d = e - h * headDim;
+            kDst[static_cast<size_t>(pos) * rowStride + e] = __float2half(kSrc[e]);
+            vDst[static_cast<size_t>(pos) * rowStride + e] = __float2half(vSrc[e]);
+            (void) h;
+            (void) d;
+        }
+        // K's rotation needs both halves of each pair, so it runs in a second pass
+        // over pairs (reading kSrc, writing kDst) rather than per element.
+        const uint32_t totalPairs = nKVHeads * pairs;
+        for (uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x; idx < totalPairs;
+             idx += blockDim.x * gridDim.x) {
+            const uint32_t h = idx / pairs;
+            const uint32_t j = idx - h * pairs;
+            const uint32_t base = h * headDim + j;
+            const float k0 = kSrc[base], k1 = kSrc[base + pairs];
+            kDst[static_cast<size_t>(pos) * rowStride + base] =
+                    __float2half(fmaf(k0, c[j], -k1 * sn[j]));
+            kDst[static_cast<size_t>(pos) * rowStride + base + pairs] =
+                    __float2half(fmaf(k0, sn[j], k1 * c[j]));
+        }
+    }
+
+    /// out[row] = dot(w + row*cols, x), for weights kept as f32.  The per-layer
+    /// model projection arrives from the checkpoint as BF16 and the loader widens
+    /// it to f32, so it is the one matrix in this model the int8 GEMV cannot read.
+    __global__ void kG4F32MatVec(const float *__restrict__ w, const float *__restrict__ x,
+                                 float *__restrict__ out, uint32_t rows, uint32_t cols) {
+        const uint32_t row = blockIdx.x;
+        if (row >= rows) return;
+        const float *wr = w + static_cast<size_t>(row) * cols;
+        float acc = 0.0f;
+        for (uint32_t i = threadIdx.x; i < cols; i += blockDim.x)
+            acc = fmaf(wr[i], x[i], acc);
+        __shared__ float sh[128];
+        sh[threadIdx.x] = acc;
+        __syncthreads();
+        for (uint32_t s2 = blockDim.x / 2u; s2 > 0u; s2 >>= 1u) {
+            if (threadIdx.x < s2) sh[threadIdx.x] += sh[threadIdx.x + s2];
+            __syncthreads();
+        }
+        if (threadIdx.x == 0u) out[row] = sh[0];
+    }
+
+    /// One query per head over the block's own causal range, f16 cache, GQA.
+    template<uint32_t HD>
+    __global__ void kG4Attention(const float *__restrict__ q,
+                                 const __half *__restrict__ kCache,
+                                 const __half *__restrict__ vCache, float *__restrict__ out,
+                                 uint32_t nHeads, uint32_t nKVHeads, uint32_t rowStride,
+                                 uint32_t pos, float scale) {
+        constexpr uint32_t NV = HD / 32u;
+        const uint32_t warpId = blockIdx.y * blockDim.y + threadIdx.y;
+        const uint32_t lane = threadIdx.x;
+        if (warpId >= nHeads) return;
+        const uint32_t kvHead = warpId / (nHeads / nKVHeads);
+        const float *qPtr = q + static_cast<size_t>(warpId) * HD;
+        float acc[NV];
+#pragma unroll
+        for (uint32_t i = 0; i < NV; ++i) acc[i] = 0.0f;
+        float m = -1e30f, l = 0.0f;
+        for (uint32_t cs = 0; cs <= pos; ++cs) {
+            const __half *kRow = kCache + static_cast<size_t>(cs) * rowStride +
+                                 static_cast<size_t>(kvHead) * HD;
+            float sc = 0.0f;
+#pragma unroll
+            for (uint32_t i = 0; i < NV; ++i)
+                sc = fmaf(qPtr[lane + i * 32u], __half2float(kRow[lane + i * 32u]), sc);
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) sc += __shfl_xor_sync(0xffffffffu, sc, o);
+            sc *= scale;
+            const float mn = fmaxf(m, sc);
+            const float al = exp2f((m - mn) * 1.4426950408889634f);
+            if (al != 1.0f) {
+#pragma unroll
+                for (uint32_t i = 0; i < NV; ++i) acc[i] *= al;
+            }
+            l = l * al + exp2f((sc - mn) * 1.4426950408889634f);
+            m = mn;
+            const float p = exp2f((sc - m) * 1.4426950408889634f);
+            const __half *vRow = vCache + static_cast<size_t>(cs) * rowStride +
+                                 static_cast<size_t>(kvHead) * HD;
+#pragma unroll
+            for (uint32_t i = 0; i < NV; ++i)
+                acc[i] = fmaf(p, __half2float(vRow[lane + i * 32u]), acc[i]);
+        }
+        const float inv = 1.0f / l;
+        float *o = out + static_cast<size_t>(warpId) * HD;
+#pragma unroll
+        for (uint32_t i = 0; i < NV; ++i) o[lane + i * 32u] = acc[i] * inv;
+    }
+
+#endif// __CUDACC__
+
+    // ---- host launchers (defined in cuda/gemma4/Gemma4Gpu.cu) ----
+    bool launchNormQ81(const float *x, const float *w, float *y, uint8_t *q81, uint32_t n,
+                       float eps, cudaStream_t st);
+    bool launchPostNormAdd(float *residual, const float *branch, const float *w, uint32_t n,
+                           float eps, cudaStream_t st);
+    bool launchGeluMul(float *gate, const float *up, uint32_t n, cudaStream_t st);
+    bool launchPleCombine(float *dstPe, const float *modelProj, const float *tokenRow,
+                          const float *projNorm, uint32_t nLayers, uint32_t nEmbd, float eps,
+                          cudaStream_t st);
+    bool launchHeadNorm(float *x, const float *w, uint32_t heads, uint32_t headDim, float eps,
+                        cudaStream_t st);
+    bool launchSoftcap(float *logits, uint32_t n, float cap, cudaStream_t st);
+    bool launchScale(float *x, uint32_t n, float s, cudaStream_t st);
+    bool launchRoPEQ(float *q, const float *cosT, const float *sinT, uint32_t heads,
+                     uint32_t headDim, uint32_t pos, cudaStream_t st);
+    bool launchStoreKV(const float *kSrc, const float *vSrc, void *kDst, void *vDst,
+                       uint32_t nKVHeads, uint32_t headDim, uint32_t rowStride, uint32_t pos,
+                       const float *cosT, const float *sinT, cudaStream_t st);
+    bool launchAttention(const float *q, const void *kCache, const void *vCache, float *out,
+                         uint32_t nHeads, uint32_t nKVHeads, uint32_t headDim,
+                         uint32_t rowStride, uint32_t pos, float scale, cudaStream_t st);
+    bool launchF32MatVec(const float *w, const float *x, float *out, uint32_t rows,
+                         uint32_t cols, cudaStream_t st);
+
+}// namespace tinycoder::gemma4gpu

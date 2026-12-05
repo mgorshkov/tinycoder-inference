@@ -534,7 +534,10 @@ __global__ void kRoPEQStoreKV(float *q, const float *kSrc,
 
 // Attention with the causal end (cachePos + s) read from a device
 // scalar; identical otherwise.
-template<uint32_t HD, typename KVT>
+// MLA needs Q/K and V to have DIFFERENT widths: the absorbed query and key are
+// 576 wide (512 latent + 64 rope) while V is the 512-wide latent.  HDV defaults
+// to HD so every existing instantiation is unchanged.
+template<uint32_t HD, typename KVT, uint32_t HDV = HD>
 __global__ void kWarpAttentionPos(const float *__restrict__ q,
                                   const KVT *__restrict__ kCache,
                                   const KVT *__restrict__ vCache,
@@ -542,10 +545,19 @@ __global__ void kWarpAttentionPos(const float *__restrict__ q,
                                   uint32_t seqLen, uint32_t nHeads,
                                   uint32_t nKVHeads,
                                   const uint32_t *cachePos,
-                                  float invSqrtHeadDim) {
-    static_assert(HD == 256 || HD == 128 || HD == 64 || HD == 32,
-                  "HD must be 32/64/128/256");
-    constexpr uint32_t NV = HD / 32;
+                                  float invSqrtHeadDim,
+                                  uint32_t vStride = 0) {
+    static_assert(HD == 576 || HD == 512 || HD == 256 || HD == 128 || HD == 64 || HD == 32,
+                  "HD must be 32/64/128/256/512/576");
+    static_assert(HDV == 512 || HDV == 256 || HDV == 128 || HDV == 64 || HDV == 32,
+                  "HDV must be 32/64/128/256/512");
+    static_assert(HDV <= HD, "V cannot be wider than Q/K");
+    constexpr uint32_t NV = HD / 32;  // score dot over Q/K
+    constexpr uint32_t NVV = HDV / 32;// value accumulation over V
+    // MLA keeps K and V in ONE 576-wide row per position ([512 latent | 64 rope]),
+    // so V begins at the row base while the row stride is 576.  vStride == 0 means
+    // "packed", i.e. the V row stride is exactly HDV.
+    const uint32_t vRowStride = vStride != 0 ? vStride : HDV;
     uint32_t s = blockIdx.x;
     uint32_t warpId = blockIdx.y * blockDim.y + threadIdx.y;
     uint32_t lane = threadIdx.x;
@@ -555,7 +567,7 @@ __global__ void kWarpAttentionPos(const float *__restrict__ q,
     uint32_t csEnd = *cachePos + s;
 
     const float *qPtr = q + (static_cast<size_t>(s) * nHeads + qHead) * HD;
-    float acc[NV];
+    float acc[NVV];
 #pragma unroll
     for (uint32_t i = 0; i < NV; ++i) acc[i] = 0.0f;
     float m = -1e30f, l = 0.0f;
@@ -564,7 +576,7 @@ __global__ void kWarpAttentionPos(const float *__restrict__ q,
         const KVT *kPtr =
                 kCache + (static_cast<size_t>(cs) * nKVHeads + kvHead) * HD;
         const KVT *vPtr =
-                vCache + (static_cast<size_t>(cs) * nKVHeads + kvHead) * HD;
+                vCache + (static_cast<size_t>(cs) * nKVHeads + kvHead) * vRowStride;
         // score = dot(q, k) * invSqrt, warp-reduced
         float sc = 0.0f;
 #pragma unroll
@@ -578,7 +590,7 @@ __global__ void kWarpAttentionPos(const float *__restrict__ q,
             float alpha = exp2f((m - mNew) * LOG2E);
             if (alpha != 1.0f) {
 #pragma unroll
-                for (uint32_t i = 0; i < NV; ++i) acc[i] *= alpha;
+                for (uint32_t i = 0; i < NVV; ++i) acc[i] *= alpha;
             }
             l *= alpha;
             m = mNew;
@@ -586,14 +598,14 @@ __global__ void kWarpAttentionPos(const float *__restrict__ q,
         float pp = exp2f((sc - m) * LOG2E);
         l += pp;
 #pragma unroll
-        for (uint32_t i = 0; i < NV; ++i) {
+        for (uint32_t i = 0; i < NVV; ++i) {
             acc[i] = fmaf(pp, kvLoad(vPtr, lane + i * 32), acc[i]);
         }
     }
     float invL = 1.0f / l;
-    float *outPtr = out + (static_cast<size_t>(s) * nHeads + qHead) * HD;
+    float *outPtr = out + (static_cast<size_t>(s) * nHeads + qHead) * HDV;
 #pragma unroll
-    for (uint32_t i = 0; i < NV; ++i) {
+    for (uint32_t i = 0; i < NVV; ++i) {
         outPtr[lane + i * 32] = acc[i] * invL;
     }
 }

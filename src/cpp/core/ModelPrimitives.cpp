@@ -1,25 +1,25 @@
 /*
-⚡ TinyCoder AI
+ ⚡ TinyCoder AI
 
-Copyright (c) 2026 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
+ Copyright (c) 2026 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+ Permission is hereby granted, free of charge, to any person obtaining a copy
+ of this software and associated documentation files (the "Software"), to deal
+ in the Software without restriction, including without limitation the rights
+ to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ copies of the Software, and to permit persons to whom the Software is
+ furnished to do so, subject to the following conditions:
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+ The above copyright notice and this permission notice shall be included in all
+ copies or substantial portions of the Software.
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ SOFTWARE.
 */
 
 #include "Model.hpp"
@@ -117,6 +117,16 @@ namespace tinycoder {
             freq[d2] = 1.0f / std::pow(theta,
                                        static_cast<float>(2 * d2) /
                                                static_cast<float>(headDim));
+            // Proportional RoPE (gemma4): ggml multiplies the inverse frequency
+            // by freq_factors[pair], so the angle becomes
+            // pos * theta^(-2d/dim) * factor.
+            // Proportional RoPE applies to the full-attention layers only; the
+            // table is sized for their head width (n_embd_head/2).  Applying it
+            // to the narrower SWA blocks multiplied the wrong factors into the
+            // first half of their frequencies.
+            if (pairs == ropeFreqs.size()) {
+                freq[d2] *= ropeFreqs[d2];
+            }
         }
         for (uint32_t p = oldRows; p < neededPos; ++p) {
             for (uint32_t d2 = 0; d2 < pairs; ++d2) {
@@ -248,7 +258,14 @@ namespace tinycoder {
         uint32_t headDim = config_.headDim;
         uint32_t nGroups = nHeads / nKVHeads;
 
-        float invSqrtHeadDim = 1.0f / std::sqrt(static_cast<float>(headDim));
+        // Gemma4 sets self.scaling = 1.0: the reference pins
+        // hparams.f_attention_scale = 1.0f for this architecture ("no
+        // pre-attn scaling"), so the 1/sqrt(headDim) used by every other
+        // family is wrong here and makes the softmax 16x too sharp.
+        float invSqrtHeadDim =
+                config_.architecture == ARCH_GEMMA4
+                        ? 1.0f
+                        : 1.0f / std::sqrt(static_cast<float>(headDim));
         constexpr float LOG2E = 1.4426950408889634f;
         // Fixed stack max for headDim.  Gemma4 checkpoints such as
         // Nemotron-3.5-Bolt use 512 (and 256 for their SWA blocks), so the old

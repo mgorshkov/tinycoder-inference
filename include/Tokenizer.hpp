@@ -1,25 +1,25 @@
 /*
-⚡ TinyCoder AI
+ ⚡ TinyCoder AI
 
-Copyright (c) 2026 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
+ Copyright (c) 2026 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+ Permission is hereby granted, free of charge, to any person obtaining a copy
+ of this software and associated documentation files (the "Software"), to deal
+ in the Software without restriction, including without limitation the rights
+ to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ copies of the Software, and to permit persons to whom the Software is
+ furnished to do so, subject to the following conditions:
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+ The above copyright notice and this permission notice shall be included in all
+ copies or substantial portions of the Software.
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ SOFTWARE.
 */
 
 #pragma once
@@ -156,6 +156,9 @@ namespace tinycoder {
 
         // Regex pattern for pre-tokenization (GPT-2 pattern)
         std::string pretokenizeRegex_;
+        /// Gemma/SentencePiece vocabularies use UTF-8 character symbols with U+2581
+        /// as the word boundary, not the GPT-2 byte-level mapping.
+        bool usesSentencePieceMarker_ = false;
 
         // Cache for BPE encodings
         mutable std::unordered_map<std::string, std::vector<int32_t>> bpeCache_;
@@ -177,8 +180,12 @@ namespace tinycoder {
         int32_t bosTokenId_ = 151643;// Default: Qwen2 <|endoftext|>
         int32_t eosTokenId_ = 151643;// Default: Qwen2 <|endoftext|>
         int32_t padTokenId_ = 151643;// Default: Qwen2 <|endoftext|>
-        int32_t imStartId_ = 151644; // Default: Qwen2 <|im_start|>
-        int32_t imEndId_ = 151645;   // Default: Qwen2 <|im_end|>
+        /// tokenizer.ggml.pre from the GGUF ("gigachat", "qwen2", "gpt-2", ...).
+        /// Selects the pre-tokenization pattern; empty when the file does not
+        /// state one, in which case the architecture default stands.
+        std::string tokenizerPre_;
+        int32_t imStartId_ = 151644;// Default: Qwen2 <|im_start|>
+        int32_t imEndId_ = 151645;  // Default: Qwen2 <|im_end|>
 
         /// @brief Get the string representation of a token, falling back to
         ///        byte-level decoding for tokens 0-255.

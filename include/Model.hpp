@@ -212,6 +212,13 @@ namespace tinycoder {
         /// partially offloaded session cannot hand a CPU layer the wrong slot.
         uint32_t hostKvSlot(uint32_t layer) const;
 
+        /// @brief DeepSeek-V2 MLA forward (absorbed form) used by deepseek2
+        /// checkpoints such as GigaChat3.1.  Separate from forward() because the
+        /// attention is a latent-space contraction rather than per-head K/V.
+        tinycoder::Array<float> forwardDeepseek2(const std::vector<int32_t> &tokens,
+                                                 bool computeAllLogits);
+        std::vector<float> mlaKvCache_;///< per layer, position: latent + rope
+
         /// @brief Run a forward pass on the GPU (see GPUCompute.hpp).
         /// @param logitsOut Host buffer: vocabSize floats when computeAllLogits is
         ///        false, else seqLen*vocabSize.
@@ -287,6 +294,22 @@ namespace tinycoder {
         /// @brief Per-layer weights (stored in native quantized format).
         struct LayerWeights {
             // ---- Common attention weights ----
+            // ---- DeepSeek-V2 MLA (absorbed form) -----------------------------
+            // attn_kv_a_mqa: hidden -> (kvLoraRank + rope), one 512+64 vector
+            // per token; attn_k_b / attn_v_b are per-head 128->512 and 512->192
+            // maps stored as 3-D GGUF tensors.
+            QuantizedMatrix mlaKvA;              // hidden x (lora + rope)
+            tinycoder::Array<float> mlaKvANorm;  // lora
+            tinycoder::Array<float> expProbsBias;// expertCount (router bias)
+            struct Mla3d {
+                std::vector<uint8_t> data;
+                uint32_t type = 0;
+                uint32_t ne0 = 0, ne1 = 0, ne2 = 0;
+                bool empty() const { return data.empty(); }
+            };
+            Mla3d mlaKB;// ne0=nope, ne1=lora, ne2=heads
+            Mla3d mlaVB;// ne0=lora, ne1=v,    ne2=heads
+
             QuantizedMatrix attnQ;// hiddenSize x (nHeads * headDim)
             QuantizedMatrix attnK;// hiddenSize x (nKVHeads * headDim)
             QuantizedMatrix attnV;// hiddenSize x (nKVHeads * headDim)
@@ -527,6 +550,16 @@ namespace tinycoder {
 
         /// @brief Debug: get the quantized separate LM head matrix (empty if tied).
         const QuantizedMatrix &debugGetLMHead() const { return lmHead_; }
+
+        /// @brief Debug: gemma4 per-layer-input tensors (empty when the
+        /// checkpoint has no per-layer inputs).
+        const QuantizedMatrix &debugPerLayerTokEmbd() const { return perLayerTokEmbd; }
+        const QuantizedMatrix &debugPerLayerModelProj() const { return perLayerModelProj; }
+        const float *debugPerLayerProjNorm(uint32_t *n = nullptr) const {
+            if (perLayerProjNorm.empty()) return nullptr;
+            if (n != nullptr) *n = static_cast<uint32_t>(perLayerProjNorm.size());
+            return perLayerProjNorm.data();
+        }
 
         /// @brief Debug: get const reference to quantized embeddings.
         const QuantizedEmbedding &debugGetEmbeddings() const {
@@ -940,17 +973,23 @@ namespace tinycoder {
         // GPU offload runtime state (opaque).  Only alive when USE_CUDA and the
         // GPU is enabled (default ON; TINYCODER_GPU=0 opts out); the adapter is
         // created lazily on first use.
+        // Gemma4 per-layer input tables (Nemotron-3.5-Bolt).  These belong to
+        // the CPU forward and must exist in non-CUDA builds too -- placing them
+        // inside the USE_CUDA block broke `-DENABLE_CUDA=OFF`.
+        QuantizedMatrix perLayerTokEmbd;         // nEmbdPerLayer*numLayers x vocab
+        QuantizedMatrix perLayerModelProj;       // nEmbdPerLayer*numLayers x hidden
+        tinycoder::Array<float> perLayerProjNorm;// nEmbdPerLayer
+        uint32_t nEmbdPerLayer = 0;
+        // Gemma4 "proportional RoPE": an explicit per-pair frequency factor
+        // table (rope_freqs.weight, n_embd_head/2 entries).  ggml multiplies its
+        // inverse frequencies by these, so the engine must too -- ignoring them
+        // gave the model sharp but meaningless logits.
+        std::vector<float> ropeFreqs;
         ModelGPUState *gpuState_ = nullptr;
 #ifdef USE_CUDA
         // Hybrid Inkling path: device-cached weights for the projections while
         // the CPU keeps the loop/conv/attention glue.  Null unless
         // TINYCODER_INKLING_GPU=1 and the device is usable.
-        // Gemma4 per-layer input tables (Nemotron-3.5-Bolt).  nEmbdPerLayer is
-        // the width of one layer's slice; the token table has numLayers of them.
-        QuantizedMatrix perLayerTokEmbd;         // nEmbdPerLayer*numLayers x vocab
-        QuantizedMatrix perLayerModelProj;       // nEmbdPerLayer*numLayers x hidden
-        tinycoder::Array<float> perLayerProjNorm;// nEmbdPerLayer
-        uint32_t nEmbdPerLayer = 0;
         std::shared_ptr<gpu::InklingGPU> inklingGpu_;
         // Set once the full-device Inkling graph has completed a forward.  The
         // dense GPU model never uploads these weights, so gpuPathActive() has

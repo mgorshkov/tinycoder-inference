@@ -1,25 +1,25 @@
 /*
-⚡ TinyCoder AI
+ ⚡ TinyCoder AI
 
-Copyright (c) 2026 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
+ Copyright (c) 2026 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+ Permission is hereby granted, free of charge, to any person obtaining a copy
+ of this software and associated documentation files (the "Software"), to deal
+ in the Software without restriction, including without limitation the rights
+ to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ copies of the Software, and to permit persons to whom the Software is
+ furnished to do so, subject to the following conditions:
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+ The above copyright notice and this permission notice shall be included in all
+ copies or substantial portions of the Software.
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ SOFTWARE.
 */
 
 #pragma once
@@ -179,6 +179,16 @@ namespace tinycoder {
             // outside the inner loop (~912K calls per token otherwise).
             auto dotFunc = GGMLDequantize::getDotProductFunc(embedType);
 
+            // Q6_K head (the GigaChat / Q6_K dense checkpoints): quantise the
+            // hidden row to Q8_K once and use the integer dot per row.  The
+            // dequantise-then-float routine it replaces measured 7.19% of whole
+            // decode in a perf profile of the 128K-row head.
+            std::vector<Q8KBlock> q8Head;
+            if (embedType == GGML_TYPE_Q6_K) {
+                q8Head.resize(numBlocks);
+                GGMLDequantize::quantizeQ8K(hidden, hiddenSize, q8Head.data());
+            }
+
             // Cache-blocked iteration: process one block column across ALL vocab
             // entries, then move to the next block. This keeps the hidden segment
             // (blockSize floats, ~1KB for K-quant) in L1 cache.
@@ -195,7 +205,15 @@ namespace tinycoder {
                 uint32_t n = std::min(blockSize, hiddenSize - start);
                 const float *xBlock = hidden + start;
 
-                if (dotFunc && n == blockSize) {
+                if (!q8Head.empty() && n == blockSize) {
+                    // Integer Q6_K x Q8_K dot; exact up to accumulation order
+                    // against the dequantised float routine.
+                    const Q8KBlock *qb = &q8Head[b];
+                    ThreadPool::current().parallelFor(0, vocabSize, [&](uint32_t i) {
+                        const uint8_t *blockData = embedData + static_cast<uint64_t>(i) * rowStrideBytes + static_cast<uint64_t>(b) * typeSize;
+                        logits[i] += GGMLDequantize::dotProductQ6_K_Q8K(blockData, qb);
+                    });
+                } else if (dotFunc && n == blockSize) {
                     // Fast path: pre-resolved fused dot product for full blocks
                     ThreadPool::current().parallelFor(0, vocabSize, [&](uint32_t i) {
                         const uint8_t *blockData = embedData + static_cast<uint64_t>(i) * rowStrideBytes + static_cast<uint64_t>(b) * typeSize;
