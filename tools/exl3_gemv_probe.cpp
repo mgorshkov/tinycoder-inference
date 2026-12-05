@@ -1,5 +1,5 @@
 /*
-⚡ TinyCoder AI
+ ⚡ TinyCoder AI
 
  Copyright (c) 2026 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
 
@@ -56,14 +56,14 @@
 
 #include "EXL3Kernels.hpp"
 
-#define CKP(expr)                                                                     \
-    do {                                                                              \
-        cudaError_t e_ = (expr);                                                      \
-        if (e_ != cudaSuccess) {                                                      \
-            std::fprintf(stderr, "%s:%d cuda error %s\n", __FILE__, __LINE__,         \
-                         cudaGetErrorString(e_));                                     \
-            std::exit(2);                                                             \
-        }                                                                             \
+#define CKP(expr)                                                             \
+    do {                                                                      \
+        cudaError_t e_ = (expr);                                              \
+        if (e_ != cudaSuccess) {                                              \
+            std::fprintf(stderr, "%s:%d cuda error %s\n", __FILE__, __LINE__, \
+                         cudaGetErrorString(e_));                             \
+            std::exit(2);                                                     \
+        }                                                                     \
     } while (0)
 
 namespace {
@@ -213,7 +213,7 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "EXL3 CUDA module unavailable\n");
         return 2;
     }
-    int iters = 0;   // 0 = auto: enough iterations for ~400 ms
+    int iters = 0;// 0 = auto: enough iterations for ~400 ms
     int copies = 8;
     if (const char *e = std::getenv("XLP_ITERS")) iters = std::atoi(e);
     if (const char *e = std::getenv("XLP_COPIES")) copies = std::atoi(e);
@@ -226,7 +226,7 @@ int main(int argc, char **argv) {
         if (argc >= 5) iters = std::atoi(argv[4]);
         runShape(s, iters, copies);
     } else {
-        for (const Shape &s : kShapes) runShape(s, iters, copies);
+        for (const Shape &s: kShapes) runShape(s, iters, copies);
     }
     tinycoder::exl3gpu::shutdown();
     return 0;

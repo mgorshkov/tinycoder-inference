@@ -1,4 +1,28 @@
 /*
+ ⚡ TinyCoder AI
+
+ Copyright (c) 2026 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
+
+ Permission is hereby granted, free of charge, to any person obtaining a copy
+ of this software and associated documentation files (the "Software"), to deal
+ in the Software without restriction, including without limitation the rights
+ to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ copies of the Software, and to permit persons to whom the Software is
+ furnished to do so, subject to the following conditions:
+
+ The above copyright notice and this permission notice shall be included in all
+ copies or substantial portions of the Software.
+
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ SOFTWARE.
+*/
+
+/*
  * exl3_hacc_probe -- can an fp16-accumulate HMMA kernel with an exact
  * power-of-two pre-scale run the EXL3 prefill GEMM correctly and faster than
  * materialise+cuBLAS?
@@ -55,14 +79,14 @@
 #include "EXL3Codec.hpp"
 #include "SafetensorsReader.hpp"
 
-#define CK(expr)                                                                      \
-    do {                                                                              \
-        cudaError_t e_ = (expr);                                                      \
-        if (e_ != cudaSuccess) {                                                      \
-            std::fprintf(stderr, "%s:%d %s -> %s\n", __FILE__, __LINE__, #expr,       \
-                         cudaGetErrorString(e_));                                     \
-            std::exit(1);                                                             \
-        }                                                                             \
+#define CK(expr)                                                                \
+    do {                                                                        \
+        cudaError_t e_ = (expr);                                                \
+        if (e_ != cudaSuccess) {                                                \
+            std::fprintf(stderr, "%s:%d %s -> %s\n", __FILE__, __LINE__, #expr, \
+                         cudaGetErrorString(e_));                               \
+            std::exit(1);                                                       \
+        }                                                                       \
     } while (0)
 
 namespace {
@@ -272,8 +296,8 @@ namespace {
     //           knob only.
     //   MINB -- __launch_bounds__ blocks/SM (the register-budget selector).
     // =====================================================================
-    template <int WARPS, int MLOOP, int NT, int KC, int MINB, bool HACC, int S, int G,
-              bool NODEC = false>
+    template<int WARPS, int MLOOP, int NT, int KC, int MINB, bool HACC, int S, int G,
+             bool NODEC = false>
     __launch_bounds__(WARPS * 32, MINB) __global__ void gemmProbe(
             const uint16_t *__restrict__ packed, uint32_t K, int codebook,
             uint32_t tilesN, uint32_t tileU16, const __half *__restrict__ A,
@@ -282,12 +306,12 @@ namespace {
                                             16, 17, 18, 19, 24, 25, 26, 27};
         constexpr int kTilesPerPass = WARPS * 2;
         constexpr int kDecodePasses = (NT * KC + kTilesPerPass - 1) / kTilesPerPass;
-        constexpr float kPre = (S == G) ? 1.0f
-                             : (S > G) ? (1.0f / static_cast<float>(1u << (S - G)))
-                                       : static_cast<float>(1u << (G - S));
-        constexpr float kUn = (S == G) ? 1.0f
-                            : (S > G) ? static_cast<float>(1u << (S - G))
-                                      : (1.0f / static_cast<float>(1u << (G - S)));
+        constexpr float kPre = (S == G)  ? 1.0f
+                               : (S > G) ? (1.0f / static_cast<float>(1u << (S - G)))
+                                         : static_cast<float>(1u << (G - S));
+        constexpr float kUn = (S == G)  ? 1.0f
+                              : (S > G) ? static_cast<float>(1u << (S - G))
+                                        : (1.0f / static_cast<float>(1u << (G - S)));
         __shared__ __align__(16) __half bT[2 * NT * KC * 256];
         const uint32_t warp = threadIdx.x >> 5;
         const uint32_t lane = threadIdx.x & 31u;
@@ -460,7 +484,7 @@ namespace {
     // =====================================================================
     // Pure-MMA microbenchmark: the same-session peak, not the published one.
     // =====================================================================
-    template <bool HACC, int ACCS>
+    template<bool HACC, int ACCS>
     __launch_bounds__(256, 2) __global__ void mmaPeak(uint32_t *out, int iters) {
         float d[ACCS][4];
         uint32_t dh[ACCS][2];
@@ -517,7 +541,7 @@ namespace {
         return mhz / 1000.0f;
     }
 
-    template <typename Fn>
+    template<typename Fn>
     float timeMs(int iters, const Fn &fn) {
         fn();
         CK(cudaDeviceSynchronize());
@@ -621,7 +645,7 @@ namespace {
         }
     }
 
-} // namespace
+}// namespace
 
 // =========================================================================
 // main
@@ -634,7 +658,7 @@ int main(int argc, char **argv) {
 
     // ---- open the checkpoint, read the one projection -------------------
     std::vector<std::string> shards;
-    for (const auto &e : std::filesystem::directory_iterator(dir)) {
+    for (const auto &e: std::filesystem::directory_iterator(dir)) {
         const std::string p = e.path().string();
         if (p.size() > 12 && p.compare(p.size() - 12, 12, ".safetensors") == 0)
             shards.push_back(p);
@@ -663,7 +687,8 @@ int main(int argc, char **argv) {
     const uint32_t K = tileU16 / 16;
     int codebook = 2;// mul1
     if (st.find(base + ".mcg")) codebook = 1;
-    else if (!st.find(base + ".mul1")) codebook = 0;
+    else if (!st.find(base + ".mul1"))
+        codebook = 0;
     if (k % 64 != 0 || n % 128 != 0) {
         std::fprintf(stderr, "unsupported geometry k=%u n=%u\n", k, n);
         return 1;
@@ -673,7 +698,9 @@ int main(int argc, char **argv) {
     const size_t trBytes = static_cast<size_t>(tr->end - tr->begin);
     std::printf("projection %s\n  k=%u n=%u K=%u tileU16=%u codebook=%s  seq=%d\n",
                 base.c_str(), k, n, K, tileU16,
-                codebook == 2 ? "mul1" : codebook == 1 ? "mcg" : "3inst", seq);
+                codebook == 2 ? "mul1" : codebook == 1 ? "mcg"
+                                                       : "3inst",
+                seq);
     std::printf("  trellis %.1f MB, materialised fp16 %.1f MB, fp64 %.1f MB\n",
                 (double) trBytes / 1e6, (double) k * n * 2 / 1e6,
                 (double) k * n * 8 / 1e6);
@@ -735,11 +762,11 @@ int main(int argc, char **argv) {
     std::vector<float> x((size_t) seq * k);
     {
         Rng rng(0x5eed1234ull);
-        for (auto &v : x) v = static_cast<float>(rng.normal() * xRms);
+        for (auto &v: x) v = static_cast<float>(rng.normal() * xRms);
     }
     std::vector<__half> aH((size_t) seq * k);
     double sumsqA = 0.0, mxA = 0.0, sumsqSuh = 0.0;
-    for (float v : suh) sumsqSuh += (double) v * v;
+    for (float v: suh) sumsqSuh += (double) v * v;
     for (size_t i = 0; i < aH.size(); ++i) {
         const float v = suh[i % k] * x[i];
         aH[i] = __float2half_rn(v);
@@ -845,7 +872,7 @@ int main(int argc, char **argv) {
     }
     {
         double s = 0, mx = 0;
-        for (double v : yRef) {
+        for (double v: yRef) {
             s += v * v;
             if (std::fabs(v) > mx) mx = std::fabs(v);
         }
@@ -882,7 +909,7 @@ int main(int argc, char **argv) {
     foldOut(yRefF.data(), (size_t) seq, n, svh);
     {
         double s = 0, mx = 0;
-        for (double v : yRefF) {
+        for (double v: yRefF) {
             s += v * v;
             if (std::fabs(v) > mx) mx = std::fabs(v);
         }
@@ -998,15 +1025,10 @@ int main(int argc, char **argv) {
 
     // The shipped path: materialise the whole [k][n] matrix to fp16, then the
     // exact cublasGemmEx call GPUComputeForward::gemmExl3Batch issues.
-    addPlain("materialise -> fp16",
-             [&] {
-                 decodeRawF16<<<(nTiles + 7u) / 8u, 256>>>(dT, K, codebook, tilesN,
-                                                           tileU16, dW16, n, nTiles);
-             },
-             nullptr, false);
+    addPlain("materialise -> fp16", [&] { decodeRawF16<<<(nTiles + 7u) / 8u, 256>>>(dT, K, codebook, tilesN,
+                                                                                    tileU16, dW16, n, nTiles); }, nullptr, false);
     cublasStatus_t cublasStatus = CUBLAS_STATUS_SUCCESS;
-    addPlain("cublas fp32-acc",
-             [&] {
+    addPlain("cublas fp32-acc", [&] {
                  // alpha/beta must live in the lambda: the Run is used after the
                  // enclosing scope ends, and a captured reference would dangle
                  // (which is exactly how a "62 TFLOPS" cublas entry appeared).
@@ -1015,13 +1037,11 @@ int main(int argc, char **argv) {
                          h, CUBLAS_OP_N, CUBLAS_OP_N, (int) n, seq, (int) k, &alpha,
                          dW16, CUDA_R_16F, (int) n, dA, CUDA_R_16F, (int) k, &beta,
                          dCc, CUDA_R_32F, (int) n, CUDA_R_32F,
-                         CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-             },
-             dCc, true);
+                         CUBLAS_GEMM_DEFAULT_TENSOR_OP); }, dCc, true);
 
     // one warm-up pass in insertion order, so the materialise has filled dW16
     // before the cuBLAS run that reads it
-    for (auto &r : runs) r.launch();
+    for (auto &r: runs) r.launch();
     CK(cudaGetLastError());
     CK(cudaDeviceSynchronize());
     {
@@ -1041,7 +1061,7 @@ int main(int argc, char **argv) {
     }
 
     // errors (one launch + copy each)
-    for (auto &r : runs) {
+    for (auto &r: runs) {
         if (!r.check || r.out == nullptr) continue;
         r.launch();
         CK(cudaGetLastError());
@@ -1056,14 +1076,14 @@ int main(int argc, char **argv) {
 
     // timing (three interleaved rounds, keep the fastest)
     for (int round = 0; round < 3; ++round)
-        for (auto &r : runs) r.ms = std::min(r.ms, timeMs(reps, r.launch));
+        for (auto &r: runs) r.ms = std::min(r.ms, timeMs(reps, r.launch));
 
     std::printf("\n-- one projection, k=%u n=%u seq=%d: errors vs fp64, ms, TFLOPS --\n",
                 k, n, seq);
     std::printf("%-22s %9s %9s %9s | %9s %9s | %7s %7s  %s\n", "config", "maxAbs",
                 "relMax", "relRms", "foldRelMx", "foldRelRms", "ms", "TFLOPS",
                 "regs/spill");
-    for (const auto &r : runs) {
+    for (const auto &r: runs) {
         if (r.out == nullptr) {
             std::printf("%-22s %9s %9s %9s | %9s %9s | %7.3f %7s  %s\n", r.name.c_str(),
                         "-", "-", "-", "-", "-", r.ms, "-",
@@ -1124,7 +1144,7 @@ int main(int argc, char **argv) {
     // ---- the end-to-end number for this projection ----------------------
     {
         auto msOf = [&](const char *name) {
-            for (const auto &r : runs)
+            for (const auto &r: runs)
                 if (r.name == name) return r.ms;
             return 0.0f;
         };

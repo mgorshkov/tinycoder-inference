@@ -1,4 +1,28 @@
 /*
+ ⚡ TinyCoder AI
+
+ Copyright (c) 2026 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
+
+ Permission is hereby granted, free of charge, to any person obtaining a copy
+ of this software and associated documentation files (the "Software"), to deal
+ in the Software without restriction, including without limitation the rights
+ to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ copies of the Software, and to permit persons to whom the Software is
+ furnished to do so, subject to the following conditions:
+
+ The above copyright notice and this permission notice shall be included in all
+ copies or substantial portions of the Software.
+
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ SOFTWARE.
+*/
+
+/*
  * Decode-vs-prefill agreement probe.
  *
  * The prefill path (seqLen > 1) is bit-exact against the CPU reference for this
@@ -115,7 +139,8 @@ int main(int argc, char **argv) {
             mode = 1;
         } else if (a[0] != '-') {
             if (modelPath == nullptr) modelPath = a;
-            else promptArg = a;
+            else
+                promptArg = a;
         }
     }
     if (modelPath == nullptr) {
@@ -144,7 +169,7 @@ int main(int argc, char **argv) {
     std::vector<int32_t> tokens = model.tokenize(prompt);
     printf("prompt tokens: %zu (vocab %lld)\n", tokens.size(), (long long) vocab);
     printf("ids:");
-    for (int32_t id : tokens) printf(" %d", id);
+    for (int32_t id: tokens) printf(" %d", id);
     printf("\n");
     if (tokens.size() < 3) {
         fprintf(stderr, "prompt too short\n");
@@ -208,7 +233,7 @@ int main(int argc, char **argv) {
             // Machine-readable top-5 for comparison against an external oracle
             // (scripts/exl3_oracle_logits.py) on the same token ids.
             printf("  top5=");
-            for (const auto &kv : t.v) printf("%d:%.4f,", kv.second, kv.first);
+            for (const auto &kv: t.v) printf("%d:%.4f,", kv.second, kv.first);
             printf("\n");
             fflush(stdout);
             if (bad > 0) break;

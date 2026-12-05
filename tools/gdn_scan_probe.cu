@@ -1,3 +1,27 @@
+/*
+ ⚡ TinyCoder AI
+
+ Copyright (c) 2026 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
+
+ Permission is hereby granted, free of charge, to any person obtaining a copy
+ of this software and associated documentation files (the "Software"), to deal
+ in the Software without restriction, including without limitation the rights
+ to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ copies of the Software, and to permit persons to whom the Software is
+ furnished to do so, subject to the following conditions:
+
+ The above copyright notice and this permission notice shall be included in all
+ copies or substantial portions of the Software.
+
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ SOFTWARE.
+*/
+
 // gdn_scan_probe -- standalone measurement of the prefill GDN recurrence
 // (kQ35GdnWarpScan) for the 27B's real geometry: 48 value heads, 128x128
 // state per head, 512 tokens.
@@ -157,8 +181,8 @@ namespace gdnprobe {
         const uint32_t blocks = sh.nVHeads * (HEADV / ROWS);
         kQ35GdnWarpScan<HEADV, RPB, RPW, PF, PFS, MAXBLK>
                 <<<blocks, RPB * 32u, 0, nullptr>>>(
-                qN, kN, vN, beta, decay, state, out, sh.nVHeads, sh.valueDim,
-                sh.seqLen, sh.invSqrtHeadV);
+                        qN, kN, vN, beta, decay, state, out, sh.nVHeads, sh.valueDim,
+                        sh.seqLen, sh.invSqrtHeadV);
     }
 
     template<typename F>
@@ -250,12 +274,12 @@ int main(int argc, char **argv) {
     std::vector<float> decay(beta.size(), 0.0f);
     std::vector<float> state(static_cast<size_t>(nVHeads) * HEADV * HEADV);
     std::vector<float> out(static_cast<size_t>(seqLen) * sh.valueDim);
-    for (auto &x : qN) x = nd(rng);
-    for (auto &x : kN) x = nd(rng);
-    for (auto &x : vN) x = nd(rng);
-    for (auto &x : beta) x = 0.5f + 0.1f * nd(rng);
-    for (auto &x : decay) x = -decayMag - 0.001f * std::fabs(nd(rng));
-    for (auto &x : state) x = 0.01f * nd(rng);
+    for (auto &x: qN) x = nd(rng);
+    for (auto &x: kN) x = nd(rng);
+    for (auto &x: vN) x = nd(rng);
+    for (auto &x: beta) x = 0.5f + 0.1f * nd(rng);
+    for (auto &x: decay) x = -decayMag - 0.001f * std::fabs(nd(rng));
+    for (auto &x: state) x = 0.01f * nd(rng);
     const std::vector<float> state0 = state;
 
     float *dq, *dk, *dv, *db, *dd, *ds, *dOut;
@@ -288,7 +312,7 @@ int main(int argc, char **argv) {
         kQ35GdnWarpScan<HEADV><<<32u, 128, 0, nullptr>>>(
                 dq, dk, dv, db, dd, ds, dOut, 1u, HEADV, seqLen, sh.invSqrtHeadV);
         std::vector<float> gS(static_cast<size_t>(HEADV) * HEADV), gO(
-                static_cast<size_t>(seqLen) * HEADV);
+                                                                           static_cast<size_t>(seqLen) * HEADV);
         cudaMemcpy(gS.data(), ds, gS.size() * 4, cudaMemcpyDeviceToHost);
         cudaMemcpy(gO.data(), dOut, gO.size() * 4, cudaMemcpyDeviceToHost);
         std::vector<float> cS = st, cO(out.size(), 0.0f);
@@ -352,7 +376,7 @@ int main(int argc, char **argv) {
     add("vB  8row/warp  4w nopf lb8", 192, 128, [&] { launchScan<HEADV, 4, 8, false, false, 8>(dq, dk, dv, db, dd, ds, dOut, sh); });
 
     // correctness: every candidate must be bit-identical to v0
-    for (auto &c : cands) {
+    for (auto &c: cands) {
         reset(state0);
         c.run();
         cudaDeviceSynchronize();
@@ -402,7 +426,8 @@ int main(int argc, char **argv) {
                 kGdnAblation<HEADV, 2><<<nVHeads * 32u, 128, 0, nullptr>>>(
                         dq, dk, dv, db, dd, ds, dOut, nVHeads, sh.valueDim,
                         seqLen, sh.invSqrtHeadV);
-        }, reps);
+        },
+                         reps);
         std::printf("%-22s %8.3f ms  (%5.1f%% of v0)\n", nm, ms,
                     100.0 * ms / baseMs);
     };
