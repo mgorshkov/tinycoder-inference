@@ -1,11 +1,23 @@
 # GigaChat3.1 / Nemotron-3.5 support: state and remaining defect
 
-Status: **GigaChat3.1 works and is committed** (`3760a0a`, branch
-`new-models-gigachat-nemotron`); it passes `scripts/text_gate.sh` and all 13
-checkpoints in that script pass. **Nemotron-3.5-Bolt does not work** and is
-still refused by default. No benchmark rows have been added for either: the
-GigaChat forward is CPU-only and unoptimised (~0.4 tok/s decode, prefill of 512
-would take hours), so it cannot produce a comparable `pp512`/`tg128` number yet.
+Status: **both checkpoints work and are committed**, and `./scripts/text_gate.sh`
+passes for all 14 checkpoints in it.
+
+- **GigaChat3.1-10B-A1.8B** (deepseek2, MLA + 64-expert MoE): GPU, fully resident.
+  `pp512 2,506` and `tg128 178.7` against llama.cpp's CUDA `2,491` / `174.54` on
+  this box; row published in `benchmarks/gpu/BENCHMARKS-2080TI.md`. The batched
+  prefill that closed the 13x gap is documented in
+  `docs/specs/2026-12-05-deepseek2-resident-gpu-plan.md` sections 10-12. Warp
+  timeline and per-stage costs are in the ledger.
+- **NVIDIA-Nemotron-3.5-Bolt-E4B** (gemma4: per-layer input embeddings, per-block
+  SWA/full head widths, shared-KV blocks, final-logit softcap): loads by default
+  and answers "The capital of France is **Paris**." on the CPU path. Five
+  structural defects were found against llama.cpp's gemma4 graph and fixed
+  (rounds 109-111 below). It has **no GPU path**, so it has a gate entry but no
+  benchmark row — a CPU number does not belong in a CUDA table.
+
+Everything below is the investigation that got here, including the negative
+results.
 
 ## The bug that made GigaChat work
 
