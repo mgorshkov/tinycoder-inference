@@ -745,6 +745,49 @@ namespace tinycoder::gemma4gpu {
 
     }// namespace
 
+    // GPU-time profiler: a cudaEvent at every stage boundary, read once at the end.
+    // A wall-clock version of this measured host enqueue gaps instead and blamed
+    // the per-layer projection for two thirds of a chunk it was not spending there.
+    struct StageProf {
+        bool on = std::getenv("TINYCODER_GEMMA4_PROF") != nullptr;
+        cudaStream_t st = nullptr;
+        std::vector<std::string> names;
+        std::vector<cudaEvent_t> ev;
+        void start(cudaStream_t s) {
+            st = s;
+            if (!on) return;
+            mark("start");
+        }
+        void mark(const char *name) {
+            if (!on) return;
+            cudaEvent_t e = nullptr;
+            cudaEventCreate(&e);
+            cudaEventRecord(e, st);
+            ev.push_back(e);
+            names.push_back(name);
+        }
+        ~StageProf() {
+            if (!on || ev.size() < 2) {
+                for (auto e: ev) cudaEventDestroy(e);
+                return;
+            }
+            cudaEventSynchronize(ev.back());
+            std::map<std::string, double> ms;
+            for (size_t i = 1; i < ev.size(); ++i) {
+                float d = 0.0f;
+                cudaEventElapsedTime(&d, ev[i - 1], ev[i]);
+                ms[names[i]] += d;
+            }
+            double total = 0.0;
+            for (auto &kv: ms) total += kv.second;
+            std::fprintf(stderr, "[g4prof] gpu total %.2f ms\n", total);
+            for (auto &kv: ms)
+                std::fprintf(stderr, "[g4prof] %-22s %7.2f ms  %5.1f%%\n", kv.first.c_str(),
+                             kv.second, 100.0 * kv.second / total);
+            for (auto e: ev) cudaEventDestroy(e);
+        }
+    };
+
     int enqueueToken(Resident &R, const Model &m, const int32_t *tokens, uint32_t n,
                      uint32_t pos, bool allLogits, float *logits, std::string &err) {
         if (!R.built) {
@@ -752,6 +795,8 @@ namespace tinycoder::gemma4gpu {
             return 0;
         }
         cudaStream_t st = static_cast<cudaStream_t>(R.stream);
+        StageProf prof;
+        prof.start(st);
         const auto &tokTable = m.debugPerLayerTokEmbd();
         std::vector<float> embRow;
         std::vector<float> pleTokRow;
@@ -798,6 +843,7 @@ namespace tinycoder::gemma4gpu {
                 const float *sinT = ropeSin(R, b.swa);
 
                 // ---- attention branch ----
+                prof.mark("attn norm");
                 if (!launchNormQ81(R.dHidden, b.normAttn, R.dNorm, R.dQ81, R.hidden, 1,
                                    R.rmsEps, st)) {
                     err = "attn norm launch failed";
@@ -831,6 +877,7 @@ namespace tinycoder::gemma4gpu {
                     };
                     chk(R.dK, R.nKVHeads * hd, "k-after-gemv");
                 }
+                prof.mark("qkv gemv");
                 if (!launchHeadNorm(R.dQ, b.qNorm, R.nHeads, hd, 1, R.rmsEps, st) ||
                     !launchHeadNorm(R.dK, b.kNorm, R.nKVHeads, hd, 1, R.rmsEps, st) ||
                     !launchHeadNorm(R.dV, nullptr, R.nKVHeads, hd, 1, R.rmsEps, st)) {
@@ -862,11 +909,13 @@ namespace tinycoder::gemma4gpu {
                 // A decode step has one row, i.e. 8 warps of attention work in the
                 // whole grid, so its 512-position scan is split across warps; a
                 // chunk of prompt rows already parallelises over rows.
+                prof.mark("attn prep");
                 if (!launchAttentionSplit(R.dQ, kvK, kvV, R.dAttnOut, R.dAttnPart, R.nHeads,
                                           R.nKVHeads, hd, rowStride, p, 1u, R.attnScale, st)) {
                     err = "attention launch failed";
                     return -1;
                 }
+                prof.mark("attention");
                 // ---- output projection and the post-attention add ----
                 if (!::tinycoder::gpu::int8Gemv(static_cast<int>(m.debugGetLayers()[l].attnO.type),
                                                 b.attnO, R.dAttnOut, R.dBranch, 1, R.hidden,
@@ -934,6 +983,7 @@ namespace tinycoder::gemma4gpu {
                 }
 
                 // ---- FFN branch ----
+                prof.mark("attnO+postnorm");
                 if (!launchNormQ81(R.dHidden, b.normFfn, R.dNorm, R.dQ81, R.hidden, 1,
                                    R.rmsEps, st)) {
                     err = "ffn norm launch failed";
@@ -948,6 +998,7 @@ namespace tinycoder::gemma4gpu {
                     err = "ffn gate/up GEMV refused";
                     return -1;
                 }
+                prof.mark("ffn gate/up");
                 if (!launchGeluMul(R.dGate, R.dUp, R.ffn, st)) {
                     err = "gelu-mul launch failed";
                     return -1;
@@ -964,6 +1015,7 @@ namespace tinycoder::gemma4gpu {
                     return -1;
                 }
 
+                prof.mark("ffn down+adds");
                 // ---- per-layer input block ----
                 if (!::tinycoder::gpu::int8Gemv(static_cast<int>(m.debugGetLayers()[l].perLayerInpGate.type),
                                                 b.pleGate, R.dHidden, R.dPleGate, 1,
@@ -989,6 +1041,7 @@ namespace tinycoder::gemma4gpu {
                     err = "PLE post-norm add failed";
                     return -1;
                 }
+                prof.mark("ple");
                 if (b.outScale != 1.0f && !launchScale(R.dHidden, R.hidden, b.outScale, st)) {
                     err = "layer output scale failed";
                     return -1;
@@ -1008,6 +1061,7 @@ namespace tinycoder::gemma4gpu {
                 }
             }
 
+            prof.mark("layers");
             // ---- final norm, LM head, softcap ----
             if (!launchNormQ81(R.dHidden, R.finalNorm, R.dNorm, R.dQ81, R.hidden, 1,
                                R.rmsEps, st)) {
@@ -1037,48 +1091,6 @@ namespace tinycoder::gemma4gpu {
     }
 
     namespace {
-        // GPU-time profiler: a cudaEvent at every stage boundary, read once at the
-        // end.  The wall-clock version measured host enqueue gaps instead, which is
-        // why it blamed the per-layer projection for two thirds of a chunk.
-        struct StageProf {
-            bool on = std::getenv("TINYCODER_GEMMA4_PROF") != nullptr;
-            cudaStream_t st = nullptr;
-            std::vector<std::string> names;
-            std::vector<cudaEvent_t> ev;
-            void start(cudaStream_t s) {
-                st = s;
-                if (!on) return;
-                mark("start");
-            }
-            void mark(const char *name) {
-                if (!on) return;
-                cudaEvent_t e = nullptr;
-                cudaEventCreate(&e);
-                cudaEventRecord(e, st);
-                ev.push_back(e);
-                names.push_back(name);
-            }
-            ~StageProf() {
-                if (!on || ev.size() < 2) {
-                    for (auto e: ev) cudaEventDestroy(e);
-                    return;
-                }
-                cudaEventSynchronize(ev.back());
-                std::map<std::string, double> ms;
-                for (size_t i = 1; i < ev.size(); ++i) {
-                    float d = 0.0f;
-                    cudaEventElapsedTime(&d, ev[i - 1], ev[i]);
-                    ms[names[i]] += d;
-                }
-                double total = 0.0;
-                for (auto &kv: ms) total += kv.second;
-                std::fprintf(stderr, "[g4prof] gpu total %.1f ms\n", total);
-                for (auto &kv: ms)
-                    std::fprintf(stderr, "[g4prof] %-22s %7.1f ms  %5.1f%%\n", kv.first.c_str(),
-                                 kv.second, 100.0 * kv.second / total);
-                for (auto e: ev) cudaEventDestroy(e);
-            }
-        };
     }// namespace
 
     int enqueuePrefill(Resident &R, const Model &m, const int32_t *tokens, uint32_t n,
