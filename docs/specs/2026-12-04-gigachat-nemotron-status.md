@@ -606,3 +606,51 @@ needs (the head loop must be restructured again to build all 32 x 576 queries be
 the single attention call).
 
 Today's numbers, unchanged: GPU 1.63 tok/s, CPU 2.58 tok/s, llama.cpp CUDA 174.8.
+
+## Round 109: two structural defects found against llama.cpp's gemma4 source
+
+Comparing our gemma4 layer against `src/models/gemma4.cpp` (not against guesses)
+found two blocks the forward got wrong. Both are fixed and committed
+(`2fb913b`); Nemotron still does not answer, so the refusal stays.
+
+1. **The GeGLU down projection never ran for `seqLen == 1`.** The down projection
+   sat under `if (architecture == ARCH_GEMMA4 && seqLen > 1)` on the theory that
+   the single-token path fused it, which the *qwen2/SwiGLU* branch does — the
+   gemma4 branch above only produces `gelu(gate) * up` and fuses nothing. So every
+   decode token ran its FFN with no output at all. Measured before the fix, with
+   `TINYCODER_SUM_DBG=1`: `[sum] ffn_out-0 = 0.000000` at one token, against
+   `10.9`/`148.3` for the same layer's residual sum at six tokens. After the fix
+   the one-token top-1 moved from 212662 to 47987.
+2. **`ffn_post_norm` was applied weightless.** llama.cpp's graph is
+   `build_norm(cur, ffn_post_norm, nullptr, LLM_NORM_RMS, -1)`, i.e.
+   `ggml_rms_norm` then `ggml_mul` with that weight vector, exactly like
+   `attn_post_norm` (which this engine already did weighted). An earlier note here
+   read an eval-callback line with an empty weight argument and dropped the
+   weights; that was a different tensor's line.
+
+What is now verified as implemented and matching llama.cpp's graph: embedding
+scale `sqrt(n_embd)`, per-head weighted Q/K RMS norms, per-head **weightless** V
+RMS norm, per-layer head width (512 full / 256 SWA) and per-layer rope base,
+shared-KV layers (`nLayerKvFromStart`, source = `start - (swa ? 2 : 1)`), the
+per-layer input block (token table × `sqrt(n_embd_per_layer)/sqrt(2)` plus the
+projected hidden, RMS, `1/sqrt(2)` norm weight), `layer_output_scale`, and the
+final-logit softcap.
+
+Still open, with the measurement that shows it: `--seq-gen` reports the two paths
+AGREEING at the 6-token base prefill (`id=239032 logit=19.3233` both) and
+DIFFERING at position 6 (`prefill id=623 logit=18.6847` against `seqdec id=568
+logit=11.3877`). A causal model must produce the same logits for the same position
+whichever way it got there, so one of the two paths is wrong at `seqLen > 1`.
+The next experiment is `TINYCODER_DUMP_LAYERS`-style per-layer dumps of the
+7-token prefill against the 6+1 chain, which localises the first diverging layer;
+the batch-vs-single GEMV check (`TINYCODER_GEMM_DBG=1`) already exonerates the
+projections at layers 0-2 (batch and single agree to 2%, the Q8_K quantisation
+difference).
+
+Reference logits for the fixed id sequence, from llama.cpp on this box
+(`llama_ref` against the CUDA build, ids `2,818,5279,529,7001,563`): top-1
+`7001` at `10.2383`, then `1390` `4.9252`, `7830` `4.5332`, `711` `4.5128`,
+`506` `4.1466`. Ours is `239032` at `19.3233`, i.e. the distributions are still
+unrelated, and the logit magnitude suggests the residual stream is a few times too
+large -- worth checking the embedding scale and `layer_output_scale` against
+llama.cpp's dumps next.
