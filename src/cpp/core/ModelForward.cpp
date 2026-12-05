@@ -290,6 +290,16 @@ namespace tinycoder {
         scratch.hidden.resize(static_cast<size_t>(seqLen) * hiddenSize);
         float *hiddenData = scratch.hidden.data();
 
+        // TINYCODER_SUM_DBG=1: full-tensor checksums, comparable with
+        // llama-eval-callback's "sum = ..." lines for the same sequence.
+        auto sumDbg = [&](const char *tag, const float *ptr, size_t n) {
+            const char *e = std::getenv("TINYCODER_SUM_DBG");
+            if (e == nullptr || e[0] == '\0' || e[0] == '0') return;
+            double acc = 0.0;
+            for (size_t i = 0; i < n; ++i) acc += ptr[i];
+            std::fprintf(stderr, "[sum] %s = %.6f\n", tag, acc);
+        };
+
         // Token embeddings: [seqLen, hiddenSize]
         // Dequantize from quantized format on-the-fly (parallel over tokens).
         // Skipped when the qwen35 hybrid resumes from a GPU-produced hidden
@@ -313,6 +323,7 @@ namespace tinycoder {
                 }
             });
         }
+        sumDbg("inp_scaled", hiddenData, static_cast<size_t>(seqLen) * hiddenSize);
 
         // TINYCODER_DUMP_NORM=1: dump the CPU's raw token-embedding row 0 so it
         // can be compared against the GPU's [gpu emb] (Prism latent inverse
@@ -446,23 +457,20 @@ namespace tinycoder {
             return forwardInkling(tokens, computeAllLogits);
         }
 
-        // TINYCODER_SUM_DBG=1: full-tensor checksums, comparable with
-        // llama-eval-callback's "sum = ..." lines for the same sequence.
-        auto sumDbg = [&](const char *tag, const float *ptr, size_t n) {
-            const char *e = std::getenv("TINYCODER_SUM_DBG");
-            if (e == nullptr || e[0] == '\0' || e[0] == '0') return;
-            double acc = 0.0;
-            for (size_t i = 0; i < n; ++i) acc += ptr[i];
-            std::fprintf(stderr, "[sum] %s = %.6f\n", tag, acc);
-        };
-
+        // The K/V cache was allocated with the WIDEST head (config_.headDim
+        // before this loop starts mutating it per block), so every slot address
+        // must use that same stride.  Capturing it inside the loop picked up the
+        // PREVIOUS block's width: on Nemotron a 256-wide block following a
+        // 512-wide one addressed slot 22 at the wrong offset and read an empty
+        // row, so the first shared-KV block produced an all-zero attention.
+        const uint32_t maxHd = config_.headDim;
         for (uint32_t layer = gpuContinueLayer; layer < nLayers; ++layer) {
             // Gemma4 variants can switch head width per block (full vs SWA).
             // The helpers all read config_.headDim, so set it for this block and
             // keep the KV slot stride at the maximum width -- slots are spaced
             // with maxHd below, so a narrower block cannot overlap its
             // neighbour.
-            const uint32_t maxHd = config_.headDim;
+            // (maxHd is captured once, before this loop: see below.)
             // Per-block hidden norm, for diffing against a reference dump.
             const char *dumpNorm = std::getenv("TINYCODER_LAYER_NORMS");
             config_.headDim = config_.headDimForLayer(layer);
@@ -557,6 +565,11 @@ namespace tinycoder {
                     rmsNormSIMD(hiddenData + s * hiddenSize, attnNormData + s * hiddenSize,
                                 rmsNormAttnData, hiddenSize);
                 });
+                {
+                    char tag[48];
+                    std::snprintf(tag, sizeof(tag), "attn_norm-%u", layer);
+                    sumDbg(tag, attnNormData, static_cast<size_t>(seqLen) * hiddenSize);
+                }
 
                 // Project to Q, K, V. For prefill (seqLen>1) use batched GEMM:
                 // parallelize over output rows and reuse each weight row across all
@@ -711,6 +724,15 @@ namespace tinycoder {
                     }
                 }
 
+                {
+                    char tag[48];
+                    std::snprintf(tag, sizeof(tag), "q-%u", layer);
+                    sumDbg(tag, qData,
+                           static_cast<size_t>(seqLen) * nHeads * headDim);
+                    std::snprintf(tag, sizeof(tag), "k-%u", layer);
+                    sumDbg(tag, kData,
+                           static_cast<size_t>(seqLen) * nKVHeads * headDim);
+                }
                 // Gemma4 normalises V with no learned weight before attention:
                 // the reference calls ggml_rms_norm(Vcur, eps) per head.  This
                 // engine did not, which leaves the value path scaled per token
@@ -730,6 +752,11 @@ namespace tinycoder {
                             for (uint32_t d = 0; d < headDim; ++d) v[d] *= inv;
                         }
                     });
+                }
+                {
+                    char tag[48];
+                    std::snprintf(tag, sizeof(tag), "v-%u", layer);
+                    sumDbg(tag, vData, static_cast<size_t>(seqLen) * nKVHeads * headDim);
                 }
 
                 // Apply RoPE (P3: K rotation fused into the store below, so
@@ -765,6 +792,37 @@ namespace tinycoder {
                 uint32_t totalCacheLen = cachePos + seqLen;
                 attentionFused(qData, kCacheLayer, vCacheLayer, attnOutData, seqLen,
                                cachePos, totalCacheLen, layer);
+                if (const char *kvd = std::getenv("TINYCODER_KV_DBG")) {
+                    if (kvd[0] != '0' && layer + 1 >= config_.nLayerKvFromStart) {
+                        double acc = 0.0;
+                        size_t nz = 0;
+                        const size_t n = static_cast<size_t>(seqLen) * nHeads * headDim;
+                        for (size_t i = 0; i < n; ++i) {
+                            acc += attnOutData[i];
+                            if (attnOutData[i] != 0.0f) ++nz;
+                        }
+                        double qs = 0.0, ks = 0.0, vs = 0.0;
+                        for (uint32_t i = 0; i < hiddenSize && i < static_cast<uint32_t>(n); ++i)
+                            qs += qData[i];
+                        for (uint32_t i = 0; i < headDim; ++i) {
+                            ks += kCacheLayer[i];
+                            vs += vCacheLayer[i];
+                        }
+                        const size_t slotFloats =
+                                static_cast<size_t>(maxSeqLen) * nKVHeads * maxHd;
+                        const long offRead =
+                                static_cast<long>(kCacheLayer - kvCache_.k.data()) /
+                                static_cast<long>(slotFloats);
+                        const long offOwn =
+                                static_cast<long>(hostKvSlot(layer));
+                        std::fprintf(stderr,
+                                     "[kvdbg] L%u src=%u slot(own)=%ld slot(read)=%ld hd=%u "
+                                     "cachePos=%u nz=%zu/%zu attnOut=%.4f k0=%.4f v0=%.4f\n",
+                                     layer, kvSrcLayer, offOwn, offRead, headDim, cachePos,
+                                     nz, n, acc, ks, vs);
+                    }
+                }
+
                 if (layer == 0 && seqLen > 0) {
                     const uint32_t hd = headDim;
                     std::fprintf(stderr,
@@ -845,6 +903,11 @@ namespace tinycoder {
                     }// end if (supportsQ8KDot(attnO))
                 }
 
+                {
+                    char tag[48];
+                    std::snprintf(tag, sizeof(tag), "attn_out-%u", layer);
+                    sumDbg(tag, attnProjData, static_cast<size_t>(seqLen) * hiddenSize);
+                }
                 // Attention residual + post-attention processing
                 if (config_.architecture == ARCH_GEMMA4 && !w.postAttnNorm.empty()) {
                     for (uint32_t s = 0; s < seqLen; ++s) {
@@ -856,9 +919,14 @@ namespace tinycoder {
                         // layer output scale is applied once, at block end.
                         rmsNormSIMD(aPtr, aPtr, w.postAttnNorm.data(), hiddenSize);
                         addSIMD(hPtr, aPtr, hiddenSize);
-                        if (layer == 0)
-                            sumDbg("attn_post_norm-0", attnProjData,
-                                   static_cast<size_t>(seqLen) * hiddenSize);
+                    }
+                    {
+                        // attnProjData was normalised in place, so this is the
+                        // reference's attn_post_norm-<layer> tensor.
+                        char ptag[48];
+                        std::snprintf(ptag, sizeof(ptag), "attn_post_norm-%u", layer);
+                        sumDbg(ptag, attnProjData,
+                               static_cast<size_t>(seqLen) * hiddenSize);
                     }
                     if (layer == 0)
                         sumDbg("attn_out-0", hiddenData,
@@ -987,9 +1055,18 @@ namespace tinycoder {
                                                 scratch.ffnOut.data() + s * hiddenSize);
                         });
                     }
-                    for (uint32_t s = 0; s < seqLen; ++s) {
-                        addSIMD(hiddenData + s * hiddenSize,
-                                scratch.ffnOut.data() + s * hiddenSize, hiddenSize);
+                    // Gemma4 does NOT add the raw FFN output here: its residual
+                    // is `norm(ffn_out) + hidden`, and the post-FFN block below
+                    // performs that add.  Doing it here as well added the FFN
+                    // output twice for every prefill and once for every decode
+                    // (the gain is `ffn_out` raw plus `ffn_post_norm`), which is
+                    // what made the batched and token-at-a-time paths disagree
+                    // from position 6 on Nemotron-3.5-Bolt.
+                    if (config_.architecture != ARCH_GEMMA4) {
+                        for (uint32_t s = 0; s < seqLen; ++s) {
+                            addSIMD(hiddenData + s * hiddenSize,
+                                    scratch.ffnOut.data() + s * hiddenSize, hiddenSize);
+                        }
                     }
                 } else if (config_.architecture == ARCH_GEMMA4) {
                     // Gemma4: GeGLU activation (gelu(gate) * up)
@@ -1106,7 +1183,11 @@ namespace tinycoder {
                     }
                 }
 
-                if (config_.architecture == ARCH_GEMMA4) {
+                if (config_.architecture == ARCH_GEMMA4 && seqLen == 1) {
+                    // Single-token gemma4 only: the batched branch above already
+                    // ran this projection for seqLen > 1, and running it twice
+                    // would just overwrite the same buffer.
+                    //
                     // The down projection is part of the GeGLU FFN for EVERY
                     // sequence length.  It used to live under `seqLen > 1` on the
                     // theory that the single-token path fused it, which the
@@ -1131,9 +1212,12 @@ namespace tinycoder {
 
                 // FFN residual + post-FFN processing
                 if (config_.architecture == ARCH_GEMMA4 && !w.postFFWNorm.empty()) {
-                    if (layer == 0)
-                        sumDbg("ffn_out-0", scratch.ffnOut.data(),
-                               static_cast<size_t>(seqLen) * hiddenSize);
+                    const char *sdbgE = std::getenv("TINYCODER_SUM_DBG");
+                    const bool sdbg = sdbgE != nullptr && sdbgE[0] != '\0' && sdbgE[0] != '0';
+                    // Full-tensor sums, comparable with llama-eval-callback's
+                    // "sum = ..." lines (which are over every token, not one row).
+                    double sumFfnNorm = 0.0, sumPe = 0.0, sumGate = 0.0, sumGated = 0.0,
+                           sumProj = 0.0, sumPeIn = 0.0;
                     std::vector<float> plGate;
                     std::vector<float> plProj(hiddenSize);
                     if (perLayerInputsData != nullptr &&
@@ -1145,12 +1229,15 @@ namespace tinycoder {
                         float *fPtr = scratch.ffnOut.data() + s * hiddenSize;
                         // ffn_post_norm is WEIGHTED: llama.cpp's gemma4 graph is
                         // `build_norm(cur, ffn_post_norm, nullptr, LLM_NORM_RMS)`,
-                        // i.e. ggml_rms_norm followed by ggml_mul with that
-                        // weight vector, exactly like attn_post_norm above.  An
-                        // earlier note in this file read an eval-callback line
-                        // with an empty weight argument and dropped the weights;
-                        // that is a different tensor's line.
+                        // i.e. ggml_rms_norm then ggml_mul with that weight
+                        // vector, exactly like attn_post_norm above.
+                        if (sdbg)
+                            for (uint32_t i = 0; i < hiddenSize; ++i) sumPeIn += hPtr[i];
+                        // sumPeIn is the hidden state AFTER the attention residual
+                        // and BEFORE the FFN one.
                         rmsNormSIMD(fPtr, fPtr, w.postFFWNorm.data(), hiddenSize);
+                        if (sdbg)
+                            for (uint32_t i = 0; i < hiddenSize; ++i) sumFfnNorm += fPtr[i];
                         addSIMD(hPtr, fPtr, hiddenSize);
                         // Per-layer input block: gate the layer's slice, project
                         // back to hidden, norm, and add to the residual.  This
@@ -1162,16 +1249,47 @@ namespace tinycoder {
                             const float *pe = perLayerInputsData +
                                               (static_cast<size_t>(s) * nLayers + layer) *
                                                       nEmbdPerLayer;
+                            if (sdbg)
+                                for (uint32_t i = 0; i < nEmbdPerLayer; ++i) {
+                                    sumPe += pe[i];
+                                    sumGate += plGate[i];
+                                }
                             for (uint32_t i = 0; i < nEmbdPerLayer; ++i)
                                 plGate[i] *= pe[i];
+                            if (sdbg)
+                                for (uint32_t i = 0; i < nEmbdPerLayer; ++i)
+                                    sumGated += plGate[i];
                             w.perLayerProj.matMulVec(plGate.data(), plProj.data());
                             rmsNormSIMD(plProj.data(), plProj.data(),
                                         w.perLayerPostNorm.data(), hiddenSize);
+                            if (sdbg)
+                                for (uint32_t i = 0; i < hiddenSize; ++i)
+                                    sumProj += plProj[i];
                             addSIMD(hPtr, plProj.data(), hiddenSize);
                         }
                         if (!w.layerOutputScale.empty()) {
                             scaleSIMD(hPtr, w.layerOutputScale.data()[0], hiddenSize);
                         }
+                    }
+                    if (sdbg) {
+                        char t[48];
+#define DS2SUM(name, val)                           \
+    std::snprintf(t, sizeof(t), name "-%u", layer); \
+    std::fprintf(stderr, "[sum] %s = %.6f\n", t, static_cast<double>(val))
+                        DS2SUM("pe_in", sumPeIn);
+                        DS2SUM("ffn_post_norm", sumFfnNorm);
+                        DS2SUM("pe", sumPe);
+                        DS2SUM("plGate", sumGate);
+                        DS2SUM("plGated", sumGated);
+                        DS2SUM("plProj", sumProj);
+                        DS2SUM("l_out", [&] {
+                            double a = 0.0;
+                            for (uint32_t s2 = 0; s2 < seqLen; ++s2)
+                                for (uint32_t i = 0; i < hiddenSize; ++i)
+                                    a += hiddenData[static_cast<size_t>(s2) * hiddenSize + i];
+                            return a;
+                        }());
+#undef DS2SUM
                     }
                 }
             }
