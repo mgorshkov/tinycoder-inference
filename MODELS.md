@@ -28,6 +28,7 @@ Every row in [BENCHMARKS-2080TI.md](benchmarks/gpu/BENCHMARKS-2080TI.md) and [BE
 | Qwen3.8-27B (EXL3, directory) | `1.60bpw` | [turboderp/Qwen3.8-27B-exl3 — branch `SC_1.60bpw_H3`](https://huggingface.co/turboderp/Qwen3.8-27B-exl3/tree/SC_1.60bpw_H3) |
 | Inkling-2-Mini | `iq2_xxs` | [Inkling-2-Mini-UD-IQ2_XXS.gguf](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/Inkling-2-Mini-UD-IQ2_XXS.gguf) |
 | Inkling-2-Mini | `q3_k_xl` | [Inkling-2-Mini-UD-Q3_K_XL.gguf](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/Inkling-2-Mini-UD-Q3_K_XL.gguf) |
+| GigaChat3.1-10B-A1.8B (deepseek2 MLA + MoE) | `q6_K` | [GigaChat3.1-10B-A1.8B-q6_K.gguf](https://huggingface.co/ai-sage/GigaChat3.1-10B-A1.8B-GGUF) |
 
 The EXL3 row is a **branch of a multi-checkpoint repository**, so it has no single `resolve/main` file: download the branch as a directory (`config.json`, `*.safetensors`, tokenizer files) and point `Model::load` at the directory, per the paragraph above.
 

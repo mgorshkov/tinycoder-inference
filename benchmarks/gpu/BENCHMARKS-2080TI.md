@@ -27,6 +27,7 @@ with the old and new path in the same binary.
 | [Ornith-1.5-35B-A3B `q8_0` (native, staged FFNs)](https://huggingface.co/AtomicChat/Ornith-1.5-35B-A3B-GGUF/resolve/main/Ornith-1.5-35B-A3B-Q8_0.gguf) | 34.4 GB | **hybrid** (Q8_0 experts in RAM; per-layer CPU/GPU split) | 140.5 tok/s | **22.50 tok/s** | llama.cpp `-ncmoe 99` | 140.5 tok/s | 21.9 tok/s |
 | [Inkling-2-Mini `iq2_xxs`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/Inkling-2-Mini-UD-IQ2_XXS.gguf) | 8.5 GB | full offload | **1,201.7 tok/s** | **47.98 tok/s** | llama.cpp CUDA (`-ngl 99`, ctx 2048) | 883.6 tok/s | 44.3 tok/s |
 | [Qwen3.8-27B EXL3 `1.60bpw`](https://huggingface.co/turboderp/Qwen3.8-27B-exl3/tree/SC_1.60bpw_H3) | 8.6 GB | full offload | **727.9 tok/s** | **30.10 tok/s** | exllamav3 1.6.6 | 716.8 tok/s | 23.67 tok/s |
+| [GigaChat3.1-10B-A1.8B `q6_K`](https://huggingface.co/ai-sage/GigaChat3.1-10B-A1.8B-GGUF) | 8.17 GB | — (CPU-only path; see note) | — | — | llama.cpp CUDA | 2,520.6 tok/s | 174.8 tok/s |
 
 The Qwen3.5-4B row and the re-measured 1.5B / 9B rows were taken on the same reference
 box (driver 595.91.07) with three alternating pairs of `llama-bench -p 512 -n 128 -t 36 -r 1
@@ -211,6 +212,23 @@ token 0 at 64k, Bonsai is grant-checked because it does not answer a needle at a
 grant row confirms its default 2048 is untouched), and `./scripts/text_gate.sh`, where every checkpoint
 these rows use answers (1.5B, 7B, 9B, the 35B-A3B, Bonsai `pq2_0`/`ptq1_0`, 27B EXL3): the whole
 script passes.
+
+
+**GigaChat3.1-10B-A1.8B (`deepseek2` MLA + 64-expert MoE).** The baseline column
+is real and measured on this card: `llama-bench` from a CUDA build of llama.cpp
+(`~/git/llama.cpp/build-cuda`, `-DGGML_CUDA=ON`; the default build there is
+CPU-only, `GGML_CUDA:BOOL=OFF`, and reports no devices), same checkpoint,
+`-p 512 -n 128`. The TinyCoder columns are deliberately not filled: the deepseek2
+path in this tree is **CPU-only by default**, and its opt-in GPU offload
+(`TINYCODER_DEEPSEEK2_GPU`) is *slower* than the CPU path — 0.99 against 2.01
+tok/s — because it issues 442 GEMV calls per token, each ending in a stream
+synchronisation. Publishing it in a GPU column would be a CPU number wearing a GPU
+label. CPU measurements on this box, for the record (canonical protocol, 36
+threads): **pp512 6.3 tok/s, tg128 2.58 tok/s** (`--n-gen 8` reports 4.23 tok/s;
+the two protocols are not comparable). The text gate passes on this checkpoint
+(`./scripts/text_gate.sh gigachat` -> PASS "Paris"), so the row may be added once a
+resident GPU path exists; the gap to close is 174.8 tok/s against 0.99.
+
 
 ---
 
