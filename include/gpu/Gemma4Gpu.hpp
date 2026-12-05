@@ -88,10 +88,13 @@ namespace tinycoder::gemma4gpu {
         uint32_t ropeDim = 0;
         uint32_t ropeDimSwa = 0;
         std::vector<DevBlock> blocks;
-        const void *pleModelProj = nullptr;// (nEmbdPerLayer*nLayers) x hidden
-        float *pleProjNorm = nullptr;      // nEmbdPerLayer
-        const void *lmHead = nullptr;      // vocab x hidden
-        uint32_t lmHeadType = 0;           // GGML type of the LM-head rows
+        const void *pleModelProj = nullptr;  // (nEmbdPerLayer*nLayers) x hidden, f32
+        const void *pleModelProjQ8 = nullptr;// same matrix, Q8_0 (batched prefill)
+        uint32_t pleModelProjRows = 0;
+        uint32_t pleModelProjCols = 0;
+        float *pleProjNorm = nullptr;// nEmbdPerLayer
+        const void *lmHead = nullptr;// vocab x hidden
+        uint32_t lmHeadType = 0;     // GGML type of the LM-head rows
         uint32_t lmHeadRows = 0;
         float *finalNorm = nullptr;// hidden
         void *kvK = nullptr;       // __half, [slots][maxSeqLen][kvHeads][headDimMax]
@@ -119,6 +122,21 @@ namespace tinycoder::gemma4gpu {
         uint8_t *dQ81 = nullptr;   // one Q8_1 activation row (padded)
         uint32_t *dPos = nullptr;
         float *dAttnOut = nullptr;// hidden, attention output before the o projection
+        // Chunked-prefill scratch, [mMax][*]; one allocation per shape.
+        static constexpr uint32_t mMax = 512;
+        float *bHidden = nullptr;  // [m][hidden]
+        float *bNorm = nullptr;    // [m][hidden]
+        float *bBranch = nullptr;  // [m][hidden]
+        float *bQ = nullptr;       // [m][nHeads*headDimMax]
+        float *bK = nullptr;       // [m][nKVHeads*headDimMax]
+        float *bV = nullptr;       // [m][nKVHeads*headDimMax]
+        float *bGate = nullptr;    // [m][ffn]
+        float *bUp = nullptr;      // [m][ffn]
+        float *bAttnOut = nullptr; // [m][hidden]
+        float *bPlePe = nullptr;   // [m][nLayers*nEmbdPerLayer]
+        float *bPleModel = nullptr;// [m][nLayers*nEmbdPerLayer]
+        float *bPleTok = nullptr;  // [m][nLayers*nEmbdPerLayer]
+        float *bPleGate = nullptr; // [m][nEmbdPerLayer]
         void *stream = nullptr;
         size_t bytes = 0;
         std::string err;
@@ -139,6 +157,11 @@ namespace tinycoder::gemma4gpu {
     /// Returns 1 on success, 0 when unavailable, -1 on a device error.
     int enqueueToken(Resident &R, const Model &m, const int32_t *tokens, uint32_t n,
                      uint32_t pos, bool allLogits, float *logits, std::string &err);
+
+    /// Prompt of any length: whole 128-row chunks on the device, the remainder
+    /// through the per-token path.  Leaves the last token's logits in `logitsLast`.
+    int enqueuePrefill(Resident &R, const Model &m, const int32_t *tokens, uint32_t n,
+                       uint32_t pos, float *logitsLast, std::string &err);
 
     bool hasBlockWeights(const Resident &R, uint32_t layer);
     uint32_t blockAttnRows(const Resident &R, uint32_t layer);
