@@ -28,6 +28,14 @@ All tok/s. `pp16` is 16 prompt tokens; `tg1` is one decoded token.
 | [Inkling-2-Mini `iq2_xxs`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/Inkling-2-Mini-UD-IQ2_XXS.gguf) | 8.5 GB | 2.0 | 2.00 | **19.2 ‡** | **3.69 ‡** |
 | [Ornith-1.5-35B-A3B `q8_0`](https://huggingface.co/AtomicChat/Ornith-1.5-35B-A3B-GGUF/resolve/main/Ornith-1.5-35B-A3B-Q8_0.gguf) | 34.4 GB | 6.5 | 3.51 | **27.7** | **3.76** |
 | [Qwen3.8-27B EXL3 `1.60bpw`](https://huggingface.co/turboderp/Qwen3.8-27B-exl3/tree/SC_1.60bpw_H3) | 8.6 GB | n/r | n/r | n/a | n/a |
+| [NVIDIA-Nemotron-3.5-Bolt-E4B `Q4_K_M`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-GGUF) | 5.8 GB | 4.2 | **5.09** | **111.95** | 11.64 |
+
+The Nemotron row is the gemma4 path (`per_layer_token_embd`, per-block SWA/full head
+widths, shared-KV blocks). It has a resident CUDA path too, published in
+[`BENCHMARKS-2080TI.md`](../gpu/BENCHMARKS-2080TI.md#nvidia-nemotron-35-bolt-e4b-gemma4-the-rows-caveats)
+(pp512 3,055 / tg128 93.96 tok/s), so this row is the CPU fallback, not the engine's best.
+Its canonical-protocol CPU numbers here are pp512 3.9 / tg128 3.98 tok/s against llama.cpp
+CPU's 211.76 / 11.43.
 
 The TinyCoder columns were re-measured with a CPU-only TinyCoder build
 (`-DENABLE_CUDA=OFF`, `build-cpu/`) at 36 threads; they are not a CUDA-build

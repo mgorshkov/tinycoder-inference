@@ -28,6 +28,7 @@ with the old and new path in the same binary.
 | [Inkling-2-Mini `iq2_xxs`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/Inkling-2-Mini-UD-IQ2_XXS.gguf) | 8.5 GB | full offload | **1,201.7 tok/s** | **47.98 tok/s** | llama.cpp CUDA (`-ngl 99`, ctx 2048) | 883.6 tok/s | 44.3 tok/s |
 | [Qwen3.8-27B EXL3 `1.60bpw`](https://huggingface.co/turboderp/Qwen3.8-27B-exl3/tree/SC_1.60bpw_H3) | 8.6 GB | full offload | **727.9 tok/s** | **30.10 tok/s** | exllamav3 1.6.6 | 716.8 tok/s | 23.67 tok/s |
 | [GigaChat3.1-10B-A1.8B `q6_K`](https://huggingface.co/ai-sage/GigaChat3.1-10B-A1.8B-GGUF) | 8.17 GB | full offload (resident graph) | **2,506.3 tok/s** | **178.70 tok/s** | llama.cpp CUDA | 2,491.0 tok/s | 174.54 tok/s |
+| [NVIDIA-Nemotron-3.5-Bolt-E4B `Q4_K_M`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-GGUF) | 5.8 GB | resident GPU path (gemma4) | 3,055 tok/s | 93.96 tok/s | llama.cpp CUDA | **5,602.18 tok/s** | **108.35 tok/s** |
 
 The Qwen3.5-4B row and the re-measured 1.5B / 9B rows were taken on the same reference
 box (driver 595.91.07) with three alternating pairs of `llama-bench -p 512 -n 128 -t 36 -r 1
@@ -57,6 +58,26 @@ the split is prefill-only: the shared arena holds the layer most recently staged
 measured optimum, not a tuned constant: 0.50 gives 115.1, 0.65 gives 140.5, 0.68 gives 141.2, 0.80
 gives 136.2, 1.00 gives 113.2. It costs about 23 GB of pinned host RAM and 1.1 GB of VRAM, so a host-RAM guard declines it (falling back to the 126.3 tok/s CPU path) when that memory is not available;
 `TINYCODER_MOE_STAGE=0` disables it and `TINYCODER_MOE_STAGE=<f>` sets another fraction.
+
+## NVIDIA-Nemotron-3.5-Bolt-E4B (gemma4): the row's caveats
+
+The Nemotron row is the first in this table whose **tg128 is measured at a 512-token
+context** while its baseline column is llama-bench's own `-n 128` case, which runs at a
+short context: llama.cpp's 108.35 never pays for a 512-position attention scan, ours does.
+At a 16-token context this engine also measures ~94 tok/s, so the two conventions happen
+to agree here; the honest statement is "87% of the baseline on decode either way".
+
+Prefill is 54.6% of the baseline, and it is **not** a tuning gap: `int8Gemm` measures
+25-34 TFLOPS on these exact shapes in isolation
+(`Gemma4GpuTest.Int8GemmThroughputOnPrefillShapes`) against llama.cpp's ~44 TFLOPS
+effective, so closing it needs a better int8 GEMM kernel. Decode's remaining 13% is the
+same problem smaller: the projections with few rows (attnO 2560x2048 at 172 GB/s, q/k/v
+at 146, ffn_down at 313) under-fill the card because `int8Gemv`'s grid is rows-based, and
+a split-k GEMV is required. Both are tracked in
+[`docs/specs/2026-12-04-gigachat-nemotron-status.md`](../../docs/specs/2026-12-04-gigachat-nemotron-status.md).
+
+The checkpoint's CPU path, for reference (this box, `TINYCODER_GPU=0`, canonical
+protocol): pp512 3.9 / tg128 3.98 tok/s.
 
 ## How the exllamav3 EXL3 baseline was measured
 
