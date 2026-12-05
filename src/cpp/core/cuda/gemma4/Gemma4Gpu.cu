@@ -25,6 +25,7 @@
 #include "gpu/Gemma4Gpu.hpp"
 #include "gpu/Gemma4Kernels.hpp"
 
+#include <cublas_v2.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -201,6 +202,26 @@ namespace tinycoder::gemma4gpu {
             R = Resident{};
         }
 
+        // Dequantise a whole quantised matrix to f32 on the host.
+        bool dequantToF32(const QuantizedMatrix &q, std::vector<float> &out) {
+            if (q.empty() || q.cols % tinycoder::ggmlBlockSize(q.type) != 0) return false;
+            const uint32_t bs = tinycoder::ggmlBlockSize(q.type);
+            const uint32_t ts = tinycoder::ggmlTypeSize(q.type);
+            const uint32_t blocks = q.cols / bs;
+            out.assign(static_cast<size_t>(q.rows) * q.cols, 0.0f);
+            for (uint32_t r = 0; r < q.rows; ++r) {
+                const uint8_t *rp = q.data.data() +
+                                    static_cast<size_t>(r) * blocks * ts;
+                for (uint32_t b = 0; b < blocks; ++b)
+                    tinycoder::GGMLDequantize::dequantizeBlock(
+                            q.type, rp + static_cast<size_t>(b) * ts,
+                            out.data() + static_cast<size_t>(r) * q.cols +
+                                    static_cast<size_t>(b) * bs,
+                            bs);
+            }
+            return true;
+        }
+
         const void *uploadPleProjPad(Resident &R, Uploader &U, const QuantizedMatrix &q,
                                      uint32_t layer) {
             if (q.empty() || q.type != 12 || q.cols % 256u != 0) {
@@ -279,6 +300,16 @@ namespace tinycoder::gemma4gpu {
         // workspace leaves the GEMV reading a half-written activation.
         cudaStream_t st = nullptr;
         R.stream = static_cast<void *>(st);
+        {
+            cublasHandle_t h = nullptr;
+            const cublasStatus_t cs = cublasCreate(&h);
+            if (cs == CUBLAS_STATUS_SUCCESS) {
+                cublasSetStream(h, st);
+                R.cublas = static_cast<void *>(h);
+            } else if (std::getenv("TINYCODER_GEMMA4_DEBUG") != nullptr) {
+                std::fprintf(stderr, "[g4c] cublasCreate failed: %d\n", static_cast<int>(cs));
+            }
+        }
         R.blocks.resize(R.nLayers);
 
         // ---- K/V cache, f16, one slot per KV-owning block ----
@@ -442,6 +473,21 @@ namespace tinycoder::gemma4gpu {
             b.pleGate = U.qm(w.perLayerInpGate, (p + "inp_gate").c_str());
             b.pleProj = U.qm(w.perLayerProj, (p + "proj").c_str());
             b.pleProjPad = uploadPleProjPad(R, U, w.perLayerProj, l);
+            {
+                std::vector<float> f32;
+                if (!dequantToF32(w.perLayerProj, f32) ||
+                    !dequantToF32(w.perLayerInpGate, f32)) {
+                    U.failed = true;
+                    U.why = "dequantising the per-layer projections failed";
+                } else {
+                    std::vector<float> g32;
+                    dequantToF32(w.perLayerInpGate, g32);
+                    b.projF32 = static_cast<float *>(U.up(
+                            f32.data(), f32.size() * sizeof(float), "proj(f32)"));
+                    b.pleGateF32 = static_cast<float *>(U.up(
+                            g32.data(), g32.size() * sizeof(float), "inp_gate(f32)"));
+                }
+            }
             b.normAttn = U.f32(w.rmsNormAttn, (p + "attn_norm").c_str());
             b.normPostAttn = U.f32(w.postAttnNorm, (p + "post_attention_norm").c_str());
             b.normFfn = U.f32(w.rmsNormFFN, (p + "ffn_norm").c_str());
@@ -626,6 +672,35 @@ namespace tinycoder::gemma4gpu {
             }
             return ::tinycoder::gpu::int8Gemm(static_cast<int>(w.type), devW, x, out, m, rows,
                                               cols, blocksPerRow, static_cast<void *>(st));
+        }
+
+        // C[m][rows] = A[m][cols] * W[rows][cols]^T on cuBLAS, for the small-K
+        // projections where the int8 tile path is staging-bound.
+        bool sgemmNT(void *handle, const float *w, const float *x, float *out, uint32_t m,
+                     uint32_t rows, uint32_t cols, cudaStream_t st) {
+            if (handle == nullptr || w == nullptr || x == nullptr || out == nullptr || m == 0)
+                return false;
+            cublasHandle_t h = static_cast<cublasHandle_t>(handle);
+            cublasSetStream(h, st);
+            const float alpha = 1.0f, beta = 0.0f;
+            // Row-major [rows][cols] is column-major [cols][rows] with lda = cols; the
+            // row-major activation [m][cols] is column-major [cols][m] with lda = cols;
+            // the row-major output [m][rows] is column-major [rows][m] with lda = rows.
+            // out[t][r] = sum_c x[t][c] * w[r][c].  cuBLAS is column-major: `w` is
+            // [rows][cols] row-major, i.e. a [cols][rows] column-major matrix read
+            // with lda = cols, so it enters transposed; `x` is [m][cols] row-major,
+            // i.e. [cols][m] column-major with ldb = cols, so it enters as-is.
+            const cublasStatus_t rc = cublasSgemm(h, CUBLAS_OP_T, CUBLAS_OP_N,
+                                                  static_cast<int>(rows), static_cast<int>(m),
+                                                  static_cast<int>(cols), &alpha, w,
+                                                  static_cast<int>(cols), x,
+                                                  static_cast<int>(cols), &beta, out,
+                                                  static_cast<int>(rows));
+            if (rc != CUBLAS_STATUS_SUCCESS &&
+                std::getenv("TINYCODER_GEMMA4_DEBUG") != nullptr)
+                std::fprintf(stderr, "[g4c] sgemm failed: %d (m=%u rows=%u cols=%u)\n",
+                             static_cast<int>(rc), m, rows, cols);
+            return rc == CUBLAS_STATUS_SUCCESS;
         }
 
         // Same as gemm(), for a weight that was zero-padded to 512 columns: the
@@ -962,29 +1037,46 @@ namespace tinycoder::gemma4gpu {
     }
 
     namespace {
+        // GPU-time profiler: a cudaEvent at every stage boundary, read once at the
+        // end.  The wall-clock version measured host enqueue gaps instead, which is
+        // why it blamed the per-layer projection for two thirds of a chunk.
         struct StageProf {
             bool on = std::getenv("TINYCODER_GEMMA4_PROF") != nullptr;
             cudaStream_t st = nullptr;
-            std::map<std::string, double> ms;
-            std::string cur;
-            std::chrono::steady_clock::time_point t0;
+            std::vector<std::string> names;
+            std::vector<cudaEvent_t> ev;
+            void start(cudaStream_t s) {
+                st = s;
+                if (!on) return;
+                mark("start");
+            }
             void mark(const char *name) {
                 if (!on) return;
-                const auto now = std::chrono::steady_clock::now();
-                if (!cur.empty())
-                    ms[cur] += std::chrono::duration<double, std::milli>(now - t0).count();
-                cur = name;
-                t0 = now;
+                cudaEvent_t e = nullptr;
+                cudaEventCreate(&e);
+                cudaEventRecord(e, st);
+                ev.push_back(e);
+                names.push_back(name);
             }
             ~StageProf() {
-                if (!on) return;
-                mark("");
+                if (!on || ev.size() < 2) {
+                    for (auto e: ev) cudaEventDestroy(e);
+                    return;
+                }
+                cudaEventSynchronize(ev.back());
+                std::map<std::string, double> ms;
+                for (size_t i = 1; i < ev.size(); ++i) {
+                    float d = 0.0f;
+                    cudaEventElapsedTime(&d, ev[i - 1], ev[i]);
+                    ms[names[i]] += d;
+                }
                 double total = 0.0;
                 for (auto &kv: ms) total += kv.second;
-                std::fprintf(stderr, "[g4prof] total %.1f ms\n", total);
+                std::fprintf(stderr, "[g4prof] gpu total %.1f ms\n", total);
                 for (auto &kv: ms)
                     std::fprintf(stderr, "[g4prof] %-22s %7.1f ms  %5.1f%%\n", kv.first.c_str(),
                                  kv.second, 100.0 * kv.second / total);
+                for (auto e: ev) cudaEventDestroy(e);
             }
         };
     }// namespace
@@ -997,6 +1089,7 @@ namespace tinycoder::gemma4gpu {
         }
         cudaStream_t st = static_cast<cudaStream_t>(R.stream);
         StageProf prof;
+        prof.start(st);
         const auto &tokTable = m.debugPerLayerTokEmbd();
         const size_t ple = static_cast<size_t>(R.nLayers) * R.nEmbdPerLayer;
         uint32_t done = 0;

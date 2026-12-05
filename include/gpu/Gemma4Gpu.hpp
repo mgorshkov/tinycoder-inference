@@ -53,13 +53,18 @@ namespace tinycoder::gemma4gpu {
         const void *pleGate = nullptr;   // nEmbdPerLayer x hidden
         const void *pleProj = nullptr;   // hidden x nEmbdPerLayer
         const void *pleProjPad = nullptr;// same matrix, zero-padded to 512 columns
-        float *normAttn = nullptr;       // hidden
-        float *normPostAttn = nullptr;   // hidden
-        float *normFfn = nullptr;        // hidden
-        float *normPostFfn = nullptr;    // hidden
-        float *normPlePost = nullptr;    // hidden
-        float *qNorm = nullptr;          // headDim
-        float *kNorm = nullptr;          // headDim
+        // Dequantised f32 copies for cuBLAS: the projection back to hidden is
+        // 2560 x 256, and int8Gemm's 128-row tile over a 2-block K measured 0.57
+        // TFLOPS on it (62% of the whole prefill), so it runs on cuBLAS instead.
+        float *projF32 = nullptr;
+        float *pleGateF32 = nullptr;
+        float *normAttn = nullptr;    // hidden
+        float *normPostAttn = nullptr;// hidden
+        float *normFfn = nullptr;     // hidden
+        float *normPostFfn = nullptr; // hidden
+        float *normPlePost = nullptr; // hidden
+        float *qNorm = nullptr;       // headDim
+        float *kNorm = nullptr;       // headDim
         float outScale = 1.0f;
         uint32_t attnRows = 0;
         uint32_t kvRows = 0;
@@ -141,6 +146,7 @@ namespace tinycoder::gemma4gpu {
         float *bPleGate = nullptr;  // [m][nEmbdPerLayer]
         float *bPleProjIn = nullptr;// [m][512] zero-padded gate output
         void *stream = nullptr;
+        void *cublas = nullptr;// handle for the small-K projections
         size_t bytes = 0;
         std::string err;
     };
