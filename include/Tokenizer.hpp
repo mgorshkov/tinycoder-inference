@@ -180,8 +180,12 @@ namespace tinycoder {
         int32_t bosTokenId_ = 151643;// Default: Qwen2 <|endoftext|>
         int32_t eosTokenId_ = 151643;// Default: Qwen2 <|endoftext|>
         int32_t padTokenId_ = 151643;// Default: Qwen2 <|endoftext|>
-        int32_t imStartId_ = 151644; // Default: Qwen2 <|im_start|>
-        int32_t imEndId_ = 151645;   // Default: Qwen2 <|im_end|>
+        /// tokenizer.ggml.pre from the GGUF ("gigachat", "qwen2", "gpt-2", ...).
+        /// Selects the pre-tokenization pattern; empty when the file does not
+        /// state one, in which case the architecture default stands.
+        std::string tokenizerPre_;
+        int32_t imStartId_ = 151644;// Default: Qwen2 <|im_start|>
+        int32_t imEndId_ = 151645;  // Default: Qwen2 <|im_end|>
 
         /// @brief Get the string representation of a token, falling back to
         ///        byte-level decoding for tokens 0-255.

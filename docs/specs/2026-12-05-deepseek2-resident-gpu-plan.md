@@ -230,3 +230,41 @@ France is", this tree (CPU path) answers " Alpha".
    `inklingGemvBatchedGroupedOffsetsAsync` (type 14 is supported) for the routed
    experts with a per-expert gather/scatter, and `kWarpAttentionPos<576,float,512>`
    as-is (it already loops causally when `seqLen > 1`).
+
+---
+
+## 11. Correctness: the reference was wrong in four places (same day, later)
+
+The section above concluded that the resident graph "cannot pass the text gate
+because the model is chaotic". That conclusion was wrong. Checking the engine
+against llama.cpp itself -- a `llama.h` harness that decodes the same token ids
+and dumps the logits (`/tmp/ref/llama_ref.c`, kept here as
+`tools/README` material if it is worth committing) -- found four real defects.
+The model is not chaotic; every path was, and the CPU reference in this tree was
+wrong too.
+
+| fix | symptom before | after |
+|---|---|---|
+| Tokenizer: keep only special-token ids the vocabulary contains | `<|im_start|>` encoded to 151644, past a 128256-token table; forward zeroed the row | literal tokens, as llama.cpp |
+| Tokenizer: honour `tokenizer.ggml.pre` (`gigachat` -> GPT-2 pattern) | 75 tokens for a prompt llama.cpp tokenizes to 80 | 80, identical ids |
+| `mlaScale` = `mscale^2/sqrt(192)`, `mscale = 1 + 0.1*ln(factor)` | 0.140934 (2.6% low vs llama.cpp's 0.144680) | 0.144680 |
+| resident: per-head nope slice stride 192, not 128 | q_abs fed from the wrong offsets for heads 1..31 | correct |
+| resident: full-warp **broadcast** in the attention reduction | lanes 1..31 used partial scores past 1 position | correct |
+
+Logits against llama.cpp on the gate prompt, resident graph: correlation 0.9990
+(12 tokens), 0.9958 (32), 0.9942 (40), 0.9861 (48), 0.9986 (80); rms 0.17-0.51;
+greedy top-1 agrees at every length. The CPU path on the same inputs is
+0.982-0.990 correlated, i.e. the resident path is *closer* to llama.cpp because
+Q8_1 activation quantisation is the arithmetic llama.cpp uses.
+
+Result on the canonical protocol: **tg128 177.8, pp512 190.4**, gate green, and
+the row is published. Prefill is now the only 10x-class gap left.
+
+### The point to carry forward
+
+Two of the five defects (the attention reduction without a broadcast, and the
+per-head stride) are invisible at position 0: the softmax of a single position is
+1, so the attention output is V regardless of Q, and every short-prompt check
+passed. **A parity check that only looks at position 0 cannot see the attention
+path at all.** The probe that found these compares logits at 12..80 positions
+against llama.cpp, and it is the one to keep.

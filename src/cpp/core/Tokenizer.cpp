@@ -239,6 +239,19 @@ namespace tinycoder {
                 std::string modelType(strLen, '\0');
                 file.read(modelType.data(), strLen);
                 // Expected: "gpt2" for BPE tokenizer, "gemma4" or "sentencepiece" for SentencePiece
+            } else if (key == "tokenizer.ggml.pre") {
+                // The pre-tokenizer this checkpoint was trained with.  It decides
+                // how the text is split before BPE, and the wrong one changes the
+                // token stream for every prompt: "gigachat" (GigaChat3.1) is the
+                // plain GPT-2 pattern, where `_` is NOT part of a word, so
+                // "_start" is "_" + "start".  The Qwen2 pattern (underscore in the
+                // alpha class) produced 75 tokens for a prompt llama.cpp
+                // tokenizes to 79, i.e. a different prompt.
+                uint64_t strLen;
+                file.read(reinterpret_cast<char *>(&strLen), sizeof(uint64_t));
+                std::string pre(strLen, '\0');
+                file.read(pre.data(), strLen);
+                tokenizerPre_ = pre;
             } else if (key == "tokenizer.ggml.bos_token_id") {
                 // Read BOS token ID (UINT32 or INT32 — different GGUF writers
                 // use different scalar types for the same key)
@@ -413,9 +426,25 @@ namespace tinycoder {
             }
         };
 
-        // Special-token TEXT->ID mappings used by encode(). Build from the real
-        // vocab for the Qwen3 family (and any vocab that actually contains them).
-        if (specialTokenTexts_.empty() && !vocab_.empty()) {
+        // Pre-tokenizer pattern from tokenizer.ggml.pre.  Anything in the
+        // Qwen family keeps the underscore-in-word pattern; the plain GPT-2
+        // pattern ("gigachat", "gpt-2", "jina*", ...) does not.
+        if (!tokenizerPre_.empty()) {
+            const bool qwenFamily = tokenizerPre_.rfind("qwen", 0) == 0;
+            pretokenizeRegex_ = qwenFamily ? QWEN2_PATTERN : GEMMA4_PATTERN;
+        }
+
+        // Special-token TEXT->ID mappings used by encode().  REBUILT from the
+        // real vocabulary, unconditionally: configureForArchitecture() leaves
+        // Qwen2-era placeholder ids (151643-151645) behind, and a checkpoint
+        // whose vocabulary does not contain those tokens (GigaChat3.1 has 128256
+        // tokens and no <|im_start|>) then encodes every chat marker to an id past
+        // the embedding table.  The forward silently zeroes such a row, so the
+        // prompt "looks fine" and is not -- this made the GigaChat text gate
+        // measure a prompt llama.cpp never saw.  Keep only mappings this
+        // vocabulary actually contains, exactly as the HF-tokenizer path does.
+        if (!vocab_.empty()) {
+            specialTokenTexts_.clear();
             const char *qwenSpecials[] = {
                     "<|endoftext|>",
                     "<|im_start|>",
@@ -447,11 +476,12 @@ namespace tinycoder {
                     specialTokenTexts_.emplace_back(sp, id);
                 }
             }
-            if (!specialTokenTexts_.empty()) {
-                // Update imStart/imEnd from the real IDs (chat-template framing).
-                setSpecial("<|im_start|>", imStartId_);
-                setSpecial("<|im_end|>", imEndId_);
-            }
+            // Update imStart/imEnd from the real IDs; -1 when this vocabulary
+            // has no such token, so nothing downstream can emit the placeholder.
+            setSpecial("<|im_start|>", imStartId_);
+            setSpecial("<|im_end|>", imEndId_);
+            if (findTokenId("<|im_start|>") < 0) imStartId_ = -1;
+            if (findTokenId("<|im_end|>") < 0) imEndId_ = -1;
         }
 
         // Derive a conservative EOG set. The explicit eos_token_id (from

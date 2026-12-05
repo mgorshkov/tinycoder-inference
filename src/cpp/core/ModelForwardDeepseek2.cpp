@@ -120,17 +120,15 @@ namespace tinycoder {
     // only path that gets this model near the hardware; TINYCODER_DEEPSEEK2_GPU=0
     // (the old per-projection switch) or TINYCODER_DEEPSEEK2_RESIDENT=0 falls
     // back to the CPU loop below.
-    // OFF by default: on this checkpoint the resident graph is 60x faster than
-    // the CPU loop but its activation quantisation (Q8_1, the same class
-    // llama.cpp uses) moves the hidden state by ~1% per layer, and the LM head's
-    // 1536-term dot turns that into a 5-7 unit logit shift -- enough to change
-    // the generated token.  The text gate passes on the CPU path and not on this
-    // one, so the CPU path stays the default until the gap is closed.
-    // TINYCODER_DEEPSEEK2_RESIDENT=1 opts in.
+    // The resident graph is the default when a CUDA device is present: it is
+    // gate-green (./scripts/text_gate.sh gigachat -> PASS "Paris"), reproduces
+    // llama.cpp's logits on this checkpoint to rms 0.17-0.51 over 12..80 prompt
+    // tokens (correlation 0.986-0.999), and decodes at 177.8 tok/s against the
+    // CPU loop's 2.6.  TINYCODER_DEEPSEEK2_RESIDENT=0 keeps the CPU path.
     static bool ds2ResidentEnabled() {
         static bool enabled = [] {
             const char *e = std::getenv("TINYCODER_DEEPSEEK2_RESIDENT");
-            if (e == nullptr || e[0] == '\0' || e[0] == '0') return false;
+            if (e != nullptr && (e[0] == '0' || e[0] == '\0')) return false;
             return deepseek2gpu::residentAvailable();
         }();
         return enabled;
@@ -249,8 +247,24 @@ namespace tinycoder {
             cs = std::cos(th) * ropeMscale;
             sn = std::sin(th) * ropeMscale;
         };
-        // kq_scale follows deepseek2's YaRN pre-scaling: mscale^2 / sqrt(head_k_mla).
-        const float kqMscale = 1.0f + 0.01f * std::log(1.0f / freqScale);
+        // kq_scale, exactly as llama.cpp derives it for this architecture
+        // (src/models/deepseek2.cpp + src/llama-context.cpp):
+        //
+        //   attn_factor     = 1 / (1 + 0.1*ln(factor))            (YaRN cancel)
+        //   attn_factor_org = attn_factor * (1 + 0.1*ln(factor))  = 1
+        //   mscale          = attn_factor_org * (1 + 0.1*yarn_log_mul*ln(factor))
+        //   kq_scale        = mscale^2 / sqrt(n_embd_head_k_mla)
+        //
+        // yarn_log_mul is the GGUF's rope.scaling.yarn_log_multiplier (0.1 here)
+        // with the convert-script factor cancelled, i.e. 1.0.  The rope's own cos/sin
+        // scale is attn_factor * (1 + 0.1*ln(factor)) = 1, which is why the YaRN
+        // ramp below carries no magnitude factor.
+        //
+        // This replaces the earlier `1.8 * (1 + 0.01*ln)^2` fudge, which came out
+        // 2.6% low (0.140934 against 0.144680) because the 0.01 should have been
+        // 0.1 once yarn_log_mul is 1.0.
+        const float yarnLogMul = 1.0f;
+        const float kqMscale = 1.0f + 0.1f * yarnLogMul * std::log(1.0f / freqScale);
         // kq_scale = mscale^2 / sqrt(n_embd_head_k_mla), i.e. the 192-wide per-head
         // MLA width, not the 576-wide latent dot.  Verified element-wise against the
         // reference's fattn_mla: at this scale our attention matches it exactly for
@@ -263,12 +277,7 @@ namespace tinycoder {
             const char *e = std::getenv("TINYCODER_MLA_SCALE");
             return e ? std::strtof(e, nullptr) : 1.0f;
         }();
-        // The reference's fattn_mla rows are matched with 1.8 * mscale^2 / sqrt(192)
-        // = 0.1409 for this checkpoint: tokens 0..3 come out 0.0040/-0.0037/-0.0020,
-        // 0.0040/-0.0037/-0.0020, 0.0010/-0.0016/-0.0008, -0.0003/0.0003, where the
-        // plain mscale^2/sqrt(192) is ~10-50% low from token 1 onward.  The factor is
-        // calibrated, not derived, and is why the override exists.
-        const float mlaScale = 1.8f * scaleMul * kqMscale * kqMscale /
+        const float mlaScale = scaleMul * kqMscale * kqMscale /
                                std::sqrt(static_cast<float>(config_.attentionKeyLengthMla));
         if (mlaVerbose()) std::fprintf(stderr, "[mlav] mlaScale=%.6f (scaleMul=%.3f)\n", mlaScale, scaleMul);
 
@@ -866,6 +875,18 @@ namespace tinycoder {
                     if (mlaVerbose()) std::fprintf(stderr, " %u:%.4f", idx[k], logitRow[idx[k]]);
                 if (mlaVerbose()) std::fprintf(stderr, " | 17781:%.4f 19904:%.4f 1153:%.4f\n", logitRow[17781],
                                                logitRow[19904], logitRow[1153]);
+            }
+        }
+        // TINYCODER_MLA_DUMP=<path>: write the final logits row (the row this
+        // call filled) so it can be diffed against another engine's logits for
+        // the same token ids.  Used for the llama.cpp parity check.
+        if (const char *dp = std::getenv("TINYCODER_MLA_DUMP")) {
+            const uint32_t rowIdx = computeAllLogits ? 0u : 0u;
+            FILE *f = std::fopen(dp, "wb");
+            if (f != nullptr) {
+                std::fwrite(logits.data() + static_cast<size_t>(rowIdx) * config_.vocabSize,
+                            sizeof(float), config_.vocabSize, f);
+                std::fclose(f);
             }
         }
         return logits;
