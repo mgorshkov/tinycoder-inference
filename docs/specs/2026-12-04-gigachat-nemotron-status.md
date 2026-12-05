@@ -700,3 +700,30 @@ is the leading suspect (`plProj-0` is `-1797` against the reference's `-1675`, a
 7% difference, while its input `pe-0` matches to 0.003%). The next experiment is
 the same per-tensor diff at one token, which isolates the PLE block from
 everything positional.
+
+## Round 111: Nemotron answers — the gate passes
+
+`NVIDIA-Nemotron-3.5-Bolt-E4B-Q4_K_M` now loads without any env flag and answers
+the gated question on the CPU reference path:
+
+```
+nemotron bolt e4b PASS (answers "Paris")
+```
+
+with the text gate entry in `scripts/text_gate.sh` and the shape added to
+`AnswersQuestion`'s allow-list in `unit_tests/ModelTest.cpp` (which is what makes
+the gate actually run instead of skipping), and the old `TINYCODER_GEMMA4_ALLOW`
+refusal removed. Generation is "The capital of France is **Paris**."
+
+How far the reconstruction now tracks llama.cpp, per-tensor via eval-callback at
+ONE token (where attention is trivial): `l_out-1..6` within 0.1-1.3%,
+`l_out-7..23` within 0.3-8%, `l_out-41` within 0.65%, `result_norm` within 0.97%
+and the full logits vector's sum within 3.8%. The per-token drift that remains is
+the CPU path's Q8_K activation quantisation (32-value blocks) against llama.cpp's
+fp16/fp32 CUDA GEMMs, not a wiring defect: it is monotone across the stack and
+does not grow with sequence length once the three structural bugs above are gone.
+
+Note for anyone tempted to publish a row: this checkpoint has no GPU resident path
+(the gemma4 forward is CPU-only), so a benchmark row would be a CPU number, and
+`benchmarks/gpu/BENCHMARKS-*.md` requires CUDA. The gate entry earns the right to
+load it and measure it; it does not earn a GPU row.

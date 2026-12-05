@@ -681,9 +681,15 @@ TEST_P(SampleQuestionTest, AnswersQuestion) {
     // have no gate at all.
     const bool isGigaChat = (cfg.architecture == ARCH_DEEPSEEK2 &&
                              cfg.hiddenSize == 1536 && cfg.numLayers == 26);
+    // NVIDIA-Nemotron-3.5-Bolt-E4B (gemma4 with per-layer input embeddings,
+    // per-block SWA/full head widths and shared-KV blocks): hidden 2560, 42
+    // blocks.  It answers "The capital of France is **Paris**." on the CPU path,
+    // so it joins the gate rather than skipping.
+    const bool isNemotronBolt = (cfg.architecture == ARCH_GEMMA4 &&
+                                 cfg.hiddenSize == 2560 && cfg.numLayers == 42);
     if (!isGptQwen025B && !isQwen25Coder7B && !isQwen25Coder15B &&
         !isQwen3527B && !isQwen354B && !isBonsai && !isQwen35MoE &&
-        !isOrnith9B && !isInkling && !isGigaChat) {
+        !isOrnith9B && !isInkling && !isGigaChat && !isNemotronBolt) {
         GTEST_SKIP() << "generation keyword assertions validated against the "
                         "IQ3_XXS Qwen2-0.5B and Qwen2.5-Coder-7B reference "
                         "models plus the Qwen3.6-27B (qwen35) model; loaded "

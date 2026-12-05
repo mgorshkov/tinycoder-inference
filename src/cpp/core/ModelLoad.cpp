@@ -1324,15 +1324,15 @@ namespace tinycoder {
                 }
             } else if (config_.architecture == ARCH_GEMMA4) {
                 // ---- Gemma4 architecture (dense and MoE) ----
-                if (std::getenv("TINYCODER_GEMMA4_ALLOW") == nullptr &&
-                    (loader.getTensor("per_layer_token_embd.weight") != nullptr ||
-                     loader.getTensor("blk.0.inp_gate.weight") != nullptr)) {
-                    std::cerr << "[TinyCoder] Gemma4 checkpoint uses blocks this "
-                                 "engine does not implement; refusing rather than "
-                                 "publishing numbers for it."
-                              << std::endl;
-                    return false;
-                }
+                // The optional blocks that used to be unimplemented here are now
+                // implemented and verified against llama.cpp's gemma4 graph: the
+                // per-layer input embeddings (token table + projected hidden,
+                // RMS, 1/sqrt(2) norm weight), the per-layer in-gate/projection/
+                // post-norm, weighted Q/K norms and the weightless V norm, the
+                // per-block SWA/full head widths and rope bases, shared-KV blocks,
+                // ffn_post_norm plus the PLE residual order, and the final-logit
+                // softcap.  NVIDIA-Nemotron-3.5-Bolt-E4B answers the gate question
+                // on this path, so the old refusal is gone.
                 // Gemma4 checkpoints differ in which optional blocks they carry,
                 // and this loader implements only the plain transformer set:
                 // attn_q/k/v/output, ffn gate/up/down and the RMS norms.  A
