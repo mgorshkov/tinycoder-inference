@@ -54,6 +54,28 @@ namespace tinycoder::gemma4gpu {
 
         constexpr float kRmsEps = 1e-6f;
 
+        // Q8_0: 32 values per block, fp16 scale, 32 int8.  Used only for the
+        // per-layer model projection, which the checkpoint stores as BF16->f32 and
+        // which therefore cannot go through int8Gemm as it arrives.
+        void quantizeQ8_0(const float *x, uint8_t *out, size_t n) {
+            constexpr uint32_t kBlock = 32;
+            const size_t blocks = n / kBlock;
+            for (size_t b = 0; b < blocks; ++b) {
+                const float *src = x + b * kBlock;
+                float amax = 0.0f;
+                for (uint32_t i = 0; i < kBlock; ++i) amax = std::max(amax, std::fabs(src[i]));
+                const float d = amax / 127.0f;
+                uint8_t *dst = out + b * 34;
+                const __half hd = __float2half(d);
+                std::memcpy(dst, &hd, 2);
+                int8_t *qs = reinterpret_cast<int8_t *>(dst + 2);
+                for (uint32_t i = 0; i < kBlock; ++i)
+                    qs[i] = (amax == 0.0f)
+                                    ? static_cast<int8_t>(0)
+                                    : static_cast<int8_t>(roundf(src[i] / d));
+            }
+        }
+
         bool envDisabled() {
             const char *e = std::getenv("TINYCODER_GEMMA4_GPU");
             return e != nullptr && (e[0] == '0' || e[0] == '\0');
@@ -123,6 +145,7 @@ namespace tinycoder::gemma4gpu {
                 if (p != nullptr) cudaFree(p);
             };
             freeOne(const_cast<void *>(R.pleModelProj));
+            freeOne(const_cast<void *>(R.pleModelProjQ8));
             freeOne(R.pleProjNorm);
             freeOne(const_cast<void *>(R.lmHead));
             freeOne(R.finalNorm);
@@ -146,6 +169,19 @@ namespace tinycoder::gemma4gpu {
             freeOne(R.dLogits);
             freeOne(R.dPleGate);
             freeOne(R.dAttnOut);
+            freeOne(R.bHidden);
+            freeOne(R.bNorm);
+            freeOne(R.bBranch);
+            freeOne(R.bAttnOut);
+            freeOne(R.bQ);
+            freeOne(R.bK);
+            freeOne(R.bV);
+            freeOne(R.bGate);
+            freeOne(R.bUp);
+            freeOne(R.bPlePe);
+            freeOne(R.bPleModel);
+            freeOne(R.bPleTok);
+            freeOne(R.bPleGate);
             freeOne(R.dQ81);
             freeOne(R.dPos);
 
@@ -301,6 +337,20 @@ namespace tinycoder::gemma4gpu {
             allocF(R.dLogits, R.vocab, "logits");
             allocF(R.dPleGate, R.nEmbdPerLayer, "ple gate");
             allocF(R.dAttnOut, R.hidden, "attn out");
+            const size_t M = Resident::mMax;
+            allocF(R.bHidden, M * R.hidden, "chunk hidden");
+            allocF(R.bNorm, M * R.hidden, "chunk norm");
+            allocF(R.bBranch, M * R.hidden, "chunk branch");
+            allocF(R.bAttnOut, M * R.hidden, "chunk attn out");
+            allocF(R.bQ, M * R.nHeads * R.headDimMax, "chunk q");
+            allocF(R.bK, M * R.nKVHeads * R.headDimMax, "chunk k");
+            allocF(R.bV, M * R.nKVHeads * R.headDimMax, "chunk v");
+            allocF(R.bGate, M * R.ffn, "chunk gate");
+            allocF(R.bUp, M * R.ffn, "chunk up");
+            allocF(R.bPlePe, M * ple, "chunk ple pe");
+            allocF(R.bPleModel, M * ple, "chunk ple model");
+            allocF(R.bPleTok, M * ple, "chunk ple tok");
+            allocF(R.bPleGate, M * R.nEmbdPerLayer, "chunk ple gate");
             // One Q8_1 row must fit the WIDEST activation this path quantises:
             // the ffn-down input is `ffn` wide (10240 here), not `hidden`.
             const size_t q81Bytes = std::max(
@@ -360,6 +410,22 @@ namespace tinycoder::gemma4gpu {
 
         // ---- shared weights ----
         if (!U.failed) R.pleModelProj = U.qm(m.debugPerLayerModelProj(), "per_layer_model_proj");
+        if (!U.failed) {
+            // Quantised twin of the per-layer model projection: the batched prefill
+            // runs it through int8Gemm like every other wide projection.
+            const auto &q = m.debugPerLayerModelProj();
+            const size_t n = static_cast<size_t>(q.rows) * q.cols;
+            if (q.type != 0 || q.data.empty()) {
+                U.failed = true;
+                U.why = "per_layer_model_proj is not f32";
+            } else {
+                std::vector<uint8_t> q80(n / 32 * 34);
+                quantizeQ8_0(reinterpret_cast<const float *>(q.data.data()), q80.data(), n);
+                R.pleModelProjQ8 = U.up(q80.data(), q80.size(), "per_layer_model_proj(q8_0)");
+                R.pleModelProjRows = q.rows;
+                R.pleModelProjCols = q.cols;
+            }
+        }
         if (!U.failed) {
             uint32_t n = 0;
             const float *pn = m.debugPerLayerProjNorm(&n);
@@ -494,6 +560,54 @@ namespace tinycoder::gemma4gpu {
             return true;
         }
 
+        // int8Gemm needs the block count per row for its quantisation layout:
+        // cols/256 for the K-quants, cols/32 for Q8_0.
+        bool gemm(const QuantizedMatrix &w, const void *devW, const float *x, float *out,
+                  uint32_t m, uint32_t rows, uint32_t cols, cudaStream_t st) {
+            if (w.empty()) return false;
+            uint32_t blocksPerRow = 0;
+            switch (w.type) {
+                case 12:// Q4_K
+                case 13:// Q5_K
+                case 14:// Q6_K
+                case 10:// Q2_K
+                case 11:// Q3_K
+                    blocksPerRow = cols / 256u;
+                    break;
+                case 8:// Q8_0
+                    blocksPerRow = cols / 32u;
+                    break;
+                default:
+                    return false;
+            }
+            return ::tinycoder::gpu::int8Gemm(static_cast<int>(w.type), devW, x, out, m, rows,
+                                              cols, blocksPerRow, static_cast<void *>(st));
+        }
+
+        // Batched per-layer-input combine: `rows` tokens of `ple` values, the
+        // per-256 layer slices inside each token row.
+        bool launchPleCombineBatch(float *dstPe, const float *modelProj, const float *tokenRow,
+                                   const float *projNorm, uint32_t ple, uint32_t nEmbd,
+                                   uint32_t rows, float eps, cudaStream_t st) {
+            if (dstPe == nullptr || modelProj == nullptr || tokenRow == nullptr ||
+                projNorm == nullptr || ple == 0 || nEmbd == 0)
+                return false;
+            const uint32_t threads = 256;
+            const size_t shBytes = static_cast<size_t>(threads) * sizeof(float);
+            for (uint32_t r = 0; r < rows; ++r)
+                kG4PleCombine<<<ple / nEmbd, threads, shBytes, st>>>(
+                        dstPe + static_cast<size_t>(r) * ple,
+                        modelProj + static_cast<size_t>(r) * ple,
+                        tokenRow + static_cast<size_t>(r) * ple, projNorm, nEmbd, eps);
+            return cudaGetLastError() == cudaSuccess;
+        }
+
+        // The chunk size the caller may use (public constant, kept here so the
+        // orchestration and the scratch allocation cannot drift apart).
+        inline uint32_t M_cast(const Resident &) {
+            return Resident::mMax;
+        }
+
         inline const float *ropeCos(const Resident &R, bool swa) {
             return swa ? R.cosSwa : R.cosFull;
         }
@@ -556,7 +670,7 @@ namespace tinycoder::gemma4gpu {
                 const float *sinT = ropeSin(R, b.swa);
 
                 // ---- attention branch ----
-                if (!launchNormQ81(R.dHidden, b.normAttn, R.dNorm, R.dQ81, R.hidden,
+                if (!launchNormQ81(R.dHidden, b.normAttn, R.dNorm, R.dQ81, R.hidden, 1,
                                    R.rmsEps, st)) {
                     err = "attn norm launch failed";
                     return -1;
@@ -589,13 +703,13 @@ namespace tinycoder::gemma4gpu {
                     };
                     chk(R.dK, R.nKVHeads * hd, "k-after-gemv");
                 }
-                if (!launchHeadNorm(R.dQ, b.qNorm, R.nHeads, hd, R.rmsEps, st) ||
-                    !launchHeadNorm(R.dK, b.kNorm, R.nKVHeads, hd, R.rmsEps, st) ||
-                    !launchHeadNorm(R.dV, nullptr, R.nKVHeads, hd, R.rmsEps, st)) {
+                if (!launchHeadNorm(R.dQ, b.qNorm, R.nHeads, hd, 1, R.rmsEps, st) ||
+                    !launchHeadNorm(R.dK, b.kNorm, R.nKVHeads, hd, 1, R.rmsEps, st) ||
+                    !launchHeadNorm(R.dV, nullptr, R.nKVHeads, hd, 1, R.rmsEps, st)) {
                     err = "per-head norm launch failed";
                     return -1;
                 }
-                if (!launchRoPEQ(R.dQ, cosT, sinT, R.nHeads, hd, p, st)) {
+                if (!launchRoPEQ(R.dQ, cosT, sinT, R.nHeads, hd, p, 1u, st)) {
                     err = "rope(q) launch failed";
                     return -1;
                 }
@@ -611,14 +725,14 @@ namespace tinycoder::gemma4gpu {
                 if (b.kvSlot == l) {
                     // The store also applies RoPE to K (rotateK fused), so the
                     // kernel writes the rotated row and the raw V row.
-                    if (!launchStoreKV(R.dK, R.dV, kvK, kvV, R.nKVHeads, hd, rowStride, p,
+                    if (!launchStoreKV(R.dK, R.dV, kvK, kvV, R.nKVHeads, hd, rowStride, p, 1u,
                                        cosT, sinT, st)) {
                         err = "KV store launch failed";
                         return -1;
                     }
                 }
                 if (!launchAttention(R.dQ, kvK, kvV, R.dAttnOut, R.nHeads, R.nKVHeads, hd,
-                                     rowStride, p, R.attnScale, st)) {
+                                     rowStride, p, 1u, R.attnScale, st)) {
                     err = "attention launch failed";
                     return -1;
                 }
@@ -664,7 +778,7 @@ namespace tinycoder::gemma4gpu {
                                          ? " NaN"
                                          : "");
                 }
-                if (!launchPostNormAdd(R.dHidden, R.dBranch, b.normPostAttn, R.hidden,
+                if (!launchPostNormAdd(R.dHidden, R.dBranch, b.normPostAttn, R.hidden, 1,
                                        R.rmsEps, st)) {
                     err = "post-attention add failed";
                     return -1;
@@ -689,8 +803,8 @@ namespace tinycoder::gemma4gpu {
                 }
 
                 // ---- FFN branch ----
-                if (!launchNormQ81(R.dHidden, b.normFfn, R.dNorm, R.dQ81, R.hidden, R.rmsEps,
-                                   st)) {
+                if (!launchNormQ81(R.dHidden, b.normFfn, R.dNorm, R.dQ81, R.hidden, 1,
+                                   R.rmsEps, st)) {
                     err = "ffn norm launch failed";
                     return -1;
                 }
@@ -713,7 +827,7 @@ namespace tinycoder::gemma4gpu {
                     err = "ffn down GEMV refused";
                     return -1;
                 }
-                if (!launchPostNormAdd(R.dHidden, R.dBranch, b.normPostFfn, R.hidden,
+                if (!launchPostNormAdd(R.dHidden, R.dBranch, b.normPostFfn, R.hidden, 1,
                                        R.rmsEps, st)) {
                     err = "post-ffn add failed";
                     return -1;
@@ -739,8 +853,8 @@ namespace tinycoder::gemma4gpu {
                     err = "PLE proj GEMV refused";
                     return -1;
                 }
-                if (!launchPostNormAdd(R.dHidden, R.dBranch, b.normPlePost, R.hidden, R.rmsEps,
-                                       st)) {
+                if (!launchPostNormAdd(R.dHidden, R.dBranch, b.normPlePost, R.hidden, 1,
+                                       R.rmsEps, st)) {
                     err = "PLE post-norm add failed";
                     return -1;
                 }
@@ -764,8 +878,8 @@ namespace tinycoder::gemma4gpu {
             }
 
             // ---- final norm, LM head, softcap ----
-            if (!launchNormQ81(R.dHidden, R.finalNorm, R.dNorm, R.dQ81, R.hidden, R.rmsEps,
-                               st)) {
+            if (!launchNormQ81(R.dHidden, R.finalNorm, R.dNorm, R.dQ81, R.hidden, 1,
+                               R.rmsEps, st)) {
                 err = "final norm launch failed";
                 return -1;
             }
@@ -791,26 +905,218 @@ namespace tinycoder::gemma4gpu {
         return 1;
     }
 
+    int enqueuePrefill(Resident &R, const Model &m, const int32_t *tokens, uint32_t n,
+                       uint32_t pos, float *logitsLast, std::string &err) {
+        if (!R.built) {
+            err = "resident state not built";
+            return 0;
+        }
+        cudaStream_t st = static_cast<cudaStream_t>(R.stream);
+        const auto &tokTable = m.debugPerLayerTokEmbd();
+        const size_t ple = static_cast<size_t>(R.nLayers) * R.nEmbdPerLayer;
+        uint32_t done = 0;
+        // Staging for one chunk: the widest of (hidden, nLayers*nEmbdPerLayer) per row.
+        std::vector<float> host(static_cast<size_t>(M_cast(R)) * std::max<size_t>(R.hidden, ple));
+        std::vector<float> pleTok;
+
+        // Whole 128-row chunks on the device; the remainder goes through the
+        // per-token path, which keeps a padded int8Gemm from writing its tail rows
+        // over the next buffer.
+        while (done < n) {
+            const uint32_t m32 = std::min<uint32_t>(Resident::mMax, ((n - done) / 128u) * 128u);
+            if (m32 < 128u) break;
+            const uint32_t p0 = pos + done;
+
+            // ---- embeddings and per-layer inputs for the chunk ----
+            for (uint32_t i = 0; i < m32; ++i) {
+                auto row = m.debugGetEmbedding(tokens[done + i]);
+                if (row.size() != R.hidden) {
+                    err = "embedding row missing";
+                    return -1;
+                }
+                scaleEmbedding(row);
+                std::memcpy(host.data() + static_cast<size_t>(i) * R.hidden, row.data(),
+                            R.hidden * sizeof(float));
+            }
+            cudaMemcpyAsync(R.bHidden, host.data(), static_cast<size_t>(m32) * R.hidden * 4,
+                            cudaMemcpyHostToDevice, st);
+            for (uint32_t i = 0; i < m32; ++i) {
+                if (!gatherRow(tokTable, static_cast<uint32_t>(tokens[done + i]), pleTok)) {
+                    err = "per-layer token row gather failed";
+                    return -1;
+                }
+                std::memcpy(host.data() + static_cast<size_t>(i) * ple, pleTok.data(),
+                            ple * sizeof(float));
+            }
+            cudaMemcpyAsync(R.bPleTok, host.data(), static_cast<size_t>(m32) * ple * 4,
+                            cudaMemcpyHostToDevice, st);
+            if (!::tinycoder::gpu::int8Gemm(
+                        8 /*Q8_0*/, R.pleModelProjQ8, R.bHidden, R.bPleModel, m32,
+                        R.pleModelProjRows, R.pleModelProjCols,
+                        R.pleModelProjCols / 32u, static_cast<void *>(st))) {
+                // Q8_0 wants blocksPerRow = cols/32; int8Gemm's signature takes the
+                // block count, so this call is the Q8_0 form.
+                err = "per_layer_model_proj GEMM refused";
+                return -1;
+            }
+            if (!launchPleCombineBatch(R.bPlePe, R.bPleModel, R.bPleTok, R.pleProjNorm,
+                                       static_cast<uint32_t>(ple), R.nEmbdPerLayer, m32,
+                                       R.rmsEps, st)) {
+                err = "PLE combine launch failed";
+                return -1;
+            }
+            cudaMemcpyAsync(R.dPos, &p0, sizeof(uint32_t), cudaMemcpyHostToDevice, st);
+
+            for (uint32_t l = 0; l < R.nLayers; ++l) {
+                const DevBlock &b = R.blocks[l];
+                const uint32_t hd = b.headDim;
+                const float *cosT = ropeCos(R, b.swa);
+                const float *sinT = ropeSin(R, b.swa);
+                const uint32_t rowStride = R.nKVHeads * R.headDimMax;
+
+                if (!launchNormQ81(R.bHidden, b.normAttn, R.bNorm, nullptr, R.hidden, m32,
+                                   R.rmsEps, st))
+                    return err = "attn norm", -1;
+                const auto &lw = m.debugGetLayers()[l];
+                if (!gemm(lw.attnQ, b.attnQ, R.bNorm, R.bQ, m32, b.attnRows, R.hidden, st) ||
+                    !gemm(lw.attnK, b.attnK, R.bNorm, R.bK, m32, b.kvRows, R.hidden, st) ||
+                    !gemm(lw.attnV, b.attnV, R.bNorm, R.bV, m32, b.kvRows, R.hidden, st))
+                    return err = "q/k/v GEMM", -1;
+                if (!launchHeadNorm(R.bQ, b.qNorm, R.nHeads, hd, m32, R.rmsEps, st) ||
+                    !launchHeadNorm(R.bK, b.kNorm, R.nKVHeads, hd, m32, R.rmsEps, st) ||
+                    !launchHeadNorm(R.bV, nullptr, R.nKVHeads, hd, m32, R.rmsEps, st))
+                    return err = "per-head norm", -1;
+                if (!launchRoPEQ(R.bQ, cosT, sinT, R.nHeads, hd, p0, m32, st))
+                    return err = "rope(q)", -1;
+                const size_t slot = static_cast<size_t>(b.kvSlot) * R.maxSeqLen *
+                                    R.nKVHeads * R.headDimMax;
+                __half *kvK = static_cast<__half *>(R.kvK) + slot;
+                __half *kvV = static_cast<__half *>(R.kvV) + slot;
+                if (b.kvSlot == l &&
+                    !launchStoreKV(R.bK, R.bV, kvK, kvV, R.nKVHeads, hd, rowStride, p0, m32,
+                                   cosT, sinT, st))
+                    return err = "KV store", -1;
+                if (!launchAttention(R.bQ, kvK, kvV, R.bAttnOut, R.nHeads, R.nKVHeads, hd,
+                                     rowStride, p0, m32, R.attnScale, st))
+                    return err = "attention", -1;
+                if (!gemm(lw.attnO, b.attnO, R.bAttnOut, R.bBranch, m32, R.hidden, b.attnRows,
+                          st))
+                    return err = "attn_o GEMM", -1;
+                if (!launchPostNormAdd(R.bHidden, R.bBranch, b.normPostAttn, R.hidden, m32,
+                                       R.rmsEps, st))
+                    return err = "post-attention add", -1;
+
+                if (!launchNormQ81(R.bHidden, b.normFfn, R.bNorm, nullptr, R.hidden, m32,
+                                   R.rmsEps, st))
+                    return err = "ffn norm", -1;
+                if (!gemm(lw.ffnGate, b.ffnGate, R.bNorm, R.bGate, m32, R.ffn, R.hidden, st) ||
+                    !gemm(lw.ffnUp, b.ffnUp, R.bNorm, R.bUp, m32, R.ffn, R.hidden, st))
+                    return err = "ffn gate/up GEMM", -1;
+                if (!launchGeluMul(R.bGate, R.bUp, m32 * R.ffn, st))
+                    return err = "gelu-mul", -1;
+                if (!gemm(lw.ffnDown, b.ffnDown, R.bGate, R.bBranch, m32, R.hidden, R.ffn, st))
+                    return err = "ffn down GEMM", -1;
+                if (!launchPostNormAdd(R.bHidden, R.bBranch, b.normPostFfn, R.hidden, m32,
+                                       R.rmsEps, st))
+                    return err = "post-ffn add", -1;
+
+                // Per-layer input block.  The gate is a 256-row GEMM; the projection
+                // back to hidden has only 256 columns, which int8Gemm's 512-column
+                // contract refuses, so it runs as 8-row GEMVs.
+                if (!gemm(lw.perLayerInpGate, b.pleGate, R.bHidden, R.bPleGate, m32,
+                          R.nEmbdPerLayer, R.hidden, st))
+                    return err = "PLE gate GEMM", -1;
+                for (uint32_t r = 0; r < m32; ++r) {
+                    if (!launchGeluMul(R.bPleGate + static_cast<size_t>(r) * R.nEmbdPerLayer,
+                                       R.bPlePe + static_cast<size_t>(r) * ple +
+                                               static_cast<size_t>(l) * R.nEmbdPerLayer,
+                                       R.nEmbdPerLayer, st))
+                        return err = "PLE gate activation", -1;
+                }
+                for (uint32_t r = 0; r < m32; r += 1u) {
+                    const uint32_t rows = 1u;
+                    if (!::tinycoder::gpu::int8Gemv(
+                                static_cast<int>(lw.perLayerProj.type), b.pleProj,
+                                R.bPleGate + static_cast<size_t>(r) * R.nEmbdPerLayer,
+                                R.bBranch + static_cast<size_t>(r) * R.hidden, rows,
+                                R.hidden, R.nEmbdPerLayer, st)) {
+                        err = "PLE proj GEMV refused";
+                        return -1;
+                    }
+                }
+                if (!launchPostNormAdd(R.bHidden, R.bBranch, b.normPlePost, R.hidden, m32,
+                                       R.rmsEps, st))
+                    return err = "PLE post-norm add", -1;
+                if (b.outScale != 1.0f &&
+                    !launchScale(R.bHidden, m32 * R.hidden, b.outScale, st))
+                    return err = "layer output scale", -1;
+            }
+            done += m32;
+        }
+
+        // Remainder (and any prompt shorter than one chunk) through the per-token
+        // path, which is also what produced the verified logits.
+        if (done < n) {
+            const int rc = enqueueToken(R, m, tokens + done, n - done, pos + done,
+                                        /*allLogits=*/false, logitsLast, err);
+            if (rc != 1) return rc;
+            return 1;
+        }
+        // Logits for the last token of the last chunk: one more LM head pass over
+        // the final row.
+        {
+            const uint32_t lastIdx = done - 1u;
+            const float *row = R.bHidden + static_cast<size_t>(lastIdx % Resident::mMax) *
+                                                   R.hidden;
+            if (!launchNormQ81(row, R.finalNorm, R.dNorm, R.dQ81, R.hidden, 1, R.rmsEps, st))
+                return err = "final norm", -1;
+            if (!::tinycoder::gpu::int8GemvQ8(static_cast<int>(R.lmHeadType), R.lmHead,
+                                              R.dQ81, R.dLogits, R.lmHeadRows, R.hidden, st))
+                return err = "LM head GEMV", -1;
+            if (R.softcap > 0.0f && !launchSoftcap(R.dLogits, R.vocab, R.softcap, st))
+                return err = "softcap", -1;
+            if (cudaMemcpyAsync(logitsLast, R.dLogits, static_cast<size_t>(R.vocab) * 4,
+                                cudaMemcpyDeviceToHost, st) != cudaSuccess) {
+                cudaGetLastError();
+                return err = "logits copy", -1;
+            }
+            if (cudaStreamSynchronize(st) != cudaSuccess) {
+                cudaGetLastError();
+                return err = "prefill stream", -1;
+            }
+        }
+        return 1;
+    }
+
     // ---- host launchers ----
     // 256 threads with a full-width shared reduction tree; `n` floats of staging
     // are needed for the norm kernels.
     bool launchNormQ81(const float *x, const float *w, float *y, uint8_t *q81,
-                       uint32_t n, float eps, cudaStream_t st) {
-        if (x == nullptr || w == nullptr || y == nullptr || q81 == nullptr || n == 0 ||
-            n % 32u != 0)
+                       uint32_t n, uint32_t rows, float eps, cudaStream_t st) {
+        // q81 may be null: the batched prefill feeds int8Gemm, which quantises
+        // internally, and has no use for a Q8_1 row.
+        if (x == nullptr || w == nullptr || y == nullptr || n == 0 || n % 32u != 0 ||
+            rows == 0)
             return false;
         constexpr uint32_t kThreads = 256;
         const size_t shBytes = static_cast<size_t>(n) * sizeof(float);
-        kG4NormQ81<<<1, kThreads, shBytes, st>>>(x, w, y, q81, n, eps);
+        if (rows == 1) {
+            kG4NormQ81<<<1, kThreads, shBytes, st>>>(x, w, y, q81, n, 1, nullptr, eps);
+        } else {
+            // Batched: one block per row, and the Q8_1 rows are strided
+            // (n/32 blocks of 36 B each) rather than packed contiguously.
+            kG4NormQ81<<<rows, kThreads, shBytes, st>>>(x, w, y, nullptr, n, rows, q81, eps);
+        }
         return cudaGetLastError() == cudaSuccess;
     }
 
     bool launchPostNormAdd(float *residual, const float *branch, const float *w,
-                           uint32_t n, float eps, cudaStream_t st) {
-        if (residual == nullptr || branch == nullptr || w == nullptr || n == 0) return false;
+                           uint32_t n, uint32_t rows, float eps, cudaStream_t st) {
+        if (residual == nullptr || branch == nullptr || w == nullptr || n == 0 || rows == 0)
+            return false;
         constexpr uint32_t kThreads = 256;
         const size_t shBytes = static_cast<size_t>(kThreads) * sizeof(float);
-        kG4PostNormAdd<<<1, kThreads, shBytes, st>>>(residual, branch, w, n, eps);
+        kG4PostNormAdd<<<rows, kThreads, shBytes, st>>>(residual, branch, w, n, rows, eps);
         return cudaGetLastError() == cudaSuccess;
     }
 
@@ -835,52 +1141,58 @@ namespace tinycoder::gemma4gpu {
     }
 
     bool launchHeadNorm(float *x, const float *w, uint32_t heads, uint32_t headDim,
-                        float eps, cudaStream_t st) {
-        if (x == nullptr || heads == 0 || headDim == 0) return false;
+                        uint32_t rows, float eps, cudaStream_t st) {
+        if (x == nullptr || heads == 0 || headDim == 0 || rows == 0) return false;
         constexpr uint32_t kThreads = 128;
         const size_t shBytes = static_cast<size_t>(kThreads) * sizeof(float);
-        kG4HeadNorm<<<heads, kThreads, shBytes, st>>>(x, w, heads, headDim, eps);
+        kG4HeadNorm<<<heads * rows, kThreads, shBytes, st>>>(x, w, heads, headDim, rows, eps);
         return cudaGetLastError() == cudaSuccess;
     }
 
     bool launchRoPEQ(float *q, const float *cosT, const float *sinT, uint32_t heads,
-                     uint32_t headDim, uint32_t pos, cudaStream_t st) {
-        if (q == nullptr || cosT == nullptr || sinT == nullptr || heads == 0) return false;
+                     uint32_t headDim, uint32_t pos, uint32_t rows, cudaStream_t st) {
+        if (q == nullptr || cosT == nullptr || sinT == nullptr || heads == 0 || rows == 0)
+            return false;
         const uint32_t total = heads * (headDim / 2u);
         const uint32_t threads = 128;
-        kG4RoPEQ<<<(total + threads - 1u) / threads, threads, 0, st>>>(q, cosT, sinT, heads,
-                                                                       headDim, pos);
+        const dim3 grid((total + threads - 1u) / threads, rows);
+        kG4RoPEQ<<<grid, threads, 0, st>>>(q, cosT, sinT, heads, headDim, pos, rows);
         return cudaGetLastError() == cudaSuccess;
     }
 
     bool launchStoreKV(const float *kSrc, const float *vSrc, void *kDst, void *vDst,
                        uint32_t nKVHeads, uint32_t headDim, uint32_t rowStride, uint32_t pos,
-                       const float *cosT, const float *sinT, cudaStream_t st) {
-        if (kSrc == nullptr || vSrc == nullptr || kDst == nullptr || vDst == nullptr)
+                       uint32_t rows, const float *cosT, const float *sinT,
+                       cudaStream_t st) {
+        if (kSrc == nullptr || vSrc == nullptr || kDst == nullptr || vDst == nullptr ||
+            rows == 0)
             return false;
         const uint32_t total = nKVHeads * headDim;
         const uint32_t threads = 256;
-        kG4StoreKV<<<(total + threads - 1u) / threads, threads, 0, st>>>(
+        const dim3 grid((total + threads - 1u) / threads, rows);
+        kG4StoreKV<<<grid, threads, 0, st>>>(
                 kSrc, vSrc, static_cast<__half *>(kDst), static_cast<__half *>(vDst), nKVHeads,
-                headDim, rowStride, pos, cosT, sinT);
+                headDim, rowStride, pos, cosT, sinT, rows);
         return cudaGetLastError() == cudaSuccess;
     }
 
     bool launchAttention(const float *q, const void *kCache, const void *vCache, float *out,
                          uint32_t nHeads, uint32_t nKVHeads, uint32_t headDim,
-                         uint32_t rowStride, uint32_t pos, float scale, cudaStream_t st) {
-        if (q == nullptr || kCache == nullptr || vCache == nullptr || out == nullptr)
+                         uint32_t rowStride, uint32_t pos, uint32_t rows, float scale,
+                         cudaStream_t st) {
+        if (q == nullptr || kCache == nullptr || vCache == nullptr || out == nullptr ||
+            rows == 0)
             return false;
-        const dim3 grid(1, (nHeads + 3u) / 4u);
+        const dim3 grid(rows, (nHeads + 3u) / 4u);
         const dim3 block(32, 4);
         const __half *k = static_cast<const __half *>(kCache);
         const __half *v = static_cast<const __half *>(vCache);
         if (headDim == 256u) {
             kG4Attention<256><<<grid, block, 0, st>>>(q, k, v, out, nHeads, nKVHeads,
-                                                      rowStride, pos, scale);
+                                                      rowStride, pos, rows, scale);
         } else if (headDim == 512u) {
             kG4Attention<512><<<grid, block, 0, st>>>(q, k, v, out, nHeads, nKVHeads,
-                                                      rowStride, pos, scale);
+                                                      rowStride, pos, rows, scale);
         } else {
             return false;
         }

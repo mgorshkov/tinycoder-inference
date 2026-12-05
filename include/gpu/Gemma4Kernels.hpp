@@ -68,11 +68,17 @@ namespace tinycoder::gemma4gpu {
     /// that fits shared memory works (hidden is 2560 here).
     __global__ void kG4NormQ81(const float *__restrict__ x, const float *__restrict__ w,
                                float *__restrict__ y, uint8_t *__restrict__ q81, uint32_t n,
-                               float eps) {
+                               uint32_t rows, uint8_t *__restrict__ q81All, float eps) {
         extern __shared__ float sh[];
+        const uint32_t row = blockIdx.x;
+        if (row >= rows) return;
+        const float *xr = x + static_cast<size_t>(row) * n;
+        float *yr = y + static_cast<size_t>(row) * n;
+        uint8_t *q = q81All != nullptr ? q81All + static_cast<size_t>(row) * (n / 32u) * 36u
+                                       : q81;
         float acc = 0.0f;
         for (uint32_t i = threadIdx.x; i < n; i += blockDim.x) {
-            const float v = x[i];
+            const float v = xr[i];
             acc = fmaf(v, v, acc);
         }
         sh[threadIdx.x] = acc;
@@ -84,8 +90,8 @@ namespace tinycoder::gemma4gpu {
         const float rms = rsqrtf(sh[0] / static_cast<float>(n) + eps);
         __syncthreads();
         for (uint32_t i = threadIdx.x; i < n; i += blockDim.x) {
-            const float v = x[i] * rms * w[i];
-            y[i] = v;
+            const float v = xr[i] * rms * w[i];
+            yr[i] = v;
             sh[i] = v;
         }
         __syncthreads();
@@ -93,18 +99,24 @@ namespace tinycoder::gemma4gpu {
         const uint32_t warp = threadIdx.x >> 5u;
         const uint32_t warps = blockDim.x >> 5u;
         const uint32_t blocks = n / 32u;
+        if (q == nullptr) return;// the batched-GEMM path never reads Q8_1
         for (uint32_t b = warp; b < blocks; b += warps)
-            kG4EmitQ81(sh[b * 32u + lane], q81 + static_cast<size_t>(b) * 36u, lane);
+            kG4EmitQ81(sh[b * 32u + lane], q + static_cast<size_t>(b) * 36u, lane);
     }
 
     /// residual += rmsNorm(branch, w).
     __global__ void kG4PostNormAdd(float *__restrict__ residual,
                                    const float *__restrict__ branch,
-                                   const float *__restrict__ w, uint32_t n, float eps) {
+                                   const float *__restrict__ w, uint32_t n, uint32_t rows,
+                                   float eps) {
         extern __shared__ float sh[];
+        const uint32_t row = blockIdx.x;
+        if (row >= rows) return;
+        float *res = residual + static_cast<size_t>(row) * n;
+        const float *br = branch + static_cast<size_t>(row) * n;
         float acc = 0.0f;
         for (uint32_t i = threadIdx.x; i < n; i += blockDim.x) {
-            const float v = branch[i];
+            const float v = br[i];
             acc = fmaf(v, v, acc);
         }
         sh[threadIdx.x] = acc;
@@ -115,7 +127,7 @@ namespace tinycoder::gemma4gpu {
         }
         const float rms = rsqrtf(sh[0] / static_cast<float>(n) + eps);
         for (uint32_t i = threadIdx.x; i < n; i += blockDim.x)
-            residual[i] += branch[i] * rms * w[i];
+            res[i] += br[i] * rms * w[i];
     }
 
     /// gate = gelu(gate) * up, tanh form.  Also used for the per-layer input gate
@@ -161,11 +173,13 @@ namespace tinycoder::gemma4gpu {
 
     /// Per-head RMS norm in place.  `w` null means weightless (the value path).
     __global__ void kG4HeadNorm(float *__restrict__ x, const float *__restrict__ w,
-                                uint32_t heads, uint32_t headDim, float eps) {
+                                uint32_t heads, uint32_t headDim, uint32_t rows, float eps) {
         extern __shared__ float sh[];
-        const uint32_t h = blockIdx.x;
-        if (h >= heads) return;
-        float *v = x + static_cast<size_t>(h) * headDim;
+        const uint32_t idx = blockIdx.x;
+        if (idx >= heads * rows) return;
+        const uint32_t row = idx / heads;
+        const uint32_t h = idx - row * heads;
+        float *v = x + (static_cast<size_t>(row) * heads + h) * headDim;
         float acc = 0.0f;
         for (uint32_t i = threadIdx.x; i < headDim; i += blockDim.x) {
             const float t = v[i];
@@ -200,16 +214,20 @@ namespace tinycoder::gemma4gpu {
     /// NEOX RoPE for one token's query heads: dim j rotates against j + headDim/2.
     __global__ void kG4RoPEQ(float *__restrict__ q, const float *__restrict__ cosT,
                              const float *__restrict__ sinT, uint32_t heads,
-                             uint32_t headDim, uint32_t pos) {
+                             uint32_t headDim, uint32_t pos0, uint32_t rows) {
         const uint32_t pairs = headDim / 2u;
+        const uint32_t row = blockIdx.y;
+        if (row >= rows) return;
+        const uint32_t pos = pos0 + row;
         const float *c = cosT + static_cast<size_t>(pos) * pairs;
         const float *sn = sinT + static_cast<size_t>(pos) * pairs;
         const uint32_t total = heads * pairs;
+        float *qRow = q + static_cast<size_t>(row) * heads * headDim;
         for (uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x; idx < total;
              idx += blockDim.x * gridDim.x) {
             const uint32_t h = idx / pairs;
             const uint32_t j = idx - h * pairs;
-            float *head = q + static_cast<size_t>(h) * headDim;
+            float *head = qRow + static_cast<size_t>(h) * headDim;
             const float x0 = head[j], x1 = head[j + pairs];
             head[j] = fmaf(x0, c[j], -x1 * sn[j]);
             head[j + pairs] = fmaf(x0, sn[j], x1 * c[j]);
@@ -220,18 +238,23 @@ namespace tinycoder::gemma4gpu {
     __global__ void kG4StoreKV(const float *__restrict__ kSrc, const float *__restrict__ vSrc,
                                __half *__restrict__ kDst, __half *__restrict__ vDst,
                                uint32_t nKVHeads, uint32_t headDim, uint32_t rowStride,
-                               uint32_t pos, const float *__restrict__ cosT,
-                               const float *__restrict__ sinT) {
+                               uint32_t pos0, const float *__restrict__ cosT,
+                               const float *__restrict__ sinT, uint32_t rows) {
+        const uint32_t row = blockIdx.y;
+        if (row >= rows) return;
+        const uint32_t pos = pos0 + row;
         const uint32_t pairs = headDim / 2u;
         const float *c = cosT + static_cast<size_t>(pos) * pairs;
         const float *sn = sinT + static_cast<size_t>(pos) * pairs;
         const uint32_t total = nKVHeads * headDim;
+        const float *kRowIn = kSrc + static_cast<size_t>(row) * total;
+        const float *vRowIn = vSrc + static_cast<size_t>(row) * total;
         for (uint32_t e = blockIdx.x * blockDim.x + threadIdx.x; e < total;
              e += blockDim.x * gridDim.x) {
             const uint32_t h = e / headDim;
             const uint32_t d = e - h * headDim;
-            kDst[static_cast<size_t>(pos) * rowStride + e] = __float2half(kSrc[e]);
-            vDst[static_cast<size_t>(pos) * rowStride + e] = __float2half(vSrc[e]);
+            kDst[static_cast<size_t>(pos) * rowStride + e] = __float2half(kRowIn[e]);
+            vDst[static_cast<size_t>(pos) * rowStride + e] = __float2half(vRowIn[e]);
             (void) h;
             (void) d;
         }
@@ -243,7 +266,7 @@ namespace tinycoder::gemma4gpu {
             const uint32_t h = idx / pairs;
             const uint32_t j = idx - h * pairs;
             const uint32_t base = h * headDim + j;
-            const float k0 = kSrc[base], k1 = kSrc[base + pairs];
+            const float k0 = kRowIn[base], k1 = kRowIn[base + pairs];
             kDst[static_cast<size_t>(pos) * rowStride + base] =
                     __float2half(fmaf(k0, c[j], -k1 * sn[j]));
             kDst[static_cast<size_t>(pos) * rowStride + base + pairs] =
@@ -278,13 +301,16 @@ namespace tinycoder::gemma4gpu {
                                  const __half *__restrict__ kCache,
                                  const __half *__restrict__ vCache, float *__restrict__ out,
                                  uint32_t nHeads, uint32_t nKVHeads, uint32_t rowStride,
-                                 uint32_t pos, float scale) {
+                                 uint32_t pos0, uint32_t rows, float scale) {
         constexpr uint32_t NV = HD / 32u;
+        const uint32_t s = blockIdx.x;
         const uint32_t warpId = blockIdx.y * blockDim.y + threadIdx.y;
         const uint32_t lane = threadIdx.x;
-        if (warpId >= nHeads) return;
+        if (s >= rows || warpId >= nHeads) return;
+        // Causal bound: row s may attend up to its own absolute position.
+        const uint32_t pos = pos0 + s;
         const uint32_t kvHead = warpId / (nHeads / nKVHeads);
-        const float *qPtr = q + static_cast<size_t>(warpId) * HD;
+        const float *qPtr = q + (static_cast<size_t>(s) * nHeads + warpId) * HD;
         float acc[NV];
 #pragma unroll
         for (uint32_t i = 0; i < NV; ++i) acc[i] = 0.0f;
@@ -315,7 +341,7 @@ namespace tinycoder::gemma4gpu {
                 acc[i] = fmaf(p, __half2float(vRow[lane + i * 32u]), acc[i]);
         }
         const float inv = 1.0f / l;
-        float *o = out + static_cast<size_t>(warpId) * HD;
+        float *o = out + (static_cast<size_t>(s) * nHeads + warpId) * HD;
 #pragma unroll
         for (uint32_t i = 0; i < NV; ++i) o[lane + i * 32u] = acc[i] * inv;
     }
@@ -324,25 +350,27 @@ namespace tinycoder::gemma4gpu {
 
     // ---- host launchers (defined in cuda/gemma4/Gemma4Gpu.cu) ----
     bool launchNormQ81(const float *x, const float *w, float *y, uint8_t *q81, uint32_t n,
-                       float eps, cudaStream_t st);
+                       uint32_t rows, float eps, cudaStream_t st);
     bool launchPostNormAdd(float *residual, const float *branch, const float *w, uint32_t n,
-                           float eps, cudaStream_t st);
+                           uint32_t rows, float eps, cudaStream_t st);
     bool launchGeluMul(float *gate, const float *up, uint32_t n, cudaStream_t st);
     bool launchPleCombine(float *dstPe, const float *modelProj, const float *tokenRow,
                           const float *projNorm, uint32_t nLayers, uint32_t nEmbd, float eps,
                           cudaStream_t st);
-    bool launchHeadNorm(float *x, const float *w, uint32_t heads, uint32_t headDim, float eps,
-                        cudaStream_t st);
+    bool launchHeadNorm(float *x, const float *w, uint32_t heads, uint32_t headDim,
+                        uint32_t rows, float eps, cudaStream_t st);
     bool launchSoftcap(float *logits, uint32_t n, float cap, cudaStream_t st);
     bool launchScale(float *x, uint32_t n, float s, cudaStream_t st);
     bool launchRoPEQ(float *q, const float *cosT, const float *sinT, uint32_t heads,
-                     uint32_t headDim, uint32_t pos, cudaStream_t st);
+                     uint32_t headDim, uint32_t pos, uint32_t rows, cudaStream_t st);
     bool launchStoreKV(const float *kSrc, const float *vSrc, void *kDst, void *vDst,
                        uint32_t nKVHeads, uint32_t headDim, uint32_t rowStride, uint32_t pos,
-                       const float *cosT, const float *sinT, cudaStream_t st);
+                       uint32_t rows, const float *cosT, const float *sinT,
+                       cudaStream_t st);
     bool launchAttention(const float *q, const void *kCache, const void *vCache, float *out,
                          uint32_t nHeads, uint32_t nKVHeads, uint32_t headDim,
-                         uint32_t rowStride, uint32_t pos, float scale, cudaStream_t st);
+                         uint32_t rowStride, uint32_t pos, uint32_t rows, float scale,
+                         cudaStream_t st);
     bool launchF32MatVec(const float *w, const float *x, float *out, uint32_t rows,
                          uint32_t cols, cudaStream_t st);
 

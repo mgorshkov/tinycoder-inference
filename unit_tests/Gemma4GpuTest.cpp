@@ -166,7 +166,7 @@ TEST(Gemma4GpuTest, NormQ81MatchesCpu) {
     ASSERT_EQ(cudaMalloc(&dq, (n / 32) * 36), cudaSuccess);
     cudaMemcpy(dx, x.data(), n * 4, cudaMemcpyHostToDevice);
     cudaMemcpy(dw, w.data(), n * 4, cudaMemcpyHostToDevice);
-    ASSERT_TRUE(tinycoder::gemma4gpu::launchNormQ81(dx, dw, dy, dq, n, eps, 0));
+    ASSERT_TRUE(tinycoder::gemma4gpu::launchNormQ81(dx, dw, dy, dq, n, 1, eps, 0));
     cudaStreamSynchronize(0);
     cudaMemcpy(got.data(), dy, n * 4, cudaMemcpyDeviceToHost);
     double worst = 0.0;
@@ -224,7 +224,7 @@ TEST(Gemma4GpuTest, PostNormAddMatchesCpu) {
     cudaMemcpy(dres, res.data(), n * 4, cudaMemcpyHostToDevice);
     cudaMemcpy(dbr, branch.data(), n * 4, cudaMemcpyHostToDevice);
     cudaMemcpy(dw, w.data(), n * 4, cudaMemcpyHostToDevice);
-    ASSERT_TRUE(tinycoder::gemma4gpu::launchPostNormAdd(dres, dbr, dw, n, eps, 0));
+    ASSERT_TRUE(tinycoder::gemma4gpu::launchPostNormAdd(dres, dbr, dw, n, 1, eps, 0));
     cudaStreamSynchronize(0);
     std::vector<float> got(n);
     cudaMemcpy(got.data(), dres, n * 4, cudaMemcpyDeviceToHost);
@@ -376,4 +376,70 @@ TEST(Gemma4GpuTest, LogitsMatchReference) {
     for (uint32_t i = 0; i < vocab; ++i) ASSERT_TRUE(std::isfinite(gpu[i])) << "logit " << i;
 
     tinycoder::gemma4gpu::clear(R);
+}
+
+// Task 6: the chunked prefill must agree with the token-at-a-time path.  200 tokens
+// is deliberately not a multiple of 128: 128 goes through the batched chunk and 72
+// through the per-token remainder, so a missing remainder path (or a padded
+// int8Gemm writing its tail rows over the next buffer) shows up here.
+TEST(Gemma4GpuTest, PrefillMatchesTokenAtATime) {
+    const std::string path = modelPath();
+    if (path.empty()) GTEST_SKIP() << "set " << kModelEnv;
+    if (!tinycoder::gemma4gpu::available()) GTEST_SKIP() << "no CUDA device";
+    setenv("TINYCODER_GPU", "0", 1);
+
+    tinycoder::Model model;
+    std::string loadErr;
+    ASSERT_TRUE(model.load(path, &loadErr)) << loadErr;
+    const uint32_t vocab = model.config().vocabSize;
+
+    // A deterministic 200-token prompt of ordinary text ids.
+    std::vector<int32_t> ids;
+    for (uint32_t i = 0; i < 200; ++i) ids.push_back(static_cast<int32_t>(1000 + (i * 37u) % 5000u));
+
+    std::vector<float> chunked(vocab), sequential(vocab);
+    {
+        tinycoder::gemma4gpu::Resident R;
+        std::string err;
+        ASSERT_TRUE(tinycoder::gemma4gpu::build(R, model, err)) << err;
+        ASSERT_EQ(tinycoder::gemma4gpu::enqueuePrefill(R, model, ids.data(),
+                                                       static_cast<uint32_t>(ids.size()), 0,
+                                                       chunked.data(), err),
+                  1)
+                << err;
+        tinycoder::gemma4gpu::clear(R);
+    }
+    {
+        tinycoder::gemma4gpu::Resident R;
+        std::string err;
+        ASSERT_TRUE(tinycoder::gemma4gpu::build(R, model, err)) << err;
+        ASSERT_EQ(tinycoder::gemma4gpu::enqueueToken(R, model, ids.data(),
+                                                     static_cast<uint32_t>(ids.size()), 0,
+                                                     false, sequential.data(), err),
+                  1)
+                << err;
+        tinycoder::gemma4gpu::clear(R);
+    }
+
+    double sa = 0, sb = 0, saa = 0, sbb = 0, sab = 0;
+    for (uint32_t i = 0; i < vocab; ++i) {
+        const double a = sequential[i], b = chunked[i];
+        ASSERT_TRUE(std::isfinite(b)) << "chunked logit " << i << " is not finite";
+        sa += a;
+        sb += b;
+        saa += a * a;
+        sbb += b * b;
+        sab += a * b;
+    }
+    const double n = vocab;
+    const double corr = (n * sab - sa * sb) /
+                        std::sqrt((n * saa - sa * sa) * (n * sbb - sb * sb));
+    uint32_t bestA = 0, bestB = 0;
+    for (uint32_t i = 1; i < vocab; ++i) {
+        if (sequential[i] > sequential[bestA]) bestA = i;
+        if (chunked[i] > chunked[bestB]) bestB = i;
+    }
+    std::fprintf(stderr, "[gemma4 gpu] prefill corr=%.6f top1 %u / %u\n", corr, bestA, bestB);
+    EXPECT_GT(corr, 0.99);
+    EXPECT_EQ(bestA, bestB);
 }
