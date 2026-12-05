@@ -96,9 +96,19 @@ namespace tinycoder {
         }
         tinycoder::Array<float> logits(
                 tinycoder::Shape{computeAllLogits ? tokens.size() : size_t{1}, config_.vocabSize});
-        const int rc = tinycoder::gemma4gpu::enqueueToken(
-                R, *this, tokens.data(), static_cast<uint32_t>(tokens.size()),
-                static_cast<uint32_t>(kvCache_.pos), computeAllLogits, logits.data(), err);
+        // A prompt goes through the chunked prefill (whole 128-row tiles, int8Gemm
+        // for the wide projections); a single decode step goes through the token
+        // path.  computeAllLogits is only requested for a prompt.
+        const int rc = tokens.size() > 1
+                               ? tinycoder::gemma4gpu::enqueuePrefill(
+                                         R, *this, tokens.data(),
+                                         static_cast<uint32_t>(tokens.size()),
+                                         static_cast<uint32_t>(kvCache_.pos),
+                                         logits.data(), err)
+                               : tinycoder::gemma4gpu::enqueueToken(
+                                         R, *this, tokens.data(), 1u,
+                                         static_cast<uint32_t>(kvCache_.pos),
+                                         computeAllLogits, logits.data(), err);
         if (rc == 1) {
             tinycoder::gemma4gpu::logPath("gpu", "");
             kvCache_.pos += tokens.size();
