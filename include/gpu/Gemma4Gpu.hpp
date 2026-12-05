@@ -58,8 +58,6 @@ namespace tinycoder::gemma4gpu {
         // Dequantised f32 copies for cuBLAS: the projection back to hidden is
         // 2560 x 256, and int8Gemm's 128-row tile over a 2-block K measured 0.57
         // TFLOPS on it (62% of the whole prefill), so it runs on cuBLAS instead.
-        float *projF32 = nullptr;
-        float *pleGateF32 = nullptr;
         float *normAttn = nullptr;    // hidden
         float *normPostAttn = nullptr;// hidden
         float *normFfn = nullptr;     // hidden

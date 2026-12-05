@@ -531,12 +531,12 @@ namespace tinycoder {
         /// @brief Clear the KV cache.
         void clearKVCache();
 
-        /// @brief Debug: get dequantized embedding for a token.
         /// @brief gemma4 resident GPU decode: empty when the device path is
         /// unavailable, the caller then runs the CPU loop.
         tinycoder::Array<float> forwardGemma4Gpu(const std::vector<int32_t> &tokens,
                                                  bool computeAllLogits);
 
+        /// @brief Debug: get dequantized embedding for a token.
         std::vector<float> debugGetEmbedding(int32_t tokenId) const {
             if (tokenId >= 0 &&
                 tokenId < static_cast<int32_t>(quantizedEmbeddings_.vocabSize)) {

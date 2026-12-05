@@ -704,3 +704,58 @@ TEST(Gemma4GpuTest, Int8GemmThroughputOnPrefillShapes) {
         cudaFree(dy);
     }
 }
+
+// A prompt longer than one chunk (> 512 tokens) is the only case that reaches the
+// prefill's own final-logits pass, and the row it reads must be the last row of the
+// LAST chunk, not `done - 1` — every chunk restarts the hidden buffer at row 0, so
+// `done - 1` indexes past what the last chunk wrote.  That defect produced garbage
+// logits (and no earlier test could see it: every prompt <= 512 tokens leaves
+// through the remainder path, which computes its logits in the token loop).
+TEST(Gemma4GpuTest, PrefillLongerThanOneChunk) {
+    const std::string path = modelPath();
+    if (path.empty()) GTEST_SKIP() << "set " << kModelEnv;
+    if (!tinycoder::gemma4gpu::available()) GTEST_SKIP() << "no CUDA device";
+    setenv("TINYCODER_GPU", "0", 1);
+    tinycoder::Model model;
+    std::string loadErr;
+    ASSERT_TRUE(model.load(path, &loadErr)) << loadErr;
+    const uint32_t vocab = model.config().vocabSize;
+    std::vector<int32_t> ids;
+    for (uint32_t i = 0; i < 640; ++i)// 512-row chunk + 128-row chunk
+        ids.push_back(static_cast<int32_t>(1000 + (i * 37u) % 5000u));
+
+    std::vector<float> chunked(vocab);
+    {
+        tinycoder::gemma4gpu::Resident R;
+        std::string err;
+        ASSERT_TRUE(tinycoder::gemma4gpu::build(R, model, err)) << err;
+        ASSERT_EQ(tinycoder::gemma4gpu::enqueuePrefill(R, model, ids.data(), 640, 0,
+                                                       chunked.data(), err),
+                  1)
+                << err;
+        tinycoder::gemma4gpu::clear(R);
+    }
+    uint32_t best = 0;
+    for (uint32_t i = 0; i < vocab; ++i) {
+        ASSERT_TRUE(std::isfinite(chunked[i])) << "logit " << i << " is not finite";
+        if (chunked[i] > chunked[best]) best = i;
+    }
+    // The same prompt token by token: the two must agree on the token.
+    std::vector<float> seq(vocab);
+    {
+        tinycoder::gemma4gpu::Resident R;
+        std::string err;
+        ASSERT_TRUE(tinycoder::gemma4gpu::build(R, model, err)) << err;
+        ASSERT_EQ(tinycoder::gemma4gpu::enqueueToken(R, model, ids.data(), 640, 0, false,
+                                                     seq.data(), err),
+                  1)
+                << err;
+        tinycoder::gemma4gpu::clear(R);
+    }
+    uint32_t bestS = 0;
+    for (uint32_t i = 1; i < vocab; ++i)
+        if (seq[i] > seq[bestS]) bestS = i;
+    std::fprintf(stderr, "[gemma4 gpu] 640 tokens: chunked top1=%u seq top1=%u\n", best,
+                 bestS);
+    EXPECT_EQ(best, bestS);
+}
