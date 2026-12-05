@@ -45,6 +45,8 @@ namespace tinycoder::gemma4gpu {
     struct DevBlock {
         const void *attnQ = nullptr;
         const void *attnK = nullptr;
+        const void *attnQk = nullptr;// attn_q + attn_k concatenated (one GEMV)
+        uint32_t attnQkRows = 0;
         const void *attnV = nullptr;
         const void *attnO = nullptr;
         const void *ffnGate = nullptr;
