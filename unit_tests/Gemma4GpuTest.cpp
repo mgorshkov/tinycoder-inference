@@ -632,3 +632,64 @@ TEST(Gemma4GpuTest, Prefill512Top1) {
     std::fprintf(stderr, "[gemma4 gpu] seq512     top1=%u logit=%.4f\n", bestS, seqv[bestS]);
     tinycoder::gemma4gpu::clear(R);
 }
+
+// Throughput of the batched GEMM for the gemma4 prefill shapes.  The prefill is
+// GEMM-bound, so the whole question of whether it can reach a CUDA baseline is
+// this number.
+TEST(Gemma4GpuTest, Int8GemmThroughputOnPrefillShapes) {
+    const std::string path = modelPath();
+    if (path.empty()) GTEST_SKIP() << "set " << kModelEnv;
+    if (!tinycoder::gemma4gpu::available()) GTEST_SKIP() << "no CUDA device";
+    setenv("TINYCODER_GPU", "0", 1);
+    tinycoder::Model model;
+    std::string loadErr;
+    ASSERT_TRUE(model.load(path, &loadErr)) << loadErr;
+    const auto &layers = model.debugGetLayers();
+    struct Shape {
+        const char *name;
+        const tinycoder::QuantizedMatrix *w;
+    };
+    const Shape shapes[] = {{"ffn_gate 10240x2560", &layers[0].ffnGate},
+                            {"ffn_down 2560x10240", &layers[0].ffnDown},
+                            {"attn_q 2048x2560", &layers[0].attnQ},
+                            {"attn_o 2560x2048", &layers[0].attnO}};
+    constexpr uint32_t m = 512;
+    for (const auto &s: shapes) {
+        const auto &w = *s.w;
+        const uint64_t rowBytes = (w.cols / tinycoder::ggmlBlockSize(w.type)) *
+                                  tinycoder::ggmlTypeSize(w.type);
+        std::vector<float> x(static_cast<size_t>(m) * w.cols, 0.5f);
+        float *dx = nullptr, *dy = nullptr;
+        void *dw = nullptr;
+        ASSERT_EQ(cudaMalloc(&dx, x.size() * 4), cudaSuccess);
+        ASSERT_EQ(cudaMalloc(&dw, rowBytes * w.rows), cudaSuccess);
+        ASSERT_EQ(cudaMalloc(&dy, static_cast<size_t>(m) * w.rows * 4), cudaSuccess);
+        cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(dw, w.data.data(), rowBytes * w.rows, cudaMemcpyHostToDevice);
+        uint32_t bpr = (w.type == 8) ? w.cols / 32u : w.cols / 256u;
+        // warm
+        tinycoder::gpu::int8Gemm(static_cast<int>(w.type), dw, dx, dy, m, w.rows, w.cols, bpr,
+                                 nullptr);
+        cudaStreamSynchronize(nullptr);
+        cudaEvent_t a = nullptr, b = nullptr;
+        cudaEventCreate(&a);
+        cudaEventCreate(&b);
+        cudaEventRecord(a, nullptr);
+        const int reps = 5;
+        for (int i = 0; i < reps; ++i)
+            tinycoder::gpu::int8Gemm(static_cast<int>(w.type), dw, dx, dy, m, w.rows, w.cols,
+                                     bpr, nullptr);
+        cudaEventRecord(b, nullptr);
+        cudaEventSynchronize(b);
+        float ms = 0.0f;
+        cudaEventElapsedTime(&ms, a, b);
+        const double flops = 2.0 * m * w.rows * w.cols * reps;
+        std::fprintf(stderr, "[gemma4 gpu] %-22s %7.2f ms  %6.2f TFLOPS\n", s.name,
+                     ms / reps, flops / (ms / 1000.0) / 1e12);
+        cudaEventDestroy(a);
+        cudaEventDestroy(b);
+        cudaFree(dx);
+        cudaFree(dw);
+        cudaFree(dy);
+    }
+}
