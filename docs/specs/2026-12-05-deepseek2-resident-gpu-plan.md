@@ -268,3 +268,55 @@ per-head stride) are invisible at position 0: the softmax of a single position i
 passed. **A parity check that only looks at position 0 cannot see the attention
 path at all.** The probe that found these compares logits at 12..80 positions
 against llama.cpp, and it is the one to keep.
+
+---
+
+## 12. Batched prefill: the target met (pp512 2,506 against 2,491)
+
+The prefill was the last 13x gap. It is now a batched path: the prompt is
+processed in one 512-token chunk, so a layer's weights are read once per chunk
+instead of once per token.
+
+| | before | after |
+|---|---|---|
+| pp512 (canonical protocol) | 190.4 | **2,506.3** (2,504.2 / 2,508.0 / 2,506.3) |
+| tg128 | 177.80 | **178.70** (178.27 / 178.70 / 178.17) |
+
+Per layer per chunk: `attn_q`+`kv_a` in one `int8Gemm` (the concatenation carries
+64 zero rows, because `int8Gemm`'s write-back has no partial-tile clamp and the
+stream-k grid wants whole 128-row tiles), `attn_k_b`/`attn_v_b` as per-head
+tensor-core GEMMs over head-major activations, one causal MLA attention pass with
+two heads and two positions per warp, a device-side router + top-k, one
+`int8Gemm` **per expert** over the rows gathered for it (64 launches per tensor),
+and the shared expert and dense block as ordinary batched GEMMs.
+
+### What each step was worth (pp512, canonical protocol)
+
+| change | pp512 |
+|---|---|
+| per-token prefill (baseline of this section) | 190.4 |
+| batched chunk 256, grouped dp4a expert GEMV, fp16 absorption | 695 |
+| per-expert `int8Gemm` instead of the grouped dp4a GEMV | 1,250 |
+| tensor-core `attn_v_b` (rows padded 192->256) instead of fp16 mat-vec | 2,147 |
+| `TINYCODER_INT8_GEMM_X=64` (the engine's 128-row tile is wrong for this mix) | 2,339 |
+| one counts/off round trip per layer instead of two, 32-row tiles for the experts | 2,377 |
+| attention: two heads per warp | 2,380 |
+| attention: query hoisted into registers | 2,465 |
+| attention: two positions in flight | 2,468 |
+| attention writes head-major, dropping the per-layer transpose | **2,506** |
+
+Four-position groups (2,281) and an indexed pointer array in the attention loop
+(2,405) both regressed — the live K pointers and score arrays spill.
+
+### Two traps worth keeping
+
+- **`int8Gemm` writes past `seqLen`.** Its stream-k write-back has no per-row clamp
+  (that clamp was removed for a measured 4% on full tiles), so an M that is not a
+  whole tile multiple writes the zeroed activation tail into the next buffer. A
+  128-token prefill reported correlation 0.02 until chunks were forced to whole
+  128-row tiles; the remaining tail goes through the per-token graph.
+- **A widened K needs re-quantising, not row padding.** Padding `attn_output` from
+  6144 to 8192 columns to match a padded `attn_v_b` looked 6% faster and produced
+  garbage: 192-element head blocks do not align to 256-element Q6_K blocks, so the
+  "padded weight matrix" was never a valid quantised matrix. The transpose that
+  drops the padding costs less than the re-quantisation would.

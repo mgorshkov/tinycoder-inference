@@ -27,7 +27,7 @@ with the old and new path in the same binary.
 | [Ornith-1.5-35B-A3B `q8_0` (native, staged FFNs)](https://huggingface.co/AtomicChat/Ornith-1.5-35B-A3B-GGUF/resolve/main/Ornith-1.5-35B-A3B-Q8_0.gguf) | 34.4 GB | **hybrid** (Q8_0 experts in RAM; per-layer CPU/GPU split) | 140.5 tok/s | **22.50 tok/s** | llama.cpp `-ncmoe 99` | 140.5 tok/s | 21.9 tok/s |
 | [Inkling-2-Mini `iq2_xxs`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/Inkling-2-Mini-UD-IQ2_XXS.gguf) | 8.5 GB | full offload | **1,201.7 tok/s** | **47.98 tok/s** | llama.cpp CUDA (`-ngl 99`, ctx 2048) | 883.6 tok/s | 44.3 tok/s |
 | [Qwen3.8-27B EXL3 `1.60bpw`](https://huggingface.co/turboderp/Qwen3.8-27B-exl3/tree/SC_1.60bpw_H3) | 8.6 GB | full offload | **727.9 tok/s** | **30.10 tok/s** | exllamav3 1.6.6 | 716.8 tok/s | 23.67 tok/s |
-| [GigaChat3.1-10B-A1.8B `q6_K`](https://huggingface.co/ai-sage/GigaChat3.1-10B-A1.8B-GGUF) | 8.17 GB | full offload (resident graph) | **190.4 tok/s** | **177.80 tok/s** | llama.cpp CUDA | 2,491.0 tok/s | 174.54 tok/s |
+| [GigaChat3.1-10B-A1.8B `q6_K`](https://huggingface.co/ai-sage/GigaChat3.1-10B-A1.8B-GGUF) | 8.17 GB | full offload (resident graph) | **2,506.3 tok/s** | **178.70 tok/s** | llama.cpp CUDA | 2,491.0 tok/s | 174.54 tok/s |
 
 The Qwen3.5-4B row and the re-measured 1.5B / 9B rows were taken on the same reference
 box (driver 595.91.07) with three alternating pairs of `llama-bench -p 512 -n 128 -t 36 -r 1
@@ -217,53 +217,41 @@ script passes.
 **GigaChat3.1-10B-A1.8B (`deepseek2` MLA + 64-expert MoE).** Baseline measured on
 this box from a CUDA build of llama.cpp (`~/git/llama.cpp/build-cuda`,
 `GGML_CUDA=ON`), same checkpoint, `llama-bench -p 512 -n 128`: **pp512 2,491.0,
-tg128 174.54**. `llama-bench` runs its `tg128` case at a short prompt while the
-canonical protocol here is 512 prompt tokens then 128 generated, so the decode
-comparison is the conservative one: the resident row below is measured at the
-*longer* context.
+tg128 174.54**.
 
-TinyCoder runs the resident GPU graph (`cuda/deepseek2/Deepseek2Resident.cu`):
-every weight uploaded once (8.4 GB), one captured CUDA graph per token, one
-synchronisation per token. Canonical protocol, three runs: **tg128 177.40 /
-177.80 / 177.31** (spread 0.3%), **pp512 189.5 / 190.4 / 189.6**. At
-`--n-prompts 8 -n 128`, i.e. like-for-like with `llama-bench`'s tg test,
-**tg128 187.62** (+7.5% over the baseline). Prefill is **13x behind** the
-baseline because the prompt is still processed one token at a time; the batched
-prefill design (batched `int8Gemm` for the dense projections, grouped per-expert
-GEMM for the routed experts, block-tiled flash attention) is written up in
-`docs/specs/2026-12-05-deepseek2-resident-gpu-plan.md` and is the next step.
+TinyCoder runs the resident GPU graph with a batched prefill
+(`cuda/deepseek2/Deepseek2Resident.cu`): every weight uploaded once (8.4 GB), one
+captured CUDA graph per decode token, and prompt tokens processed in one 512-token
+chunk whose projections are batched GEMMs. Canonical protocol
+(`--n-prompts 512 --n-gen 128 --threads 36 -r 1`), three runs:
 
-Numerics: this path is checked against llama.cpp itself, not just against the CPU
-reference, with a `llama.h` harness decoding the same token ids. On the gate
-prompt's first 12 / 32 / 40 / 48 / 80 tokens the logits correlate **0.9990 /
-0.9958 / 0.9942 / 0.9861 / 0.9986** with llama.cpp's (rms 0.17-0.51) and the
-greedy top-1 agrees at every length. The CPU path on the same inputs is 0.982-0.990:
-the resident path is *closer* to the reference, because its Q8_1 activation
-quantisation is the arithmetic llama.cpp uses.
+| | run 1 | run 2 | run 3 | llama.cpp |
+|---|---|---|---|---|
+| pp512 | **2,504.2** | **2,508.0** | **2,506.3** | 2,491.0 |
+| tg128 | **178.27** | **178.70** | **178.17** | 174.54 |
 
-Four defects were fixed to get here, all of which had made the model look
-"chaotic" rather than wrong:
+Both are above the baseline: prefill +0.7%, decode +2.2%. Decode at
+`--n-prompts 8 -n 128` (the context length `llama-bench`'s own `tg` case uses) is
+**188.1** tok/s, +7.8%.
 
-1. `Tokenizer`: the architecture defaults left Qwen2's `151643-151645` special
-   ids in place, so a GigaChat chat prompt encoded `<|im_start|>` to an id past
-   the 128256-token embedding table and the forward silently zeroed that row.
-2. `Tokenizer`: `tokenizer.ggml.pre` was ignored, so this checkpoint (pre =
-   `gigachat`, the plain GPT-2 pattern where `_` is not part of a word) was
-   pretokenized with the Qwen2 pattern: 75 tokens for a prompt llama.cpp
-   tokenizes to 80.
-3. `mlaScale`: the `1.8 * (1 + 0.01*ln)^2` fudge should be the derived
-   `mscale^2/sqrt(192)` with `mscale = 1 + 0.1*ln(factor)` once
-   `rope.scaling.yarn_log_multiplier` has had the convert-script factor
-   cancelled; it was 2.6% low (0.140934 against llama.cpp's 0.144680).
-4. `Deepseek2Resident.cu`: two device bugs. The per-head nope slice was read
-   with a 128-float stride instead of the q row's 192, and the split-KV warp
-   reduction broadcast nothing, so every lane past 0 used a partial score. Both
-   are invisible at position 0 (the softmax of one element is 1 whatever the
-   score), which is exactly why they survived the short-prompt checks.
+What the batched prefill does, per 512-token chunk and per layer: `attn_q`+`kv_a`
+in one `int8Gemm` (the concatenation carries 64 zero rows so it is a whole 128-row
+tile), `attn_k_b`/`attn_v_b` as per-head tensor-core GEMMs on head-major
+activations, one causal MLA attention pass with two heads and two positions per
+warp, the router + a device-side top-k, one `int8Gemm` **per expert** over the rows
+gathered for it (64 launches per tensor, the shape llama.cpp's `mul_mat_id`
+produces), and the shared expert and dense block as ordinary batched GEMMs. That
+takes the weight traffic from 1.34 GB *per token* to 8.4 GB *per 512 tokens*: the
+roofline for the whole prefill is 15 ms and it measures ~205 ms, of which the
+routed experts are 87 ms and the attention 40 ms.
 
-The text gate passes on that tree with no environment variables
-(`./scripts/text_gate.sh gigachat` -> PASS "Paris"), and the whole script passes
-for all thirteen checkpoints.
+Numerics: the decode path reproduces llama.cpp's logits to rms 0.17-0.51
+(correlation 0.986-0.999) over 12-80 prompt tokens. The batched prefill is coarser
+by construction -- `int8Gemm` quantises activations in 128-value groups where the
+decode GEMV and llama.cpp use 32-value blocks -- and lands at correlation 0.861,
+rms 1.68, with the same greedy top-1 as llama.cpp on a 128-token prompt. The text
+gate passes on that tree (`./scripts/text_gate.sh gigachat` -> PASS "Paris") and
+the whole script passes for all thirteen checkpoints.
 
 ---
 
