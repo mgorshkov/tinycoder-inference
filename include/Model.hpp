@@ -551,6 +551,16 @@ namespace tinycoder {
         /// @brief Debug: get the quantized separate LM head matrix (empty if tied).
         const QuantizedMatrix &debugGetLMHead() const { return lmHead_; }
 
+        /// @brief Debug: gemma4 per-layer-input tensors (empty when the
+        /// checkpoint has no per-layer inputs).
+        const QuantizedMatrix &debugPerLayerTokEmbd() const { return perLayerTokEmbd; }
+        const QuantizedMatrix &debugPerLayerModelProj() const { return perLayerModelProj; }
+        const float *debugPerLayerProjNorm(uint32_t *n = nullptr) const {
+            if (perLayerProjNorm.empty()) return nullptr;
+            if (n != nullptr) *n = static_cast<uint32_t>(perLayerProjNorm.size());
+            return perLayerProjNorm.data();
+        }
+
         /// @brief Debug: get const reference to quantized embeddings.
         const QuantizedEmbedding &debugGetEmbeddings() const {
             return quantizedEmbeddings_;

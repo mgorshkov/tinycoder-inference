@@ -35,6 +35,7 @@ add_executable(tinycoder_test
     GPUCpuCompareTest.cpp
     Int8PackParityTest.cpp
     Deepseek2GpuTest.cpp
+    Gemma4GpuTest.cpp
     SharedTestEnv.cpp
 )
 

@@ -1,0 +1,120 @@
+/*
+ ⚡ TinyCoder AI
+
+ Copyright (c) 2026 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
+
+ Permission is hereby granted, free of charge, to any person obtaining a copy
+ of this software and associated documentation files (the "Software"), to deal
+ in the Software without restriction, including without limitation the rights
+ to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ copies of the Software, and to permit persons to whom the Software is
+ furnished to do so, subject to the following conditions:
+
+ The above copyright notice and this permission notice shall be included in all
+ copies or substantial portions of the Software.
+
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ SOFTWARE.
+*/
+
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace tinycoder {
+    class Model;
+}
+
+namespace tinycoder::gemma4gpu {
+
+    /// True when a CUDA device is present and TINYCODER_GEMMA4_GPU is not "0".
+    bool available();
+
+    /// One block's device-resident weights.  The two block classes of this
+    /// checkpoint differ in shape (attnRows 2048 with headDim 256 for the
+    /// sliding-window blocks, 4096 with headDim 512 for the full-attention ones),
+    /// so the shape is recorded per block rather than assumed.
+    struct DevBlock {
+        const void *attnQ = nullptr;
+        const void *attnK = nullptr;
+        const void *attnV = nullptr;
+        const void *attnO = nullptr;
+        const void *ffnGate = nullptr;
+        const void *ffnUp = nullptr;
+        const void *ffnDown = nullptr;
+        const void *pleGate = nullptr;// nEmbdPerLayer x hidden
+        const void *pleProj = nullptr;// hidden x nEmbdPerLayer
+        float *normAttn = nullptr;    // hidden
+        float *normPostAttn = nullptr;// hidden
+        float *normFfn = nullptr;     // hidden
+        float *normPostFfn = nullptr; // hidden
+        float *normPlePost = nullptr; // hidden
+        float *qNorm = nullptr;       // headDim
+        float *kNorm = nullptr;       // headDim
+        float outScale = 1.0f;
+        uint32_t attnRows = 0;
+        uint32_t kvRows = 0;
+        uint32_t headDim = 0;
+        bool swa = false;
+        uint32_t kvSlot = 0;// shared-KV blocks read another slot
+    };
+
+    /// Everything the token path needs on the device, uploaded once.
+    struct Resident {
+        bool built = false;
+        uint32_t nLayers = 0;
+        uint32_t hidden = 0;
+        uint32_t nHeads = 0;
+        uint32_t nKVHeads = 0;
+        uint32_t headDimMax = 0;
+        uint32_t vocab = 0;
+        uint32_t nEmbdPerLayer = 0;
+        uint32_t nKvSlots = 0;
+        uint32_t maxSeqLen = 0;
+        float rmsEps = 1e-6f;
+        float softcap = 0.0f;
+        float attnScale = 1.0f;
+        float ropeThetaFull = 1.0e6f;
+        float ropeThetaSwa = 0.0f;
+        uint32_t ropeDim = 0;
+        uint32_t ropeDimSwa = 0;
+        std::vector<DevBlock> blocks;
+        const void *pleModelProj = nullptr;// (nEmbdPerLayer*nLayers) x hidden
+        float *pleProjNorm = nullptr;      // nEmbdPerLayer
+        const void *lmHead = nullptr;      // vocab x hidden
+        uint32_t lmHeadType = 0;           // GGML type of the LM-head rows
+        uint32_t lmHeadRows = 0;
+        float *finalNorm = nullptr;// hidden
+        void *kvK = nullptr;       // __half, [slots][maxSeqLen][kvHeads][headDimMax]
+        void *kvV = nullptr;
+        void *stream = nullptr;
+        size_t bytes = 0;
+        std::string err;
+    };
+
+    /// Upload every weight once and allocate the K/V cache.  Idempotent.
+    /// `maxSeqLen` 0 means the model's own window.  Returns false with `err` set
+    /// when the device cannot hold it; the caller then keeps the CPU path.
+    bool build(Resident &R, const Model &m, std::string &err, uint32_t maxSeqLen = 0);
+
+    /// Zero the K/V cache so a new conversation starts at position 0.
+    void reset(Resident &R);
+
+    /// Bytes held on the device (weights + cache + scratch).
+    size_t deviceBytes(const Resident &R);
+
+    bool hasBlockWeights(const Resident &R, uint32_t layer);
+    uint32_t blockAttnRows(const Resident &R, uint32_t layer);
+
+    /// Release everything.
+    void clear(Resident &R);
+
+}// namespace tinycoder::gemma4gpu
