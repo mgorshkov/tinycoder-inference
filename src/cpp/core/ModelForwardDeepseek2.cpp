@@ -234,8 +234,7 @@ namespace tinycoder {
                 // helper used here previously was 13 ms per call (0.7 GFLOP/s,
                 // scalar) for a 6144x1536 projection.
                 w.attnQ.matMulVec(x.data(), q.data());
-                mlaQmv(w.mlaKvA.type, w.mlaKvA.data.data(), x.data(), w.mlaKvA.rows,
-                       w.mlaKvA.cols, kvA.data());
+                w.mlaKvA.matMulVec(x.data(), kvA.data());
                 if (layer == 1 && s == 0 && std::getenv("TINYCODER_DUMP_X") != nullptr) {
                     FILE *fx = std::fopen("/tmp/x1.bin", "wb");
                     if (fx) {
@@ -413,8 +412,7 @@ namespace tinycoder {
                     for (float &v: vOut)
                         v = GGMLDequantize::halfToFloat(GGMLDequantize::floatToHalf(v));
                 }
-                mlaQmv(w.attnO.type, w.attnO.data.data(), vOut.data(), w.attnO.rows,
-                       w.attnO.cols, proj.data());
+                w.attnO.matMulVec(vOut.data(), proj.data());
                 if (layer == 0 && s <= 1) {
                     double vs = 0.0, ps = 0.0;
                     for (float v: vOut) vs += v;
@@ -449,15 +447,12 @@ namespace tinycoder {
                     if (layer == 0 && s == 0)
                         std::fprintf(stderr, "[mlav] ffn_norm-0 = %.6f %.6f %.6f\n", y[0], y[1],
                                      y[2]);
-                    mlaQmv(w.ffnGate.type, w.ffnGate.data.data(), y.data(), w.ffnGate.rows,
-                           w.ffnGate.cols, gate.data());
-                    mlaQmv(w.ffnUp.type, w.ffnUp.data.data(), y.data(), w.ffnUp.rows,
-                           w.ffnUp.cols, up.data());
+                    w.ffnGate.matMulVec(y.data(), gate.data());
+                    w.ffnUp.matMulVec(y.data(), up.data());
                     const uint32_t iFF = static_cast<uint32_t>(w.ffnGate.rows);
                     for (uint32_t i = 0; i < iFF; ++i)
                         act[i] = (gate[i] / (1.0f + std::exp(-gate[i]))) * up[i];
-                    mlaQmv(w.ffnDown.type, w.ffnDown.data.data(), act.data(), w.ffnDown.rows,
-                           w.ffnDown.cols, ffnOut.data());
+                    w.ffnDown.matMulVec(act.data(), ffnOut.data());
                     if (layer == 0 && s <= 1)
                         std::fprintf(stderr, "[mlav] dense_ffn[%u] = %.6f %.6f %.6f\n", s,
                                      ffnOut[0], ffnOut[1], ffnOut[2]);
@@ -572,6 +567,43 @@ namespace tinycoder {
                     // full-denominator variant (tested) is not what this file does.
                     static const bool noNorm = std::getenv("TINYCODER_MLA_NONORM") != nullptr;
                     static const bool uniW = std::getenv("TINYCODER_MLA_UNIW") != nullptr;
+                    // Expert GEMV: copy the selected expert's slice into a scratch
+                    // QuantizedMatrix so the tuned GEMV runs instead of the scalar
+                    // row loop.  TINYCODER_MLA_SLOWEX=1 keeps the scalar path for
+                    // A/B measurement.
+                    static const bool slowEx = std::getenv("TINYCODER_MLA_SLOWEX") != nullptr;
+                    QuantizedMatrix scratchExpert;
+                    static double exTot = 0.0;
+                    static long exN = 0;
+                    auto expertQmv = [&](const QuantizedMatrix &t, uint32_t e,
+                                         const float *xv, uint32_t rows, uint32_t cols,
+                                         float *outv) {
+                        const uint64_t bytes = mlaSliceBytes(t.type, cols, rows);
+                        const auto t0 = std::chrono::steady_clock::now();
+                        if (slowEx) {
+                            mlaQmv(t.type, t.data.data() + e * bytes, xv, rows, cols, outv);
+                        } else {
+                            scratchExpert.type = t.type;
+                            scratchExpert.rows = rows;
+                            scratchExpert.cols = cols;
+                            scratchExpert.data.resize(bytes);
+                            std::memcpy(scratchExpert.data.data(), t.data.data() + e * bytes,
+                                        bytes);
+                            scratchExpert.matMulVec(xv, outv);
+                        }
+                        exTot += std::chrono::duration<double>(
+                                         std::chrono::steady_clock::now() - t0)
+                                         .count();
+                        if (++exN == 312) {
+                            std::fprintf(stderr,
+                                         "[prof] expert %s: per-call=%.2f ms (rows=%u cols=%u "
+                                         "type=%u)\n",
+                                         slowEx ? "scalar" : "tuned", 1000.0 * exTot / exN, rows,
+                                         cols, t.type);
+                            exN = 0;
+                            exTot = 0.0;
+                        }
+                    };
                     for (uint32_t k = 0; k < (noRouted ? 0u : topK); ++k) {
                         const uint32_t e = idx[k];
                         static const bool rawSig = std::getenv("TINYCODER_MLA_RAWSIG") != nullptr;
@@ -582,12 +614,8 @@ namespace tinycoder {
                         if (layer == 1 && s == 0)
                             std::fprintf(stderr, "[mlav] expert %u w=%.4f down0=%.6f\n", e, we,
                                          (double) 0.0);
-                        (exactGate ? mlaQmvExact : mlaQmv)(w.ffnGateExps.type,
-                                                           w.ffnGateExps.data.data() + e * slice,
-                                                           y.data(), eFF, H, eg.data());
-                        (exactUp ? mlaQmvExact : mlaQmv)(w.ffnUpExps.type,
-                                                         w.ffnUpExps.data.data() + e * slice, y.data(),
-                                                         eFF, H, eu.data());
+                        expertQmv(w.ffnGateExps, e, y.data(), eFF, H, eg.data());
+                        expertQmv(w.ffnUpExps, e, y.data(), eFF, H, eu.data());
                         static const bool swapEx = std::getenv("TINYCODER_MLA_SWAPEX") != nullptr;
                         for (uint32_t i = 0; i < eFF; ++i)
                             ea[i] = swapEx
@@ -598,9 +626,7 @@ namespace tinycoder {
                             accEu += eu[i];
                             accEa += ea[i];
                         }
-                        (exactDown ? mlaQmvExact : mlaQmv)(w.ffnDownExps.type,
-                                                           w.ffnDownExps.data.data() + e * slice,
-                                                           ea.data(), H, eFF, ed.data());
+                        expertQmv(w.ffnDownExps, e, ea.data(), H, eFF, ed.data());
                         if ((layer == 1 || layer == 3) && s == 0)
                             std::fprintf(stderr, "[mlav] L%u expert %u w=%.4f down[1]=%.6f "
                                                  "gate[0]=%.6f up[0]=%.6f\n",
@@ -617,8 +643,7 @@ namespace tinycoder {
                         w.ffnUpShexp.matMulVec(y.data(), eu.data());
                         for (uint32_t i = 0; i < eFF; ++i)
                             ea[i] = (eg[i] / (1.0f + std::exp(-eg[i]))) * eu[i];
-                        mlaQmv(w.ffnDownShexp.type, w.ffnDownShexp.data.data(), ea.data(),
-                               w.ffnDownShexp.rows, w.ffnDownShexp.cols, ed.data());
+                        w.ffnDownShexp.matMulVec(ea.data(), ed.data());
                         for (uint32_t i = 0; i < H; ++i) accShexp += ed[i];
                         if (layer == 1 && s == 0)
                             std::fprintf(stderr, "[mlav] shexp[0] = %.6f %.6f %.6f\n",
