@@ -991,6 +991,11 @@ namespace tinycoder {
         // gave the model sharp but meaningless logits.
         std::vector<float> ropeFreqs;
         ModelGPUState *gpuState_ = nullptr;
+        // Set once the DeepSeek2 resident GPU graph has completed a forward.
+        // That path does not touch the dense GPU adapter, so gpuPathActive()
+        // has no other way to know the run is on the GPU -- the bench reported
+        // "compute path: CPU" over a real GPU result and refused the numbers.
+        bool deepseek2GpuRan_ = false;
 #ifdef USE_CUDA
         // Hybrid Inkling path: device-cached weights for the projections while
         // the CPU keeps the loop/conv/attention glue.  Null unless

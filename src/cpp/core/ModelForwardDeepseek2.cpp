@@ -185,6 +185,7 @@ namespace tinycoder {
                 std::fprintf(stderr, "[ds2gpu] forward n=%u pos=%zu all=%d rc=%d err=%s\n",
                              n, kvCache_.pos, (int) computeAllLogits, rc, err.c_str());
             if (rc == 1) {
+                deepseek2GpuRan_ = true;
                 kvCache_.pos = static_cast<size_t>(kvCache_.pos) + n;
                 return logits;
             }
@@ -195,8 +196,15 @@ namespace tinycoder {
                 if (kvCache_.pos == 0) return {};
                 return logits;
             }
-            residentOk = false;
-            if (mlaVerbose()) std::fprintf(stderr, "[ds2gpu] resident path disabled (%s)\n", err.c_str());
+            // rc == 0: a CUDA device is present, but the resident graph could
+            // not be built (or failed earlier).  Do not silently run the CPU
+            // loop: explicit CPU is TINYCODER_DEEPSEEK2_RESIDENT=0, which
+            // disables this path before it is called.
+            if (mlaVerbose())
+                std::fprintf(stderr,
+                             "[ds2gpu] resident unavailable; refusing CPU fallback: %s\n",
+                             err.c_str());
+            return {};
         }
 
         // Latent K/V cache: per layer per position (lora latent + rope key).
