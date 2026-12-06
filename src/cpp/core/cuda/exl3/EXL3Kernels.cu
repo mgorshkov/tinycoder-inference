@@ -22,9 +22,9 @@
  SOFTWARE.
 */
 
-// EXL3 trellis decode + reconstruct + GEMV kernels (Turing / Ampere / Ada; the
-// reference target is the sm_75 RTX 2080 Ti, and the same code runs on 3090/4090
-// and newer GPUs via forward-compatible PTX).
+// EXL3 trellis decode + reconstruct + GEMV kernels (Turing / Ampere / Ada /
+// Hopper / Blackwell; the reference target is the sm_75 RTX 2080 Ti, and the
+// same code runs on 3090/4090 and newer GPUs via forward-compatible PTX).
 // See include/EXL3Kernels.hpp for the design overview.  This TU is deliberately
 // self-contained (cuda_runtime + EXL3Kernels.hpp only) so the kernel layer can
 // be built and parity-tested against EXL3Codec without pulling in the Model.

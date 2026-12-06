@@ -1,4 +1,4 @@
-# ⚡ TinyCoder Inference Engine for NVIDIA GPUs (Turing / Ampere / Ada)
+# ⚡ TinyCoder Inference Engine for NVIDIA GPUs (Turing / Ampere / Ada / Hopper / Blackwell)
 
 **High-performant local inference engine** behind the [TinyCoder AI](https://github.com/mgorshkov/tinycoder) VS Code extension and the [TinyCoder OpenAI](https://github.com/mgorshkov/tinycoder-openai) API. This repository holds **only the engine**: the C++/CUDA core, headers, tests and benchmarks.
 
@@ -14,12 +14,13 @@ only third-party code is non-inference plumbing: a shared CMake config and
 GoogleTest for unit tests (the CUDA Toolkit/cuBLAS is the system GPU runtime).
 All performance work is TinyCoder's own kernels.
 
-**GPU support.** The CUDA engine runs natively on **Turing, Ampere, Ada and
-Blackwell GPUs — the RTX 2080 Ti, RTX 3090, RTX 4090 and RTX 5090** — plus newer
-architectures via forward-compatible PTX JIT, with runtime capability dispatch
-and a CPU fallback. `./scripts/build.sh` detects the GPU it is building on and
-adds that architecture's native SASS (sm_89 on Ada, sm_120 on Blackwell with
-CUDA ≥ 12.8); a build that has to rely on PTX JIT proves the JIT works by
+**GPU support.** The CUDA engine runs natively on **Turing, Ampere, Ada, Hopper
+and Blackwell GPUs — the RTX 2080 Ti, RTX 3090, RTX 4090, H100 and RTX 5090** —
+plus newer architectures via forward-compatible PTX JIT, with runtime capability
+dispatch and a CPU fallback. `./scripts/build.sh` detects the GPU it is building
+on and adds that architecture's native SASS (sm_89 on Ada, sm_90 on Hopper,
+sm_120 on Blackwell with CUDA ≥ 12.8); a build that has to rely on PTX JIT
+proves the JIT works by
 launching a kernel before any weights are uploaded, and refuses to report a GPU
 result if it does not. See [Supported GPUs](#supported-gpus).
 
@@ -47,7 +48,7 @@ result if it does not. See [Supported GPUs](#supported-gpus).
 
 TinyCoder builds and runs with only the base toolchain, but **both items below are strongly recommended** — without them you get the unoptimised fallback, not the numbers in [BENCHMARKS-2080TI.md](benchmarks/gpu/BENCHMARKS-2080TI.md):
 
-- **CUDA Toolkit** ≥ 11.0 + nvcc — **install this if you have any NVIDIA GPU.** CMake enables the GPU offload automatically when nvcc is on the `PATH`, and also looks in `/usr/local/cuda/bin` for the NVIDIA package layout (Jetson, where a non-interactive ssh session has no `/usr/local/cuda` on `PATH`); it prints which nvcc it used and says so explicitly when CUDA defaults OFF for lack of one (`-DENABLE_CUDA=OFF` forces a CPU-only build); a CPU-only `tinycoder_bench` rejects `--gpu` with an explicit "needs a CUDA build" message rather than an unknown-option error. It enables the GPU offload engine on Turing / Ampere / Ada and newer (RTX 2080 Ti, RTX 3090, RTX 4090, RTX 5090). Without it the engine runs on the CPU only, which is several times to orders of magnitude slower depending on model size; on a model that does not fit in RAM it will not run at all.
+- **CUDA Toolkit** ≥ 11.0 + nvcc — **install this if you have any NVIDIA GPU.** CMake enables the GPU offload automatically when nvcc is on the `PATH`, and also looks in `/usr/local/cuda/bin` for the NVIDIA package layout (Jetson, where a non-interactive ssh session has no `/usr/local/cuda` on `PATH`); it prints which nvcc it used and says so explicitly when CUDA defaults OFF for lack of one (`-DENABLE_CUDA=OFF` forces a CPU-only build); a CPU-only `tinycoder_bench` rejects `--gpu` with an explicit "needs a CUDA build" message rather than an unknown-option error. It enables the GPU offload engine on Turing / Ampere / Ada / Hopper / Blackwell and newer (RTX 2080 Ti, RTX 3090, RTX 4090, H100, RTX 5090). Without it the engine runs on the CPU only, which is several times to orders of magnitude slower depending on model size; on a model that does not fit in RAM it will not run at all.
 - **OpenMP** — **usually already present with the compiler**, so this normally costs nothing. It parallelises the CPU path across all cores; without it CPU inference is single-threaded.
 
 ### One-shot build

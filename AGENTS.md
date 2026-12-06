@@ -85,6 +85,31 @@ sm_75 constraints that repeatedly matter:
    build stays green — but run the suite anyway, because a header inserted above `#pragma once`
    or above a `#include` that the file's first line relied on is still a source change.
 
+5. **No warnings, on any target, before a commit.** "It compiles" is not the gate; the build must
+   be **warning-free**, host and device, for every target. Warnings in this tree are not noise: a
+   `floatToHalf` defect that turned every magnitude below `2^-13` into zero (issue #16) is the kind
+   of thing a `-Wconversion`-class diagnostic points at, and `-Wunused-variable` has already
+   flagged a buffer a refactor had stopped writing. A warning left in place also rots the signal:
+   the next real one arrives in a list everyone has learned to skip.
+
+   A **clean** build is the only honest way to see them. CMake will not recompile a translation unit
+   whose source did not change, and nvcc reports per architecture, so a stale object hides the
+   warning for the arches that were not rebuilt:
+
+   ```bash
+   rm -rf /tmp/warn-build
+   cmake -B /tmp/warn-build -DCMAKE_BUILD_TYPE=Release
+   cmake --build /tmp/warn-build -j 20 > /tmp/warn-build.log 2>&1 || { echo BUILD FAILED; exit 1; }
+   grep -nE 'warning:|warning #' /tmp/warn-build.log || echo 'no warnings'
+   ```
+
+   The build must exit 0 **and** the `grep` must find nothing. Both spellings matter — GCC prints
+   `warning:` and nvcc prints `warning #` (often followed by a `Remark:` about `-diag-suppress`),
+   and the nvcc ones are easy to miss in a 100k-line log. Fix the cause: do not `-w` it away and do
+   not `-diag-suppress` a warning a code change can remove. A deliberate exception (a genuine false
+   positive, or a third-party header) is allowed only with the reason in a comment above the
+   suppression, so a reviewer sees it without diffing compiler flags.
+
 ## Benchmarking
 
 **The only comparable protocol** (default environment, no env vars):

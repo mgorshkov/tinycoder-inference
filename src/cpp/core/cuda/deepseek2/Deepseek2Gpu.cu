@@ -65,7 +65,6 @@ namespace tinycoder::deepseek2gpu {
         // {fp16 d; fp16 s; int8 qs[32]}.  (Feeding Q8_K here yields NaN: the
         // kernel strides 32-element blocks through 292-byte-spaced data.)
         constexpr uint32_t kActBlock = 32;
-        constexpr uint32_t kActBlockBytes = 36;
 
         // GGML type ids (ggml.h): 14 = Q6_K, 8 = Q8_0.
         constexpr uint32_t kTypeQ6K = 14;

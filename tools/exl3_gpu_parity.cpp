@@ -24,7 +24,8 @@
 
 // EXL3 GPU kernel parity probe: builds a synthetic trellis, reconstructs it on
 // both the CPU reference (EXL3Codec) and the CUDA module (EXL3Kernels — runs on
-// Turing/Ampere/Ada, incl. RTX 2080 Ti / 3090 / 4090), and cross-checks the full
+// Turing/Ampere/Ada/Hopper/Blackwell, incl. RTX 2080 Ti / 3090 / 4090), and
+// cross-checks the full
 // matrix plus a GEMV.  Returns nonzero on any failure so it can gate a
 // build/CI step.  No model file required.
 
