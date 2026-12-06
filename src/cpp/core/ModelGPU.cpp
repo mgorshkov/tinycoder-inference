@@ -1656,6 +1656,7 @@ namespace tinycoder {
         // GPUModel, so its activity is the only thing to report here.
         if (inklingGpuRan_) return true;
         if (deepseek2GpuRan_) return true;
+        if (gemma4GpuRan_) return true;
         if (!gpuState_ || !gpuState_->adapter) return false;
         return gpuState_->adapter->gpuPathActive();
     }

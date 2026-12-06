@@ -996,6 +996,9 @@ namespace tinycoder {
         // has no other way to know the run is on the GPU -- the bench reported
         // "compute path: CPU" over a real GPU result and refused the numbers.
         bool deepseek2GpuRan_ = false;
+        // Same for the gemma4 resident path (NVIDIA-Nemotron-3.5-Bolt): it also
+        // bypasses the dense GPU adapter, so gpuPathActive() needs a flag.
+        bool gemma4GpuRan_ = false;
 #ifdef USE_CUDA
         // Hybrid Inkling path: device-cached weights for the projections while
         // the CPU keeps the loop/conv/attention glue.  Null unless

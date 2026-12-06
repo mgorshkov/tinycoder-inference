@@ -112,6 +112,7 @@ namespace tinycoder {
                                          static_cast<uint32_t>(kvCache_.pos),
                                          computeAllLogits, logits.data(), err);
         if (rc == 1) {
+            gemma4GpuRan_ = true;
             tinycoder::gemma4gpu::logPath("gpu", "");
             kvCache_.pos += tokens.size();
             return logits;
