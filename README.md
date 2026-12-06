@@ -289,3 +289,8 @@ The `EXL3*` codec/reader/tokenizer tests are **always run** — they no longer r
 ## License
 
 MIT License — see [LICENSE](LICENSE).
+
+## Community & Support
+
+* **Telegram News:** https://t.me/tinycoder_news — project updates, releases, and benchmarks
+* **Telegram Support:** https://t.me/tinycoder_support — Q&A, feedback, and hardware troubleshooting
