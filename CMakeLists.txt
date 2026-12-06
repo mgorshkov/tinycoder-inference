@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.18.0)
 
-# TinyCoder Inference Engine for NVIDIA GPUs (Turing / Ampere / Ada)
+# TinyCoder Inference Engine for NVIDIA GPUs (Turing / Ampere / Ada / Hopper / Blackwell)
 # ---------------------------------------------------------------------------
 # Standalone C++/CUDA inference core used by the TinyCoder VS Code extension.
 # This repository contains ONLY the engine: src/cpp/core (C++/CUDA), include/
@@ -14,7 +14,7 @@ cmake_minimum_required(VERSION 3.18.0)
 #   cmake --build build --config Release
 #   ctest --test-dir build            # when BUILD_TESTS=ON
 # ---------------------------------------------------------------------------
-project(tinycoder_inference VERSION 1.0.9 DESCRIPTION "High-Performant local inference engine" LANGUAGES CXX)
+project(tinycoder_inference VERSION 1.0.10 DESCRIPTION "High-Performant local inference engine" LANGUAGES CXX)
 enable_testing()
 
 # ---- Target architecture ----
@@ -431,7 +431,8 @@ file(GLOB TINYCODER_CORE_SOURCES CONFIGURE_DEPENDS
 # CUDA source files (only compiled when CUDA is enabled).
 # GPU support: the shared cmake Config.cmake sets CMAKE_CUDA_ARCHITECTURES to
 # 75 80 86 (RTX 20xx/30xx native SASS + forward-compatible PTX for newer GPUs),
-# so the engine runs on Turing / Ampere / Ada and newer NVIDIA GPUs.  Override
+# so the engine runs on Turing / Ampere / Ada / Hopper / Blackwell and newer
+# NVIDIA GPUs.  Override
 # per build for fully native code on other targets, e.g.
 #   -DCMAKE_CUDA_ARCHITECTURES=89     # Ada (RTX 40xx) native SASS
 #   -DCMAKE_CUDA_ARCHITECTURES=120    # Blackwell (RTX 50xx) native SASS
@@ -711,7 +712,7 @@ install(FILES ${TINYCODER_HEADERS} DESTINATION include/tinycoder)
 
 # ---- Print configuration summary ----
 message(STATUS "")
-message(STATUS "TinyCoder Inference Engine for NVIDIA GPUs (Turing / Ampere / Ada) Build Configuration:")
+message(STATUS "TinyCoder Inference Engine for NVIDIA GPUs (Turing / Ampere / Ada / Hopper / Blackwell) Build Configuration:")
 message(STATUS "  AVX2:          ${ENABLE_AVX2}")
 message(STATUS "  AVX-512:       ${ENABLE_AVX512}")
 message(STATUS "  AVX-512 VBMI:  ${ENABLE_AVX512_VBMI}")

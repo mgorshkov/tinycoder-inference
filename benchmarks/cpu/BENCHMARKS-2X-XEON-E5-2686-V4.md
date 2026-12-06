@@ -29,6 +29,16 @@ All tok/s. `pp16` is 16 prompt tokens; `tg1` is one decoded token.
 | [Ornith-1.5-35B-A3B `q8_0`](https://huggingface.co/AtomicChat/Ornith-1.5-35B-A3B-GGUF/resolve/main/Ornith-1.5-35B-A3B-Q8_0.gguf) | 34.4 GB | 6.5 | 3.51 | **27.7** | **3.76** |
 | [Qwen3.8-27B EXL3 `1.60bpw`](https://huggingface.co/turboderp/Qwen3.8-27B-exl3/tree/SC_1.60bpw_H3) | 8.6 GB | n/r | n/r | n/a | n/a |
 | [NVIDIA-Nemotron-3.5-Bolt-E4B `Q4_K_M`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB) | 5.8 GB | 4.2 | **5.09** | **111.95** | 11.64 |
+| [GigaChat3.1-10B-A1.8B `q6_K`](https://huggingface.co/ai-sage/GigaChat3.1-10B-A1.8B-GGUF) | 8.17 GB | n/r | n/r | n/r | n/r |
+
+The GigaChat row is the deepseek2 path (absorbed MLA + 64-expert MoE, sigmoid gating).
+Its `pp16`/`tg1` cells are `n/r` because the checkpoint has not been run at this
+protocol: the only CPU figures on record are the canonical one (`pp512` 6.3 /
+`tg128` 2.58 tok/s for this engine, llama.cpp CPU 125.03 / 12.43, from
+[`docs/specs/2026-12-04-gigachat-nemotron-status.md`](../../docs/specs/2026-12-04-gigachat-nemotron-status.md)),
+and a `pp512`/`tg128` pair must not be pasted into a `pp16`/`tg1` column. Its GPU row is
+published in
+[`BENCHMARKS-2080TI.md`](../gpu/BENCHMARKS-2080TI.md) (pp512 2,506.3 / tg128 178.70 tok/s).
 
 The Nemotron row is the gemma4 path (`per_layer_token_embd`, per-block SWA/full head
 widths, shared-KV blocks). It has a resident CUDA path too, published in
@@ -51,10 +61,12 @@ Prism ternary format. ‡ Unsloth's `inkling2-loop-legacy-layout` fork
 llama.cpp loader for EXL3; exllamav3 is a GPU engine and has no CPU path here.
 `n/r` = not run: the EXL3 CPU loader wants ~132 GB of f32 weights on a
 125 GiB box and starts swapping before it can measure; that checkpoint is
-GPU-only here. All other rows completed. The Qwen2.5/Ornith/Ternary rows use the same files as
-[`BENCHMARKS-2080TI.md`](../gpu/BENCHMARKS-2080TI.md); the last row is the EXL3
-checkpoint. `pp16`/`tg1` must not be compared with `pp512`/`tg128` rows in the
-GPU table.
+GPU-only here, and the GigaChat deepseek2 row has not been run at this
+`pp16`/`tg1` protocol (its canonical `pp512`/`tg128` CPU pair is in the note
+above). Every other row completed. The Qwen2.5/Ornith/Ternary/Nemotron/GigaChat
+rows use the same files as
+[`BENCHMARKS-2080TI.md`](../gpu/BENCHMARKS-2080TI.md). `pp16`/`tg1` must not be
+compared with `pp512`/`tg128` rows in the GPU table.
 
 ---
 

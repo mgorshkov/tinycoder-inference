@@ -24,7 +24,8 @@
 
 // exl3_kernel_bench.cpp
 //
-// EXL3 GPU (Turing / Ampere / Ada, incl. RTX 2080 Ti / 3090 / 4090) kernel-layer
+// EXL3 GPU (Turing / Ampere / Ada / Hopper / Blackwell; incl. RTX 2080 Ti /
+// 3090 / 4090) kernel-layer
 // benchmark.  Exercises the same
 // module validated by tools/exl3_gpu_parity.cpp -- uploadLinear -> lazy
 // reconstruct (decode trellis -> left-H128*suh -> right-H128*svh -> transpose)

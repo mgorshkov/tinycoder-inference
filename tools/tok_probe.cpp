@@ -30,7 +30,7 @@
 //   formatChat(system+user, true) -> tokenize(prompt)
 //
 // Build:
-//   g++ -O2 -std=c++17 tools/tok_probe.cpp -I include -Isrc/cpp/core \
+//   g++ -O2 -std=c++17 tools/tok_probe.cpp -I include -Isrc/cpp/core
 //       build/libtinycoder_core.a -lpthread -o /tmp/tok_probe
 // Run:
 //   /tmp/tok_probe <model.gguf> "<question text>"
@@ -143,11 +143,6 @@ int main(int argc, char **argv) {
             "<|im_start|>assistant\n";
     std::string wrapped = buildWrapped(question);
 
-    const char *label = (cfg.architecture == ARCH_QWEN35MOE ||
-                         cfg.architecture == ARCH_QWEN35 ||
-                         cfg.architecture == ARCH_QWEN2)
-                                ? (cfg.chatTemplate.empty() ? "unwrapped" : "wrapped")
-                                : "unwrapped";
     // For qwen35moe/qwen35 the chat template is non-empty, so formatChat SHIPS
     // the wrapped form to generate(). Print BOTH forms for comparison.
     printf("  vocabSize=%zu bos=%d eos=%d im_start=%d im_end=%d chatTemplate%s\n",

@@ -1,8 +1,9 @@
 #!/bin/bash
 #
 # build.sh — Build the TinyCoder inference engine as a static library for
-#            NVIDIA GPUs (Turing / Ampere / Ada, incl. RTX 2080 Ti / 3090 / 4090 /
-#            5090) via CUDA, plus the unit tests and benchmarks when BUILD_TESTS=ON.
+#            NVIDIA GPUs (Turing / Ampere / Ada / Hopper / Blackwell, incl.
+#            RTX 2080 Ti / 3090 / 4090 / 5090) via CUDA, plus the unit tests and
+#            benchmarks when BUILD_TESTS=ON.
 #
 # This script:
 #   0. Removes the existing build tree for a from-scratch build (default; pass
@@ -271,7 +272,7 @@ clean_build_dir() {
     rm -rf -- "${BUILD_DIR:?}"
 }
 
-echo "=== TinyCoder Inference Engine for NVIDIA GPUs (Turing / Ampere / Ada) Build ==="
+echo "=== TinyCoder Inference Engine for NVIDIA GPUs (Turing / Ampere / Ada / Hopper / Blackwell) Build ==="
 echo "Root: ${ROOT_DIR}"
 echo "Build dir: ${BUILD_DIR}"
 echo "Clean build: $([[ "${CLEAN}" == 1 ]] && echo yes || echo "no (incremental)")"
