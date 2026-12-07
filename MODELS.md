@@ -72,6 +72,46 @@ three alternating interleaved pairs from `scripts/inkling_ab.sh`, text gate
 first. The full row, its 16-token diagnostic and the spread are in
 [BENCHMARKS-2080TI.md](benchmarks/gpu/BENCHMARKS-2080TI.md).
 
+## GLM-5.3-Flash (`glm5-next`)
+
+Text-only **CPU path**, now wired through `Model::load`/`Model::generate`. The model is
+320B-A18B: 45 text blocks (34 KDA linear-attention + 11 MLA/sparse-attention),
+mHC hyper-connections and a 288-expert MoE, with a 1M-token window and an MTP
+block. The development checkpoint is the 101.8 GB UD-IQ2_XXS GGUF
+(`/data/models/glm/GLM-5.3-Flash-UD-IQ2_XXS.gguf` on this network). It fits a
+128 GB-RAM host with page cache to spare; it does not run at speed on the 2080 Ti
+box, which is the development host only.
+
+```bash
+# tiny random oracle (needs `pip install gguf numpy`)
+python3 scripts/make_tiny_glm5_gguf.py /tmp/tiny-glm5.gguf
+# reference CPU forward / chat (a normal CMake target since round 7)
+cmake --build build --target tinycoder_glm5 tinycoder_glm5_model -j 20
+./build/tinycoder_glm5 <checkpoint> --text "The capital of France is" --gen 3
+./build/tinycoder_glm5_model <checkpoint> "The capital of France is"   # Model path
+# acceptance gate
+./scripts/glm5_gate.sh
+```
+
+Verified so far:
+
+- tiny oracle against llama.cpp: max |delta logit| **1.16e-5**, identical top-5.
+- real checkpoint, France prompt: top-1 **12089 = " Paris"**, matching llama.cpp,
+  generating ` Paris. It` (~7 min for 5 prompt + 3 generated tokens warm).
+- real-geometry F32 models: 4 blocks at 4096/64 heads/MLA 1536-512-256/mHC 20
+  iterations: **1.9e-4**; 8 blocks with 288 experts: **1.8e-4**.
+
+Limits: context is effectively **2048 tokens** — the sparse indexer/kpool
+selection is not implemented, so longer prompts would run dense attention while
+the reference selects 2048 of the pools. MTP block 45 and the vision tower are
+ignored. A CUDA backend exists (`TINYCODER_GLM_CUDA=1`, F32 verified on the
+tiny/sparse/real-dim oracles to 1e-5/1.5e-5/1.8e-4 vs llama.cpp), but it has no
+expert streaming or multi-GPU sharding, so the 101.8 GB checkpoint is CPU-only
+today; quantised GPU paths agree with the CPU path on top-5, not on logits
+(activation-quantisation arithmetic). `Model::load` recognises `glm5-next` and
+with a pointer to the tool path; `tools/glm5_forward_probe.cpp` is the reference
+implementation the model path will be ported from.
+
 ---
 
 Back to the [README](README.md).

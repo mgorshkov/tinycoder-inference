@@ -39,6 +39,7 @@
 #include "ContextPlan.hpp"
 #include "GGMLDequantize.hpp"
 #include "GGUFLoader.hpp"
+#include "Glm5Engine.hpp"
 #include "IModelLoader.hpp"
 #include "ModelConfig.hpp"
 #include "PrismHadamard.hpp"
@@ -218,6 +219,13 @@ namespace tinycoder {
         tinycoder::Array<float> forwardDeepseek2(const std::vector<int32_t> &tokens,
                                                  bool computeAllLogits);
         std::vector<float> mlaKvCache_;///< per layer, position: latent + rope
+
+        // GLM-5.3-Flash (glm5-next) CPU reference path.
+        tinycoder::Array<float> forwardGlm5(const std::vector<int32_t> &tokens,
+                                            bool computeAllLogits);
+        std::vector<int32_t> generateGlm5(
+                const std::string &prompt, const InferenceParams &params,
+                std::function<bool(int32_t, const std::string &)> callback);
 
         /// @brief Run a forward pass on the GPU (see GPUCompute.hpp).
         /// @param logitsOut Host buffer: vocabSize floats when computeAllLogits is
@@ -780,6 +788,7 @@ namespace tinycoder {
         // buffers that borrow pointers into its mmap, and the backing store is
         // only released after every borrowed buffer is gone.
         std::unique_ptr<IModelLoader> weightLoader_;
+        std::unique_ptr<Glm5Engine> glm5_;
 
         QuantizedEmbedding quantizedEmbeddings_;
         std::vector<LayerWeights> layers_;

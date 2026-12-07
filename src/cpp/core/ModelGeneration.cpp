@@ -39,6 +39,53 @@ namespace tinycoder {
     std::string Model::formatChat(
             const std::vector<std::pair<std::string, std::string>> &messages,
             bool addGenerationPrompt) const {
+        // GLM-5.3-Flash (`glm5-next`) ships a ~10 KB Jinja template (tools,
+        // images, reasoning blocks, macros).  The lightweight
+        // ChatTemplateRenderer cannot evaluate it: it emits only the template's
+        // literal "[gMASK]<sop>" prefix and drops every message, so the text
+        // gate's question never reached the model and the gate could not answer
+        // regardless of how fast prefill was.  Build the framing explicitly
+        // with GLM's special tokens (all present in the tokenizer):
+        //   [gMASK]<sop><|system|>Reasoning Effort: Max   <- template default
+        //   <|system|>{system}<|user|>{user}<|assistant|>
+        // The checkpoint answers the raw question ("What is the capital of
+        // France?" -> " Paris"), and this framing was verified to produce
+        // "... is Paris." on the real IQ2_XXS checkpoint.  The generation
+        // prompt is a bare <|assistant|> rather than the template's
+        // <|assistant|><think>: the 16-token gate budget must reach the answer,
+        // and an open think block would spend it deliberating.
+        if (config_.architecture == ARCH_GLM5_NEXT) {
+            auto printPrompt = [](const std::string &s) {
+                std::string escaped;
+                for (char c: s) {
+                    if (c == '\n') escaped += "\\n";
+                    else if (c == '\r')
+                        escaped += "\\r";
+                    else if (c == '\t')
+                        escaped += "\\t";
+                    else
+                        escaped += c;
+                }
+                std::cout << "[TinyCoder] Rendered prompt (" << s.size()
+                          << " chars): \"" << escaped << "\"" << std::endl;
+            };
+            std::string result = "[gMASK]<sop><|system|>Reasoning Effort: Max";
+            for (const auto &msg: messages) {
+                if (msg.first == "system") {
+                    result += "<|system|>" + msg.second;
+                } else if (msg.first == "assistant") {
+                    result += "<|assistant|>" + msg.second;
+                } else if (msg.first == "tool") {
+                    result += "<|observation|>" + msg.second;
+                } else {
+                    result += "<|user|>" + msg.second;
+                }
+            }
+            if (addGenerationPrompt) result += "<|assistant|>";
+            printPrompt(result);
+            return result;
+        }
+
         auto applyRefWrap = [&](std::string s) -> std::string {
             if (addGenerationPrompt &&
                 (config_.architecture == ARCH_QWEN2 || config_.architecture == ARCH_QWEN35MOE ||
@@ -275,6 +322,9 @@ namespace tinycoder {
         }
         if (abortRequested()) {
             return {};
+        }
+        if (config_.architecture == ARCH_GLM5_NEXT) {
+            return generateGlm5(prompt, params, callback);
         }
 
         // Clear KV cache to ensure a clean generation state

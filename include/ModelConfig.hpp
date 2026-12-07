@@ -49,6 +49,12 @@ namespace tinycoder {
     // DeepSeek-V2 style MLA attention (GigaChat3.1): recognised so the loader
     // can name what is missing instead of reporting an unknown architecture.
     static constexpr const char *ARCH_DEEPSEEK2 = "deepseek2";
+    // GLM-5.3-Flash: 45 text blocks, 34 KDA linear-attention + 11 MLA/sparse-
+    // attention blocks, mHC hyper-connections and a 288-expert MoE.  The GGUF
+    // `general.architecture` is "glm5-next".  Loaded and validated today; the
+    // forward pass is the next milestone, so it deliberately stays out of
+    // isSupportedArchitecture() until that lands.
+    static constexpr const char *ARCH_GLM5_NEXT = "glm5-next";
 
     /// @brief Check if an architecture string is supported.
     inline bool isSupportedArchitecture(const std::string &arch) {
@@ -58,7 +64,11 @@ namespace tinycoder {
                arch == ARCH_QWEN35 ||
                arch == ARCH_INKLING2 ||
                arch == ARCH_INKLING2_LOOP ||
-               arch == ARCH_DEEPSEEK2;
+               arch == ARCH_DEEPSEEK2 ||
+               // Recognised so Model::load can name the tool path instead of
+               // reporting an unknown architecture; the Model forward is not
+               // implemented yet (see MODELS.md, `glm5-next`).
+               arch == ARCH_GLM5_NEXT;
     }
 
     /// @brief Check if a model name is in the supported list.
@@ -198,6 +208,30 @@ namespace tinycoder {
         float situLinearBeta = 0.0f;              // SITU up beta (25.0)
         float expertWeightsScale = 0.0f;          // router weight scale after norm (8.0)
         bool inklingExpandedLayout = false;       // Unsloth 48-slot layout
+
+        // ---- GLM-5.3-Flash (glm5-next) ----
+        // The GGUF head_count_kv is a per-block array: 0 marks a KDA linear-
+        // attention block, 1 marks an MLA + sparse-attention block.  The text
+        // decoder is blocks [0, numLayers - nextnPredictLayers); block 45 is
+        // the MTP head and is not executed for plain generation.
+        std::vector<uint8_t> glmKvHeads;
+        uint32_t qLoraRank = 0;              // 1536
+        uint32_t attentionValueLengthMla = 0;// 256
+        uint32_t kdaHeadDim = 0;             // 128
+        float kdaGateLowerBound = 0.0f;      // -5.0
+        uint32_t indexerHeadCount = 0;       // 32
+        uint32_t indexerKeyLength = 0;       // 128
+        uint32_t indexerTopK = 0;            // 2048
+        uint32_t indexerKpool = 0;           // 4
+        float layerNormEpsilon = 1e-5f;      // attention.layer_norm_epsilon (indexer key norm)
+        uint32_t hcCount = 0;                // 4 residual streams
+        uint32_t hcSinkhornIters = 0;        // 20
+        float hcEpsilon = 0.0f;              // 1e-6
+        uint32_t leadingDenseBlocks = 0;     // 3
+        uint32_t expertSharedCount = 0;      // 1
+        bool expertWeightsNorm = false;      // true (norm_topk_prob)
+        std::vector<float> swigluClampExp;   // per block, 10.0
+        std::vector<float> swigluClampShexp; // per block, 10.0
 
 
         // ---- Gated-delta-net q/k -> value-head pairing order ----

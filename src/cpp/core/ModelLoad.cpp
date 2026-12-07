@@ -24,6 +24,11 @@
 
 #include "MemHints.hpp"
 #include "Model.hpp"
+
+#if defined(__linux__)
+#include <sched.h>
+#include <unistd.h>
+#endif
 #include "ThreadPool.hpp"
 #include "gpu/InklingGPU.hpp"
 
@@ -616,6 +621,47 @@ namespace tinycoder {
                              "using the architecture's embedded tokenizer defaults."
                           << std::endl;
             }
+        }
+
+        // GLM-5.3-Flash owns its KDA conv/recurrent state and MLA latent cache;
+        // the generic layer/KV machinery does not describe it.  Build the
+        // dedicated engine here, after the tokenizer is loaded, and return.
+        if (config_.architecture == ARCH_GLM5_NEXT) {
+            auto *glmGguf = dynamic_cast<GGUFLoader *>(&loader);
+            if (glmGguf == nullptr) {
+                setError("glm5-next requires a GGUF checkpoint");
+                return false;
+            }
+            glm5_ = std::make_unique<Glm5Engine>();
+            std::string glmErr;
+            if (!glm5_->load(*glmGguf, config_, &glmErr)) {
+                setError(glmErr.empty() ? "failed to build the glm5-next weight map"
+                                        : glmErr);
+                return false;
+            }
+#if defined(__linux__)
+            // The engine's ThreadPool pins the calling thread (TINYCODER_AFFINITY)
+            // and OpenMP workers created later inherit that one-CPU mask, which
+            // made the GLM path ~40x slower.  This path is OpenMP-only, so give
+            // the process back the full mask before the first forward.
+            {
+                cpu_set_t set;
+                CPU_ZERO(&set);
+                const long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+                for (long c = 0; c < ncpu; ++c) CPU_SET(c, &set);
+                sched_setaffinity(0, sizeof(set), &set);
+            }
+#endif
+            config_.maxSeqLen = requestedSeqLen
+                                        ? std::min<uint32_t>(requestedSeqLen, 2048u)
+                                        : 2048u;
+            kvCache_.pos = 0;
+            loaded_ = true;
+            reportProgress(1.0f, "Model loaded successfully");
+            std::cout << "[TinyCoder] GLM-5.3-Flash (glm5-next): "
+                      << (glm5_->usingCuda() ? "CUDA backend" : "CPU reference path")
+                      << ", " << config_.maxSeqLen << "-token window" << std::endl;
+            return true;
         }
 
         reportProgress(0.25f, "Loading model weights...");
@@ -2097,6 +2143,14 @@ namespace tinycoder {
     }
 
     void Model::clearKVCache() {
+        if (glm5_) {
+            glm5_->reset();
+            kvCache_.pos = 0;
+            contextFull_ = false;
+            gpuContextFull_ = false;
+            rngInitialized_ = false;
+            return;
+        }
         // Clear KV cache position and reset RNG state
         kvCache_.pos = 0;
         // A cleared window is usable again.

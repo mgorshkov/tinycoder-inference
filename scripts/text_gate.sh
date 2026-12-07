@@ -17,6 +17,10 @@
 set -uo pipefail
 
 TEST_BIN="${TEST_BIN:-./build/unit_tests/tinycoder_test}"
+# Per-question cap. 2400 s is enough for every GPU/threaded CPU row, but not for
+# a 320B scalar CPU answer (GLM-5.3-Flash needs tens of minutes for 64 tokens);
+# raising this only makes the gate more permissive — it still has to answer.
+GATE_TIMEOUT="${TEXT_GATE_TIMEOUT:-2400}"
 FILTER="${1:-}"
 
 # model path | expected substring | label | optional env
@@ -55,6 +59,10 @@ MODELS=(
   # The MLA forward is new, so the flag is required until it is load-enabled by
   # default.
   "/data/models/gigachat/GigaChat3.1-10B-A1.8B-q6_K.gguf|Paris|gigachat deepseek2|"
+  # GLM-5.3-Flash (glm5-next, 320B-A18B, 101.8 GB IQ2_XXS). CPU-only path; the
+  # gate is slow because the reference loop is scalar. It has a CPU benchmark
+  # diagnostic and must pass here before its row leaves n/r.
+  "/data/models/glm/GLM-5.3-Flash-UD-IQ2_XXS.gguf|Paris|glm5-next iq2_xxs|"
   # NVIDIA-Nemotron-3.5-Bolt-E4B: gemma4 with per-layer input embeddings, a
   # per-block SWA/full attention pattern (head 256 vs 512), shared-KV blocks from
   # block 24 and a final-logit softcap.  It has no GPU path (the CPU reference
@@ -78,7 +86,7 @@ for entry in "${MODELS[@]}"; do
   fi
   ran=$((ran + 1))
   read -r -a extraEnvArr <<<"$extraEnv"
-  out="$(env TINYCODER_MODEL_PATH="$model" "${extraEnvArr[@]}" timeout 2400 "$TEST_BIN" \
+  out="$(env TINYCODER_MODEL_PATH="$model" "${extraEnvArr[@]}" timeout "$GATE_TIMEOUT" "$TEST_BIN" \
       --gtest_filter='FullQuestions/SampleQuestionTest.AnswersQuestion/1' 2>&1 | tr -d '\000')"
   if grep -qa "Skipped" <<<"$out"; then
     printf '%-14s FAIL (no text gate: shape missing from the FullQuestions allow-list)\n' "$label"

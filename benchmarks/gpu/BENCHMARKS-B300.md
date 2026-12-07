@@ -182,3 +182,16 @@ question is not a result.
 runs the hybrid placement (native experts on the CPU, a staged slice on the GPU), the same
 placement as the 2080 Ti file's 35B row. Say which one ran in the GPU mode column; a hybrid row's
 percentage cells stay blank unless both columns use the same quantisation and residency.
+
+
+## GLM-5.3-Flash (`glm5-next`) — CPU-only
+
+There is **no GPU row** for this model on this card: the engine has no CUDA
+kernels for KDA, the noPE MLA/sparse indexer, mHC or the 288-expert MoE, and the
+101.8 GB `UD-IQ2_XXS` checkpoint does not fit in 11-80 GB of VRAM. Adding a
+pp512/tg128 cell would describe a path that does not exist.
+
+CPU numbers on the 2x Xeon E5-2686 v4 reference box (`TINYCODER_GPU=0`,
+`pp16`/`tg1`): **pp16 1.03 tok/s, tg1 0.46 tok/s** (llama.cpp CPU 2.17 / 0.72).
+Method, gate and caveats: [benchmarks/cpu/BENCHMARKS-2X-XEON-E5-2686-V4.md](../cpu/BENCHMARKS-2X-XEON-E5-2686-V4.md).
+
