@@ -687,9 +687,15 @@ TEST_P(SampleQuestionTest, AnswersQuestion) {
     // so it joins the gate rather than skipping.
     const bool isNemotronBolt = (cfg.architecture == ARCH_GEMMA4 &&
                                  cfg.hiddenSize == 2560 && cfg.numLayers == 42);
+    // GLM-5.3-Flash (glm5-next): 45 text blocks + MTP, hidden 4096. It has a
+    // CPU benchmark diagnostic and will have a row once this gate runs on the
+    // 101.8 GB IQ2_XXS checkpoint.
+    const bool isGlm5Next = (cfg.architecture == ARCH_GLM5_NEXT &&
+                             cfg.hiddenSize == 4096 && cfg.numLayers == 46);
     if (!isGptQwen025B && !isQwen25Coder7B && !isQwen25Coder15B &&
         !isQwen3527B && !isQwen354B && !isBonsai && !isQwen35MoE &&
-        !isOrnith9B && !isInkling && !isGigaChat && !isNemotronBolt) {
+        !isOrnith9B && !isInkling && !isGigaChat && !isNemotronBolt &&
+        !isGlm5Next) {
         GTEST_SKIP() << "generation keyword assertions validated against the "
                         "IQ3_XXS Qwen2-0.5B and Qwen2.5-Coder-7B reference "
                         "models plus the Qwen3.6-27B (qwen35) model; loaded "
@@ -705,12 +711,13 @@ TEST_P(SampleQuestionTest, AnswersQuestion) {
     // deliberation before the factual answer appears; 160 tokens truncates
     // mid-thought and looks like an incoherent model.
     const uint32_t maxGenTokens =
-            isQwen25Coder7B ? 96u
-                            : (isOrnith9B ? 384u
-                                          : ((isQwen3527B || isQwen354B || isBonsai ||
-                                              isQwen35MoE || isInkling)
-                                                     ? 160u
-                                                     : 64u));
+            isGlm5Next        ? 16u
+            : isQwen25Coder7B ? 96u
+                              : (isOrnith9B ? 384u
+                                            : ((isQwen3527B || isQwen354B || isBonsai ||
+                                                isQwen35MoE || isInkling)
+                                                       ? 160u
+                                                       : 64u));
 
     // Use formatChat() to build the prompt in an architecture-aware way
     std::string prompt = SharedTestEnv::model->formatChat(

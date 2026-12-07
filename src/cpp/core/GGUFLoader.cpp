@@ -311,6 +311,13 @@ namespace tinycoder {
     }
 
     bool GGUFLoader::readMetadata() {
+        // Suffix test used by the array branches below.  Most per-layer arrays
+        // keep only their first element (a legacy shortcut), but a few keys
+        // carry information in every element and must be preserved.
+        auto endsWith = [](const std::string &s, const std::string &suffix) {
+            return s.size() >= suffix.size() &&
+                   s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
+        };
         for (uint64_t i = 0; i < header_.metadataKVCount; ++i) {
             // Read key
             uint64_t keyLen;
@@ -522,12 +529,14 @@ namespace tinycoder {
                                 // MRoPE sections array may also be stored as INT32
                                 // (e.g. <qwen35>.rope.dimension_sections = [11,11,10,0]
                                 // in Qwen3.8-27B-UD). Preserve all elements.
-                                static const std::string SECTIONS_SUFFIX_I32 =
-                                        ".rope.dimension_sections";
-                                if (key.size() > SECTIONS_SUFFIX_I32.size() &&
-                                    key.compare(key.size() - SECTIONS_SUFFIX_I32.size(),
-                                                SECTIONS_SUFFIX_I32.size(),
-                                                SECTIONS_SUFFIX_I32) == 0) {
+                                // GLM-5.3-Flash stores attention.head_count_kv as
+                                // a per-block INT32 array (0 = KDA block, 1 = MLA
+                                // block); preserving only the first element made
+                                // every block look like block 0.
+                                const bool glmKvArray =
+                                        key.rfind("glm5-next.", 0) == 0 &&
+                                        endsWith(key, ".attention.head_count_kv");
+                                if (endsWith(key, ".rope.dimension_sections") || glmKvArray) {
                                     std::string joined;
                                     for (uint64_t j = 0; j < arrayLen; ++j) {
                                         int32_t v;
@@ -547,11 +556,29 @@ namespace tinycoder {
                                 break;
                             }
                             case GGUF_TYPE_FLOAT32: {
-                                float val;
-                                file_.read(reinterpret_cast<char *>(&val), sizeof(float));
-                                metadata_[key] = std::to_string(val);
-                                for (uint64_t j = 1; j < arrayLen; ++j) {
-                                    file_.seekg(4, std::ios::cur);
+                                // swiglu_clamp_{exp,shexp} are per-block F32
+                                // arrays (GLM-5.3-Flash: all 10.0 today, but the
+                                // format allows a different clamp per block).
+                                const bool glmClampArray =
+                                        key.rfind("glm5-next.", 0) == 0 &&
+                                        (endsWith(key, ".swiglu_clamp_exp") ||
+                                         endsWith(key, ".swiglu_clamp_shexp"));
+                                if (glmClampArray) {
+                                    std::string joined;
+                                    for (uint64_t j = 0; j < arrayLen; ++j) {
+                                        float v;
+                                        file_.read(reinterpret_cast<char *>(&v), sizeof(float));
+                                        if (j > 0) joined += ",";
+                                        joined += std::to_string(v);
+                                    }
+                                    metadata_[key] = joined;
+                                } else {
+                                    float val;
+                                    file_.read(reinterpret_cast<char *>(&val), sizeof(float));
+                                    metadata_[key] = std::to_string(val);
+                                    for (uint64_t j = 1; j < arrayLen; ++j) {
+                                        file_.seekg(4, std::ios::cur);
+                                    }
                                 }
                                 break;
                             }
@@ -667,9 +694,28 @@ namespace tinycoder {
                 } else if (key == prefix + ".attention.head_count") {
                     config_.numAttentionHeads = std::stoul(metadata_[key]);
                 } else if (key == prefix + ".attention.head_count_kv") {
-                    // KV heads may be an array (per-layer) - use first element
-                    // For now, just use the first value
-                    config_.numKVHeads = std::stoul(metadata_[key]);
+                    // KV heads are an array on GLM-5.3-Flash: 0 marks a KDA
+                    // block, 1 an MLA block.  Keep every element; the scalar
+                    // path stays for the single-value architectures.
+                    const std::string &kv = metadata_[key];
+                    if (prefix == ARCH_GLM5_NEXT && kv.find(',') != std::string::npos) {
+                        config_.glmKvHeads.clear();
+                        size_t pos = 0;
+                        while (pos <= kv.size()) {
+                            const size_t comma = kv.find(',', pos);
+                            const std::string tok = kv.substr(
+                                    pos, comma == std::string::npos ? std::string::npos
+                                                                    : comma - pos);
+                            if (!tok.empty())
+                                config_.glmKvHeads.push_back(
+                                        static_cast<uint8_t>(std::stoul(tok)));
+                            if (comma == std::string::npos) break;
+                            pos = comma + 1;
+                        }
+                        config_.numKVHeads = 1;
+                    } else {
+                        config_.numKVHeads = std::stoul(kv);
+                    }
                 } else if (key == prefix + ".rope.freq_base_swa") {
                     config_.ropeThetaSwa = std::stof(metadata_[key]);
                 } else if (key == prefix + ".rope.freq_base") {
@@ -772,6 +818,65 @@ namespace tinycoder {
                 } else if (key == prefix + ".loop.count" ||
                            key == prefix + ".num_loops") {
                     config_.loopCount = std::stoul(metadata_[key]);
+                } else if (key == prefix + ".attention.q_lora_rank") {
+                    config_.qLoraRank = std::stoul(metadata_[key]);
+                } else if (key == prefix + ".attention.value_length_mla") {
+                    config_.attentionValueLengthMla = std::stoul(metadata_[key]);
+                } else if (key == prefix + ".kda.head_dim") {
+                    config_.kdaHeadDim = std::stoul(metadata_[key]);
+                } else if (key == prefix + ".kda.gate_lower_bound") {
+                    config_.kdaGateLowerBound = std::stof(metadata_[key]);
+                } else if (key == prefix + ".attention.indexer.head_count") {
+                    config_.indexerHeadCount = std::stoul(metadata_[key]);
+                } else if (key == prefix + ".attention.indexer.key_length") {
+                    config_.indexerKeyLength = std::stoul(metadata_[key]);
+                } else if (key == prefix + ".attention.indexer.top_k") {
+                    config_.indexerTopK = std::stoul(metadata_[key]);
+                } else if (key == prefix + ".attention.indexer.kpool") {
+                    config_.indexerKpool = std::stoul(metadata_[key]);
+                } else if (key == prefix + ".attention.layer_norm_epsilon") {
+                    config_.layerNormEpsilon = std::stof(metadata_[key]);
+                } else if (key == prefix + ".hyper_connection.count") {
+                    config_.hcCount = std::stoul(metadata_[key]);
+                } else if (key == prefix + ".hyper_connection.sinkhorn_iterations") {
+                    config_.hcSinkhornIters = std::stoul(metadata_[key]);
+                } else if (key == prefix + ".hyper_connection.epsilon") {
+                    config_.hcEpsilon = std::stof(metadata_[key]);
+                } else if (key == prefix + ".expert_shared_count") {
+                    config_.expertSharedCount = std::stoul(metadata_[key]);
+                } else if (key == prefix + ".leading_dense_block_count") {
+                    config_.leadingDenseBlocks = std::stoul(metadata_[key]);
+                } else if (key == prefix + ".expert_weights_norm") {
+                    const std::string &v = metadata_[key];
+                    config_.expertWeightsNorm = (v == "true" || v == "1");
+                } else if (key == prefix + ".swiglu_clamp_exp") {
+                    config_.swigluClampExp.clear();
+                    const std::string &v = metadata_[key];
+                    size_t pos = 0;
+                    while (pos <= v.size()) {
+                        const size_t comma = v.find(',', pos);
+                        const std::string tok = v.substr(
+                                pos, comma == std::string::npos ? std::string::npos
+                                                                : comma - pos);
+                        if (!tok.empty())
+                            config_.swigluClampExp.push_back(std::stof(tok));
+                        if (comma == std::string::npos) break;
+                        pos = comma + 1;
+                    }
+                } else if (key == prefix + ".swiglu_clamp_shexp") {
+                    config_.swigluClampShexp.clear();
+                    const std::string &v = metadata_[key];
+                    size_t pos = 0;
+                    while (pos <= v.size()) {
+                        const size_t comma = v.find(',', pos);
+                        const std::string tok = v.substr(
+                                pos, comma == std::string::npos ? std::string::npos
+                                                                : comma - pos);
+                        if (!tok.empty())
+                            config_.swigluClampShexp.push_back(std::stof(tok));
+                        if (comma == std::string::npos) break;
+                        pos = comma + 1;
+                    }
                 } else if (key == prefix + ".loop.gate_rank") {
                     config_.loopGateRank = std::stoul(metadata_[key]);
                 } else if (key == prefix + ".attn_res.block_size") {
@@ -825,6 +930,7 @@ namespace tinycoder {
             parseArchKey("inkling2");
             parseArchKey("inkling2_loop");
             parseArchKey("deepseek2");
+            parseArchKey("glm5-next");
         }
 
         // ---- Inkling-2-Mini looped layout -------------------------------

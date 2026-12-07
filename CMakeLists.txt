@@ -14,7 +14,7 @@ cmake_minimum_required(VERSION 3.18.0)
 #   cmake --build build --config Release
 #   ctest --test-dir build            # when BUILD_TESTS=ON
 # ---------------------------------------------------------------------------
-project(tinycoder_inference VERSION 1.0.10 DESCRIPTION "High-Performant local inference engine" LANGUAGES CXX)
+project(tinycoder_inference VERSION 1.0.11 DESCRIPTION "High-Performant local inference engine" LANGUAGES CXX)
 enable_testing()
 
 # ---- Target architecture ----
@@ -443,9 +443,11 @@ if(ENABLE_CUDA)
     list(APPEND TINYCODER_CORE_SOURCES ${TINYCODER_CUDA_SOURCES})
     # Deepseek2GpuStub.cpp is the no-CUDA fallback for the deepseek2 GPU GEMV; the
     # real definitions live in cuda/deepseek2/Deepseek2Gpu.cu, so drop the stub
-    # when CUDA is on to avoid duplicate symbols.
+    # when CUDA is on to avoid duplicate symbols.  Same for the GLM-5.3-Flash
+    # backend stub (cuda/glm5/Glm5Gpu.cu).
     list(REMOVE_ITEM TINYCODER_CORE_SOURCES
         ${CMAKE_CURRENT_SOURCE_DIR}/src/cpp/core/Deepseek2GpuStub.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/cpp/core/Glm5GpuStub.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/cpp/core/Gemma4GpuStub.cpp)
     # The CUDA runtime needs explicit cuBLAS (already found below) plus the
     # shared library path for nvcc device-linking.
@@ -695,6 +697,54 @@ if(ENABLE_CUDA)
                 "continue would silently disable LM-head acceleration.")
         endif()
     endif()
+endif()
+
+# ---- GLM-5.3-Flash reference CPU path ----
+# `tools/glm5_forward_probe.cpp` is the verified glm5-next CPU forward (see
+# MODELS.md).  It is a normal engine binary so the gate does not have to
+# reconstruct a g++ line with the right CUDA/OpenMP link settings.
+add_executable(tinycoder_glm5 tools/glm5_forward_probe.cpp)
+target_link_libraries(tinycoder_glm5 PRIVATE tinycoder_core)
+set_target_properties(tinycoder_glm5 PROPERTIES
+    CXX_STANDARD 20
+    CXX_STANDARD_REQUIRED ON
+)
+if(ENABLE_CUDA)
+    find_package(CUDAToolkit REQUIRED)
+    target_link_libraries(tinycoder_glm5 PRIVATE CUDA::cudart)
+endif()
+if(OpenMP_CXX_FOUND)
+    target_link_libraries(tinycoder_glm5 PRIVATE OpenMP::OpenMP_CXX)
+endif()
+
+# Same path driven through Model::load/Model::generate (integration gate).
+add_executable(tinycoder_glm5_model tools/glm5_model_probe.cpp)
+target_link_libraries(tinycoder_glm5_model PRIVATE tinycoder_core)
+set_target_properties(tinycoder_glm5_model PROPERTIES
+    CXX_STANDARD 20
+    CXX_STANDARD_REQUIRED ON
+)
+if(ENABLE_CUDA)
+    target_link_libraries(tinycoder_glm5_model PRIVATE CUDA::cudart)
+endif()
+if(OpenMP_CXX_FOUND)
+    target_link_libraries(tinycoder_glm5_model PRIVATE OpenMP::OpenMP_CXX)
+endif()
+
+# CUDA-backend parity probe: runs the CPU reference and the GPU backend on the
+# same checkpoint and reports top-5 + max |dlogit|.  The GPU path is opt-in, so
+# this tool is the only place that compares the two.
+add_executable(tinycoder_glm5_gpu tools/glm5_gpu_probe.cpp)
+target_link_libraries(tinycoder_glm5_gpu PRIVATE tinycoder_core)
+set_target_properties(tinycoder_glm5_gpu PROPERTIES
+    CXX_STANDARD 20
+    CXX_STANDARD_REQUIRED ON
+)
+if(ENABLE_CUDA)
+    target_link_libraries(tinycoder_glm5_gpu PRIVATE CUDA::cudart)
+endif()
+if(OpenMP_CXX_FOUND)
+    target_link_libraries(tinycoder_glm5_gpu PRIVATE OpenMP::OpenMP_CXX)
 endif()
 
 # ---- Unit Tests (Google Test) + benchmarks ----

@@ -24,6 +24,17 @@ that card runs `scripts/gpu_receipt.sh`.
 | Rubin | sm_107 | — | build-ready, needs CUDA >= 13.4 |
 | V100 (sm_70), P100/P40/P4/P6 (sm_60/61) | — | — | **not supported**: see the README's GPU table |
 
+### Models with no GPU row
+
+GLM-5.3-Flash (`glm5-next`, 320B-A18B, 101.8 GB IQ2_XXS) has **no row on these
+pages**. It is a CPU-only path today: the engine has no CUDA kernels for KDA,
+the noPE MLA/sparse indexer, mHC or the 288-expert MoE, and 101.8 GB of weights
+do not fit any card listed above. Its CPU figures belong in
+[benchmarks/cpu/BENCHMARKS-2X-XEON-E5-2686-V4.md](../cpu/BENCHMARKS-2X-XEON-E5-2686-V4.md)
+and will be added there only after `scripts/glm5_gate.sh` passes and the
+`pp16`/`tg1` protocol has actually been run; no cell here is a placeholder for
+an unmeasured model.
+
 ## Filling a template
 
 ```bash

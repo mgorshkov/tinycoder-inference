@@ -51,6 +51,11 @@ namespace tinycoder {
         if (tokens.empty()) {
             return tinycoder::Array<float>{};
         }
+        // GLM-5.3-Flash owns its KDA conv/recurrent state and MLA latent cache.
+        if (config_.architecture == ARCH_GLM5_NEXT) {
+            return forwardGlm5(tokens, computeAllLogits);
+        }
+
         // DeepSeek-V2 MLA owns its own latent K/V cache and attention shape.
         if (config_.architecture == ARCH_DEEPSEEK2) {
             return forwardDeepseek2(tokens, computeAllLogits);
