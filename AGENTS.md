@@ -185,6 +185,51 @@ TFLOPS, above even the fp16-accumulate peak — because it was silently skipping
 The arithmetic caught it; enthusiasm would not have. The same check later caught a mid-session
 artefact at ~2,081 tok/s.
 
+## Optimization workflow
+
+Optimization work for a particular model on particular hardware follows these five
+stages, in order. They are not a menu: skipping stage 1 is why "optimizations" here
+have repeatedly turned out to be neutral or slower, and skipping stage 5 at the
+first failure is why a real lever gets abandoned as "not possible".
+
+1. **Profile the whole path for the case being optimized**, decode or prefill -- they
+   have different bottlenecks and must be profiled separately. Decode is
+   synchronisation- and bandwidth-bound; prefill is compute-bound. A profile of one
+   says nothing about the other.
+   - CPU: `perf record -g` on the bench (needs `kernel.perf_event_paranoid <= 1`;
+     `cpu-clock` works where hardware events do not). Read the flat symbol list, not
+     only the call graph -- inlined kernels attribute their time to a caller.
+   - GPU: stage counters first (the `[gpu]` diagnostics, `TINYCODER_GPU_VERBOSE=1`),
+     then `ncu` on a single-projection harness. `nsys` for launch/sync timelines:
+     a kernel that is not the bottleneck will still look expensive if there are two
+     thousand synchronisations around it.
+2. **Detect the longest parts and quantify them**, with a number each. "Attention is
+   slow" is not a finding; "19 GEMV calls per layer, ~500 synchronisations per token,
+   ~250 ms/token of synchronisation against 1.9 ms of data movement" is. Convert the
+   candidate to the hardware limits before choosing it:
+   `tok_s = bandwidth / bytes_per_token` and `TFLOPS = 2 * params * tok_s / 1e12`
+   (see "Physically impossible results are bugs"). A part that is already at the
+   roofline is not the one to attack.
+3. **Optimize the longest parts one by one**, measuring each change on its own, on
+   the same box, before and after. One change per measurement: two at once and a null
+   result tells you nothing about which. Keep the text gate green throughout -- a
+   faster path that stops answering questions is not an optimization, it is a
+   regression with a nicer number.
+4. **If something does not help, try another method -- and say so.** Record the
+   falsified attempt in the design doc with its measurement, because the next person
+   will otherwise re-propose it. A neutral result is a real result: the batch-vs-single
+   token wrapper, the per-call allocation removal and the expert-cache plan in this
+   repository were each measured, did nothing, and are documented so nobody repeats
+   them. Reverting an unproven change is part of the stage, not a failure of it.
+5. **Try hard until the optimization succeeds.** The longest part usually needs
+   several attempts from different angles: a different kernel, a different data layout,
+   a different level of the stack (one `cudaStreamSynchronize` per token instead of
+   per projection; a resident weight set instead of per-call uploads; an integer dot
+   instead of a dequantise-then-float dot). Expect the first two or three ideas to be
+   wrong. Give up on a lever only when the arithmetic says it cannot pay or a
+   measurement says it does not -- never because the first implementation of it was
+   slower.
+
 ## Correctness verification
 
 Run these in order after every change to a compute path. They are cheap and each catches a
