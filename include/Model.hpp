@@ -79,6 +79,7 @@ namespace tinycoder {
         // Only populated for ffnGate and ffnUp when type == GGML_TYPE_Q2_K.
         // Eliminates bit extraction overhead in the SIMD kernel.
         AlignedVector<uint8_t> prepackedData;
+        AlignedVector<uint8_t> dataX8;
 
         bool empty() const { return data.empty() && exl3 == nullptr; }
 

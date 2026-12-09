@@ -58,7 +58,15 @@ namespace tinycoder::simd {
     void softmax_AVX2(float *x, uint32_t n);
     void silu_AVX2(float *x, uint32_t n);
     void swiGLU_AVX2(float *x, const float *y, uint32_t n);
+    void gelu_AVX2(float *x, uint32_t n);
+    bool matMulVecQ8_0Row_AVX2(const uint8_t *W, const float *x, uint32_t rows,
+                               uint32_t cols, float *out);
+    bool matMulVecGroupedBatch_AVX2(uint32_t type, const uint8_t *W,
+                                    const float *X, uint32_t nGroups,
+                                    uint32_t rowsPer, uint32_t cols,
+                                    uint32_t nTokens, float *out);
     void add_AVX2(float *x, const float *y, uint32_t n);
+    void scaledAdd_AVX2(float *y, const float *x, float a, uint32_t n);
     void scale_AVX2(float *x, float alpha, uint32_t n);
     float dotProductQ2_K_AVX2(const uint8_t *blockData, const float *x);
     float dotProductQ2_K_AVX2_PrePacked(const uint8_t *prepackedBlock,
@@ -189,6 +197,18 @@ namespace tinycoder::simd {
     // min unpacking and nibble expansion are hoisted out of the token loop
     // (weight-stationary); the inner 32-element sub-block dots use
     // _mm256_maddubs_epi16 against the Q8_K x-vector.
+    bool matMulVecBatchQ4K_X8i_SIMD(const uint8_t *Wx8, const float *X,
+                                    uint32_t seqLen, uint32_t rows, uint32_t cols,
+                                    float *out);
+    void roundToF16_AVX2(float *x, uint32_t n);
+    void mlaScores_AVX2(const float *q, const float *cache, uint32_t kRow,
+                        uint32_t nPos, float scale, float *out);
+    void matMulVecBatchQ4K_X8i_AVX2(const uint8_t *vx, const uint8_t *vy,
+                                    uint32_t seqLen, uint32_t rows, uint32_t cols,
+                                    float *out);
+    void matMulVecBatchQ4K_Q8KPre_AVX2(const uint8_t *W_q4k,
+                                       const Q8KBlock *q8, uint32_t seqLen,
+                                       uint32_t rows, uint32_t cols, float *out);
     void matMulVecBatchQ4K_Q8K_AVX2(const uint8_t *W_q4k, const float *X,
                                     uint32_t seqLen, uint32_t rows,
                                     uint32_t cols, float *out);

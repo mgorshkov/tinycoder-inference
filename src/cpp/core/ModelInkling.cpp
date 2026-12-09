@@ -314,7 +314,7 @@ namespace tinycoder {
         }
         auto *gpuMv = inklingGpu_.get();
 #else
-        constexpr void *gpuMv = nullptr;
+        [[maybe_unused]] constexpr void *gpuMv = nullptr;
 #endif
         auto mv = [&](const QuantizedMatrix &m, const float *x, float *out) {
 #ifdef USE_CUDA

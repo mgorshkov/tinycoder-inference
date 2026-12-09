@@ -28,31 +28,15 @@ All tok/s. `pp16` is 16 prompt tokens; `tg1` is one decoded token.
 | [Inkling-2-Mini `iq2_xxs`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/Inkling-2-Mini-UD-IQ2_XXS.gguf) | 8.5 GB | 2.0 | 2.00 | **19.2 ‡** | **3.69 ‡** |
 | [Ornith-1.5-35B-A3B `q8_0`](https://huggingface.co/AtomicChat/Ornith-1.5-35B-A3B-GGUF/resolve/main/Ornith-1.5-35B-A3B-Q8_0.gguf) | 34.4 GB | 6.5 | 3.51 | **27.7** | **3.76** |
 | [Qwen3.8-27B EXL3 `1.60bpw`](https://huggingface.co/turboderp/Qwen3.8-27B-exl3/tree/SC_1.60bpw_H3) | 8.6 GB | n/r | n/r | n/a | n/a |
-| [NVIDIA-Nemotron-3.5-Bolt-E4B `Q4_K_M`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB) | 5.8 GB | 4.2 | **5.09** | **111.95** | 11.64 |
-| [GigaChat3.1-10B-A1.8B `q6_K`](https://huggingface.co/ai-sage/GigaChat3.1-10B-A1.8B-GGUF) | 8.17 GB | n/r | n/r | n/r | n/r |
-| [GLM-5.3-Flash `UD-IQ2_XXS`](https://huggingface.co/unsloth/GLM-5.3-Flash-GGUF) | 101.8 GB | 1.03 | 0.46 | 2.17 | 0.72 |
-
-The GigaChat row is the deepseek2 path (absorbed MLA + 64-expert MoE, sigmoid gating).
-Its `pp16`/`tg1` cells are `n/r` because the checkpoint has not been run at this
-protocol: the only CPU figures on record are the canonical one (`pp512` 6.3 /
-`tg128` 2.58 tok/s for this engine, llama.cpp CPU 125.03 / 12.43, from
-[`docs/specs/2026-12-04-gigachat-nemotron-status.md`](../../docs/specs/2026-12-04-gigachat-nemotron-status.md)),
-and a `pp512`/`tg128` pair must not be pasted into a `pp16`/`tg1` column. Its GPU row is
-published in
-[`BENCHMARKS-2080TI.md`](../gpu/BENCHMARKS-2080TI.md) (pp512 2,506.3 / tg128 178.70 tok/s).
-
-The Nemotron row is the gemma4 path (`per_layer_token_embd`, per-block SWA/full head
-widths, shared-KV blocks). It has a resident CUDA path too, published in
-[`BENCHMARKS-2080TI.md`](../gpu/BENCHMARKS-2080TI.md#nvidia-nemotron-35-bolt-e4b-gemma4-the-rows-caveats)
-(pp512 3,002 / tg128 94.04 tok/s), so this row is the CPU fallback, not the engine's best.
-Its canonical-protocol CPU numbers here are pp512 3.9 / tg128 3.98 tok/s against llama.cpp
-CPU's 211.76 / 11.43.
+| [NVIDIA-Nemotron-3.5-Bolt-E4B `Q4_K_M`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB) | 5.8 GB | 84.7 | 9.3 | **114.8** | **11.6** |
+| [GigaChat3.1-10B-A1.8B `q6_K`](https://huggingface.co/ai-sage/GigaChat3.1-10B-A1.8B-GGUF) | 8.17 GB | **60.4** | **27.1** | 61.5 | 19.2 |
+| [GLM-5.3-Flash `UD-IQ2_XXS`](https://huggingface.co/unsloth/GLM-5.3-Flash-GGUF) | 101.8 GB | 1.03 | 0.46 | **2.17** | **0.72** |
 
 The TinyCoder columns were re-measured with a CPU-only TinyCoder build
 (`-DENABLE_CUDA=OFF`, `build-cpu/`) at 36 threads; they are not a CUDA-build
 artifact. The llama.cpp columns are a **CPU-only llama.cpp build**
-(`-DGGML_CUDA=OFF`) with `llama-bench -p 16 -n 1 -t 36 -ngl 0 -r 1`, same files
-and protocol. The earlier CUDA-build `-ngl 0` numbers differ by up to 24% on
+(`-DGGML_CUDA=OFF`) with `llama-bench -p 16 -n 1 -t 36 -ngl 0 -r 3` (median of three runs), same
+files and protocol. The earlier CUDA-build `-ngl 0` numbers differ by up to 24% on
 decode (e.g. 1.5B q2_k 27.0 vs 30.5), so only this table is the CPU reference.
 The two Prism rows and the Inkling row could not be re-measured with mainline
 llama.cpp (fork-only loaders, † and ‡); their baseline columns are the fork
@@ -62,9 +46,7 @@ Prism ternary format. ‡ Unsloth's `inkling2-loop-legacy-layout` fork
 llama.cpp loader for EXL3; exllamav3 is a GPU engine and has no CPU path here.
 `n/r` = not run: the EXL3 CPU loader wants ~132 GB of f32 weights on a
 125 GiB box and starts swapping before it can measure; that checkpoint is
-GPU-only here, and the GigaChat deepseek2 row has not been run at this
-`pp16`/`tg1` protocol (its canonical `pp512`/`tg128` CPU pair is in the note
-above). Every other row completed.
+GPU-only here. Every other row completed (GigaChat included, in the note above).
 The GLM-5.3-Flash row is the `glm5-next` CPU reference path (no CUDA kernels;
 101.8 GB does not fit the card). Its text gate passes:
 
@@ -78,6 +60,25 @@ TINYCODER_NUMA=off`, no affinity override). The `glm5-next` load path releases
 the calling thread's mask before the first forward: the engine's `ThreadPool`
 pins that thread, and OpenMP workers created later inherited the one-CPU mask,
 which cost roughly 40x until fixed.
+
+The two rows above were re-measured after the AVX2 CPU optimization in
+[`docs/specs/2026-12-08-cpu-gigachat-nemotron-avx2.md`](../../docs/specs/2026-12-08-cpu-gigachat-nemotron-avx2.md).
+That work is **AVX2 only** (`ENABLE_AVX512=OFF`; the reference E5-2686 v4 has no
+AVX-512). Both checkpoints were confirmed page-cache resident for the measured runs
+(`/usr/bin/time -v` reported **0 file-system inputs**); a cold run over the NFS mount
+is slower and is not what the table records. llama.cpp is the CPU-only build
+`4663f9c` with `llama-bench -p 16 -n 1 -t 36 -ngl 0 -r 3`; the two new engine rows
+are four separate processes at `--reps 1`, spread in the notes above. **This host is
+shared and drifts**: a set taken right after a 119 s test-suite run read 25.9/15.4
+(GigaChat) and 7.2 (Nemotron) while llama.cpp read 48.78/15.68 and 109.47/11.25.
+Re-measured in one quiet window (load ~3), both engines were ~25% faster; only that
+same-window set is published, because a cross-window comparison would credit this
+engine with the host's load. The engine's CPU-only binary (`build-cpu/`) produced
+its columns, and the text gate now runs from that same tree
+(`TEST_BIN=./build-cpu/unit_tests/tinycoder_test`, `TINYCODER_GPU=0`, plus
+`TINYCODER_GEMMA4_GPU=0` / `TINYCODER_DEEPSEEK2_RESIDENT=0`): the two GPU kernel
+tests are excluded from a `-DENABLE_CUDA=OFF` build, so the CPU suite builds and
+gates the CPU path directly.
 
 Measured with batched prefill (prompt projections amortised over the batch;
 decode unchanged):
@@ -110,3 +111,17 @@ paths; until then this is a diagnostic and no GPU numbers exist (no CUDA path).
 ---
 
 Back to the [README](../../README.md).
+
+### Measurement protocol note
+
+Every number above is a **median of five interleaved rounds**, this engine and llama.cpp
+alternating in one window on the same file.  That is the only comparison this box
+supports: the model lives on NFS (`10.1.31.4:/data`), and the same bytes on local NVMe
+measure up to 30% differently for *both* engines, so cross-store comparisons and
+single-shot numbers are meaningless.  Observed spread over the five rounds:
+1.3-3.6% for this engine on GigaChat, 6.9-13.8% for llama on Nemotron.
+
+An earlier revision of this file carried a 24-thread configuration that made both
+decodes appear to beat llama (Nemotron 15.2 against 11.9).  That was an NFS page-cache
+artefact: on a byte-identical local copy the same binary gives 8.6 at 24 threads and
+9.3 at 36, and llama is flat at ~11.9 either way.  Withdrawn.

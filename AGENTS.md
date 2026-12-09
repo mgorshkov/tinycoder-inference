@@ -110,6 +110,21 @@ sm_75 constraints that repeatedly matter:
    positive, or a third-party header) is allowed only with the reason in a comment above the
    suppression, so a reviewer sees it without diffing compiler flags.
 
+6. **A source file that exceeds 2,000 lines is split into multiple files.** Long translation units
+   defeat the two things this tree relies on: a reviewer reading a change, and a per-file compiler
+   flag set (the shared config adds `-mavx2 -mfma` when ENABLE_AVX2, and the SIMD kernel files add
+   `-mf16c` plus their FFN/coop defines; keeping the ISA-specific code in one place is what makes
+   that flag list auditable). The
+   SIMD kernel files reached 2-7.5k lines and were split along **section boundaries, not equal line
+   counts**: the shared aligned allocator and `Vector256` went to a common header, the AVX2 kernels
+   became dots/activations, Q2_K-Q3_K batch, K-quant batch, fused FFN + i-quants, grouped MLA, and
+   a separate non-ISA dispatch TU; the scalar layer became an `inline` scalar header, the
+   single-value dispatch, the batch dispatch, and the x8 packers. A split is a pure movement
+   change, so it is proved by the same gates as a behaviour change: parity probe, CPU suite, both
+   text gates, and a warning-free build. New files carry the canonical header (rule 4) and the
+   correct per-file flags in CMake. Split where the dependencies already are, not at the line
+   where the counter crosses 2,000.
+
 ## Benchmarking
 
 **The only comparable protocol** (default environment, no env vars):
@@ -144,6 +159,25 @@ sm_75 constraints that repeatedly matter:
   row has no gate and can silently measure garbage. This is not hypothetical — the 9B row was
   published for weeks from a path that emitted noise, because the 9B was not on the allow-list at
   all, and the 35B-A3B gate existed and could not answer when it was finally run.
+
+### Bold means faster
+
+In every benchmark table under `benchmarks/` and in a design doc's comparison table,
+**bold marks the faster engine for that metric**. A bold on the slower number is a
+false claim, not a style choice: the Nemotron CPU row once published `**5.09**` for
+this engine against llama.cpp's 11.64, and the first draft of the GigaChat CPU row
+bolded the engine's new numbers before they had been compared with llama.cpp at the
+same protocol.
+
+- For each metric's two cells, compare the numbers and bold the larger one.
+  `n/r`, `n/a` and a footnote marker (†, ‡) do not change the comparison.
+- Bolding your own column unconditionally is the failure mode to avoid. After editing
+  one row, re-read the whole table: a wrong mark in an untouched row stays wrong until
+  someone audits it.
+- The check is mechanical. For every numeric row assert
+  `bold(TinyCoder) == (TinyCoder > llama)` and
+  `bold(llama) == (llama > TinyCoder)`, per metric, and fix any row that disagrees —
+  including the GLM row, which had no bold at all while llama.cpp was faster on both.
 
 ### Acceptance: a row may not get slower
 

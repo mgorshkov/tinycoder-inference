@@ -22,7 +22,10 @@ FetchContent_MakeAvailable(googletest)
 # and is available as a target in this subdirectory scope.
 
 # ---- Google Test executable ----
-add_executable(tinycoder_test
+# The two kernel tests call gpu:: entry points that only exist in a CUDA build.
+# Keeping them out of a -DENABLE_CUDA=OFF tree is what makes the CPU suite
+# (and therefore the CPU text gate) buildable on the CPU-only reference path.
+set(TINYCODER_TEST_SOURCES
     Main.cpp
     ModelTest.cpp
     DequantizeTest.cpp
@@ -34,11 +37,14 @@ add_executable(tinycoder_test
     EmbeddingTableTest.cpp
     GPUCpuCompareTest.cpp
     Int8PackParityTest.cpp
-    Deepseek2GpuTest.cpp
-    Gemma4GpuTest.cpp
     ArchPolicyTest.cpp
     SharedTestEnv.cpp
 )
+if(ENABLE_CUDA)
+    list(APPEND TINYCODER_TEST_SOURCES Deepseek2GpuTest.cpp Gemma4GpuTest.cpp)
+endif()
+
+add_executable(tinycoder_test ${TINYCODER_TEST_SOURCES})
 
 target_link_libraries(tinycoder_test
     PRIVATE
@@ -523,3 +529,18 @@ set_target_properties(inkling_attn_probe PROPERTIES
 )
 
 endif() # ENABLE_CUDA
+
+# ---- CPU batch-GEMM numeric gate (diagnostic; not a gtest) ----
+# CPU-only on purpose: the prefill path must be verifiable in a
+# -DENABLE_CUDA=OFF tree, and the Q4_K/Q6_K batch kernels are about to be
+# rewritten.  Per (type, rows, cols, seqlen) against an fp64 reference on real
+# GGUF weights.
+add_executable(cpu_batch_parity
+    ../tools/cpu_batch_parity.cpp
+)
+target_link_libraries(cpu_batch_parity PRIVATE tinycoder_core)
+set_target_properties(cpu_batch_parity PROPERTIES
+    CXX_STANDARD 20
+    CXX_STANDARD_REQUIRED ON
+)
+

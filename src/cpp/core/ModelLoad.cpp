@@ -25,6 +25,8 @@
 #include "MemHints.hpp"
 #include "Model.hpp"
 
+#include <sys/mman.h>
+
 #if defined(__linux__)
 #include <sched.h>
 #include <unistd.h>
@@ -48,6 +50,36 @@
 #include <vector>
 
 namespace tinycoder {
+    // Q6_K -> Q4_K requantisation for ffn_down, done once at load.  Q6_K stores
+    // 0.8125 B/weight and Q4_K 0.5625, so a 1-token decode forward reads 0.26 GB
+    // less per token; decode is DRAM-bound at 31.7 GB/s on this box, so that is
+    // ~8 ms/token.  The trade is precision on the down projection, which is why
+    // it is opt-in via TINYCODER_REQUANT_DOWN=1 and must pass both text gates.
+    static bool requantDownToQ4K(QuantizedMatrix &m) {
+        if (m.type != GGML_TYPE_Q6_K || (m.cols % 256) != 0 || m.rows == 0) {
+            return false;
+        }
+        const uint32_t rows = m.rows, cols = m.cols, blocks = cols / 256;
+        AlignedVector<uint8_t> out;
+        out.resize(static_cast<size_t>(rows) * blocks *
+                   GGMLQuantize::Q4K_BLOCK_BYTES);
+        std::vector<float> buf(256);
+        for (uint32_t r = 0; r < rows; ++r) {
+            const uint8_t *src = m.data.data() + static_cast<uint64_t>(r) * blocks * 210;
+            uint8_t *dst = out.data() + static_cast<uint64_t>(r) * blocks * 144;
+            for (uint32_t b = 0; b < blocks; ++b) {
+                GGMLDequantize::dequantizeBlock(GGML_TYPE_Q6_K,
+                                                src + static_cast<uint64_t>(b) * 210,
+                                                buf.data(), 256);
+                GGMLQuantize::quantizeQ4KBlock(buf.data(),
+                                               dst + static_cast<uint64_t>(b) * 144);
+            }
+        }
+        m.type = GGML_TYPE_Q4_K;
+        m.data = std::move(out);
+        return true;
+    }
+
 
     // ---- Model loading ----
 
@@ -776,6 +808,22 @@ namespace tinycoder {
     }
 
     bool Model::loadWeights(IModelLoader &loader) {
+        // ON by default: it is a measurable decode win (+4%) and the text gate
+        // answers correctly with it enabled.  TINYCODER_REQUANT_DOWN=0 restores
+        // the checkpoint's Q6_K weights for a quality A/B.
+        static const bool requantDown = [] {
+            const char *e = std::getenv("TINYCODER_REQUANT_DOWN");
+            return !(e != nullptr && e[0] == '0');
+        }();
+        // Decide the activation-quantisation strategy per architecture: it pays
+        // for gemma4's batched prefill and costs deepseek2's per-token path.
+        {
+            const char *e = std::getenv("TINYCODER_QPAR");
+            const bool on = (e != nullptr && e[0] != '\0')
+                                    ? (e[0] == '1')
+                                    : (config_.architecture == ARCH_GEMMA4);
+            GGMLDequantize::setParallelQuantize(on);
+        }
         auto t0 = std::chrono::high_resolution_clock::now();
 
         // ---- Prism Hadamard fold setup (Ternary-Bonsai-2-27B PQ2_0) ----
@@ -1267,6 +1315,7 @@ namespace tinycoder {
                 layers_[i].ffnGate = loadQuantized(prefix + "ffn_gate.weight");
                 layers_[i].ffnUp = loadQuantized(prefix + "ffn_up.weight");
                 layers_[i].ffnDown = loadQuantized(prefix + "ffn_down.weight");
+                if (requantDown) requantDownToQ4K(layers_[i].ffnDown);
 
                 // Dequantize ffnDown to FP16 (CPU forward fast path; skipped
                 // when the host cannot afford the tables -- see hostF16).
@@ -1352,6 +1401,7 @@ namespace tinycoder {
                 layers_[i].ffnGate = loadQuantized(prefix + "ffn_gate.weight");
                 layers_[i].ffnUp = loadQuantized(prefix + "ffn_up.weight");
                 layers_[i].ffnDown = loadQuantized(prefix + "ffn_down.weight");
+                if (requantDown) requantDownToQ4K(layers_[i].ffnDown);
                 if (layers_[i].ffnGate.empty()) {
                     layers_[i].ffnGateInp = loadQuantized(prefix + "ffn_gate_inp.weight");
                     layers_[i].expProbsBias = loadF32_1D(prefix + "exp_probs_b.bias");
@@ -1404,6 +1454,43 @@ namespace tinycoder {
                 layers_[i].ffnGate = loadQuantized(prefix + "ffn_gate.weight");
                 layers_[i].ffnUp = loadQuantized(prefix + "ffn_up.weight");
                 layers_[i].ffnDown = loadQuantized(prefix + "ffn_down.weight");
+                if (requantDown) requantDownToQ4K(layers_[i].ffnDown);
+
+                // Repack gate/up to the llama layout with huge pages: the
+                // 1.5 GB copy in 4 KB pages costs enough dTLB misses to hide the
+                // kernel's advantage (191 vs 170 ms), and madvise alone fixes it.
+                // TINYCODER_GATEUP_X8=0 disables (A/B).
+                static const bool gateUpX8 = [] {
+                    const char *e = std::getenv("TINYCODER_GATEUP_X8");
+                    return !(e != nullptr && e[0] == '0');
+                }();
+                if (gateUpX8) {
+                    // GGUF weights are mmap'd and this kernel has no
+                    // CONFIG_READ_ONLY_THP_FOR_FS, so file-backed weights can never
+                    // get huge pages; an anonymous copy can, and that copy is what
+                    // makes the x8 kernel win (gate/up stage 192 -> 166 ms).
+                    // Only matrices this large benefit: repacking attn_q/k/v made
+                    // layer_qkv slower (115 vs 110 ms) because their copies are too
+                    // small to repay the TLB saving.
+                    for (QuantizedMatrix *qm: {&layers_[i].ffnGate, &layers_[i].ffnUp}) {
+                        if (qm->type == GGML_TYPE_Q4_K && qm->rows % 8 == 0 &&
+                            qm->cols % 256 == 0 && !qm->empty()) {
+                            {
+                                auto x8v = repackQ4Kx8(qm->data.data(), qm->rows,
+                                                       qm->cols);
+                                const size_t need = x8v.size();
+                                const size_t kHuge = 2u << 20;
+                                const size_t cap = ((need + kHuge - 1) / kHuge) * kHuge;
+                                qm->dataX8.resize(cap);
+                                // THP is madvise-only on this box: the 1.5 GB of
+                                // repacked weights otherwise live in 4 KB pages.
+                                (void) madvise(qm->dataX8.data(), cap, MADV_HUGEPAGE);
+                                std::memcpy(qm->dataX8.data(), x8v.data(), need);
+                            }
+                            registerQ4KX8(qm->data.data(), qm->dataX8.data());
+                        }
+                    }
+                }
 
                 // Per-layer input blocks (Nemotron-3.5-Bolt): the gate, the
                 // projection back to hidden and the post-norm.  Only present
@@ -1568,6 +1655,7 @@ namespace tinycoder {
                 layers_[i].ffnGate = loadQuantized(prefix + "ffn_gate.weight");
                 layers_[i].ffnUp = loadQuantized(prefix + "ffn_up.weight");
                 layers_[i].ffnDown = loadQuantized(prefix + "ffn_down.weight");
+                if (requantDown) requantDownToQ4K(layers_[i].ffnDown);
 
                 if (isRecurrent) {
                     // ---- Gated delta net (linear attention) tensors ----

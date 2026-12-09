@@ -138,8 +138,8 @@ namespace tinycoder {
     // FFN intermediate 17408, headDim 128/256). Non-multiple cols fall back to
     // the scalar fused path below.
     static bool matMulVecBatchSIMD(uint32_t type, const uint8_t *data,
-                                   const float *x, uint32_t rows, uint32_t cols,
-                                   float *out) {
+                                   const float *x, uint32_t seqLen, uint32_t rows,
+                                   uint32_t cols, float *out) {
         // Q8_0 uses 32-wide blocks, so it only needs cols % 32 == 0 (its AVX2
         // kernel is defined over the smaller blocks); every other dispatched
         // quant type uses 256-wide K-quant blocks and needs cols % 256 == 0.
@@ -147,7 +147,7 @@ namespace tinycoder {
             if (cols == 0 || (cols & 31) != 0) {
                 return false;
             }
-            return matMulVecBatchQ8_0_SIMD(data, x, 1, rows, cols, out);
+            return matMulVecBatchQ8_0_SIMD(data, x, seqLen, rows, cols, out);
         }
         // F32 (the qwen35moe ROUTER ffnGateInpMoe is an F32 [expertCount x
         // hiddenSize] host matrix): the register-tiled AVX2 FMA kernel handles
@@ -158,7 +158,7 @@ namespace tinycoder {
                 return false;
             }
             return matMulVecBatchF32_SIMD(
-                    reinterpret_cast<const float *>(data), x, 1, rows, cols,
+                    reinterpret_cast<const float *>(data), x, seqLen, rows, cols,
                     out);
         }
         // Inkling-2-Mini block types: NVFP4 and Q2_0 both use 64-element
@@ -177,16 +177,16 @@ namespace tinycoder {
             // own runtime check and may still return false for a scalar host.
             if (hostHasAVX512()) {
                 if (type == GGML_TYPE_NVFP4) {
-                    simd::matMulVecBatchNVFP4_AVX512(data, x, 1, rows, cols, out);
+                    simd::matMulVecBatchNVFP4_AVX512(data, x, seqLen, rows, cols, out);
                 } else {
-                    simd::matMulVecBatchQ2_0_AVX512(data, x, 1, rows, cols, out);
+                    simd::matMulVecBatchQ2_0_AVX512(data, x, seqLen, rows, cols, out);
                 }
                 return true;
             }
 #endif
             return type == GGML_TYPE_NVFP4
-                           ? matMulVecBatchNVFP4_SIMD(data, x, 1, rows, cols, out)
-                           : matMulVecBatchQ2_0_SIMD(data, x, 1, rows, cols, out);
+                           ? matMulVecBatchNVFP4_SIMD(data, x, seqLen, rows, cols, out)
+                           : matMulVecBatchQ2_0_SIMD(data, x, seqLen, rows, cols, out);
         }
         if (cols == 0 || (cols & 255) != 0) {
             return false;
@@ -200,33 +200,33 @@ namespace tinycoder {
         // type's layout.
         switch (type) {
             case GGML_TYPE_Q6_K:
-                return matMulVecBatchQ6K_SIMD(data, x, 1, rows, cols, out);
+                return matMulVecBatchQ6K_SIMD(data, x, seqLen, rows, cols, out);
             case GGML_TYPE_Q5_K:
                 // Q5_K yields exactly the same block size (256) and the same
                 // scale/min extraction as Q4_K except the weights are 5-bit
                 // (low 4 bits in qs, high bit in qh). Use a dedicated AVX2
                 // kernel (see below); no generic fallback here.
-                return matMulVecBatchQ5K_SIMD(data, x, 1, rows, cols, out);
+                return matMulVecBatchQ5K_SIMD(data, x, seqLen, rows, cols, out);
             case GGML_TYPE_Q4_K:
-                return matMulVecBatchQ4K_SIMD(data, x, 1, rows, cols, out);
+                return matMulVecBatchQ4K_SIMD(data, x, seqLen, rows, cols, out);
             case GGML_TYPE_IQ4_XS:
-                return matMulVecBatchIQ4XS_SIMD(data, x, 1, rows, cols, out);
+                return matMulVecBatchIQ4XS_SIMD(data, x, seqLen, rows, cols, out);
             case GGML_TYPE_IQ4_NL:
-                return matMulVecBatchIQ4NL_SIMD(data, x, 1, rows, cols, out);
+                return matMulVecBatchIQ4NL_SIMD(data, x, seqLen, rows, cols, out);
             case GGML_TYPE_Q3_K:
-                return matMulVecBatchQ3K_SIMD(data, x, 1, rows, cols, out);
+                return matMulVecBatchQ3K_SIMD(data, x, seqLen, rows, cols, out);
             case GGML_TYPE_IQ1_S:
-                return matMulVecBatchIQ1S_SIMD(data, x, 1, rows, cols, out);
+                return matMulVecBatchIQ1S_SIMD(data, x, seqLen, rows, cols, out);
             case GGML_TYPE_IQ2_XXS:
             case GGML_TYPE_IQ2_XS:
             case GGML_TYPE_IQ2_S:
             case GGML_TYPE_IQ3_XXS:
             case GGML_TYPE_IQ3_S:
-                return matMulVecBatchIQGeneric_SIMD(type, data, x, 1, rows,
+                return matMulVecBatchIQGeneric_SIMD(type, data, x, seqLen, rows,
                                                     cols, out);
             case GGML_TYPE_Q8_K:
                 return matMulVecBatchQ8K_SIMD(
-                        reinterpret_cast<const Q8KBlock *>(data), x, 1, rows,
+                        reinterpret_cast<const Q8KBlock *>(data), x, seqLen, rows,
                         cols, out);
             default:
                 return false;
@@ -273,7 +273,7 @@ namespace tinycoder {
         // batch-vs-sequential and CPU-vs-hybrid parity hold BY CONSTRUCTION.
         if (type == GGML_TYPE_F32) {
             if (!forceScalarPath() &&
-                matMulVecBatchSIMD(type, data.data(), x, rows, cols, out)) {
+                matMulVecBatchSIMD(type, data.data(), x, 1, rows, cols, out)) {
                 g_batchKernelCalls.fetch_add(1, std::memory_order_relaxed);
                 if (type < 64)
                     g_batchKernelTypes[type].fetch_add(1, std::memory_order_relaxed);
@@ -306,7 +306,7 @@ namespace tinycoder {
         // correctness baseline (A/B the same generation between the SIMD batch
         // kernels and the reference dequantize+dot path).
         if (!forceScalarPath() &&
-            matMulVecBatchSIMD(type, data.data(), x, rows, cols, out)) {
+            matMulVecBatchSIMD(type, data.data(), x, 1, rows, cols, out)) {
             g_batchKernelCalls.fetch_add(1, std::memory_order_relaxed);
             if (type < 64)
                 g_batchKernelTypes[type].fetch_add(1, std::memory_order_relaxed);
@@ -468,7 +468,7 @@ namespace tinycoder {
             uint64_t bytesPerRow = blocksPerRow * typeSize;
             const uint8_t *rowData =
                     data.data() + static_cast<size_t>(rowStart) * bytesPerRow;
-            if (matMulVecBatchSIMD(GGML_TYPE_Q8_0, rowData, x, numRows, cols,
+            if (matMulVecBatchSIMD(GGML_TYPE_Q8_0, rowData, x, 1, numRows, cols,
                                    out)) {
                 g_batchKernelCalls.fetch_add(1, std::memory_order_relaxed);
                 if (type < 64)
@@ -512,7 +512,7 @@ namespace tinycoder {
             uint64_t bytesPerRow = blocksPerRow * typeSize;
             const uint8_t *rowData =
                     data.data() + static_cast<size_t>(rowStart) * bytesPerRow;
-            if (matMulVecBatchSIMD(type, rowData, x, numRows, cols, out)) {
+            if (matMulVecBatchSIMD(type, rowData, x, 1, numRows, cols, out)) {
                 g_batchKernelCalls.fetch_add(1, std::memory_order_relaxed);
                 if (type < 64)
                     g_batchKernelTypes[type].fetch_add(1, std::memory_order_relaxed);
@@ -544,7 +544,7 @@ namespace tinycoder {
             uint64_t bytesPerRow = blocksPerRow * typeSize;
             const uint8_t *rowData =
                     data.data() + static_cast<size_t>(rowStart) * bytesPerRow;
-            if (matMulVecBatchSIMD(type, rowData, x, numRows, cols, out)) {
+            if (matMulVecBatchSIMD(type, rowData, x, 1, numRows, cols, out)) {
                 g_batchKernelCalls.fetch_add(1, std::memory_order_relaxed);
                 if (type < 64)
                     g_batchKernelTypes[type].fetch_add(1, std::memory_order_relaxed);
@@ -588,5 +588,66 @@ namespace tinycoder {
             }
         }
     }
+
+    namespace detail {
+
+        // Prefill/batch entry point for the register-tiled AVX2 int8 kernels.
+        // Returns false when no vector kernel covers this (type, cols) pair or on a
+        // host without AVX2, so the caller can keep its reference scalar path.
+        bool quantizedMatMulVecBatchSIMD(uint32_t type, const uint8_t *data,
+                                         const float *X, uint32_t seqLen,
+                                         uint32_t rows, uint32_t cols, float *out) {
+            if (rows == 0 || cols == 0 || seqLen == 0 || forceScalarPath()) {
+                return false;
+            }
+            return matMulVecBatchSIMD(type, data, X, seqLen, rows, cols, out);
+        }
+
+        // Single-token GEMV over a raw GGUF slice (no QuantizedMatrix copy).  This
+        // is the same kernel QuantizedMatrix::matMulVec uses, so a 3-D tensor's
+        // per-expert / per-head slice costs one dot over the bytes in place instead
+        // of a memcpy of the whole slice followed by the dot.
+        void quantizedMatMulVecRaw(uint32_t type, const uint8_t *data, const float *x,
+                                   uint32_t rows, uint32_t cols, float *out) {
+            if (rows == 0 || cols == 0) {
+                return;
+            }
+            if (!forceScalarPath() &&
+                matMulVecBatchSIMD(type, data, x, 1, rows, cols, out)) {
+                return;
+            }
+            if (rows > 256) {
+                GGMLDequantize::matMulVecFusedCacheBlocked(type, data, x, rows, cols, out);
+            } else {
+                GGMLDequantize::matMulVecFused(type, data, x, rows, cols, out);
+            }
+        }
+
+        void quantizedMatMulVecGrouped(uint32_t type, const uint8_t *W, const float *X,
+                                       uint32_t rowsPer, uint32_t cols, uint32_t nGroups,
+                                       uint32_t xStride, float *out,
+                                       const uint32_t *groupIdx) {
+            if (rowsPer == 0 || cols == 0 || nGroups == 0) {
+                return;
+            }
+            if (!forceScalarPath() &&
+                matMulVecBatchGrouped_SIMD(type, W, X, rowsPer, cols, nGroups, xStride,
+                                           out, groupIdx)) {
+                return;
+            }
+            // No grouped vector kernel: one raw GEMV per group.  Still avoids the
+            // old scratch-matrix copy.
+            const uint32_t bs = ggmlBlockSize(type);
+            const uint32_t ts = ggmlTypeSize(type);
+            const uint64_t groupBytes =
+                    ((static_cast<uint64_t>(rowsPer) * cols + bs - 1) / bs) * ts;
+            for (uint32_t g = 0; g < nGroups; ++g) {
+                const uint32_t ge = groupIdx ? groupIdx[g] : g;
+                quantizedMatMulVecRaw(type, W + ge * groupBytes, X + g * xStride,
+                                      rowsPer, cols, out + g * rowsPer);
+            }
+        }
+
+    }// namespace detail
 
 }// namespace tinycoder

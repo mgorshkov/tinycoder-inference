@@ -1,0 +1,578 @@
+/*
+ ⚡ TinyCoder AI
+
+ Copyright (c) 2026 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
+
+ Permission is hereby granted, free of charge, to any person obtaining a copy
+ of this software and associated documentation files (the "Software"), to deal
+ in the Software without restriction, including without limitation the rights
+ to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ copies of the Software, and to permit persons to whom the Software is
+ furnished to do so, subject to the following conditions:
+
+ The above copyright notice and this permission notice shall be included in all
+ copies or substantial portions of the Software.
+
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ SOFTWARE.
+*/
+
+#include "SIMDMatMulVec.hpp"
+#include "GGMLDequantize.hpp"
+#include "SIMDMatMulVecInternal.hpp"
+#include "SIMDMatMulVecScalar.hpp"
+
+#include <atomic>
+#include <cmath>
+#include <mutex>
+#include <utility>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+
+// Runtime ISA detection (scalar on non-x86).
+#include "CpuFeatures.hpp"
+
+// ============================================================================
+// Runtime dispatch — selects the best implementation once and caches it.
+// ============================================================================
+
+namespace tinycoder {
+
+    using simd_scalar::accumulateFMA_Scalar;
+    using simd_scalar::add_Scalar;
+    using simd_scalar::dotProductFMA_F16_Scalar;
+    using simd_scalar::dotProductFMA_Scalar;
+    using simd_scalar::dotProductQ2_K_PrePacked_Q8_Scalar;
+    using simd_scalar::dotProductQ2_K_PrePacked_Scalar;
+    using simd_scalar::dotProductQ2_K_Scalar;
+    using simd_scalar::dotProductQ8K_Q8K_Scalar;
+    using simd_scalar::rmsNorm_Scalar;
+    using simd_scalar::scale_Scalar;
+    using simd_scalar::scaledAdd_Scalar;
+    using simd_scalar::silu_Scalar;
+    using simd_scalar::softmax_Scalar;
+    using simd_scalar::swiGLU_Scalar;
+
+    // ---- accumulateFMA ----
+    void accumulateFMA(float *local, const float *blockOut, float alpha,
+                       uint32_t n) {
+        static std::atomic<void (*)(float *, const float *, float, uint32_t)> s_impl{nullptr};
+        auto impl = s_impl.load(std::memory_order_acquire);
+        if (!impl) {
+            using tinycoder::cpu::SimdLevel;
+            SimdLevel level = tinycoder::cpu::maxSimdLevel();
+            switch (level) {
+#if defined(__AVX512F__) && defined(__FMA__)
+                case SimdLevel::AVX512:
+                    impl = simd::accumulateFMA_AVX512;
+                    break;
+#endif
+#if defined(__AVX2__) && defined(__FMA__)
+                case SimdLevel::AVX2:
+                    impl = simd::accumulateFMA_AVX2;
+                    break;
+#endif
+                default:
+                    impl = accumulateFMA_Scalar;
+                    break;
+            }
+            s_impl.store(impl, std::memory_order_release);
+        }
+        impl(local, blockOut, alpha, n);
+    }
+
+    // ---- dotProductFMA ----
+    float dotProductFMA(const float *hidden, const float *blockOut, uint32_t n) {
+        static std::atomic<float (*)(const float *, const float *, uint32_t)> s_impl{nullptr};
+        auto impl = s_impl.load(std::memory_order_acquire);
+        if (!impl) {
+            using tinycoder::cpu::SimdLevel;
+            SimdLevel level = tinycoder::cpu::maxSimdLevel();
+            switch (level) {
+#if defined(__AVX512F__) && defined(__FMA__)
+                case SimdLevel::AVX512:
+                    impl = simd::dotProductFMA_AVX512;
+                    break;
+#endif
+#if defined(__AVX2__) && defined(__FMA__)
+                case SimdLevel::AVX2:
+                    impl = simd::dotProductFMA_AVX2;
+                    break;
+#endif
+                default:
+                    impl = dotProductFMA_Scalar;
+                    break;
+            }
+            s_impl.store(impl, std::memory_order_release);
+        }
+        return impl(hidden, blockOut, n);
+    }
+
+    // ---- dotProductFMA_F16 ----
+    // Computes dot(hidden, W) where W is stored as FP16 (uint16_t).
+    // Uses F16C _mm256_cvtph_ps for on-the-fly FP16->FP32 conversion.
+    float dotProductFMA_F16(const float *hidden, const uint16_t *W_f16, uint32_t n) {
+        static std::atomic<float (*)(const float *, const uint16_t *, uint32_t)> s_impl{nullptr};
+        auto impl = s_impl.load(std::memory_order_acquire);
+        if (!impl) {
+            using tinycoder::cpu::SimdLevel;
+            SimdLevel level = tinycoder::cpu::maxSimdLevel();
+            switch (level) {
+#if defined(__AVX512F__) && defined(__FMA__)
+                case SimdLevel::AVX512:
+                    impl = simd::dotProductFMA_F16_AVX512;
+                    break;
+#endif
+#if defined(__AVX2__) && defined(__FMA__)
+                case SimdLevel::AVX2:
+                    impl = simd::dotProductFMA_F16_AVX2;
+                    break;
+#endif
+                default:
+                    impl = dotProductFMA_F16_Scalar;
+                    break;
+            }
+            s_impl.store(impl, std::memory_order_release);
+        }
+        return impl(hidden, W_f16, n);
+    }
+
+    // ---- dotProductFMA_F16_get ----
+    // Resolves the SIMD implementation pointer once and returns it, so callers
+    // in tight inner loops can hoist the dispatch out of the loop (P3).
+    float (*dotProductFMA_F16_get())(const float *, const uint16_t *, uint32_t) {
+        static std::atomic<float (*)(const float *, const uint16_t *, uint32_t)> s_impl{nullptr};
+        auto impl = s_impl.load(std::memory_order_acquire);
+        if (!impl) {
+            using tinycoder::cpu::SimdLevel;
+            SimdLevel level = tinycoder::cpu::maxSimdLevel();
+            switch (level) {
+#if defined(__AVX512F__) && defined(__FMA__)
+                case SimdLevel::AVX512:
+                    impl = simd::dotProductFMA_F16_AVX512;
+                    break;
+#endif
+#if defined(__AVX2__) && defined(__FMA__)
+                case SimdLevel::AVX2:
+                    impl = simd::dotProductFMA_F16_AVX2;
+                    break;
+#endif
+                default:
+                    impl = dotProductFMA_F16_Scalar;
+                    break;
+            }
+            s_impl.store(impl, std::memory_order_release);
+        }
+        return impl;
+    }
+
+    // ---- rmsNormSIMD ----
+    void rmsNormSIMD(const float *x, float *out, const float *weight,
+                     uint32_t n, float eps) {
+        static std::atomic<void (*)(const float *, float *, const float *, uint32_t, float)> s_impl{nullptr};
+        auto impl = s_impl.load(std::memory_order_acquire);
+        if (!impl) {
+            using tinycoder::cpu::SimdLevel;
+            SimdLevel level = tinycoder::cpu::maxSimdLevel();
+            switch (level) {
+#if defined(__AVX512F__) && defined(__FMA__)
+                case SimdLevel::AVX512:
+                    impl = simd::rmsNorm_AVX512;
+                    break;
+#endif
+#if defined(__AVX2__) && defined(__FMA__)
+                case SimdLevel::AVX2:
+                    impl = simd::rmsNorm_AVX2;
+                    break;
+#endif
+                default:
+                    impl = rmsNorm_Scalar;
+                    break;
+            }
+            s_impl.store(impl, std::memory_order_release);
+        }
+        impl(x, out, weight, n, eps);
+    }
+
+    // ---- softmaxSIMD ----
+    void softmaxSIMD(float *x, uint32_t n) {
+        static std::atomic<void (*)(float *, uint32_t)> s_impl{nullptr};
+        auto impl = s_impl.load(std::memory_order_acquire);
+        if (!impl) {
+            using tinycoder::cpu::SimdLevel;
+            SimdLevel level = tinycoder::cpu::maxSimdLevel();
+            switch (level) {
+#if defined(__AVX512F__) && defined(__FMA__)
+                case SimdLevel::AVX512:
+                    impl = simd::softmax_AVX512;
+                    break;
+#endif
+#if defined(__AVX2__) && defined(__FMA__)
+                case SimdLevel::AVX2:
+                    impl = simd::softmax_AVX2;
+                    break;
+#endif
+                default:
+                    impl = softmax_Scalar;
+                    break;
+            }
+            s_impl.store(impl, std::memory_order_release);
+        }
+        impl(x, n);
+    }
+
+    // ---- siluSIMD ----
+    void siluSIMD(float *x, uint32_t n) {
+        static std::atomic<void (*)(float *, uint32_t)> s_impl{nullptr};
+        auto impl = s_impl.load(std::memory_order_acquire);
+        if (!impl) {
+            using tinycoder::cpu::SimdLevel;
+            SimdLevel level = tinycoder::cpu::maxSimdLevel();
+            switch (level) {
+#if defined(__AVX512F__) && defined(__FMA__)
+                case SimdLevel::AVX512:
+                    impl = simd::silu_AVX512;
+                    break;
+#endif
+#if defined(__AVX2__) && defined(__FMA__)
+                case SimdLevel::AVX2:
+                    impl = simd::silu_AVX2;
+                    break;
+#endif
+                default:
+                    impl = silu_Scalar;
+                    break;
+            }
+            s_impl.store(impl, std::memory_order_release);
+        }
+        impl(x, n);
+    }
+
+    // ---- swiGLUSIMD ----
+    void swiGLUSIMD(float *x, const float *y, uint32_t n) {
+        static std::atomic<void (*)(float *, const float *, uint32_t)> s_impl{nullptr};
+        auto impl = s_impl.load(std::memory_order_acquire);
+        if (!impl) {
+            using tinycoder::cpu::SimdLevel;
+            SimdLevel level = tinycoder::cpu::maxSimdLevel();
+            switch (level) {
+#if defined(__AVX512F__) && defined(__FMA__)
+                case SimdLevel::AVX512:
+                    impl = simd::swiGLU_AVX512;
+                    break;
+#endif
+#if defined(__AVX2__) && defined(__FMA__)
+                case SimdLevel::AVX2:
+                    impl = simd::swiGLU_AVX2;
+                    break;
+#endif
+                default:
+                    impl = swiGLU_Scalar;
+                    break;
+            }
+            s_impl.store(impl, std::memory_order_release);
+        }
+        impl(x, y, n);
+    }
+
+    // ---- addSIMD ----
+    void addSIMD(float *x, const float *y, uint32_t n) {
+        static std::atomic<void (*)(float *, const float *, uint32_t)> s_impl{nullptr};
+        auto impl = s_impl.load(std::memory_order_acquire);
+        if (!impl) {
+            using tinycoder::cpu::SimdLevel;
+            SimdLevel level = tinycoder::cpu::maxSimdLevel();
+            switch (level) {
+#if defined(__AVX512F__) && defined(__FMA__)
+                case SimdLevel::AVX512:
+                    impl = simd::add_AVX512;
+                    break;
+#endif
+#if defined(__AVX2__) && defined(__FMA__)
+                case SimdLevel::AVX2:
+                    impl = simd::add_AVX2;
+                    break;
+#endif
+                default:
+                    impl = add_Scalar;
+                    break;
+            }
+            s_impl.store(impl, std::memory_order_release);
+        }
+        impl(x, y, n);
+    }
+
+    bool matMulVecGroupedBatch_SIMD(uint32_t type, const uint8_t *W,
+                                    const float *X, uint32_t nGroups,
+                                    uint32_t rowsPer, uint32_t cols,
+                                    uint32_t nTokens, float *out) {
+        static std::atomic<int> s_level{-1};
+        int level = s_level.load(std::memory_order_acquire);
+        if (level < 0) {
+            level = static_cast<int>(tinycoder::cpu::maxSimdLevel());
+            s_level.store(level, std::memory_order_release);
+        }
+#if defined(__AVX2__) && defined(__FMA__)
+        if (level >= static_cast<int>(tinycoder::cpu::SimdLevel::AVX2)) {
+            return simd::matMulVecGroupedBatch_AVX2(type, W, X, nGroups, rowsPer,
+                                                    cols, nTokens, out);
+        }
+#endif
+        (void) type;
+        (void) W;
+        (void) X;
+        (void) nGroups;
+        (void) rowsPer;
+        (void) cols;
+        (void) nTokens;
+        (void) out;
+        return false;
+    }
+
+    bool matMulVecQ8_0Row_SIMD(const uint8_t *W, const float *x, uint32_t rows,
+                               uint32_t cols, float *out) {
+        static std::atomic<int> s_level{-1};
+        int level = s_level.load(std::memory_order_acquire);
+        if (level < 0) {
+            level = static_cast<int>(tinycoder::cpu::maxSimdLevel());
+            s_level.store(level, std::memory_order_release);
+        }
+#if defined(__AVX2__) && defined(__FMA__)
+        if (level >= static_cast<int>(tinycoder::cpu::SimdLevel::AVX2)) {
+            return simd::matMulVecQ8_0Row_AVX2(W, x, rows, cols, out);
+        }
+#endif
+        (void) W;
+        (void) x;
+        (void) rows;
+        (void) cols;
+        (void) out;
+        return false;
+    }
+
+    // ---- geluSIMD ----
+    void geluInPlace_Scalar(float *x, uint32_t n) {
+        constexpr float sqrt2OverPi = 0.7978845608028654f;
+        for (uint32_t i = 0; i < n; ++i) {
+            const float v = x[i];
+            x[i] = 0.5f * v *
+                   (1.0f + std::tanh(sqrt2OverPi *
+                                     (v + 0.044715f * v * v * v)));
+        }
+    }
+
+    void geluSIMD(float *x, uint32_t n) {
+        static std::atomic<void (*)(float *, uint32_t)> s_impl{nullptr};
+        auto impl = s_impl.load(std::memory_order_acquire);
+        if (!impl) {
+            using tinycoder::cpu::SimdLevel;
+            SimdLevel level = tinycoder::cpu::maxSimdLevel();
+            switch (level) {
+#if defined(__AVX2__) && defined(__FMA__)
+                case SimdLevel::AVX512:
+                case SimdLevel::AVX2:
+                    impl = simd::gelu_AVX2;
+                    break;
+#endif
+                default:
+                    impl = geluInPlace_Scalar;
+                    break;
+            }
+            s_impl.store(impl, std::memory_order_release);
+        }
+        impl(x, n);
+    }
+
+    // ---- scaledAddSIMD ----
+    void scaledAddSIMD(float *y, const float *x, float a, uint32_t n) {
+        static std::atomic<void (*)(float *, const float *, float, uint32_t)> s_impl{nullptr};
+        auto impl = s_impl.load(std::memory_order_acquire);
+        if (!impl) {
+            using tinycoder::cpu::SimdLevel;
+            SimdLevel level = tinycoder::cpu::maxSimdLevel();
+            switch (level) {
+#if defined(__AVX2__) && defined(__FMA__)
+                case SimdLevel::AVX512:
+                case SimdLevel::AVX2:
+                    impl = simd::scaledAdd_AVX2;
+                    break;
+#endif
+                default:
+                    impl = scaledAdd_Scalar;
+                    break;
+            }
+            s_impl.store(impl, std::memory_order_release);
+        }
+        impl(y, x, a, n);
+    }
+
+    // ---- scaleSIMD ----
+    void scaleSIMD(float *x, float alpha, uint32_t n) {
+        static std::atomic<void (*)(float *, float, uint32_t)> s_impl{nullptr};
+        auto impl = s_impl.load(std::memory_order_acquire);
+        if (!impl) {
+            using tinycoder::cpu::SimdLevel;
+            SimdLevel level = tinycoder::cpu::maxSimdLevel();
+            switch (level) {
+#if defined(__AVX512F__) && defined(__FMA__)
+                case SimdLevel::AVX512:
+                    impl = simd::scale_AVX512;
+                    break;
+#endif
+#if defined(__AVX2__) && defined(__FMA__)
+                case SimdLevel::AVX2:
+                    impl = simd::scale_AVX2;
+                    break;
+#endif
+                default:
+                    impl = scale_Scalar;
+                    break;
+            }
+            s_impl.store(impl, std::memory_order_release);
+        }
+        impl(x, alpha, n);
+    }
+
+    void roundToF16InPlaceSIMD(float *x, uint32_t n) {
+        static std::atomic<int> s_level{-1};
+        int level = s_level.load(std::memory_order_acquire);
+        if (level < 0) {
+            level = static_cast<int>(tinycoder::cpu::maxSimdLevel());
+            s_level.store(level, std::memory_order_release);
+        }
+#if defined(__AVX2__) && defined(__FMA__)
+        if (level >= static_cast<int>(tinycoder::cpu::SimdLevel::AVX2)) {
+            simd::roundToF16_AVX2(x, n);
+            return;
+        }
+#endif
+        for (uint32_t i = 0; i < n; ++i) {
+            x[i] = GGMLDequantize::halfToFloat(GGMLDequantize::floatToHalf(x[i]));
+        }
+    }
+
+    void mlaScoresSIMD(const float *q, const float *cache, uint32_t kRow,
+                       uint32_t nPos, float scale, float *out) {
+        static std::atomic<int> s_level{-1};
+        int level = s_level.load(std::memory_order_acquire);
+        if (level < 0) {
+            level = static_cast<int>(tinycoder::cpu::maxSimdLevel());
+            s_level.store(level, std::memory_order_release);
+        }
+#if defined(__AVX2__) && defined(__FMA__)
+        if (level >= static_cast<int>(tinycoder::cpu::SimdLevel::AVX2)) {
+            simd::mlaScores_AVX2(q, cache, kRow, nPos, scale, out);
+            return;
+        }
+#endif
+        for (uint32_t j = 0; j < nPos; ++j) {
+            const float *kr = cache + static_cast<size_t>(j) * kRow;
+            out[j] = dotProductFMA(q, kr, kRow) * scale;
+        }
+    }
+
+    // ---- dotProductQ2_K_SIMD ----
+    float dotProductQ2_K_SIMD(const uint8_t *blockData, const float *x) {
+        static std::atomic<float (*)(const uint8_t *, const float *)> s_impl{nullptr};
+        auto impl = s_impl.load(std::memory_order_acquire);
+        if (!impl) {
+            using tinycoder::cpu::SimdLevel;
+            SimdLevel level = tinycoder::cpu::maxSimdLevel();
+            switch (level) {
+#if defined(__AVX2__) && defined(__FMA__)
+                case SimdLevel::AVX2:
+                    impl = simd::dotProductQ2_K_AVX2;
+                    break;
+#endif
+                default:
+                    impl = dotProductQ2_K_Scalar;
+                    break;
+            }
+            s_impl.store(impl, std::memory_order_release);
+        }
+        return impl(blockData, x);
+    }
+
+    // ---- dotProductQ2_K_get ----
+    // Resolves the SIMD implementation pointer once and returns it, so callers
+    // in tight inner loops (e.g. the native Q2_K LM head) can hoist the dispatch
+    // out of the loop (P3).
+    float (*dotProductQ2_K_get())(const uint8_t *, const float *) {
+        static std::atomic<float (*)(const uint8_t *, const float *)> s_impl{nullptr};
+        auto impl = s_impl.load(std::memory_order_acquire);
+        if (!impl) {
+            using tinycoder::cpu::SimdLevel;
+            SimdLevel level = tinycoder::cpu::maxSimdLevel();
+            switch (level) {
+#if defined(__AVX2__) && defined(__FMA__)
+                case SimdLevel::AVX2:
+                    impl = simd::dotProductQ2_K_AVX2;
+                    break;
+#endif
+                default:
+                    impl = dotProductQ2_K_Scalar;
+                    break;
+            }
+            s_impl.store(impl, std::memory_order_release);
+        }
+        return impl;
+    }
+
+    // ---- dotProductQ2_K_PrePacked_SIMD ----
+    float dotProductQ2_K_PrePacked_SIMD(const uint8_t *prepackedBlock, const float *x) {
+        static std::atomic<float (*)(const uint8_t *, const float *)> s_impl{nullptr};
+        auto impl = s_impl.load(std::memory_order_acquire);
+        if (!impl) {
+            using tinycoder::cpu::SimdLevel;
+            SimdLevel level = tinycoder::cpu::maxSimdLevel();
+            switch (level) {
+#if defined(__AVX2__) && defined(__FMA__)
+                case SimdLevel::AVX2:
+                    impl = simd::dotProductQ2_K_AVX2_PrePacked;
+                    break;
+#endif
+                default:
+                    impl = dotProductQ2_K_PrePacked_Scalar;
+                    break;
+            }
+            s_impl.store(impl, std::memory_order_release);
+        }
+        return impl(prepackedBlock, x);
+    }
+
+    // ---- dotProductQ2_K_PrePacked_Q8_SIMD ----
+    float dotProductQ2_K_PrePacked_Q8_SIMD(const uint8_t *prepackedBlock,
+                                           const Q8KBlock *q8) {
+        static std::atomic<float (*)(const uint8_t *, const Q8KBlock *)> s_impl{nullptr};
+        auto impl = s_impl.load(std::memory_order_acquire);
+        if (!impl) {
+            using tinycoder::cpu::SimdLevel;
+            SimdLevel level = tinycoder::cpu::maxSimdLevel();
+            switch (level) {
+#if defined(__AVX512F__) && defined(__FMA__)
+                case SimdLevel::AVX512:
+                    impl = simd::dotProductQ2_K_PrePacked_Q8_AVX512;
+                    break;
+#endif
+#if defined(__AVX2__) && defined(__FMA__)
+                case SimdLevel::AVX2:
+                    impl = simd::dotProductQ2_K_PrePacked_Q8_AVX2;
+                    break;
+#endif
+                default:
+                    impl = dotProductQ2_K_PrePacked_Q8_Scalar;
+                    break;
+            }
+            s_impl.store(impl, std::memory_order_release);
+        }
+        return impl(prepackedBlock, q8);
+    }
+
+
+}// namespace tinycoder
