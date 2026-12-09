@@ -622,6 +622,21 @@ namespace tinycoder {
 
     void ThreadPool::parallelForSlab(uint32_t start, uint32_t end,
                                      const std::function<void(uint32_t)> &func) {
+        parallelForSlabImpl(start, end, func, false);
+    }
+
+    // Chunk-shaped schedules (llama's per-chunk shape, the x8 kernel's 64-row
+    // ranges) must still be spread across workers when there are fewer chunks
+    // than threads; the serial shortcut in parallelForSlab silently serialised
+    // them (attn_q x8 measured 27.7 GMAC/s against 121 for the tile).
+    void ThreadPool::parallelForChunks(uint32_t nChunks,
+                                       const std::function<void(uint32_t)> &func) {
+        parallelForSlabImpl(0, nChunks, func, true);
+    }
+
+    void ThreadPool::parallelForSlabImpl(uint32_t start, uint32_t end,
+                                         const std::function<void(uint32_t)> &func,
+                                         bool forceParallel) {
         if (!initialized_ || numThreads_ <= 1 || start >= end) {
             for (uint32_t i = start; i < end; ++i) {
                 func(i);
@@ -629,7 +644,7 @@ namespace tinycoder {
             return;
         }
 
-        if (end - start <= numThreads_) {
+        if (!forceParallel && end - start <= numThreads_) {
             for (uint32_t i = start; i < end; ++i) {
                 func(i);
             }

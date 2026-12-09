@@ -26,6 +26,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 #include <cstdio>
 #include <cstdlib>
 
@@ -113,11 +114,47 @@ namespace tinycoder {
     /// @param n   Number of elements
     void swiGLUSIMD(float *x, const float *y, uint32_t n);
 
+    /// @brief Grouped GEMV: out[g*rowsPer + r] = dot(W[g][r], X + g*xStride).
+    ///
+    /// W is `nGroups` contiguous [rowsPer x cols] slices of a 3-D quantized
+    /// tensor (Q8_0 or Q6_K) and every group has its own activation row.  One
+    /// dispatch over all groups, instead of one per group, keeps 36 threads
+    /// busy on a per-head 65-98 KB slice.  Returns false for an unsupported
+    /// type or a host without AVX2.
+    bool matMulVecBatchGrouped_SIMD(uint32_t type, const uint8_t *W,
+                                    const float *X, uint32_t rowsPer,
+                                    uint32_t cols, uint32_t nGroups,
+                                    uint32_t xStride, float *out,
+                                    const uint32_t *groupIdx = nullptr);
+
     /// @brief SIMD-accelerated element-wise add: x[i] += y[i]
     /// @param x   Output accumulator
     /// @param y   Input to add
     /// @param n   Number of elements
     void addSIMD(float *x, const float *y, uint32_t n);
+
+    /// @brief Grouped GEMV over all prompt tokens: out[t][g][r] =
+    /// dot(W[g][r], X[t][g]); each head's matrix is read once per prompt.
+    bool matMulVecGroupedBatch_SIMD(uint32_t type, const uint8_t *W,
+                                    const float *X, uint32_t nGroups,
+                                    uint32_t rowsPer, uint32_t cols,
+                                    uint32_t nTokens, float *out);
+
+    /// @brief Native Q8_0 row GEMV (no Q8_K copy); row-per-task.
+    bool matMulVecQ8_0Row_SIMD(const uint8_t *W, const float *x, uint32_t rows,
+                               uint32_t cols, float *out);
+
+    /// @brief SIMD-accelerated GeLU (tanh approximation), in place.
+    void geluSIMD(float *x, uint32_t n);
+
+    /// @brief Round x to fp16 and back (the MLA q vector's f16 rounding).
+    void roundToF16InPlaceSIMD(float *x, uint32_t n);
+    /// @brief MLA scores: out[j] = scale * dot(q, cache[j]) over kRow.
+    void mlaScoresSIMD(const float *q, const float *cache, uint32_t kRow,
+                       uint32_t nPos, float scale, float *out);
+
+    /// @brief SIMD-accelerated scaled accumulate: y[i] += a * x[i]
+    void scaledAddSIMD(float *y, const float *x, float a, uint32_t n);
 
     /// @brief SIMD-accelerated element-wise multiply by scalar: x[i] *= alpha
     /// @param x     Input/output array
@@ -189,6 +226,38 @@ namespace tinycoder {
         int8_t qs[256];   // quantized values
         int16_t bsums[16];// sum of each 16-element group
     };
+    // ---- llama.cpp-compatible repacked Q4_K x8 / Q8_K x4 ----
+    // block_q4_Kx8: eight rows' Q4_K blocks for one 256-column block, byte-
+    // interleaved; scales[96] holds 8 sub-blocks x 12 bytes (8 rows' 6-bit
+    // scales and mins).  block_q8_Kx4: four tokens' Q8_K blocks, likewise
+    // interleaved, for the 8-row x 4-token GEMM.
+    struct BlockQ4Kx8 {
+        uint16_t d[8];
+        uint16_t dmin[8];
+        uint8_t scales[96];
+        uint8_t qs[1024];
+    };
+    struct BlockQ8Kx4 {
+        float d[4];
+        int8_t qs[1024];
+        int16_t bsums[64];
+    };
+    static_assert(sizeof(BlockQ4Kx8) == 1152, "block_q4_Kx8 size");
+    static_assert(sizeof(BlockQ8Kx4) == 1168, "block_q8_Kx4 size");
+
+    void registerQ4KX8(const uint8_t *stdPtr, const uint8_t *x8Ptr);
+    const uint8_t *lookupQ4KX8(const uint8_t *stdPtr);
+    /// @brief Pack 8 consecutive Q4_K rows x one 256-col block into x8 blocks.
+    std::vector<uint8_t> repackQ4Kx8(const uint8_t *src, uint32_t rows,
+                                     uint32_t cols);
+    /// @brief Pack 4 tokens' Q8_K rows into the x4 layout (nTokens % 4 == 0).
+    void packQ8Kx4(const Q8KBlock *q8PerToken, uint32_t nTokens,
+                   uint32_t blocksPerRow, uint8_t *dst);
+    /// @brief Scalar reference GEMM over the x8/x4 layouts (parity oracle).
+    void gemmQ4Kx8Generic(const uint8_t *Wx8, const uint8_t *q8x4,
+                          uint32_t nTokens, uint32_t rows, uint32_t cols,
+                          float *out);
+
 
     /// @brief SIMD-accelerated dot product for a pre-packed Q2_K block against a
     /// Q8_K-quantized x vector.

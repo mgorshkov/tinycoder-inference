@@ -54,4 +54,18 @@ namespace tinycoder::gemma4gpu {
 
     void clear(Resident & /*R*/) {}
 
+    int enqueueToken(Resident & /*R*/, const Model & /*m*/, const int32_t * /*tokens*/,
+                     uint32_t /*n*/, uint32_t /*pos*/, bool /*allLogits*/,
+                     float * /*logits*/, std::string &err) {
+        err = "built without CUDA";
+        return 0;
+    }
+
+    int enqueuePrefill(Resident & /*R*/, const Model & /*m*/, const int32_t * /*tokens*/,
+                       uint32_t /*n*/, uint32_t /*pos*/, float * /*logitsLast*/,
+                       std::string &err) {
+        err = "built without CUDA";
+        return 0;
+    }
+
 }// namespace tinycoder::gemma4gpu

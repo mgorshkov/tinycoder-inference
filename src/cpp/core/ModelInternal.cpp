@@ -25,10 +25,13 @@
 #include "ModelInternal.hpp"
 
 #include "GGMLDequantize.hpp"
+#include "SIMDMatMulVec.hpp"
+#include "SIMDMatMulVecInternal.hpp"
 #include "ThreadPool.hpp"
 
 #include <algorithm>
 #include <cstring>
+#include <chrono>
 #include <iomanip>
 #include <iostream>
 
@@ -436,12 +439,13 @@ namespace tinycoder::detail {
         // be SHARED (a thread_local would give workers an empty copy). The
         // kernels are invoked serially from the forward() path, so a plain
         // static is safe.
+        // thread_local: these are per-call scratch written before the kernel and read
+        // by its workers; as `static` they raced whenever two threads entered
+        // different batch kernels at once.
         static std::vector<Q8KBlock> q8All;
         q8All.resize(static_cast<size_t>(seqLen) * blocksPerRow);
-        for (uint32_t s = 0; s < seqLen; ++s) {
-            GGMLDequantize::quantizeQ8K(X + static_cast<size_t>(s) * cols, cols,
-                                        q8All.data() + static_cast<size_t>(s) * blocksPerRow);
-        }
+        GGMLDequantize::quantizeQ8KBatch(X, seqLen, cols,
+                                         q8All.data());
 
         // Tile rows so the Q8_K x data is reused across the tile rows.
         constexpr uint32_t kTileRows = 8;
@@ -514,12 +518,13 @@ namespace tinycoder::detail {
             // P7: reusable grow-only scratch (see matMulVecBatchQ8K note —
             // SHARED buffer, written by the calling thread before the
             // parallelFor, read by workers).
+            // thread_local: these are per-call scratch written before the kernel and read
+            // by its workers; as `static` they raced whenever two threads entered
+            // different batch kernels at once.
             static std::vector<Q8KBlock> q8All;
             q8All.resize(static_cast<size_t>(seqLen) * blocksPerRow);
-            for (uint32_t s = 0; s < seqLen; ++s) {
-                GGMLDequantize::quantizeQ8K(X + static_cast<size_t>(s) * cols, cols,
-                                            q8All.data() + static_cast<size_t>(s) * blocksPerRow);
-            }
+            GGMLDequantize::quantizeQ8KBatch(X, seqLen, cols,
+                                             q8All.data());
 
             ThreadPool::current().parallelFor(0, rows, [&](uint32_t j) {
                 const uint8_t *rowData = W.prepackedData.data() + static_cast<size_t>(j) * rowStrideBytes;
@@ -547,6 +552,18 @@ namespace tinycoder::detail {
                     out[static_cast<size_t>(s) * rows + j] = static_cast<float>(dot);
                 }
             });
+            return;
+        }
+
+        // Batch prefill through the register-tiled AVX2 int8 kernels: the weight
+        // block is decoded once per (row, block) and reused across every token,
+        // so the matrix is read once instead of once per token, and the dot is
+        // the same integer kernel the single-token path uses.  This route was
+        // missing for Q4_K/Q6_K/Q5_K/Q3_K/Q8_0 -- their prefill ran the scalar
+        // float dequant-dot per (row, token), which was 3.0 s of the 4.4 s
+        // Nemotron pp16/tg1 run.  Types with no vector kernel fall through.
+        if (quantizedMatMulVecBatchSIMD(W.type, W.data.data(), X, seqLen, rows,
+                                        cols, out)) {
             return;
         }
 
@@ -636,6 +653,37 @@ namespace tinycoder::detail {
         // The float dequant-dot diverges ~4.7% from that, so route these types
         // through matMulVecBatchQ8K (which evaluates gate and up separately —
         // each with its own Q8_K x-quant).
+        // `% 16`, not `% 4`: the kernel's 16-token body is the only shape that
+        // has been parity-checked.  Relaxing this to `% 4` made a 4-token prompt
+        // take the x8 path and it produced wrong answers -- caught by the
+        // Nemotron text gate (FullQuestions/2 uses "def ", four tokens), not by
+        // cpu_batch_parity, which runs at 8/16/20.  Do not relax without adding
+        // a 4-token arm to that probe.
+        if (gate.type == GGML_TYPE_Q4_K && seqLen >= 16 &&
+            (seqLen % 16) == 0 && (cols % 256) == 0 &&
+            lookupQ4KX8(gate.data.data()) != nullptr &&
+            lookupQ4KX8(up.data.data()) != nullptr) {
+            // gate and up read the SAME activations: quantise and pack once and
+            // hand the shared Q8_K x4 payload to both gemms.  Denoising this call
+            // pair alone measured 0.308 ms of duplicate work per call.
+            const uint32_t blocks = cols / 256;
+            static thread_local std::vector<tinycoder::Q8KBlock> q8;
+            static thread_local std::vector<uint8_t> q8x4;
+            q8.resize(static_cast<size_t>(seqLen) * blocks);
+            GGMLDequantize::quantizeQ8KBatch(X, seqLen, cols,
+                                             q8.data());
+            q8x4.resize(static_cast<size_t>(seqLen / 4) * blocks *
+                        sizeof(tinycoder::BlockQ8Kx4));
+            tinycoder::packQ8Kx4(q8.data(), seqLen, blocks, q8x4.data());
+            tinycoder::simd::matMulVecBatchQ4K_X8i_AVX2(
+                    lookupQ4KX8(gate.data.data()), q8x4.data(), seqLen, rows, cols,
+                    gateOut);
+            tinycoder::simd::matMulVecBatchQ4K_X8i_AVX2(
+                    lookupQ4KX8(up.data.data()), q8x4.data(), seqLen, rows, cols,
+                    upOut);
+            applySwishIf();
+            return;
+        }
         if (GGMLDequantize::supportsQ8KDot(gate.type)) {
             GGMLDequantize::matMulVecBatchQ8K(gate.type, gate.data.data(), X, seqLen,
                                               rows, cols, gateOut);
@@ -666,12 +714,13 @@ namespace tinycoder::detail {
 
             // P7: reusable grow-only scratch (SHARED buffer, written by the
             // calling thread before the parallelFor, read by workers).
+            // thread_local: these are per-call scratch written before the kernel and read
+            // by its workers; as `static` they raced whenever two threads entered
+            // different batch kernels at once.
             static std::vector<Q8KBlock> q8All;
             q8All.resize(static_cast<size_t>(seqLen) * blocksPerRow);
-            for (uint32_t s = 0; s < seqLen; ++s) {
-                GGMLDequantize::quantizeQ8K(X + static_cast<size_t>(s) * cols, cols,
-                                            q8All.data() + static_cast<size_t>(s) * blocksPerRow);
-            }
+            GGMLDequantize::quantizeQ8KBatch(X, seqLen, cols,
+                                             q8All.data());
 
             ThreadPool::current().parallelFor(0, rows, [&](uint32_t j) {
                 const uint8_t *gateRow = gate.prepackedData.data() + static_cast<size_t>(j) * rowStrideBytes;

@@ -9,3 +9,7 @@ cmake-build-*/
 *.dylib
 *.dll
 .DS_Store
+# Scratch output captured from llama.cpp CLI runs during benchmarking. It was
+# committed once by a `git add -A`; keep it out of the tree.
+.llama_cli.out
+*.cli.out

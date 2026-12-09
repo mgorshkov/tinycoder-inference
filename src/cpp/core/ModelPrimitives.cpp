@@ -381,11 +381,9 @@ namespace tinycoder {
 
     void Model::geluInPlace(float *x, uint32_t n) const {
         // GeLU approximation: 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))
-        constexpr float sqrt2OverPi = 0.7978845608028654f;// sqrt(2.0 / M_PI)
-        for (uint32_t i = 0; i < n; ++i) {
-            float x3 = x[i] * x[i] * x[i];
-            x[i] = 0.5f * x[i] * (1.0f + std::tanh(sqrt2OverPi * (x[i] + 0.044715f * x3)));
-        }
+        // SIMD exp/tanh: the scalar loop called std::tanh once per element and
+        // was a large share of the Gemma4 prefill (6.9M calls per pp16).
+        geluSIMD(x, n);
     }
 
     void Model::softcapInPlace(float *x, uint32_t n, float cap) {

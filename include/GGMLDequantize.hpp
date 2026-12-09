@@ -3856,11 +3856,135 @@ namespace tinycoder {
         /// @param x        Input vector (size >= numElements)
         /// @param numElements Number of elements to quantize (must be multiple of 256)
         /// @param out      Output Q8_K blocks (size numElements/256)
+        /// @brief Quantise seqLen independent rows to Q8_K, spread over the pool.
+        ///
+        /// Every row is independent, but the per-row callers ran this loop on the
+        /// calling thread -- 164 KB serially at ~2.3 GB/s, and it is issued once
+        /// per projected matrix per layer (~250 times per prefill).  Rows are the
+        /// natural parallel unit; `parallelForChunks` is used because
+        /// `parallelForSlab` serialises when the task count does not exceed the
+        /// thread count, which 16 tokens on 36 threads always hits.
+        /// @brief Enable/disable the parallel form of quantizeQ8KBatch.
+        ///
+        /// Spreading the per-token rows helps the gemma4 prefill (Nemotron
+        /// 82.4 -> 87.1 tok/s) but costs the deepseek2 path far more (GigaChat
+        /// 54.9 -> 45.1), whose per-token loop issues many small regions.  The
+        /// architecture is therefore decided once at load; TINYCODER_QPAR still
+        /// overrides for A/B.
+        static void setParallelQuantize(bool on) {
+            parallelQuantizeFlag().store(on, std::memory_order_relaxed);
+        }
+        static bool parallelQuantize() {
+            return parallelQuantizeFlag().load(std::memory_order_relaxed);
+        }
+
+        static void quantizeQ8KBatch(const float *x, uint32_t seqLen, uint32_t cols,
+                                     Q8KBlock *out) {
+            const uint32_t blocks = cols / 256;
+            if (seqLen <= 1) {
+                for (uint32_t s = 0; s < seqLen; ++s) {
+                    quantizeQ8K(x + static_cast<size_t>(s) * cols, cols,
+                                out + static_cast<size_t>(s) * blocks);
+                }
+                return;
+            }
+            // Rows are independent and write disjoint Q8KBlock spans, so this is
+            // safe to spread -- and worth it: it runs on the calling thread while
+            // every worker spins, and the profile attributed 15.5% of the run to
+            // that idle time.  A caller must not already be inside a parallel
+            // region.
+            const bool par = parallelQuantize();
+            if (par) {
+                ThreadPool::current().parallelForChunks(seqLen, [&](uint32_t s) {
+                    quantizeQ8K(x + static_cast<size_t>(s) * cols, cols,
+                                out + static_cast<size_t>(s) * blocks);
+                });
+                return;
+            }
+            for (uint32_t s = 0; s < seqLen; ++s) {
+                quantizeQ8K(x + static_cast<size_t>(s) * cols, cols,
+                            out + static_cast<size_t>(s) * blocks);
+            }
+        }
+
+        static std::atomic<bool> &parallelQuantizeFlag() {
+            static std::atomic<bool> f{false};
+            return f;
+        }
+
         static void quantizeQ8K(const float *x, uint32_t numElements,
                                 Q8KBlock *out) {
             static constexpr uint32_t BLOCK_SIZE = 256;
             uint32_t numBlocks = numElements / BLOCK_SIZE;
 
+#if defined(__AVX2__) && defined(__FMA__)
+            // Vectorised, bit-identical to the scalar loop below: same first-max
+            // selection, same round-half-away-from-zero, same 127 clamp and
+            // bsums.  The scalar form cost 0.31 ms per 16-token call, which for a
+            // medium matrix like attnO is more than the GEMM it feeds.
+            for (uint32_t b = 0; b < numBlocks; ++b) {
+                const float *xb = x + static_cast<uint64_t>(b) * BLOCK_SIZE;
+                Q8KBlock &blk = out[b];
+                __m256 vmax = _mm256_setzero_ps();
+                for (uint32_t j = 0; j < BLOCK_SIZE; j += 8) {
+                    const __m256 v = _mm256_loadu_ps(xb + j);
+                    vmax = _mm256_max_ps(vmax, _mm256_andnot_ps(
+                                                       _mm256_set1_ps(-0.0f), v));
+                }
+                alignas(32) float lane[8];
+                _mm256_store_ps(lane, vmax);
+                float amax = 0.0f;
+                for (int i = 0; i < 8; ++i) amax = std::max(amax, lane[i]);
+                if (amax == 0.0f) {
+                    blk.d = 0.0f;
+                    std::memset(blk.qs, 0, BLOCK_SIZE);
+                    std::memset(blk.bsums, 0, sizeof(blk.bsums));
+                    continue;
+                }
+                // First element whose |x| equals amax, matching `ax > amax`.
+                float maxv = 0.0f;
+                for (uint32_t j = 0; j < BLOCK_SIZE; ++j) {
+                    if (std::fabs(xb[j]) == amax) {
+                        maxv = xb[j];
+                        break;
+                    }
+                }
+                const float iscale = -127.0f / maxv;
+                const __m256 vi = _mm256_set1_ps(iscale);
+                const __m256 half = _mm256_set1_ps(0.5f);
+                const __m256 signMask = _mm256_set1_ps(-0.0f);
+                // One 8-byte store per 8 elements instead of 8 scalar byte
+                // stores: the scalar form ran at 1.9 GB/s against the ~28 GB/s
+                // the same bytes allow.  _mm_packs_epi32 keeps order here because
+                // both halves are consumed as a single 128-bit value.
+                const __m256i max127 = _mm256_set1_epi32(127);
+                int32_t sums[16];
+                for (int g = 0; g < 16; ++g) sums[g] = 0;
+                for (uint32_t j = 0; j < BLOCK_SIZE; j += 8) {
+                    const __m256 v = _mm256_mul_ps(vi, _mm256_loadu_ps(xb + j));
+                    const __m256 adj = _mm256_add_ps(
+                            v, _mm256_or_ps(half, _mm256_and_ps(v, signMask)));
+                    const __m256i q = _mm256_min_epi32(
+                            _mm256_cvttps_epi32(adj), max127);
+                    const __m128i p16 = _mm_packs_epi32(
+                            _mm256_castsi256_si128(q),
+                            _mm256_extracti128_si256(q, 1));
+                    _mm_storel_epi64(
+                            reinterpret_cast<__m128i *>(blk.qs + j),
+                            _mm_packs_epi16(p16, p16));
+                    alignas(16) int16_t sv[8];
+                    _mm_store_si128(reinterpret_cast<__m128i *>(sv), p16);
+                    const uint32_t g = j / 16;
+                    sums[g] += sv[0] + sv[1] + sv[2] + sv[3] + sv[4] + sv[5] +
+                               sv[6] + sv[7];
+                }
+                for (int g = 0; g < 16; ++g) {
+                    blk.bsums[g] = static_cast<int16_t>(sums[g]);
+                }
+                blk.d = 1.0f / iscale;
+            }
+            return;
+#endif
             for (uint32_t b = 0; b < numBlocks; ++b) {
                 const float *xb = x + static_cast<uint64_t>(b) * BLOCK_SIZE;
                 Q8KBlock &blk = out[b];

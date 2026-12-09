@@ -90,7 +90,7 @@ protected:
 
 /// @brief The chat-formatted Paris prompt (the failing generation in the bug
 /// report: 40 prompt tokens).
-static std::string parisChatPrompt() {
+[[maybe_unused]] static std::string parisChatPrompt() {
     return SharedTestEnv::model->formatChat(
             {{"system", "You are TinyCoder, an AI coding assistant. Be concise."},
              {"user", "What is the capital of France?"}},
@@ -121,8 +121,8 @@ static tinycoder::Array<float> lastLogitRow(tinycoder::Array<float> logits) {
 /// @brief Run one forward pass with the GPU engine explicitly enabled or
 /// disabled via $TINYCODER_GPU, returning ONLY the last token's logits.
 /// Clears BOTH KV caches first (fresh-session semantics).
-static tinycoder::Array<float> forwardLastLogits(const std::vector<int32_t> &tokens,
-                                                 bool wantGpu) {
+[[maybe_unused]] static tinycoder::Array<float> forwardLastLogits(const std::vector<int32_t> &tokens,
+                                                                  bool wantGpu) {
     if (wantGpu) {
         setenv("TINYCODER_GPU", "1", 1);
     } else {
@@ -148,8 +148,8 @@ static std::vector<std::pair<float, int32_t>> topN(const tinycoder::Array<float>
     return v;
 }
 
-static void printTop(tinycoder::Tokenizer &tok, const std::string &label,
-                     const tinycoder::Array<float> &logits, size_t n) {
+[[maybe_unused]] static void printTop(tinycoder::Tokenizer &tok, const std::string &label,
+                                      const tinycoder::Array<float> &logits, size_t n) {
     std::cout << "  " << label << ":";
     auto top = topN(logits, n);
     for (const auto &kv: top) {
@@ -160,8 +160,8 @@ static void printTop(tinycoder::Tokenizer &tok, const std::string &label,
     std::cout << std::endl;
 }
 
-static void printTopPairs(tinycoder::Tokenizer &tok, const std::string &label,
-                          const std::vector<std::pair<float, int32_t>> &top) {
+[[maybe_unused]] static void printTopPairs(tinycoder::Tokenizer &tok, const std::string &label,
+                                           const std::vector<std::pair<float, int32_t>> &top) {
     std::cout << "  " << label << ":";
     for (const auto &kv: top) {
         std::string text = tok.decodeToken(kv.second);

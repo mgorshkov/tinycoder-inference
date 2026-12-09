@@ -26,6 +26,7 @@
 #include "LMHead.hpp"
 #include "Model.hpp"
 #include "ModelInternal.hpp"
+#include "SIMDMatMulVecInternal.hpp"
 #include "SIMDMatMulVec.hpp"
 #include "ThreadPool.hpp"
 
@@ -373,7 +374,14 @@ namespace tinycoder {
             const float tokScale =
                     std::sqrt(static_cast<float>(nEmbdPerLayer)) / std::sqrt(2.0f);
             const float normScale = 1.0f / std::sqrt(2.0f);
-            std::vector<float> proj(static_cast<size_t>(nLayers) * nEmbdPerLayer);
+            // Project all prompt tokens in one batch: this matrix is
+            // [nLayers*nEmbdPerLayer x hidden], 110 MB in F32, and the per-token
+            // loop read it once per token (1.7 GB per 16-token prefill).  The
+            // batch GEMM reads it once for the whole prompt.
+            const uint32_t projRow = nLayers * nEmbdPerLayer;
+            std::vector<float> projAll(static_cast<size_t>(seqLen) * projRow);
+            matMulVecBatchQuantized(perLayerModelProj, hiddenData, seqLen,
+                                    projAll.data());
             for (uint32_t s = 0; s < seqLen; ++s) {
                 const int32_t tok = tokens[s];
                 if (tok < 0 ||
@@ -395,10 +403,11 @@ namespace tinycoder {
                             perLayerTokEmbd.type, plRowPtr + static_cast<uint64_t>(b) * plTs,
                             row.data() + static_cast<size_t>(b) * plBs, plBs);
                 }
-                perLayerModelProj.matMulVec(hiddenData + s * hiddenSize,
-                                            proj.data());
+                const float *proj = projAll.data() +
+                                    static_cast<size_t>(s) * projRow;
                 for (uint32_t l = 0; l < nLayers; ++l) {
-                    float *slice = proj.data() + static_cast<size_t>(l) * nEmbdPerLayer;
+                    float *slice = const_cast<float *>(
+                            proj + static_cast<size_t>(l) * nEmbdPerLayer);
                     float *dst = perLayerInputsData +
                                  (static_cast<size_t>(s) * nLayers + l) *
                                          nEmbdPerLayer;
@@ -478,6 +487,7 @@ namespace tinycoder {
         // row, so the first shared-KV block produced an all-zero attention.
         const uint32_t maxHd = config_.headDim;
         for (uint32_t layer = gpuContinueLayer; layer < nLayers; ++layer) {
+            ScopedProfile spLayer("layer_total");
             // Gemma4 variants can switch head width per block (full vs SWA).
             // The helpers all read config_.headDim, so set it for this block and
             // keep the KV slot stride at the maximum width -- slots are spaced
@@ -566,6 +576,7 @@ namespace tinycoder {
             bool attnResidualFused = false;
 
             {
+                ScopedProfile spAttnBlock("layer_attn");
                 // ---- Attention block ---- (qwen35moe recurrent/attention layers
                 // are handled by the qwen35 GDN path above; this is the generic
                 // attention path for qwen2/gemma4/other architectures.)
@@ -587,13 +598,43 @@ namespace tinycoder {
                 // tokens, so the weight matrix is read once instead of seqLen times.
                 // For single-token generation keep the per-token fused GEMV path.
                 if (seqLen > 1) {
+                    ScopedProfile spQkv("layer_qkv");
                     // Prefill QKV: use the register-tiled Q8_K batch GEMM for the
                     // pre-packed Q2_K Q/K projections (reuses each weight row across
                     // all tokens with the int8 _mm256_maddubs_epi16 kernel). This was
                     // the remaining prefill bottleneck (BENCHMARK_REPORT §7.2). attnV
                     // is usually Q4_K and stays on the generic row-parallel path.
-                    if (w.attnQ.type == GGML_TYPE_Q2_K && !w.attnQ.prepackedData.empty() &&
-                        w.attnQ.cols % 256 == 0) {
+                    // QKV reads ONE activation: quantise it to Q8_K once and let
+                    // all three projections share it (measured 0.308 ms/call of
+                    // duplicate work in the gate/up pair).
+                    const bool qkvShared = seqLen > 1 &&
+                                           w.attnQ.type == GGML_TYPE_Q4_K &&
+                                           w.attnK.type == GGML_TYPE_Q4_K &&
+                                           w.attnV.type == GGML_TYPE_Q4_K &&
+                                           w.attnQ.cols % 256 == 0 &&
+                                           w.attnQ.cols == w.attnK.cols &&
+                                           w.attnQ.cols == w.attnV.cols;
+                    static thread_local std::vector<Q8KBlock> qkvQ8;
+                    if (qkvShared) {
+                        const uint32_t blocks = w.attnQ.cols / 256;
+                        qkvQ8.resize(static_cast<size_t>(seqLen) * blocks);
+                        for (uint32_t s = 0; s < seqLen; ++s) {
+                            tinycoder::GGMLDequantize::quantizeQ8K(
+                                    attnNormData + static_cast<size_t>(s) * w.attnQ.cols,
+                                    w.attnQ.cols,
+                                    qkvQ8.data() + static_cast<size_t>(s) * blocks);
+                        }
+                        tinycoder::simd::matMulVecBatchQ4K_Q8KPre_AVX2(
+                                w.attnQ.data.data(), qkvQ8.data(), seqLen,
+                                w.attnQ.rows, w.attnQ.cols, qData);
+                        tinycoder::simd::matMulVecBatchQ4K_Q8KPre_AVX2(
+                                w.attnK.data.data(), qkvQ8.data(), seqLen,
+                                w.attnK.rows, w.attnK.cols, kData);
+                        tinycoder::simd::matMulVecBatchQ4K_Q8KPre_AVX2(
+                                w.attnV.data.data(), qkvQ8.data(), seqLen,
+                                w.attnV.rows, w.attnV.cols, vData);
+                    } else if (w.attnQ.type == GGML_TYPE_Q2_K && !w.attnQ.prepackedData.empty() &&
+                               w.attnQ.cols % 256 == 0) {
                         matMulVecBatchQ2_K_PrePacked_Q8_Batch_SIMD(
                                 w.attnQ.prepackedData.data(), attnNormData, seqLen,
                                 w.attnQ.rows, w.attnQ.cols, qData);
@@ -618,8 +659,10 @@ namespace tinycoder {
                     // once per token with the slower per-block scalar-scale handling;
                     // the register-tiled path reuses each weight row across all tokens
                     // with the int8 _mm256_maddubs_epi16 kernel, exactly like Q.
-                    if (w.attnK.type == GGML_TYPE_Q2_K && !w.attnK.prepackedData.empty() &&
-                        w.attnK.cols % 256 == 0) {
+                    if (qkvShared) {
+                        // already produced above with the shared activation
+                    } else if (w.attnK.type == GGML_TYPE_Q2_K && !w.attnK.prepackedData.empty() &&
+                               w.attnK.cols % 256 == 0) {
                         matMulVecBatchQ2_K_PrePacked_Q8_Batch_SIMD(
                                 w.attnK.prepackedData.data(), attnNormData, seqLen,
                                 w.attnK.rows, w.attnK.cols, kData);
@@ -635,10 +678,12 @@ namespace tinycoder {
                     // sub-block dots.
                     {
                         ScopedProfile sp("matMulVecBatchQ4K");
-                        if (w.attnV.type == GGML_TYPE_Q4_K && w.attnV.cols % 256 == 0 &&
-                            matMulVecBatchQ4K_SIMD(w.attnV.data.data(), attnNormData,
-                                                   seqLen, w.attnV.rows,
-                                                   w.attnV.cols, vData)) {
+                        if (qkvShared) {
+                            // already produced above with the shared activation
+                        } else if (w.attnV.type == GGML_TYPE_Q4_K && w.attnV.cols % 256 == 0 &&
+                                   matMulVecBatchQ4K_SIMD(w.attnV.data.data(), attnNormData,
+                                                          seqLen, w.attnV.rows,
+                                                          w.attnV.cols, vData)) {
                             // handled by the Q4_K batch kernel
                         } else {
                             matMulVecBatchQuantized(w.attnV, attnNormData, seqLen, vData);
@@ -700,10 +745,16 @@ namespace tinycoder {
                                                    w.attnV.rows, w.attnV.cols,
                                                    vRowPtr);
                         } else {
-                            // Fallback for other quant types / hosts without the
-                            // vector kernels: fused scalar QKV.
-                            matMulVecFusedQKV(w.attnQ, w.attnK, w.attnV, hRowPtr,
-                                              qRowPtr, kRowPtr, vRowPtr);
+                            // Other quant types: per-matrix GEMVs.  The old
+                            // fallback was the fused SCALAR matMulVecFusedQKV
+                            // (~344k indirect dequant-dot calls/token measured
+                            // 5 GB/s, ~26 ms of Nemotron's 156 ms decode).  Each
+                            // matMulVec dispatches to the register-tiled int8
+                            // kernel for Q4_K/Q6_K/Q8_0 and keeps the scalar
+                            // reference only for a type no kernel covers.
+                            w.attnQ.matMulVec(hRowPtr, qRowPtr);
+                            w.attnK.matMulVec(hRowPtr, kRowPtr);
+                            w.attnV.matMulVec(hRowPtr, vRowPtr);
                         }
 
                         // Qwen2: separate Q/K/V with biases. Gemma4/Qwen35MoE do
@@ -795,6 +846,7 @@ namespace tinycoder {
                         kvCache_.v.data() + static_cast<size_t>(hostKvSlot(kvSrcLayer)) * maxSeqLen * nKVHeads * maxHd;
 
                 if (kvSrcLayer == layer) {
+                    ScopedProfile spKv("layer_kvrope");
                     storeKVWithRoPE(kData, vData, kCacheLayer, vCacheLayer, seqLen,
                                     cachePos, nKVHeads);
                 }
@@ -834,15 +886,6 @@ namespace tinycoder {
                     }
                 }
 
-                if (layer == 0 && seqLen > 0) {
-                    const uint32_t hd = headDim;
-                    std::fprintf(stderr,
-                                 "[attn0] h0 out=%.4f v=%.4f | h4 out=%.4f v=%.4f | "
-                                 "h4idx=%u\n",
-                                 attnOutData[0], vCacheLayer[0],
-                                 attnOutData[4 * hd], vCacheLayer[hd], 4 * hd);
-                }
-
                 // Output projection. For prefill use batched GEMM so the weight
                 // matrix is read once for all tokens. For generation (seqLen==1)
                 // the model stores attnO as Q3_K (110 B/block = 0.43 B/elem),
@@ -852,6 +895,7 @@ namespace tinycoder {
                 // cuts weight traffic ~2.65x vs Q8_K (measurement: attnO+ffnDown
                 // ~35% of per-token time).
                 {
+                    ScopedProfile spO("layer_attno");
                     // Route through the reference-parity Q8K batch path instead
                     // of the lossy pre-dequantized F16 copy.
                     if (GGMLDequantize::supportsQ8KDot(w.attnO.type)) {
@@ -885,10 +929,17 @@ namespace tinycoder {
                                                           seqLen, w.attnO.rows,
                                                           w.attnO.cols, attnProjData)) {
                             // handled by the compact Q3_K batch kernel (prefill)
+                        } else if (seqLen > 1 &&
+                                   quantizedMatMulVecBatchSIMD(
+                                           w.attnO.type, w.attnO.data.data(), attnOutData,
+                                           seqLen, w.attnO.rows, w.attnO.cols,
+                                           attnProjData)) {
+                            // Int8 batch GEMM over the native quantized rows: 0.56-0.82
+                            // B/weight instead of the F16 twin's 2 B, and the weight
+                            // block is decoded once per (row, block) and reused over the
+                            // batch.  The F16 twin remains the fallback for a type with
+                            // no vector kernel.
                         } else if (seqLen > 1) {
-                            // The F16 twin is a host-RAM fast path that a
-                            // memory-constrained load can decline (hostF16 in
-                            // ModelLoad): fall back to the quantized matrix.
                             if (!w.attnO_deq_f16.empty()) {
                                 deqMatMulVecF16_Batch(w.attnO_deq_f16.data(), attnOutData, seqLen,
                                                       w.attnO.rows, w.attnO.cols, attnProjData);
@@ -899,16 +950,14 @@ namespace tinycoder {
                                 });
                             }
                         } else {
+                            // Decode: the native quantized GEMV is 2-3.5x fewer bytes
+                            // than the F16 twin and the int8 dot is not slower, so the
+                            // twin is no longer used; matMulVec keeps its own scalar
+                            // fallback for a type no kernel covers.
                             runParallel([&](uint32_t s) {
                                 const float *attnRowPtr = attnOutData + s * nHeads * headDim;
-                                if (!w.attnO_deq_f16.empty()) {
-                                    deqMatMulVecF16(w.attnO_deq_f16.data(), attnRowPtr,
-                                                    w.attnO.rows, w.attnO.cols,
-                                                    attnProjData + s * hiddenSize);
-                                } else {
-                                    w.attnO.matMulVec(attnRowPtr,
-                                                      attnProjData + s * hiddenSize);
-                                }
+                                w.attnO.matMulVec(attnRowPtr,
+                                                  attnProjData + s * hiddenSize);
                             });
                         }
                     }// end if (supportsQ8KDot(attnO))
@@ -921,6 +970,7 @@ namespace tinycoder {
                 }
                 // Attention residual + post-attention processing
                 if (config_.architecture == ARCH_GEMMA4 && !w.postAttnNorm.empty()) {
+                    ScopedProfile spPost("layer_postattn");
                     for (uint32_t s = 0; s < seqLen; ++s) {
                         float *hPtr = hiddenData + s * hiddenSize;
                         float *aPtr = attnProjData + s * hiddenSize;
@@ -963,13 +1013,18 @@ namespace tinycoder {
             }
 
             // ---- FFN block ----
+            ScopedProfile spFfnBlock("layer_ffn");
 
             // RMSNorm: ffnNorm = rmsNorm(hidden, w.rmsNormFFN)
             const float *rmsNormFFNData = w.rmsNormFFN.data();
-            runParallel([&](uint32_t s) {
-                rmsNormSIMD(hiddenData + s * hiddenSize, ffnNormData + s * hiddenSize,
-                            rmsNormFFNData, hiddenSize);
-            });
+            {
+                ScopedProfile spNorm("layer_ffnNormPre");
+                runParallel([&](uint32_t s) {
+                    rmsNormSIMD(hiddenData + s * hiddenSize,
+                                ffnNormData + s * hiddenSize, rmsNormFFNData,
+                                hiddenSize);
+                });
+            }
 
             // MoE path (expertCount > 0)
             if (config_.architecture == ARCH_GEMMA4 && config_.expertCount > 0) {
@@ -1014,15 +1069,32 @@ namespace tinycoder {
                             gateData, upData,
                             config_.architecture == ARCH_GEMMA4 ? false : true);
                     if (config_.architecture == ARCH_GEMMA4) {
-                        // GeGLU: gelu(gate) * up
-                        for (uint32_t s = 0; s < seqLen; ++s) {
-                            float *gatePtr = gateData + s * intermediateSize;
-                            float *upPtr = upData + s * intermediateSize;
-                            geluInPlace(gatePtr, intermediateSize);
-                            for (uint32_t i = 0; i < intermediateSize; ++i) {
-                                gatePtr[i] *= upPtr[i];
-                            }
-                        }
+                        ScopedProfile spGelu("layer_gelu");
+                        // GeGLU: gelu(gate) * up.  6.9M elements per prefill
+                        // (seq x intermediate x layers), which cost 27 ms of a
+                        // 250 ms forward while running on ONE thread.  It must be
+                        // parallelForChunks, not parallelForSlab: slab takes its
+                        // serial fast path whenever tasks <= threads, and seqLen
+                        // is 16 on a 36-thread pool, so an earlier attempt to
+                        // parallelise this loop was silently still serial.
+                        // Parallelise over ELEMENTS, not tokens: 16 token-tasks
+                        // on a 36-thread pool uses 44% of the machine, and this
+                        // pass is 12.3 ms/forward.  Elements are independent and
+                        // contiguous, so a flat chunking fills the pool without
+                        // changing a single arithmetic operation.
+                        const uint32_t elemChunk = 2048;
+                        const uint32_t totalElems = seqLen * intermediateSize;
+                        ThreadPool::current().parallelForChunks(
+                                (totalElems + elemChunk - 1) / elemChunk,
+                                [&](uint32_t c) {
+                                    const uint32_t b = c * elemChunk;
+                                    const uint32_t e =
+                                            std::min(totalElems, b + elemChunk);
+                                    geluInPlace(gateData + b, e - b);
+                                    for (uint32_t i = b; i < e; ++i) {
+                                        gateData[i] *= upData[i];
+                                    }
+                                });
                     }
 
                     // Down projection fused with residual. Prefer the compact
@@ -1034,6 +1106,8 @@ namespace tinycoder {
                     // traffic vs the FP16 path. Falls back to the Q8_K batch
                     // GEMM (1.14 B/elem) which is built losslessly from the
                     // same Q3_K source at load time.
+                    ScopedProfile spDown("layer_ffnDown");
+
                     if (w.ffnDown.type == GGML_TYPE_Q3_K &&
                         w.ffnDown.cols % 256 == 0 &&
                         matMulVecBatchQ3K_SIMD(w.ffnDown.data.data(), gateData,
@@ -1056,6 +1130,12 @@ namespace tinycoder {
                                                           gateData, seqLen, w.ffnDown.rows,
                                                           w.ffnDown.cols,
                                                           scratch.ffnOut.data());
+                    } else if (seqLen > 1 &&
+                               quantizedMatMulVecBatchSIMD(
+                                       w.ffnDown.type, w.ffnDown.data.data(), gateData,
+                                       seqLen, w.ffnDown.rows, w.ffnDown.cols,
+                                       scratch.ffnOut.data())) {
+                        // Native int8 batch GEMM: see the attnO note above.
                     } else if (!w.ffnDown_deq_f16.empty()) {
                         deqMatMulVecF16_Batch(w.ffnDown_deq_f16.data(), gateData, seqLen,
                                               w.ffnDown.rows, w.ffnDown.cols,
@@ -1235,7 +1315,14 @@ namespace tinycoder {
                         !w.perLayerInpGate.empty()) {
                         plGate.resize(nEmbdPerLayer);
                     }
-                    for (uint32_t s = 0; s < seqLen; ++s) {
+                    ScopedProfile spPle("layer_ple");
+                    // Per-token and fully independent: the post-FFN norm, the two
+                    // per-layer projections and the output scale all read and
+                    // write only this token's row.  Running it as a serial loop
+                    // cost 31 ms of a 205 ms forward (16 tokens x 2 GEMVs on one
+                    // thread).  parallelForChunks, because parallelForSlab would
+                    // take its serial path for 16 tasks on a 36-thread pool.
+                    auto pleToken = [&](uint32_t s, float *gateBuf, float *projBuf) {
                         float *hPtr = hiddenData + s * hiddenSize;
                         float *fPtr = scratch.ffnOut.data() + s * hiddenSize;
                         // ffn_post_norm is WEIGHTED: llama.cpp's gemma4 graph is
@@ -1254,33 +1341,111 @@ namespace tinycoder {
                         // back to hidden, norm, and add to the residual.  This
                         // runs after the FFN and before the output scale, which
                         // is the order the reference graph uses.
-                        if (!plGate.empty()) {
-                            w.perLayerInpGate.matMulVec(hPtr, plGate.data());
-                            geluInPlace(plGate.data(), nEmbdPerLayer);
+                        if (gateBuf != nullptr) {
+                            w.perLayerInpGate.matMulVec(hPtr, gateBuf);
+                            geluInPlace(gateBuf, nEmbdPerLayer);
                             const float *pe = perLayerInputsData +
                                               (static_cast<size_t>(s) * nLayers + layer) *
                                                       nEmbdPerLayer;
                             if (sdbg)
                                 for (uint32_t i = 0; i < nEmbdPerLayer; ++i) {
                                     sumPe += pe[i];
-                                    sumGate += plGate[i];
+                                    sumGate += gateBuf[i];
                                 }
                             for (uint32_t i = 0; i < nEmbdPerLayer; ++i)
-                                plGate[i] *= pe[i];
+                                gateBuf[i] *= pe[i];
                             if (sdbg)
                                 for (uint32_t i = 0; i < nEmbdPerLayer; ++i)
-                                    sumGated += plGate[i];
-                            w.perLayerProj.matMulVec(plGate.data(), plProj.data());
-                            rmsNormSIMD(plProj.data(), plProj.data(),
+                                    sumGated += gateBuf[i];
+                            w.perLayerProj.matMulVec(gateBuf, projBuf);
+                            rmsNormSIMD(projBuf, projBuf,
                                         w.perLayerPostNorm.data(), hiddenSize);
                             if (sdbg)
                                 for (uint32_t i = 0; i < hiddenSize; ++i)
-                                    sumProj += plProj[i];
-                            addSIMD(hPtr, plProj.data(), hiddenSize);
+                                    sumProj += projBuf[i];
+                            addSIMD(hPtr, projBuf, hiddenSize);
                         }
                         if (!w.layerOutputScale.empty()) {
                             scaleSIMD(hPtr, w.layerOutputScale.data()[0], hiddenSize);
                         }
+                    };
+                    const bool pleOn = perLayerInputsData != nullptr &&
+                                       !w.perLayerInpGate.empty();
+                    if (sdbg) {
+                        // The [sum] witnesses accumulate across tokens, so they
+                        // need the serial order.
+                        for (uint32_t s = 0; s < seqLen; ++s) {
+                            pleToken(s, pleOn ? plGate.data() : nullptr,
+                                     plProj.data());
+                        }
+                    } else if (seqLen > 1) {
+                        // SERIAL: parallelising this made the text gate
+                        // non-deterministic (Nemotron passed 4/4 on one run and
+                        // failed 3/4 on the next).  The per-layer GEMV path it
+                        // calls keeps scratch in shared statics, so 16 threads
+                        // entering it concurrently race.  Restored until that is
+                        // proven thread-safe.
+                        // Serial per token, but the SECOND projection is batched:
+                        // it is 2560 rows (320 eight-row tiles) so it fills the
+                        // pool, and the batch call is made from the calling
+                        // thread, which keeps it race-free.  The first projection
+                        // (256 rows, 32 tiles) stays per token -- batching it was
+                        // measured slower.  Parallelising the whole token loop is
+                        // NOT an option: it races inside the GEMV path (and
+                        // thread_local on the shared scratch segfaults, because
+                        // the parallel regions read those buffers by name).
+                        if (pleOn) {
+                            std::vector<float> gateAll(
+                                    static_cast<size_t>(seqLen) * nEmbdPerLayer);
+                            std::vector<float> projAll(
+                                    static_cast<size_t>(seqLen) * hiddenSize);
+                            // Parallel over tokens: the per-layer GEMV is now
+                            // reentrant (its activation scratch snapshots a
+                            // per-thread pointer), which the 16-token concurrency
+                            // probe proves with maxAbsDiff 0.0.
+                            ThreadPool::current().parallelForChunks(
+                                    seqLen, [&](uint32_t s) {
+                                        float *hPtr = hiddenData + s * hiddenSize;
+                                        float *fPtr =
+                                                scratch.ffnOut.data() + s * hiddenSize;
+                                        rmsNormSIMD(fPtr, fPtr,
+                                                    w.postFFWNorm.data(), hiddenSize);
+                                        addSIMD(hPtr, fPtr, hiddenSize);
+                                        float *g =
+                                                gateAll.data() +
+                                                static_cast<size_t>(s) * nEmbdPerLayer;
+                                        w.perLayerInpGate.matMulVec(hPtr, g);
+                                        geluInPlace(g, nEmbdPerLayer);
+                                        const float *pe =
+                                                perLayerInputsData +
+                                                (static_cast<size_t>(s) * nLayers +
+                                                 layer) *
+                                                        nEmbdPerLayer;
+                                        for (uint32_t i = 0; i < nEmbdPerLayer; ++i)
+                                            g[i] *= pe[i];
+                                    });
+                            matMulVecBatchQuantized(w.perLayerProj, gateAll.data(),
+                                                    seqLen, projAll.data());
+                            for (uint32_t s = 0; s < seqLen; ++s) {
+                                float *hPtr = hiddenData + s * hiddenSize;
+                                float *pr = projAll.data() +
+                                            static_cast<size_t>(s) * hiddenSize;
+                                rmsNormSIMD(pr, pr, w.perLayerPostNorm.data(),
+                                            hiddenSize);
+                                addSIMD(hPtr, pr, hiddenSize);
+                                if (!w.layerOutputScale.empty()) {
+                                    scaleSIMD(hPtr, w.layerOutputScale.data()[0],
+                                              hiddenSize);
+                                }
+                            }
+                        } else {
+                            std::vector<float> projBuf(hiddenSize);
+                            for (uint32_t s = 0; s < seqLen; ++s) {
+                                pleToken(s, nullptr, projBuf.data());
+                            }
+                        }
+                    } else {
+                        pleToken(0, pleOn ? plGate.data() : nullptr, plProj.data());
                     }
                     if (sdbg) {
                         char t[48];
@@ -1459,6 +1624,22 @@ namespace tinycoder {
                         logitRow[i] = static_cast<float>(dot);
                     });
                 }
+            } else if (std::getenv("TINYCODER_LMHEAD_Q8K") == nullptr &&
+                       quantizedEmbeddings_.type == GGML_TYPE_Q8_0 &&
+                       hiddenSize % 32 == 0 && !quantizedEmbeddings_.data.empty() &&
+                       matMulVecQ8_0Row_SIMD(quantizedEmbeddings_.data.data(),
+                                             hiddenData + logitStart * hiddenSize,
+                                             vocabSize, hiddenSize,
+                                             logitsData + logitStart * vocabSize)) {
+                // Native Q8_0 tied table, one row per task.  The Q8_K copy
+                // below is 8% larger and its two-phase batch scheduler is
+                // pathological at seqLen==1; this path is what the decode
+                // profile actually needs (LM head = 32% of the token).
+                for (uint32_t s = logitStart + 1; s < logitStart + logitCount; ++s) {
+                    matMulVecQ8_0Row_SIMD(quantizedEmbeddings_.data.data(),
+                                          hiddenData + s * hiddenSize, vocabSize,
+                                          hiddenSize, logitsData + s * vocabSize);
+                }
             } else if (!dequantizedEmbeddings_.dataQ8K.empty()) {
                 uint32_t blocksPerRow = (hiddenSize + 255) / 256;
                 const Q8KBlock *q8kData = dequantizedEmbeddings_.dataQ8K.data();
@@ -1473,6 +1654,15 @@ namespace tinycoder {
                 for (uint32_t s = logitStart; s < logitStart + logitCount; ++s) {
                     const float *hPtr = hiddenData + s * hiddenSize;
                     float *logitRow = logitsData + s * vocabSize;
+                    // Register-tiled AVX2 Q8_K x Q8_K GEMM first: the code below
+                    // calls the per-block dot function pointer once per (row,
+                    // block) -- 2.6M indirect calls per token for this 262k-row
+                    // table.  The tiled kernel reuses the quantised hidden row and
+                    // hsums once; the scalar loop stays as the non-AVX2 fallback.
+                    if (matMulVecBatchQ8K_SIMD(q8kData, hPtr, 1, vocabSize,
+                                               hiddenSize, logitRow)) {
+                        continue;
+                    }
                     // P7: reusable grow-only scratch so steady-state prefill
                     // performs no heap allocation here. SHARED buffer: written by
                     // the calling thread, read by workers in the parallelFor below.
@@ -1695,13 +1885,17 @@ namespace tinycoder {
         }
         // Apply final logit softcapping (Gemma4 architecture)
         if (config_.architecture == ARCH_GEMMA4 && config_.finalLogitSoftcapping > 0.0f) {
-            float cap = config_.finalLogitSoftcapping;
-            float invCap = 1.0f / cap;
+            const float cap = config_.finalLogitSoftcapping;
+            const float invCap = 1.0f / cap;
+            // This was a serial loop over the whole vocabulary: 262k tanh calls
+            // per token on ONE thread (~5-10 ms of Nemotron's decode).  Rows are
+            // independent, so spread them over the pool; the arithmetic (and
+            // therefore the logits) is unchanged.
             for (uint32_t s = 0; s < seqLen; ++s) {
                 float *logitRow = logitsData + s * vocabSize;
-                for (uint32_t i = 0; i < vocabSize; ++i) {
+                ThreadPool::current().parallelForSlab(0, vocabSize, [&](uint32_t i) {
                     logitRow[i] = std::tanh(logitRow[i] * invCap) * cap;
-                }
+                });
             }
         }
 

@@ -73,7 +73,7 @@ option(ENABLE_CUDA "Enable CUDA GPU acceleration (default: ON when nvcc is avail
 #     produced a binary that died with SIGILL at startup -- including
 #     `tinycoder_bench --gpu`, which looked like a GPU problem.
 #   * ENABLE_AVX2 used to default OFF, so that same default build compiled
-#     SIMDMatMulVecAVX2.cpp into an empty TU (its body is one __AVX2__ guard) and
+#     src/cpp/core/simd/avx2/SIMDMatMulVecAVX2.cpp into an empty TU (its body is one __AVX2__ guard) and
 #     ran scalar matvec: correct, but several times slower on the CPU path, and
 #     not the configuration any published row was measured with.
 # -DENABLE_AVX2=... / -DENABLE_AVX512=... still force either way, for a
@@ -426,6 +426,11 @@ endif()
 # project also configures correctly when consumed via FetchContent.
 file(GLOB TINYCODER_CORE_SOURCES CONFIGURE_DEPENDS
     ${CMAKE_CURRENT_SOURCE_DIR}/src/cpp/core/*.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/cpp/core/simd/*.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/cpp/core/mulmat/*.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/cpp/core/simd/avx2/*.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/cpp/core/simd/avx512/*.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/cpp/core/simd/amx/*.cpp
 )
 
 # CUDA source files (only compiled when CUDA is enabled).
@@ -517,8 +522,8 @@ set(TINYCODER_HEADERS
 # ---- SIMD compile flags for the SIMD mat-vec kernels ----
 # The scalar implementations and runtime dispatch live in SIMDMatMulVec.cpp,
 # which is compiled WITHOUT SIMD ISA extensions. The AVX2 and AVX-512 kernels
-# live in their own translation units (SIMDMatMulVecAVX2.cpp /
-# SIMDMatMulVecAVX512.cpp) so that per-file flags can enable the required ISA
+# live in their own translation units (src/cpp/core/simd/avx2/SIMDMatMulVecAVX2*.cpp /
+# src/cpp/core/simd/avx512/SIMDMatMulVecAVX512.cpp) so that per-file flags can enable the required ISA
 # without forcing AVX/AVX-512/AMX code generation onto the rest of the codebase.
 # Each kernel file uses #ifdef guards so it compiles to an empty TU when the
 # corresponding ISA is disabled.
@@ -538,7 +543,12 @@ if(TINYCODER_COOP_QUANTIZE)
 endif()
 if(SIMD_MATMUL_AVX2_FLAGS)
     set_source_files_properties(
-        ${CMAKE_CURRENT_SOURCE_DIR}/src/cpp/core/SIMDMatMulVecAVX2.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/cpp/core/simd/avx2/SIMDMatMulVecAVX2.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/cpp/core/simd/avx2/SIMDMatMulVecAVX2Batch.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/cpp/core/simd/avx2/SIMDMatMulVecAVX2BatchK.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/cpp/core/simd/avx2/SIMDMatMulVecAVX2Ffn.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/cpp/core/simd/avx2/SIMDMatMulVecAVX2Grouped.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/cpp/core/simd/avx2/SIMDMatMulVecAVX2X8.cpp
         PROPERTIES
         COMPILE_FLAGS "${SIMD_MATMUL_AVX2_FLAGS}"
     )
@@ -580,7 +590,7 @@ if(ENABLE_AVX512 AND ENABLE_AVX512_VBMI2)
 endif()
 if(SIMD_MATMUL_AVX512_FLAGS)
     set_source_files_properties(
-        ${CMAKE_CURRENT_SOURCE_DIR}/src/cpp/core/SIMDMatMulVecAVX512.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/cpp/core/simd/avx512/SIMDMatMulVecAVX512.cpp
         PROPERTIES
         COMPILE_FLAGS "${SIMD_MATMUL_AVX512_FLAGS}"
     )
@@ -718,6 +728,17 @@ if(OpenMP_CXX_FOUND)
 endif()
 
 # Same path driven through Model::load/Model::generate (integration gate).
+add_executable(cpu_gemm_cold_bench tools/cpu_gemm_cold_bench.cpp)
+# Bit-exactness gate for the vectorised Q8_K activation quantiser: must report
+# 0 mismatched blocks against the scalar reference on adversarial data.
+add_executable(cpu_q8k_quantize_parity tools/cpu/q8k_quantize_parity.cpp)
+target_link_libraries(cpu_q8k_quantize_parity PRIVATE tinycoder_core)
+target_link_libraries(cpu_gemm_cold_bench PRIVATE tinycoder_core)
+set_target_properties(cpu_gemm_cold_bench PROPERTIES
+    CXX_STANDARD 20
+    CXX_STANDARD_REQUIRED ON
+)
+
 add_executable(tinycoder_glm5_model tools/glm5_model_probe.cpp)
 target_link_libraries(tinycoder_glm5_model PRIVATE tinycoder_core)
 set_target_properties(tinycoder_glm5_model PROPERTIES

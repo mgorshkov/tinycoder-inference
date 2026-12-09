@@ -186,6 +186,26 @@ namespace tinycoder::detail {
     void matMulVecBatchQuantized(const QuantizedMatrix &W, const float *X,
                                  uint32_t seqLen, float *out);
 
+    /// @brief Batch dispatch into the register-tiled AVX2 int8 kernels.
+    /// Returns false when the type/shape has no vector kernel, so the caller
+    /// can keep its scalar reference path.
+    bool quantizedMatMulVecBatchSIMD(uint32_t type, const uint8_t *data,
+                                     const float *X, uint32_t seqLen,
+                                     uint32_t rows, uint32_t cols, float *out);
+
+    /// @brief Single-token GEMV over a raw GGUF row slice, without a copy.
+    void quantizedMatMulVecRaw(uint32_t type, const uint8_t *data, const float *x,
+                               uint32_t rows, uint32_t cols, float *out);
+
+    /// @brief Grouped GEMV over a 3-D quantized tensor: one dispatch for all
+    /// groups, each with its own activation row.  `out[g*rowsPer + r] =
+    /// dot(W[g][r], X + g*xStride)`.  Falls back to per-group raw GEMVs when
+    /// the type has no vector kernel.
+    void quantizedMatMulVecGrouped(uint32_t type, const uint8_t *W, const float *X,
+                                   uint32_t rowsPer, uint32_t cols, uint32_t nGroups,
+                                   uint32_t xStride, float *out,
+                                   const uint32_t *groupIdx = nullptr);
+
     /// @brief Batched fused gate+up matrix-matrix multiply (optionally fused SwiGLU).
     void matMulVecFusedGateUp_Batch(const QuantizedMatrix &gate,
                                     const QuantizedMatrix &up, const float *X,

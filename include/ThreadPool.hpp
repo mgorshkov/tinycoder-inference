@@ -166,6 +166,10 @@ namespace tinycoder {
         /// (e.g. the ~192-tile prefill batch kernels). Intended for workloads
         /// where every item is roughly equal cost, so the static partition is
         /// naturally load-balanced. P6 in plans/prefill_optimization_plan.md.
+        /// Run `nChunks` tasks across the pool even when nChunks <= threads.
+        void parallelForChunks(uint32_t nChunks,
+                               const std::function<void(uint32_t)> &func);
+
         void parallelForSlab(uint32_t start, uint32_t end,
                              const std::function<void(uint32_t)> &func);
 
@@ -232,6 +236,9 @@ namespace tinycoder {
         /// @brief Partition [start,end) into one contiguous slab per thread
         /// (workers + main). Workers get the first numWorkers_ slabs, the main
         /// thread the last. Shared by parallelForSlab and parallelForSlab2.
+        void parallelForSlabImpl(uint32_t start, uint32_t end,
+                                 const std::function<void(uint32_t)> &func,
+                                 bool forceParallel);
         void partitionSlabs(uint32_t start, uint32_t end);
 
         /// @brief Spin for a bounded number of iterations, then return false so
@@ -244,7 +251,17 @@ namespace tinycoder {
             // layer with <1 ms gaps); the old 4096 (~40 us) put workers to
             // sleep between calls and the wake latency showed up as a 2x
             // mean-vs-best spread at 36 threads.
-            constexpr int kSpinIterations = 131072;
+            // Spin budget before falling back to the condition variable.  Swept
+            // on Nemotron pp16: 1024 -> 19.3 tok/s, 4096 -> 55.8, 16384 -> 65.2,
+            // 131072 -> 74.7, 524288 -> 86.8, 2097152 -> 63.3.  Blocking is far
+            // more expensive than spinning here (the wake latency exceeds most
+            // regions), and past ~524288 the wasted issue slots start to cost
+            // more than the avoided sleep.  524288 is therefore the measured
+            // optimum, ~4x the previous value.
+            static const int kSpinIterations = [] {
+                const char *e = std::getenv("TINYCODER_SPIN");
+                return e != nullptr ? std::atoi(e) : 524288;
+            }();
             for (int i = 0; i < kSpinIterations; ++i) {
                 if (pred()) {
                     return true;
