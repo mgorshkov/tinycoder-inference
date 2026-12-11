@@ -730,6 +730,21 @@ if(OpenMP_CXX_FOUND)
     target_link_libraries(qwen4_load_probe PRIVATE OpenMP::OpenMP_CXX)
 endif()
 
+# Qwen4-35B-A3B device-GEMV parity: stages this checkpoint's real matrices
+# through launchQGemv and compares against the CPU GEMV, one quant type at a
+# time.  First GPU milestone for qwen4exp; GAP lines are types with no device
+# dispatcher yet (BF16 today), not passes.
+if(ENABLE_CUDA)
+    add_executable(qwen4_gpu_gemv_parity tools/qwen4_gpu_gemv_parity.cpp)
+    target_link_libraries(qwen4_gpu_gemv_parity PRIVATE tinycoder_core)
+    set_target_properties(qwen4_gpu_gemv_parity PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+    )
+    find_package(CUDAToolkit REQUIRED)
+    target_link_libraries(qwen4_gpu_gemv_parity PRIVATE CUDA::cudart)
+endif()
+
 # ---- GLM-5.3-Flash reference CPU path ----
 # `tools/glm5_forward_probe.cpp` is the verified glm5-next CPU forward (see
 # MODELS.md).  It is a normal engine binary so the gate does not have to
