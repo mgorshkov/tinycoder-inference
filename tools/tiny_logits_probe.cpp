@@ -69,8 +69,8 @@ int main(int argc, char **argv) {
     const char *modelPath = std::getenv("TINYCODER_MODEL_PATH");
     std::string prompt;
     std::string promptLabel;
-    std::vector<int32_t> idsPrompt;   // --ids-file: raw ids, no tokenizer
-    int seqGen = 0;                   // --seq-gen: decode-vs-prefill chain
+    std::vector<int32_t> idsPrompt;// --ids-file: raw ids, no tokenizer
+    int seqGen = 0;                // --seq-gen: decode-vs-prefill chain
     bool dumpTokens = false;
     uint32_t ctxRequest = 0;
     bool runGenerate = false;
@@ -228,8 +228,10 @@ int main(int argc, char **argv) {
             std::string esc;
             for (char c: chatPrompt) {
                 if (c == '\n') esc += "\\n";
-                else if (c == '\r') esc += "\\r";
-                else esc += c;
+                else if (c == '\r')
+                    esc += "\\r";
+                else
+                    esc += c;
             }
             printf("  formatChat prompt escaped: \"%s\"\n", esc.c_str());
             if (const char *po = std::getenv("TINYCODER_GEN_PROMPT_OUT");
@@ -307,9 +309,24 @@ int main(int argc, char **argv) {
         // a fresh batched prefill for every position it checks.
         auto top1 = [&](const tinycoder::Array<float> &l, float *outLogit,
                         int32_t *outId) {
-            const float *row = l.size() <= (size_t) vocabSize
-                                       ? l.data()
-                                       : l.data() + (l.size() - (size_t) vocabSize);
+            // Same row-selection rule as the main read: pick the populated row
+            // (the CPU fills row 0 of [seqLen, vocab]; the GPU returns [1, vocab]).
+            const size_t nRows = l.size() / (size_t) vocabSize;
+            size_t pr = 0;
+            {
+                float bm = -1.0f;
+                for (size_t r = 0; r < nRows; ++r) {
+                    const float *cand = l.data() + r * (size_t) vocabSize;
+                    float mx = 0.0f;
+                    for (int64_t k = 0; k < vocabSize; ++k)
+                        mx = std::max(mx, std::fabs(cand[k]));
+                    if (mx > bm) {
+                        bm = mx;
+                        pr = r;
+                    }
+                }
+            }
+            const float *row = l.data() + pr * (size_t) vocabSize;
             int best = -1;
             float bv = -1e30f;
             for (int64_t k = 0; k < vocabSize; ++k)
@@ -382,11 +399,43 @@ int main(int argc, char **argv) {
     // Shape normalization (see ModelGeneration.cpp:201-208): the CPU engine
     // returns [seqLen, vocabSize] (last row populated), the GPU engine returns
     // compact [1, vocabSize].
-    const float *lastRow = logits.size() <= (size_t) vocabSize
-                                   ? logits.data()
-                                   : logits.data() + (logits.size() - (size_t) vocabSize);
+    // Which row holds the prediction is not fixed: the CPU path fills row 0 of
+    // its [seqLen, vocab] result and the GPU path returns a compact [1, vocab].
+    // Picking the last row therefore read an all-zero row on the CPU and made
+    // every logit look like 0.0 -- use the row that is actually populated.
+    const size_t logitRows = logits.size() / (size_t) vocabSize;
+    size_t populatedRow = 0;
+    {
+        float bestMx = -1.0f;
+        for (size_t r = 0; r < logitRows; ++r) {
+            const float *row = logits.data() + r * (size_t) vocabSize;
+            float mx = 0.0f;
+            for (int64_t k = 0; k < vocabSize; ++k)
+                mx = std::max(mx, std::fabs(row[k]));
+            if (mx > bestMx) {
+                bestMx = mx;
+                populatedRow = r;
+            }
+        }
+        fprintf(stderr, "  populated row: %zu of %zu\n", populatedRow, logitRows);
+    }
+    const float *lastRow = logits.data() + populatedRow * (size_t) vocabSize;
     printf("  logits array size=%zu (stride=vocab=%lld)\n", logits.size(),
            (long long) vocabSize);
+    // Which rows does the engine actually populate?  A [seqLen, vocab] result
+    // with only one row written is the difference between "the model produced
+    // nothing" and "this probe read the wrong row"; the norms say which.
+    {
+        const size_t rows = logits.size() / (size_t) vocabSize;
+        for (size_t r = 0; r < rows; ++r) {
+            const float *row = logits.data() + r * (size_t) vocabSize;
+            float mx = 0.0f;
+            for (int64_t k = 0; k < vocabSize; ++k)
+                mx = std::max(mx, std::fabs(row[k]));
+            if (rows <= 8 || r < 4 || r + 4 >= rows)
+                fprintf(stderr, "  row %zu/%zu maxAbs=%.6f\n", r, rows, mx);
+        }
+    }
 
     std::vector<std::pair<float, int32_t>> scored;
     scored.reserve((size_t) vocabSize);
