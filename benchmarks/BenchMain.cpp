@@ -68,6 +68,11 @@ namespace {
         int forceGpu = -1;     // --gpu = 1, --cpu/--no-gpu = 0, unset = -1
         bool printCaps = false;// --print-caps: device + policy, then exit
         double paramsB = 0.0;  // --params-b: model params (billions) for the TFLOPS check
+        // --active-b: bytes (GB) streamed per token.  For an MoE, only the routed
+        // experts are read, so the checkpoint size overstates decode traffic by the
+        // expert ratio and the bandwidth ceiling then reads as "IMPOSSIBLE" on a
+        // correct run.  Supplying this replaces the checkpoint size in that check.
+        double activeGB = 0.0;
     };
 
     double nowMs() {
@@ -417,6 +422,8 @@ int main(int argc, char **argv) {
             opt.printCaps = true;
         } else if (std::strcmp(argv[i], "--params-b") == 0) {
             opt.paramsB = std::atof(next().c_str());
+        } else if (std::strcmp(argv[i], "--active-gb") == 0) {
+            opt.activeGB = std::atof(next().c_str());
         } else if (std::strcmp(argv[i], "--gpu") == 0) {
             // Accepted in every build on purpose: "unknown option: --gpu" is what
             // a CPU-only binary used to say, and it reads like a typo rather than
@@ -680,14 +687,18 @@ int main(int argc, char **argv) {
         // 122% of roof when the weights were at 78%.  Report it, do not charge
         // it.
         const uint64_t bytes = fileBytes > 0 ? fileBytes : resident;
+        // Activated bytes per token, when the operator supplies them (MoE).
+        const uint64_t checkBytes = opt.activeGB > 0.0
+                                            ? static_cast<uint64_t>(opt.activeGB * 1e9)
+                                            : bytes;
         std::fprintf(stderr,
                      "[bench] residency: %llu MiB device-resident, %llu MiB on disk "
                      "(checkpoint), %llu MiB device total\n",
                      static_cast<unsigned long long>(resident >> 20),
                      static_cast<unsigned long long>(fileBytes >> 20),
                      static_cast<unsigned long long>(totalDev >> 20));
-        if (bytes > 0 && dev.roofGbps > 0) {
-            const double implied = static_cast<double>(bytes) * mean / 1e9;
+        if (checkBytes > 0 && dev.roofGbps > 0) {
+            const double implied = static_cast<double>(checkBytes) * mean / 1e9;
             physics = std::max(physics, physicsVerdict("decode", implied,
                                                        dev.roofGbps, true));
         }
