@@ -1277,8 +1277,13 @@ namespace tinycoder::deepseek2gpu {
                         std::memset(row, 0, R.H * sizeof(float));
                     }
                 }
-                if (cudaMemcpyAsync(R.dX, emb.data(), static_cast<size_t>(m) * R.H * 4,
-                                    cudaMemcpyHostToDevice, R.stream) != cudaSuccess) {
+                const cudaError_t embCe =
+                        cudaMemcpyAsync(R.dX, emb.data(), static_cast<size_t>(m) * R.H * 4,
+                                        cudaMemcpyHostToDevice, R.stream);
+                if (embCe != cudaSuccess) {
+                    std::fprintf(stderr,
+                                 "[ds2gpu] prefill emb upload m=%u H=%u dX=%p err=%s\n",
+                                 m, R.H, static_cast<void *>(R.dX), cudaGetErrorString(embCe));
                     cudaGetLastError();
                     if (outErr != nullptr) *outErr = "prefill embedding upload failed";
                     return -1;
