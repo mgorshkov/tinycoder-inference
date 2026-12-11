@@ -44,6 +44,9 @@ MODELS=(
   # without one the row is exactly the 9B case that was published for weeks from
   # a path that emitted noise.  ExLL3 checkpoints load from a directory.
   "/data/models/qwen/qwen3.8-27b/qwen3.8-27B-exl3-1.60bpw|Paris|qwen3.8-27b exl3"
+  # Qwen4-35B-A3B (qwen4exp, split GGUF: pass part 1, the loader maps part 2).
+  # Its CPU row is in benchmarks/cpu/BENCHMARKS-2X-XEON-E5-2686-V4.md.
+  "/data/models/qwen/qwen4/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf|Paris|qwen4-35b-a3b"
   # Inkling-2-Mini (looped MoE, 24 physical blocks run 3x).  Both checkpoints
   # are downloaded from
   #   https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/Inkling-2-Mini-UD-IQ2_XXS.gguf
