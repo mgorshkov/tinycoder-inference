@@ -31,6 +31,7 @@ All tok/s. `pp16` is 16 prompt tokens; `tg1` is one decoded token.
 | [NVIDIA-Nemotron-3.5-Bolt-E4B `Q4_K_M`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB) | 5.8 GB | 84.7 | 9.3 | **114.8** | **11.6** |
 | [GigaChat3.1-10B-A1.8B `q6_K`](https://huggingface.co/ai-sage/GigaChat3.1-10B-A1.8B-GGUF) | 8.17 GB | **60.4** | **27.1** | 61.5 | 19.2 |
 | [GLM-5.3-Flash `UD-IQ2_XXS`](https://huggingface.co/unsloth/GLM-5.3-Flash-GGUF) | 101.8 GB | 1.03 | 0.46 | **2.17** | **0.72** |
+| Qwen4-35B-A3B `UD-IQ4_XS` (2-part split, `qwen4exp`) § | 29.8 GB | 0.70 | 0.68 | **17.44** | **3.17** |
 
 The TinyCoder columns were re-measured with a CPU-only TinyCoder build
 (`-DENABLE_CUDA=OFF`, `build-cpu/`) at 36 threads; they are not a CUDA-build
@@ -47,6 +48,28 @@ llama.cpp loader for EXL3; exllamav3 is a GPU engine and has no CPU path here.
 `n/r` = not run: the EXL3 CPU loader wants ~132 GB of f32 weights on a
 125 GiB box and starts swapping before it can measure; that checkpoint is
 GPU-only here. Every other row completed (GigaChat included, in the note above).
+§ Qwen4-35B-A3B is the Unsloth UD-IQ4_XS checkpoint at
+`/data/models/qwen/qwen4/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf`; it ships
+as TWO GGUF parts (part 2 is the 11.5 GB PLE table), so load part 1 and the
+loader maps part 2. TinyCoder numbers are the median of three separate
+`--reps 1` processes (spread pp16 0.6-0.7, tg1 0.64-0.68); the llama.cpp column
+is `llama-bench -p 16 -n 1 -t 36 -ngl 0 -r 3` on the 4663f9c-and-later tree with
+the `qwen4` pre-tokenizer, CPU-only build. The engine's prefill is
+token-at-a-time here (it does not batch the prompt through the projections the
+way llama.cpp does), which is why pp16 is an order of magnitude apart while
+decode is only ~5x. Text gate:
+
+```bash
+./scripts/text_gate.sh qwen4        # PASS (answers "Paris")
+```
+
+The gate needed a chat-framing fix first: this GGUF's Jinja template uses macros
+and a "Reasoning effort is set to X." system turn, and the lightweight renderer
+emitted the template SOURCE as the prompt (1069 characters of Jinja), so the
+question never reached the model. `formatChat` now builds the Qwen
+`<|im_start|>` framing with reasoning effort "off" (empty think block) for
+`qwen4exp`, the same treatment `qwen35`/`glm5-next` get.
+
 The GLM-5.3-Flash row is the `glm5-next` CPU reference path (no CUDA kernels;
 101.8 GB does not fit the card). Its text gate passes:
 

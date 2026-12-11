@@ -692,10 +692,16 @@ TEST_P(SampleQuestionTest, AnswersQuestion) {
     // 101.8 GB IQ2_XXS checkpoint.
     const bool isGlm5Next = (cfg.architecture == ARCH_GLM5_NEXT &&
                              cfg.hiddenSize == 4096 && cfg.numLayers == 46);
+    // Qwen4-35B-A3B (qwen4exp): 41 blocks (40 trunk + the MTP head), hidden
+    // 2048.  Its CPU forward answers "The capital of France is Paris ...", so
+    // it joins the gate instead of skipping the checkpoint its benchmark row
+    // is measured on.
+    const bool isQwen4 = (cfg.architecture == ARCH_QWEN4EXP &&
+                          cfg.hiddenSize == 2048 && cfg.numLayers == 41);
     if (!isGptQwen025B && !isQwen25Coder7B && !isQwen25Coder15B &&
         !isQwen3527B && !isQwen354B && !isBonsai && !isQwen35MoE &&
         !isOrnith9B && !isInkling && !isGigaChat && !isNemotronBolt &&
-        !isGlm5Next) {
+        !isGlm5Next && !isQwen4) {
         GTEST_SKIP() << "generation keyword assertions validated against the "
                         "IQ3_XXS Qwen2-0.5B and Qwen2.5-Coder-7B reference "
                         "models plus the Qwen3.6-27B (qwen35) model; loaded "
