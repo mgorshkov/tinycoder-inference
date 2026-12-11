@@ -31,6 +31,13 @@ shapes; both columns come from this one session.
 | [Qwen3.8-27B EXL3 `1.60bpw`](https://huggingface.co/turboderp/Qwen3.8-27B-exl3/tree/SC_1.60bpw_H3) | 9.0 GB | full offload | 924 | 37.3 | exllamav3 1.6.6 | **1 214** | **59.5** |
 | [GigaChat3.1-10B-A1.8B `q6_K`](https://huggingface.co/ai-sage/GigaChat3.1-10B-A1.8B-GGUF) | 8.17 GB | — (GPU graph segfaults; CPU-only, pp512 80.4 / tg128 12.2 @32t) | — | — | llama.cpp CUDA | — | — |
 | [NVIDIA-Nemotron-3.5-Bolt-E4B `Q4_K_M`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB) | 5.8 GB | resident GPU path (gemma4) | **4 940** | 113.2 | llama.cpp | 4 140 | **137.3** |
+| Qwen4-35B-A3B `UD-IQ4_XS` (2-part split) | 29.8 GB | no GPU graph for `qwen4exp` yet | n/r | n/r | n/r | n/r | n/r |
+
+Qwen4-35B-A3B (`qwen4exp`) has no GPU graph in this engine yet; the first GPU step
+is the device-GEMV parity harness ([tools/qwen4_gpu_gemv_parity.cpp](../../tools/qwen4_gpu_gemv_parity.cpp)).
+Its measured row is CPU-only (pp16 0.70 / tg1 0.68, text gate PASS) in
+[benchmarks/cpu/BENCHMARKS-2X-XEON-E5-2686-V4.md](../cpu/BENCHMARKS-2X-XEON-E5-2686-V4.md).
+`n/r` = not run on this card.
 
 ## Where TinyCoder is slower
 
