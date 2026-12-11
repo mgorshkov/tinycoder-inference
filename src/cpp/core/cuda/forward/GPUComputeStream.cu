@@ -61,6 +61,138 @@
 #include <vector>
 
 namespace tinycoder::gpu {
+    bool GPUModel::gemvGathered(uint32_t ggmlType, const uint8_t *const *slices,
+                                uint32_t sliceRows, uint32_t nSlices,
+                                uint32_t rowBytes, uint32_t cols,
+                                const float *hostX, float *hostOut,
+                                std::string &errMsg) {
+        if (slices == nullptr || hostX == nullptr || hostOut == nullptr ||
+            sliceRows == 0 || nSlices == 0 || cols == 0 || rowBytes == 0) {
+            errMsg = "gemvGathered: null buffer or empty shape";
+            return false;
+        }
+        const uint32_t blockSize = ggmlBlockSize(ggmlType);
+        const uint32_t typeSize = ggmlTypeSize(ggmlType);
+        if (blockSize == 0 || typeSize == 0) {
+            errMsg = "gemvGathered: unmapped GGML type";
+            return false;
+        }
+        const uint64_t blocksPerRow =
+                (static_cast<uint64_t>(cols) + blockSize - 1) / blockSize;
+        const uint32_t rows = sliceRows * nSlices;
+        const uint64_t sliceBytes = static_cast<uint64_t>(sliceRows) * rowBytes;
+        const uint64_t wBytes = sliceBytes * nSlices;
+
+        if (streamPinWCap_ < wBytes) {
+            if (streamPinW_) cudaFreeHost(streamPinW_);
+            streamPinW_ = nullptr;
+            streamPinWCap_ = 0;
+            cudaError_t e = cudaHostAlloc(&streamPinW_, wBytes, cudaHostAllocDefault);
+            if (e != cudaSuccess) {
+                errMsg = std::string("gemvGathered: cudaHostAlloc: ") +
+                         cudaGetErrorString(e);
+                return false;
+            }
+            streamPinWCap_ = wBytes;
+        }
+        for (uint32_t s = 0; s < nSlices; ++s) {
+            std::memcpy(static_cast<uint8_t *>(streamPinW_) + s * sliceBytes,
+                        slices[s], sliceBytes);
+        }
+
+        if (streamWCap_ < wBytes) {
+            if (streamW_) cudaFree(streamW_);
+            streamW_ = nullptr;
+            streamWCap_ = 0;
+            cudaError_t e = cudaMalloc(&streamW_, wBytes);
+            if (e != cudaSuccess) {
+                errMsg = std::string("gemvGathered: cudaMalloc(w): ") +
+                         cudaGetErrorString(e);
+                return false;
+            }
+            streamWCap_ = wBytes;
+        }
+        const uint64_t xBytes = static_cast<uint64_t>(cols) * sizeof(float);
+        if (streamPinXCap_ < xBytes) {
+            if (streamPinX_) cudaFreeHost(streamPinX_);
+            streamPinX_ = nullptr;
+            streamPinXCap_ = 0;
+            cudaError_t e = cudaHostAlloc(&streamPinX_, xBytes, cudaHostAllocDefault);
+            if (e != cudaSuccess) {
+                errMsg = std::string("gemvGathered: cudaHostAlloc(x): ") +
+                         cudaGetErrorString(e);
+                return false;
+            }
+            streamPinXCap_ = xBytes;
+        }
+        std::memcpy(streamPinX_, hostX, xBytes);
+        const uint64_t oBytes = static_cast<uint64_t>(rows) * sizeof(float);
+        if (streamOCap_ < oBytes) {
+            if (streamO_) cudaFree(streamO_);
+            streamO_ = nullptr;
+            streamOCap_ = 0;
+            cudaError_t e = cudaMalloc(&streamO_, oBytes);
+            if (e != cudaSuccess) {
+                errMsg = std::string("gemvGathered: cudaMalloc(out): ") +
+                         cudaGetErrorString(e);
+                return false;
+            }
+            streamOCap_ = oBytes;
+        }
+        if (streamXCap_ < xBytes) {
+            if (streamX_) cudaFree(streamX_);
+            streamX_ = nullptr;
+            cudaError_t e = cudaMalloc(&streamX_, xBytes);
+            if (e != cudaSuccess) {
+                errMsg = std::string("gemvGathered: cudaMalloc(x): ") +
+                         cudaGetErrorString(e);
+                return false;
+            }
+            streamXCap_ = xBytes;
+        }
+        if (streamPinOCap_ < oBytes) {
+            if (streamPinO_) cudaFreeHost(streamPinO_);
+            streamPinO_ = nullptr;
+            streamPinOCap_ = 0;
+            cudaError_t e = cudaHostAlloc(&streamPinO_, oBytes, cudaHostAllocDefault);
+            if (e != cudaSuccess) {
+                errMsg = std::string("gemvGathered: cudaHostAlloc(out): ") +
+                         cudaGetErrorString(e);
+                return false;
+            }
+            streamPinOCap_ = oBytes;
+        }
+        if (g_stream == nullptr) cudaStreamCreate(&g_stream);
+        cudaError_t e = cudaMemcpyAsync(streamW_, streamPinW_, wBytes,
+                                        cudaMemcpyHostToDevice, g_stream);
+        if (e == cudaSuccess) {
+            e = cudaMemcpyAsync(streamX_, streamPinX_, xBytes,
+                                cudaMemcpyHostToDevice, g_stream);
+        }
+        if (e != cudaSuccess) {
+            errMsg = std::string("gemvGathered: upload: ") + cudaGetErrorString(e);
+            return false;
+        }
+        launchQGemv(static_cast<int>(ggmlType), streamW_,
+                    static_cast<const float *>(streamX_),
+                    static_cast<float *>(streamO_), rows, cols, rowBytes,
+                    static_cast<uint32_t>(blocksPerRow), q8k_, q8kBytes_);
+        e = cudaMemcpyAsync(streamPinO_, streamO_, oBytes, cudaMemcpyDeviceToHost,
+                            g_stream);
+        if (e != cudaSuccess) {
+            errMsg = std::string("gemvGathered: copy result: ") +
+                     cudaGetErrorString(e);
+            return false;
+        }
+        e = cudaStreamSynchronize(g_stream);
+        if (e != cudaSuccess) {
+            errMsg = std::string("gemvGathered: sync: ") + cudaGetErrorString(e);
+            return false;
+        }
+        std::memcpy(hostOut, streamPinO_, oBytes);
+        return true;
+    }
+
     void GPUModel::clearGpuStreamCache() {
         for (auto &kv: streamCache_) {
             if (kv.second.dev) cudaFree(kv.second.dev);
@@ -82,7 +214,8 @@ namespace tinycoder::gpu {
 
     bool GPUModel::gemvStream(uint32_t ggmlType, const uint8_t *hostW,
                               uint32_t rowBytes, uint32_t rowStart, uint32_t rows,
-                              uint32_t cols, const float *hostX, float *hostOut,
+                              uint32_t cols, uint32_t totalRows,
+                              const float *hostX, float *hostOut,
                               std::string &errMsg) {
         if (hostW == nullptr || hostX == nullptr || hostOut == nullptr ||
             rows == 0 || cols == 0 || rowBytes == 0) {
@@ -144,39 +277,53 @@ namespace tinycoder::gpu {
                 }
             }
             if (!fromCache && wDev == nullptr) {
-                if (streamWCap_ < wBytes) {
-                    if (streamW_) cudaFree(streamW_);
-                    streamW_ = nullptr;
-                    streamWCap_ = 0;
-                    e = cudaMalloc(&streamW_, wBytes);
-                    if (e != cudaSuccess) {
-                        errMsg = std::string("gemvStream: cudaMalloc(w): ") +
-                                 cudaGetErrorString(e);
-                        return false;
+                {
+                    if (streamWCap_ < wBytes) {
+                        if (streamW_) cudaFree(streamW_);
+                        streamW_ = nullptr;
+                        streamWCap_ = 0;
+                        e = cudaMalloc(&streamW_, wBytes);
+                        if (e != cudaSuccess) {
+                            errMsg = std::string("gemvStream: cudaMalloc(w): ") +
+                                     cudaGetErrorString(e);
+                            return false;
+                        }
+                        streamWCap_ = wBytes;
                     }
-                    streamWCap_ = wBytes;
-                }
-                wDev = streamW_;
-                if (streamPinWCap_ < wBytes) {
-                    if (streamPinW_) cudaFreeHost(streamPinW_);
-                    streamPinW_ = nullptr;
-                    streamPinWCap_ = 0;
-                    e = cudaHostAlloc(&streamPinW_, wBytes, cudaHostAllocDefault);
-                    if (e != cudaSuccess) {
-                        errMsg = std::string("gemvStream: cudaHostAlloc(w): ") +
-                                 cudaGetErrorString(e);
-                        return false;
+                    wDev = streamW_;
+                    // TINYCODER_QWEN4_GPU_PINNED=0 skips the staging copy.
+                    const char *pin_env = std::getenv("TINYCODER_QWEN4_GPU_PINNED");
+                    const bool usePinned =
+                            !(pin_env != nullptr && pin_env[0] == '0');
+                    if (!usePinned) {
+                        if (g_stream == nullptr) cudaStreamCreate(&g_stream);
+                        e = cudaMemcpyAsync(
+                                wDev,
+                                hostW + static_cast<size_t>(rowStart) * rowBytes,
+                                wBytes, cudaMemcpyHostToDevice, g_stream);
+                    } else {
+                        if (streamPinWCap_ < wBytes) {
+                            if (streamPinW_) cudaFreeHost(streamPinW_);
+                            streamPinW_ = nullptr;
+                            streamPinWCap_ = 0;
+                            e = cudaHostAlloc(&streamPinW_, wBytes,
+                                              cudaHostAllocDefault);
+                            if (e != cudaSuccess) {
+                                errMsg = std::string(
+                                                 "gemvStream: cudaHostAlloc(w): ") +
+                                         cudaGetErrorString(e);
+                                return false;
+                            }
+                            streamPinWCap_ = wBytes;
+                        }
+                        std::memcpy(streamPinW_,
+                                    hostW + static_cast<size_t>(rowStart) * rowBytes,
+                                    wBytes);
+                        if (g_stream == nullptr) cudaStreamCreate(&g_stream);
+                        e = cudaMemcpyAsync(wDev, streamPinW_, wBytes,
+                                            cudaMemcpyHostToDevice, g_stream);
                     }
-                    streamPinWCap_ = wBytes;
                 }
-                std::memcpy(streamPinW_,
-                            hostW + static_cast<size_t>(rowStart) * rowBytes,
-                            wBytes);
-                if (g_stream == nullptr) {
-                    cudaStreamCreate(&g_stream);
-                }
-                e = cudaMemcpyAsync(wDev, streamPinW_, wBytes,
-                                    cudaMemcpyHostToDevice, g_stream);
             }
             if (e != cudaSuccess) {
                 errMsg = std::string("gemvStream: upload: ") + cudaGetErrorString(e);

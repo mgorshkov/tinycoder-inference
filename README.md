@@ -229,8 +229,8 @@ fifth slot flips by 0.25 logit because this engine quantises activations to Q8_K
 for its CPU GEMV kernels.
 
 Two paths: a **streamed GPU path** (every GEMV on the card, whole matrices
-cached resident, expert slices staged per call — pp512 3.9 / tg128 3.76 on the
-2080 Ti) and the CPU path (`TINYCODER_QWEN4_GPU=0`, 0.70 / 0.68 pp16/tg1).
+cached resident, top-k experts gathered per layer — pp512 4.2 / tg128 4.00 on
+the 2080 Ti) and the CPU path (`TINYCODER_QWEN4_GPU=0`, 0.70 / 0.68 pp16/tg1).
 
 Limits that are real today: the GPU path is host-orchestrated rather than a
 device graph, so it is PCIe-bound and prefill is token-at-a-time, QSA runs as

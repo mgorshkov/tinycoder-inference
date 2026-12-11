@@ -449,7 +449,30 @@ namespace tinycoder::gpu {
         /// @param errMsg Set when the call fails
         bool gemvStream(uint32_t ggmlType, const uint8_t *hostW, uint32_t rowBytes,
                         uint32_t rowStart, uint32_t rows, uint32_t cols,
-                        const float *hostX, float *hostOut, std::string &errMsg);
+                        uint32_t totalRows, const float *hostX, float *hostOut,
+                        std::string &errMsg);
+
+        /// @brief Gather N equal row slices into one staged buffer, run ONE
+        /// GEMV over all of them, and copy the result back.
+        ///
+        /// The MoE routing produces 8 experts per token, each a contiguous
+        /// 512-row block of the same matrix; running them as 8 GEMVs costs 8
+        /// per-call staging latencies (~199 us each, measured).  Gathering the
+        /// slices through the pinned buffer makes it one upload and one launch
+        /// per matrix type, and the result is identical: every output row is
+        /// still a dot of the same activation against its own weight row.
+        /// @param ggmlType GGML_TYPE_* of the matrix
+        /// @param slices Host base pointer of each slice (nSlices entries)
+        /// @param sliceRows Rows per slice
+        /// @param nSlices Number of slices
+        /// @param rowBytes Byte stride of one weight row
+        /// @param cols Row width in weights
+        /// @param hostX Activation, cols floats (shared by every slice)
+        /// @param hostOut Receives nSlices*sliceRows floats, slice by slice
+        bool gemvGathered(uint32_t ggmlType, const uint8_t *const *slices,
+                          uint32_t sliceRows, uint32_t nSlices, uint32_t rowBytes,
+                          uint32_t cols, const float *hostX, float *hostOut,
+                          std::string &errMsg);
 
         /// @brief Release the streamed-matrix cache and scratch buffers.
         void clearGpuStreamCache();
