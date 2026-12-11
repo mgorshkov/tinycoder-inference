@@ -709,6 +709,27 @@ if(ENABLE_CUDA)
     endif()
 endif()
 
+# ---- Qwen4-35B-A3B (qwen4exp) loader gate ----
+# Loads the real checkpoint through Model::load and asserts the resolved
+# geometry (41 blocks / 2048 hidden / 256 experts / recurrent mask / hc / PLE).
+# It runs no forward pass: the loader milestone's gate is "912 of 912 tensors
+# bound", and a not-yet-implemented forward would only turn the gate into a
+# segfault.  Built through CMake so it inherits the same -D defines as
+# tinycoder_core; compiling it by hand without -DUSE_CUDA changed Model's
+# layout and corrupted the stack after a successful load.
+add_executable(qwen4_load_probe tools/qwen4_load_probe.cpp)
+target_link_libraries(qwen4_load_probe PRIVATE tinycoder_core)
+set_target_properties(qwen4_load_probe PROPERTIES
+    CXX_STANDARD 20
+    CXX_STANDARD_REQUIRED ON
+)
+if(ENABLE_CUDA)
+    target_link_libraries(qwen4_load_probe PRIVATE CUDA::cudart)
+endif()
+if(OpenMP_CXX_FOUND)
+    target_link_libraries(qwen4_load_probe PRIVATE OpenMP::OpenMP_CXX)
+endif()
+
 # ---- GLM-5.3-Flash reference CPU path ----
 # `tools/glm5_forward_probe.cpp` is the verified glm5-next CPU forward (see
 # MODELS.md).  It is a normal engine binary so the gate does not have to
