@@ -68,7 +68,9 @@ and a "Reasoning effort is set to X." system turn, and the lightweight renderer
 emitted the template SOURCE as the prompt (1069 characters of Jinja), so the
 question never reached the model. `formatChat` now builds the Qwen
 `<|im_start|>` framing with reasoning effort "off" (empty think block) for
-`qwen4exp`, the same treatment `qwen35`/`glm5-next` get.
+`qwen4exp`, the same treatment `qwen35`/`glm5-next` get. This row is the CPU
+path (`TINYCODER_QWEN4_GPU=0`); the GPU path's numbers are in the 2080 Ti page
+(pp512 3.9 / tg128 3.76).
 
 The GLM-5.3-Flash row is the `glm5-next` CPU reference path (no CUDA kernels;
 101.8 GB does not fit the card). Its text gate passes:

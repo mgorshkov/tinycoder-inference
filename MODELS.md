@@ -148,12 +148,15 @@ prefill 16.3 s and generation 119.7 s, i.e. **0.43 tok/s each way** on this
 `--n-prompts 512 --n-gen 128` protocol and an interleaved llama.cpp baseline have
 not been run.
 
-GPU: there is no device graph for this architecture yet; the first step
-(`build/qwen4_gpu_gemv_parity`) runs this checkpoint's matrices through the
-device decode GEMV and matches the CPU to the activation-quantisation floor on
-Q6_K/Q8_0/Q5_K/Q4_K/IQ4_XS/F32/BF16 (a new `kQGemvBF16`). The device graph
-itself is not written yet, and the 11 GB card needs the hybrid expert-streaming
-shape.
+GPU: a **streamed** path runs every GEMV on the card while the control flow
+stays on the host -- whole matrices are cached resident (7 GiB budget) and the
+routed experts' row slices are staged per call, which is what lets a 30 GB
+checkpoint use an 11 GB card. On the 2080 Ti it measures **pp512 3.9 / tg128
+3.76**, against llama.cpp's CPU `-ncmoe 99` 35.76 / 4.27 on the same card;
+`TINYCODER_QWEN4_GPU=0` takes the CPU path. Device GEMV parity on this
+checkpoint's matrices passes for every quant type the block uses
+(`build/qwen4_gpu_gemv_parity`). There is still no device *graph*, so the row is
+PCIe-bound at ~9.8 GB/s and prefill is token-at-a-time.
 
 The limits: CPU only, QSA runs dense (exact inside the granted 2048-token
 window, where all 512 pools are selected), the MTP block is bound but not

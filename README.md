@@ -228,9 +228,12 @@ llama.cpp's 17.622 with the same id, and the first four ids agree in order; the
 fifth slot flips by 0.25 logit because this engine quantises activations to Q8_K
 for its CPU GEMV kernels.
 
-Limits that are real today: **CPU only** — the GPU path does not exist yet (its
-first step, device GEMV parity on this checkpoint's own matrices, passes on every
-quant type the block uses), QSA runs as
+Two paths: a **streamed GPU path** (every GEMV on the card, whole matrices
+cached resident, expert slices staged per call — pp512 3.9 / tg128 3.76 on the
+2080 Ti) and the CPU path (`TINYCODER_QWEN4_GPU=0`, 0.70 / 0.68 pp16/tg1).
+
+Limits that are real today: the GPU path is host-orchestrated rather than a
+device graph, so it is PCIe-bound and prefill is token-at-a-time, QSA runs as
 **dense** attention, which is exact inside the granted 2048-token window (all
 512 pools are selected there) and would diverge beyond it, the MTP block is
 bound but not executed, and a 30 GB checkpoint in 125 GB of RAM runs at about

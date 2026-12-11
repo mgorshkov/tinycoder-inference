@@ -29,13 +29,23 @@ with the old and new path in the same binary.
 | [Qwen3.8-27B EXL3 `1.60bpw`](https://huggingface.co/turboderp/Qwen3.8-27B-exl3/tree/SC_1.60bpw_H3) | 8.6 GB | full offload | **727.9 tok/s** | **30.10 tok/s** | exllamav3 1.6.6 | 716.8 tok/s | 23.67 tok/s |
 | [GigaChat3.1-10B-A1.8B `q6_K`](https://huggingface.co/ai-sage/GigaChat3.1-10B-A1.8B-GGUF) | 8.17 GB | resident GPU graph (`deepseek2`, opt-in) | **2,508.8 tok/s** | **178.91 tok/s** | llama.cpp CUDA | 2,491.0 tok/s | 174.54 tok/s |
 | [NVIDIA-Nemotron-3.5-Bolt-E4B `Q4_K_M`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB) | 5.8 GB | resident GPU path (gemma4) | 2,988.9 tok/s | 96.33 tok/s | llama.cpp CUDA | **5,602.18 tok/s** | **108.35 tok/s** |
-| Qwen4-35B-A3B `UD-IQ4_XS` (2-part split) | 29.8 GB | no GPU graph for `qwen4exp` yet | n/r | n/r | n/r | n/r | n/r |
+| Qwen4-35B-A3B `UD-IQ4_XS` (2-part split) | 29.8 GB | hybrid streamed: resident dense matrices, per-token expert slices | 3.9 | 3.76 | llama.cpp `-ncmoe 99` | **35.76** | **4.27** |
 
-Qwen4-35B-A3B (`qwen4exp`) has no GPU graph in this engine yet; the first GPU step
-is the device-GEMV parity harness ([tools/qwen4_gpu_gemv_parity.cpp](../../tools/qwen4_gpu_gemv_parity.cpp)).
-Its measured row is CPU-only (pp16 0.70 / tg1 0.68, text gate PASS) in
-[benchmarks/cpu/BENCHMARKS-2X-XEON-E5-2686-V4.md](../cpu/BENCHMARKS-2X-XEON-E5-2686-V4.md).
-`n/r` = not run on this card.
+Qwen4-35B-A3B (`qwen4exp`) row method. The engine's GPU path for it is
+**host-orchestrated, not a device graph**: every GEMV runs on the card through
+the decode kernel, whole matrices are cached resident up to a 7 GiB budget, and
+the routed experts' row slices are staged through pinned memory per call, so a
+30 GB checkpoint runs on an 11 GB card. `TINYCODER_QWEN4_GPU=0` takes the CPU
+path (its pp16 0.70 / tg1 0.68 row is in
+[benchmarks/cpu/BENCHMARKS-2X-XEON-E5-2686-V4.md](../cpu/BENCHMARKS-2X-XEON-E5-2686-V4.md)).
+Three separate `--reps 1` processes, spread pp512 3.9-3.9, tg128 3.75-3.77; text
+gate PASS (answers "Paris") on this path. The baseline is `llama-bench -p 512
+-n 128 -t 36 -ngl 99 -ncmoe 99 -r 3` on the same card in the same session; it
+reports backend CPU because the checkpoint does not fit 11 GB, so its experts
+run on the CPU. The engine and the baseline were measured sequentially, not
+interleaved. Physics: 3.76 tok/s against ~2.6 GB of weights touched per token is
+~9.8 GB/s, i.e. this row is PCIe-bound (the expert slices), which is why prefill
+is 3.9 tok/s rather than hundreds: the prompt is fed one token at a time.
 
 The Qwen3.5-4B row and the re-measured 1.5B / 9B rows were taken on the same reference
 box (driver 595.91.07) with three alternating pairs of `llama-bench -p 512 -n 128 -t 36 -r 1
