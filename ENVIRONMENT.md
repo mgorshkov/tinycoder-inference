@@ -70,6 +70,8 @@ default (almost always the optimized path).
 | `TINYCODER_EXL3_F16` | `1` forces materializing the full host F16 copy of every EXL3 linear at load (slow, ~54 GB for a 27B checkpoint). Default **off**: the GPU path uploads the packed trellis and materializes only the LM head/embedding; the F16 copy is built lazily if a CPU accessor asks for it |
 | `TINYCODER_INT8_GEMM` | **On by default (2026-11-04)** — int8 tensor-core GEMM prefill (`mma.s8.m8n8k16`, stream-k on sm_75) and GEMV decode (one warp per row, Q8_1 activations) for Q4_K/Q5_K/Q6_K/Q8_0 (+Q2_K/Q3_K for GEMV). Prefill reads the RAW GGUF weights (zero extra VRAM) with a 128-token tile; decode uses the same `vec_dot` / 4-warp shape. Set `0` to disable both and fall back to the integer Q8_K GEMM (prefill) / the in-tree quantized GEMV (decode); `TINYCODER_PREFILL_EXACT=1` does the same for prefill only. Measured (Ornith-1.5-9B, pp512/tg128): prefill **84 → 2,209 tok/s**, decode **46 → 74.4 tok/s** |
 
+| `TINYCODER_QWEN4_GPU` | `0` takes the CPU path for `qwen4exp` (default **on**): every GEMV runs on the card while the control flow stays on the host — whole matrices are cached resident (`TINYCODER_QWEN4_GPU_CACHE_MB`, default 7168) and the routed experts' row slices are gathered through pinned memory (`TINYCODER_QWEN4_GPU_PINNED=0` skips the staging copy). A device GEMV failure used to fall back to the CPU silently; it now refuses the forward unless `TINYCODER_QWEN4_GPU_FALLBACK=1`. `TINYCODER_QWEN4_GPU_PROF=1` prints calls, us/call and the streamed share. Measured (RTX 2080 Ti, pp512/tg128): **4.2 / 4.00** with the gathered expert GEMV |
+
 ## CMake Options
 
 Build-time cache variables (`-D<option>=...` at configure time), not runtime knobs. `scripts/build.sh`

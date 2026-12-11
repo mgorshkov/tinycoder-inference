@@ -301,6 +301,19 @@ namespace tinycoder {
             }
         };
 
+        // GPU-path diagnostics and strictness.  The CPU path is no longer a
+        // silent fallback: a device failure refuses the forward unless
+        // TINYCODER_QWEN4_GPU_FALLBACK=1.  TINYCODER_QWEN4_GPU_PROF=1 prints
+        // per-call device GEMV cost.
+        const bool gpuProf = std::getenv("TINYCODER_QWEN4_GPU_PROF") != nullptr;
+        const char *fbEnv = std::getenv("TINYCODER_QWEN4_GPU_FALLBACK");
+        const bool gpuFallback = fbEnv != nullptr && fbEnv[0] != '0';
+        double gpuMsTotal = 0.0;
+        double gpuMsStream = 0.0;
+        uint64_t gpuCalls = 0;
+        uint64_t gpuStreamCalls = 0;
+        bool gpuFailed = false;
+
         // ---- GPU path selection -------------------------------------------
         // The 30 GB checkpoint cannot be resident on an 11 GB card, so this is
         // the streamed shape: whole matrices are cached on the device up to a
@@ -340,14 +353,39 @@ namespace tinycoder {
                 const uint64_t bpr =
                         (static_cast<uint64_t>(m.cols) + bs - 1) / bs;
                 std::string gerr;
-                if (qwen4GpuModel()->gemvStream(
-                            m.type, m.data.data(),
-                            static_cast<uint32_t>(bpr * ts), rowStart, nRows,
-                            m.cols, x, out, gerr)) {
+                const auto t0 = std::chrono::steady_clock::now();
+                const bool ok = qwen4GpuModel()->gemvStream(
+                        m.type, m.data.data(), static_cast<uint32_t>(bpr * ts),
+                        rowStart, nRows, m.cols, m.rows, x, out, gerr);
+                if (gpuProf) {
+                    const double ms =
+                            std::chrono::duration<double, std::milli>(
+                                    std::chrono::steady_clock::now() - t0)
+                                    .count();
+                    gpuMsTotal += ms;
+                    ++gpuCalls;
+                    if (rowStart != 0 || nRows != m.rows) {
+                        gpuMsStream += ms;
+                        ++gpuStreamCalls;
+                    }
+                }
+                if (ok) return;
+                // The CPU path is not a silent fallback any more: a device
+                // failure is reported and the forward is refused.  Set
+                // TINYCODER_QWEN4_GPU_FALLBACK=1 to keep the old behaviour.
+                static bool reported = false;
+                if (!reported) {
+                    reported = true;
+                    std::fprintf(stderr,
+                                 "[qwen4] gpu gemv FAILED%s: %s (reported once)\n",
+                                 gpuFallback ? " (falling back to CPU)" : "",
+                                 gerr.c_str());
+                }
+                if (!gpuFallback) {
+                    gpuFailed = true;
+                    std::memset(out, 0, static_cast<size_t>(nRows) * sizeof(float));
                     return;
                 }
-                std::fprintf(stderr, "[qwen4] gpu gemv failed, CPU fallback: %s\n",
-                             gerr.c_str());
             }
 #endif
             if (rowStart == 0 && nRows == m.rows) {
@@ -375,6 +413,16 @@ namespace tinycoder {
         std::vector<float> moeAcc(H, 0.0f);
         std::vector<float> moeShexpGate(c.expertSharedFeedForwardLength, 0.0f);
         std::vector<float> moeShexpUp(c.expertSharedFeedForwardLength, 0.0f);
+        // One gathered upload for all top-k experts per matrix type: 1 upload +
+        // 1 launch instead of 8 (the profile showed 8x~199 us of staging).
+        std::vector<float> moeGateAll(static_cast<size_t>(c.expertUsedCount) *
+                                              c.expertFeedForwardLength,
+                                      0.0f);
+        std::vector<float> moeUpAll(static_cast<size_t>(c.expertUsedCount) *
+                                            c.expertFeedForwardLength,
+                                    0.0f);
+        std::vector<const uint8_t *> moeGateSlices(c.expertUsedCount, nullptr);
+        std::vector<const uint8_t *> moeUpSlices(c.expertUsedCount, nullptr);
 
         auto moeFfn = [&](const LayerWeights &lw, const float *x, float *out) {
             const uint32_t E = c.expertCount;
@@ -403,11 +451,52 @@ namespace tinycoder {
                     1.0 / std::max(wsum, 6.103515625e-05));
 
             std::fill(moeAcc.begin(), moeAcc.end(), 0.0f);
+#ifdef USE_CUDA
+            bool gathered = false;
+            if (useGpu && lw.ffnGateExps.type == lw.ffnUpExps.type) {
+                const uint32_t gbs = ggmlBlockSize(lw.ffnGateExps.type);
+                const uint64_t gbpr =
+                        (static_cast<uint64_t>(lw.ffnGateExps.cols) + gbs - 1) / gbs;
+                const uint32_t rowBytes =
+                        static_cast<uint32_t>(gbpr * ggmlTypeSize(lw.ffnGateExps.type));
+                for (uint32_t r = 0; r < K; ++r) {
+                    const uint32_t e = moeScored[r].second;
+                    moeGateSlices[r] = lw.ffnGateExps.data.data() +
+                                       static_cast<size_t>(e) * FF * rowBytes;
+                    moeUpSlices[r] = lw.ffnUpExps.data.data() +
+                                     static_cast<size_t>(e) * FF * rowBytes;
+                }
+                std::string gerr;
+                gathered = qwen4GpuModel()->gemvGathered(
+                                   lw.ffnGateExps.type, moeGateSlices.data(), FF, K,
+                                   rowBytes, lw.ffnGateExps.cols, x,
+                                   moeGateAll.data(), gerr) &&
+                           qwen4GpuModel()->gemvGathered(
+                                   lw.ffnUpExps.type, moeUpSlices.data(), FF, K,
+                                   rowBytes, lw.ffnUpExps.cols, x,
+                                   moeUpAll.data(), gerr);
+                if (!gathered) {
+                    std::fprintf(stderr,
+                                 "[qwen4] gathered expert GEMV failed, per-expert "
+                                 "fallback: %s\n",
+                                 gerr.c_str());
+                }
+            }
+#endif
             for (uint32_t r = 0; r < K; ++r) {
                 const uint32_t e = moeScored[r].second;
                 const float rw = moeScored[r].first * invW;
-                mmRows(lw.ffnGateExps, x, e * FF, FF, moeGate.data());
-                mmRows(lw.ffnUpExps, x, e * FF, FF, moeUp.data());
+                if (gathered) {
+                    std::memcpy(moeGate.data(),
+                                moeGateAll.data() + static_cast<size_t>(r) * FF,
+                                FF * sizeof(float));
+                    std::memcpy(moeUp.data(),
+                                moeUpAll.data() + static_cast<size_t>(r) * FF,
+                                FF * sizeof(float));
+                } else {
+                    mmRows(lw.ffnGateExps, x, e * FF, FF, moeGate.data());
+                    mmRows(lw.ffnUpExps, x, e * FF, FF, moeUp.data());
+                }
                 for (uint32_t i = 0; i < FF; ++i) {
                     const float g = moeGate[i];
                     moeGate[i] = (g / (1.0f + std::exp(-g))) * moeUp[i];
@@ -500,6 +589,7 @@ namespace tinycoder {
             }
             if (qw4Trace) std::fprintf(stderr, "[qw4] tok=%d pos=%zu emb ok\n", tok, pos);
 
+            if (gpuFailed) break;
             for (uint32_t layer = 0; layer + 1 < nLayer; ++layer) {
                 const LayerWeights &w = layers_[layer];
 
@@ -902,6 +992,26 @@ namespace tinycoder {
             qwen4Tokens_.push_back(tok);
         }
 
+        if (gpuFailed) {
+            std::cerr << "[qwen4] forward refused: a device GEMV failed and the "
+                         "CPU fallback is disabled (TINYCODER_QWEN4_GPU_FALLBACK=1 "
+                         "allows it)"
+                      << std::endl;
+            return tinycoder::Array<float>{};
+        }
+        if (gpuProf && gpuCalls > 0) {
+            std::fprintf(stderr,
+                         "[qwen4] gpu gemv: %llu calls in %.1f ms (%.0f us/call); "
+                         "streamed %llu calls in %.1f ms (%.0f us/call, %.0f%%)\n",
+                         static_cast<unsigned long long>(gpuCalls), gpuMsTotal,
+                         gpuMsTotal * 1000.0 / static_cast<double>(gpuCalls),
+                         static_cast<unsigned long long>(gpuStreamCalls),
+                         gpuMsStream,
+                         gpuStreamCalls ? gpuMsStream * 1000.0 /
+                                                  static_cast<double>(gpuStreamCalls)
+                                        : 0.0,
+                         gpuMsTotal > 0.0 ? gpuMsStream * 100.0 / gpuMsTotal : 0.0);
+        }
         if (qw4DumpDir != nullptr && qw4DumpDir[0] != '\0') {
             auto writeFile = [&](const std::string &name, const std::vector<float> &v) {
                 const std::string path = std::string(qw4DumpDir) + "/" + name + ".bin";
