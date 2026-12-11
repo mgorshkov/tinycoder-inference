@@ -24,6 +24,17 @@
 
 #pragma once
 
+// GCC 13's <immintrin.h> includes <amxtileintrin.h> unconditionally, and that
+// header references two builtins nvcc does not provide. They are unused here, so
+// they are declared as no-ops for the CUDA compiler; without this the AVX paths
+// below cannot see __m256 under nvcc's host pass (which does define __AVX2__ when
+// the target is built with -mavx2), and the CUDA build fails on `__m256`.
+#if defined(__CUDACC__)
+#define __builtin_ia32_ldtilecfg(a) ((void) (a))
+#define __builtin_ia32_sttilecfg(a) ((void) (a))
+#endif
+#include <immintrin.h>
+
 #include <algorithm>
 #include <cassert>
 #include <cmath>
@@ -3984,7 +3995,7 @@ namespace tinycoder {
                 blk.d = 1.0f / iscale;
             }
             return;
-#endif
+#else
             for (uint32_t b = 0; b < numBlocks; ++b) {
                 const float *xb = x + static_cast<uint64_t>(b) * BLOCK_SIZE;
                 Q8KBlock &blk = out[b];
@@ -4021,6 +4032,7 @@ namespace tinycoder {
                 }
                 blk.d = 1.0f / iscale;
             }
+#endif
         }
 
 

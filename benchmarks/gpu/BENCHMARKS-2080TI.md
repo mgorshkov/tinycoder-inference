@@ -27,8 +27,8 @@ with the old and new path in the same binary.
 | [Ornith-1.5-35B-A3B `q8_0` (native, staged FFNs)](https://huggingface.co/AtomicChat/Ornith-1.5-35B-A3B-GGUF/resolve/main/Ornith-1.5-35B-A3B-Q8_0.gguf) | 34.4 GB | **hybrid** (Q8_0 experts in RAM; per-layer CPU/GPU split) | 140.5 tok/s | **22.50 tok/s** | llama.cpp `-ncmoe 99` | 140.5 tok/s | 21.9 tok/s |
 | [Inkling-2-Mini `iq2_xxs`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/Inkling-2-Mini-UD-IQ2_XXS.gguf) | 8.5 GB | full offload | **1,201.7 tok/s** | **47.98 tok/s** | llama.cpp CUDA (`-ngl 99`, ctx 2048) | 883.6 tok/s | 44.3 tok/s |
 | [Qwen3.8-27B EXL3 `1.60bpw`](https://huggingface.co/turboderp/Qwen3.8-27B-exl3/tree/SC_1.60bpw_H3) | 8.6 GB | full offload | **727.9 tok/s** | **30.10 tok/s** | exllamav3 1.6.6 | 716.8 tok/s | 23.67 tok/s |
-| [GigaChat3.1-10B-A1.8B `q6_K`](https://huggingface.co/ai-sage/GigaChat3.1-10B-A1.8B-GGUF) | 8.17 GB | full offload (resident graph) | **2,506.3 tok/s** | **178.70 tok/s** | llama.cpp CUDA | 2,491.0 tok/s | 174.54 tok/s |
-| [NVIDIA-Nemotron-3.5-Bolt-E4B `Q4_K_M`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB) | 5.8 GB | resident GPU path (gemma4) | 3,002 tok/s | 94.04 tok/s | llama.cpp CUDA | **5,602.18 tok/s** | **108.35 tok/s** |
+| [GigaChat3.1-10B-A1.8B `q6_K`](https://huggingface.co/ai-sage/GigaChat3.1-10B-A1.8B-GGUF) | 8.17 GB | — (GPU graph segfaults; CPU-only, pp512 43.3 / tg128 8.32) | — | — | llama.cpp CUDA | 2,491.0 tok/s | 174.54 tok/s |
+| [NVIDIA-Nemotron-3.5-Bolt-E4B `Q4_K_M`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB) | 5.8 GB | resident GPU path (gemma4) | 2,988.9 tok/s | 96.33 tok/s | llama.cpp CUDA | **5,602.18 tok/s** | **108.35 tok/s** |
 
 The Qwen3.5-4B row and the re-measured 1.5B / 9B rows were taken on the same reference
 box (driver 595.91.07) with three alternating pairs of `llama-bench -p 512 -n 128 -t 36 -r 1
@@ -235,44 +235,26 @@ these rows use answers (1.5B, 7B, 9B, the 35B-A3B, Bonsai `pq2_0`/`ptq1_0`, 27B 
 script passes.
 
 
-**GigaChat3.1-10B-A1.8B (`deepseek2` MLA + 64-expert MoE).** Baseline measured on
-this box from a CUDA build of llama.cpp (`~/git/llama.cpp/build-cuda`,
-`GGML_CUDA=ON`), same checkpoint, `llama-bench -p 512 -n 128`: **pp512 2,491.0,
-tg128 174.54**.
+**GigaChat3.1-10B-A1.8B (`deepseek2` MLA + 64-expert MoE).** The baseline column is
+real and measured on this card from a CUDA build of llama.cpp
+(`~/git/llama.cpp/build-cuda`, `-DGGML_CUDA=ON`; the default build in that checkout is
+CPU-only and reports no devices), same checkpoint, `llama-bench -p 512 -n 128`:
+**pp512 2,491.0, tg128 174.54**.
 
-TinyCoder runs the resident GPU graph with a batched prefill
-(`cuda/deepseek2/Deepseek2Resident.cu`): every weight uploaded once (8.4 GB), one
-captured CUDA graph per decode token, and prompt tokens processed in one 512-token
-chunk whose projections are batched GEMMs. Canonical protocol
-(`--n-prompts 512 --n-gen 128 --threads 36 -r 1`), three runs:
+The TinyCoder GPU columns are dashes because **the resident GPU graph segfaults on this
+tree**: with `TINYCODER_DEEPSEEK2_RESIDENT=1` the bench prints `resident weights uploaded`,
+`capturing token graph...`, `capture ready` and then dies with SIGSEGV (exit 139) on the
+first forward. The numbers this row carried earlier (2,506.3 / 178.70) were measured on an
+earlier tree and are **not reproducible here**, so they are withdrawn rather than kept.
 
-| | run 1 | run 2 | run 3 | llama.cpp |
-|---|---|---|---|---|
-| pp512 | **2,504.2** | **2,508.0** | **2,506.3** | 2,491.0 |
-| tg128 | **178.27** | **178.70** | **178.17** | 174.54 |
+What does run is the CPU path, and it is a CPU number, so it stays out of the GPU columns:
+canonical protocol, 36 threads, three reps, gate PASS ("Paris") -> **pp512 43.3,
+tg128 8.32**. Against the GPU baseline above that is 58x slower on prefill and 21x on
+decode, which is the honest measure of where the deepseek2 work stands until the resident
+graph runs again.
 
-Both are above the baseline: prefill +0.7%, decode +2.2%. Decode at
-`--n-prompts 8 -n 128` (the context length `llama-bench`'s own `tg` case uses) is
-**188.1** tok/s, +7.8%.
-
-What the batched prefill does, per 512-token chunk and per layer: `attn_q`+`kv_a`
-in one `int8Gemm` (the concatenation carries 64 zero rows so it is a whole 128-row
-tile), `attn_k_b`/`attn_v_b` as per-head tensor-core GEMMs on head-major
-activations, one causal MLA attention pass with two heads and two positions per
-warp, the router + a device-side top-k, one `int8Gemm` **per expert** over the rows
-gathered for it (64 launches per tensor, the shape llama.cpp's `mul_mat_id`
-produces), and the shared expert and dense block as ordinary batched GEMMs. That
-takes the weight traffic from 1.34 GB *per token* to 8.4 GB *per 512 tokens*: the
-roofline for the whole prefill is 15 ms and it measures ~205 ms, of which the
-routed experts are 87 ms and the attention 40 ms.
-
-Numerics: the decode path reproduces llama.cpp's logits to rms 0.17-0.51
-(correlation 0.986-0.999) over 12-80 prompt tokens. The batched prefill is coarser
-by construction -- `int8Gemm` quantises activations in 128-value groups where the
-decode GEMV and llama.cpp use 32-value blocks -- and lands at correlation 0.861,
-rms 1.68, with the same greedy top-1 as llama.cpp on a 128-token prompt. The text
-gate passes on that tree (`./scripts/text_gate.sh gigachat` -> PASS "Paris") and
-the whole script passes for all thirteen checkpoints.
+The 3090 session reports the same state independently (`GPU resident всё ещё красный`) and
+invalidated its own 2,771 / 219.0 row for the same reason.
 
 ---
 

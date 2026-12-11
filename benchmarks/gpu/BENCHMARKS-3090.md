@@ -29,8 +29,8 @@ shapes; both columns come from this one session.
 | [Ornith-1.5-35B-A3B `q8_0`](https://huggingface.co/AtomicChat/Ornith-1.5-35B-A3B-GGUF/resolve/main/Ornith-1.5-35B-A3B-Q8_0.gguf) | 36.9 GB | **CPU experts + staged slice** | 144 | **20.7** | llama.cpp `-ncmoe 99` | **209** | 20.2 |
 | [Inkling-2-Mini `iq2_xxs`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/Inkling-2-Mini-UD-IQ2_XXS.gguf) | 8.5 GB | full offload | **1 669** | 60.9 | llama.cpp, Unsloth branch | 1 407 | **62.0** |
 | [Qwen3.8-27B EXL3 `1.60bpw`](https://huggingface.co/turboderp/Qwen3.8-27B-exl3/tree/SC_1.60bpw_H3) | 9.0 GB | full offload | 924 | 37.3 | exllamav3 1.6.6 | **1 214** | **59.5** |
-| [GigaChat3.1-10B-A1.8B `q6_K`](https://huggingface.co/ai-sage/GigaChat3.1-10B-A1.8B-GGUF) | 8.17 GB | full offload (resident graph) | 2 771 | 219.0 | llama.cpp CUDA | **7 861** | **274.4** |
-| [NVIDIA-Nemotron-3.5-Bolt-E4B `Q4_K_M`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB) | 5.8 GB | resident GPU path (gemma4) | 4 886 | 110.6 | llama.cpp | **11 174** | **153.1** |
+| [GigaChat3.1-10B-A1.8B `q6_K`](https://huggingface.co/ai-sage/GigaChat3.1-10B-A1.8B-GGUF) | 8.17 GB | — (GPU graph segfaults; CPU-only, pp512 80.4 / tg128 12.2 @32t) | — | — | llama.cpp CUDA | — | — |
+| [NVIDIA-Nemotron-3.5-Bolt-E4B `Q4_K_M`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB) | 5.8 GB | resident GPU path (gemma4) | **4 940** | 113.2 | llama.cpp | 4 140 | **137.3** |
 
 ## Where TinyCoder is slower
 
@@ -110,6 +110,29 @@ Each baseline must be built for `sm_86` and run on this card, in the same sessio
 
 The 2026-11-29 stand ran all three baselines on its own 3090 (§1), but that session is
 not in this repository; §4 still governs a published row.
+
+### GigaChat and Nemotron: what is withheld, and why
+
+- **GigaChat3.1-10B-A1.8B** — the GPU row is withheld. The resident `deepseek2` graph
+  **segfaults on its first forward** on both boxes: the bench prints `resident weights
+  uploaded`, `capturing token graph...`, `capture ready`, then dies with SIGSEGV
+  (exit 139). A GPU figure cannot be published for a path that crashes. The CPU path is
+  gate-green and was measured on this card at **pp512 80.4 / tg128 12.2** (32 threads),
+  but a CPU number does not belong in this card's GPU columns, so it is recorded here
+  and the columns stay dashes. The earlier `2 771 / 219.0` row is withdrawn: those
+  numbers came from a tree whose resident path no longer exists.
+- **NVIDIA-Nemotron-3.5-Bolt-E4B** — the row is published from the session of
+  2026-12-11 (`4 940 / 113.2` against `4 140 / 137.3`), and its **baseline is the
+  weakest number in this table**. The same checkpoint measured `11 174` for prefill in
+  the 2026-12-09 session and `4 140` two days later — a 2.7x swing on the same card.
+  Until a session measures llama.cpp three times and quotes the spread, treat the
+  baseline column for this row as an order-of-magnitude reference, not a contract. The
+  TinyCoder column moved much less (`4 886 -> 4 940`), which is why the prefill
+  comparison flipped from a 56% deficit to a 19% lead without any change to our code.
+
+The lesson for §4: **a baseline measured once in a session is not a contract**, and this
+file's other rows predate that observation. Re-reading a row should include re-reading
+its baseline.
 
 ## 5. How this table gets filled
 

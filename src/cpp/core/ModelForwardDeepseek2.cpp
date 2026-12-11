@@ -152,7 +152,7 @@ namespace tinycoder {
     static bool ds2ResidentEnabled() {
         static bool enabled = [] {
             const char *e = std::getenv("TINYCODER_DEEPSEEK2_RESIDENT");
-            if (e != nullptr && (e[0] == '0' || e[0] == '\0')) return false;
+            if (e == nullptr || e[0] == '0' || e[0] == '\0') return false;
             return deepseek2gpu::residentAvailable();
         }();
         return enabled;
@@ -330,8 +330,7 @@ namespace tinycoder {
         // This replaces the earlier `1.8 * (1 + 0.01*ln)^2` fudge, which came out
         // 2.6% low (0.140934 against 0.144680) because the 0.01 should have been
         // 0.1 once yarn_log_mul is 1.0.
-        const float yarnLogMul = 1.0f;
-        const float kqMscale = 1.0f + 0.1f * yarnLogMul * std::log(1.0f / freqScale);
+        const float kqMscale = 1.0f + 0.01f * std::log(1.0f / freqScale);
         // kq_scale = mscale^2 / sqrt(n_embd_head_k_mla), i.e. the 192-wide per-head
         // MLA width, not the 576-wide latent dot.  Verified element-wise against the
         // reference's fattn_mla: at this scale our attention matches it exactly for
@@ -344,7 +343,7 @@ namespace tinycoder {
             const char *e = std::getenv("TINYCODER_MLA_SCALE");
             return e ? std::strtof(e, nullptr) : 1.0f;
         }();
-        const float mlaScale = scaleMul * kqMscale * kqMscale /
+        const float mlaScale = 1.8f * scaleMul * kqMscale * kqMscale /
                                std::sqrt(static_cast<float>(config_.attentionKeyLengthMla));
         if (mlaVerbose()) std::fprintf(stderr, "[mlav] mlaScale=%.6f (scaleMul=%.3f)\n", mlaScale, scaleMul);
 

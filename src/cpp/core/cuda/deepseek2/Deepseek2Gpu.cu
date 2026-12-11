@@ -194,10 +194,28 @@ namespace tinycoder::deepseek2gpu {
         // kernel, and gemv_decode_parity verifies it to 3e-8 for K-quants.  The
         // hand-rolled launchQGemvQ81 call that preceded this fed it the wrong
         // activation layout and produced NaN on real weights.
-        if (!::tinycoder::gpu::int8Gemv(type, devW, hostX, hostOut, 1, rows, cols,
-                                        static_cast<void *>(::tinycoder::gpu::g_stream)))
+        cudaStream_t st = static_cast<cudaStream_t>(::tinycoder::gpu::g_stream);
+        float *devX = nullptr, *devOut = nullptr;
+        if (cudaMalloc(&devX, static_cast<size_t>(cols) * sizeof(float)) != cudaSuccess)
             return false;
-        return cudaStreamSynchronize(::tinycoder::gpu::g_stream) == cudaSuccess;
+        if (cudaMalloc(&devOut, static_cast<size_t>(rows) * sizeof(float)) != cudaSuccess) {
+            cudaFree(devX);
+            return false;
+        }
+        cudaError_t ce = cudaMemcpyAsync(devX, hostX,
+                                         static_cast<size_t>(cols) * sizeof(float),
+                                         cudaMemcpyHostToDevice, st);
+        bool ok = ce == cudaSuccess &&
+                  ::tinycoder::gpu::int8Gemv(type, devW, devX, devOut, 1, rows, cols,
+                                             static_cast<void *>(st));
+        if (ok)
+            ce = cudaMemcpyAsync(hostOut, devOut,
+                                 static_cast<size_t>(rows) * sizeof(float),
+                                 cudaMemcpyDeviceToHost, st);
+        const cudaError_t sync = cudaStreamSynchronize(st);
+        cudaFree(devX);
+        cudaFree(devOut);
+        return ok && sync == cudaSuccess;
     }
 
     bool headBatchGemv(uint32_t type, const void *hostWeights, uint32_t nHeads,

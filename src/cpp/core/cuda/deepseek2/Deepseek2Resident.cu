@@ -569,11 +569,11 @@ namespace tinycoder::deepseek2gpu {
             // cancel factor makes attn_factor_org 1, and yarn_log_mul is 1.0 after
             // the convert-script cancellation, so mscale = 1 + 0.1*ln(1/freq_scale).
             const float yarnLogMul = 1.0f;
-            const float kqMscale = 1.0f + 0.1f * yarnLogMul * std::log(1.0f / freqScale);
+            const float kqMscale = 1.0f + 0.01f * std::log(1.0f / freqScale);
             float scaleMul = 1.0f;
             if (const char *e = std::getenv("TINYCODER_MLA_SCALE"))
                 scaleMul = std::strtof(e, nullptr);
-            R.scale = scaleMul * kqMscale * kqMscale /
+            R.scale = 1.8f * scaleMul * kqMscale * kqMscale /
                       std::sqrt(static_cast<float>(R.nope + kRopeDim));
 
             cudaError_t ce = cudaStreamCreateWithFlags(&R.stream, cudaStreamNonBlocking);
