@@ -96,13 +96,35 @@ namespace tinycoder {
         struct GGUFTensorInfo {
             std::string name;
             uint32_t type;              // GGML_TYPE_* enum
-            uint64_t offset;            // Offset from start of tensor data
+            uint64_t offset;            // Offset from start of this shard's tensor data
             std::vector<uint32_t> shape;// Dimensions (numpy-style, reversed)
+            uint32_t shard = 0;         // Which split part holds the bytes (0 = primary)
+        };
+
+        /// @brief One mapped split part of a multi-part GGUF.  Part 0 is the
+        /// file the caller named and carries the metadata; parts 1..n-1 are
+        /// discovered from the `split.*` keys and hold only their own tensors
+        /// (the qwen4exp checkpoint's part 1 holds just the 11.5 GB PLE table).
+        struct Shard {
+            std::string path;
+            const uint8_t *data = nullptr;// tensor-data section base in the map
+            void *mapPtr = nullptr;       // raw mmap() result
+            uint64_t mapLen = 0;
+            int fd = -1;
         };
 
         bool readHeader();
         bool readMetadata();
         bool readTensorInfos();
+        /// @brief Map one extra split part: parse its header/metadata/tensor
+        /// infos, append the tensors (stamped with `shardIndex`), and map its
+        /// data section.  The primary file's metadata_/config_/header_ are
+        /// restored afterwards; split parts normally carry no arch metadata.
+        bool loadExtraShard(const std::string &path, uint32_t shardIndex);
+        /// @brief Map the tensor data section of `path` starting at
+        /// `dataOffset` and covering the tensors [firstTensor, end).
+        bool mapShardData(const std::string &path, uint64_t dataOffset,
+                          size_t firstTensor, uint32_t shardIndex);
 #if defined(__linux__)
         /// @brief Map the tensor data section into memory (file-backed, no heap
         /// copy of the weights). Requires the loader to outlive the consumer.
@@ -130,6 +152,9 @@ namespace tinycoder {
         // Tensor storage
         std::vector<GGUFTensorInfo> tensorInfos_;
         std::unordered_map<std::string, size_t> tensorNameIndex_;
+        // Split parts in load order; shards_[0] is the primary file and mirrors
+        // tensorData_/mmapPtr_/mmapLen_/mmapFd_ below.
+        std::vector<Shard> shards_;
 
         // Lazily-built public view of tensor records (tensorRecords()).
         mutable std::vector<TensorInfo> tensorRecordCache_;
