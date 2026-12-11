@@ -62,16 +62,34 @@
 #include "ModelInternal.hpp"
 #include "SIMDMatMulVec.hpp"
 
+#ifdef USE_CUDA
+#include "GPUCompute.hpp"
+#include <cuda_runtime.h>
+#endif
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <vector>
 
 namespace tinycoder {
+
+#ifdef USE_CUDA
+    namespace {
+        /// @brief Process-lifetime device engine for the streamed/cached GPU
+        /// path.  Default construction allocates nothing; the first GEMV grows
+        /// the scratch and the resident-matrix cache.
+        gpu::GPUModel *qwen4GpuModel() {
+            static gpu::GPUModel *model = new gpu::GPUModel();
+            return model;
+        }
+    }// namespace
+#endif
 
     namespace {
 
@@ -240,6 +258,10 @@ namespace tinycoder {
                     static_cast<std::streamsize>(n * sizeof(float)));
         };
 
+        std::function<void(const QuantizedMatrix &, const float *, uint32_t,
+                           uint32_t, float *)>
+                mmRows;
+
         auto hcMix = [&](const float *x, const tinycoder::Array<float> &normW,
                          const QuantizedMatrix &down, const QuantizedMatrix &up,
                          float *outMix, float *outInject) {
@@ -249,7 +271,7 @@ namespace tinycoder {
                               xn.data() + static_cast<size_t>(s) * H,
                               normW.data() + static_cast<size_t>(s) * H, H);
             }
-            down.matMulVec(xn.data(), loInj.data());
+            mmRows(down, xn.data(), 0, down.rows, loInj.data());
             const float invHc = 1.0f / static_cast<float>(hc);
             for (uint32_t i = 0; i < down.rows; ++i) loInj[i] *= invHc;
             std::memcpy(lo.data(), loInj.data(), hcLR * sizeof(float));
@@ -257,7 +279,7 @@ namespace tinycoder {
                 std::memcpy(outInject, loInj.data() + hcLR, hc * sizeof(float));
             }
             siluSIMD(lo.data(), hcLR);
-            up.matMulVec(lo.data(), hcGate.data());
+            mmRows(up, lo.data(), 0, up.rows, hcGate.data());
 
             for (uint32_t i = 0; i < H; ++i) {
                 float acc = 0.0f;
@@ -277,6 +299,141 @@ namespace tinycoder {
                     dst[i] += block[i] * w;
                 }
             }
+        };
+
+        // ---- GPU path selection -------------------------------------------
+        // The 30 GB checkpoint cannot be resident on an 11 GB card, so this is
+        // the streamed shape: whole matrices are cached on the device up to a
+        // byte budget (default 7 GiB) and expert row slices are streamed
+        // through scratch.  Activations, routing and control stay here.
+        bool useGpu = false;
+#ifdef USE_CUDA
+        {
+            const char *ge = std::getenv("TINYCODER_QWEN4_GPU");
+            const char *gg = std::getenv("TINYCODER_GPU");
+            const bool wanted = !(ge != nullptr && ge[0] == '0') &&
+                                !(gg != nullptr && gg[0] == '0');
+            int devices = 0;
+            if (wanted && cudaGetDeviceCount(&devices) == cudaSuccess &&
+                devices > 0) {
+                useGpu = true;
+            }
+        }
+        qwen4GpuRan_ = useGpu;
+        if (useGpu) {
+            static bool logged = false;
+            if (!logged) {
+                logged = true;
+                std::fprintf(stderr,
+                             "[qwen4] GPU path: device GEMV, host orchestration "
+                             "(resident cache + streamed expert slices)\n");
+            }
+        }
+#endif
+
+        mmRows = [&](const QuantizedMatrix &m, const float *x, uint32_t rowStart,
+                     uint32_t nRows, float *out) {
+#ifdef USE_CUDA
+            if (useGpu && !m.empty()) {
+                const uint32_t bs = ggmlBlockSize(m.type);
+                const uint32_t ts = ggmlTypeSize(m.type);
+                const uint64_t bpr =
+                        (static_cast<uint64_t>(m.cols) + bs - 1) / bs;
+                std::string gerr;
+                if (qwen4GpuModel()->gemvStream(
+                            m.type, m.data.data(),
+                            static_cast<uint32_t>(bpr * ts), rowStart, nRows,
+                            m.cols, x, out, gerr)) {
+                    return;
+                }
+                std::fprintf(stderr, "[qwen4] gpu gemv failed, CPU fallback: %s\n",
+                             gerr.c_str());
+            }
+#endif
+            if (rowStart == 0 && nRows == m.rows) {
+                m.matMulVec(x, out);
+            } else {
+                m.matMulVecRows(x, rowStart, nRows, out);
+            }
+        };
+        auto mm = [&](const QuantizedMatrix &m, const float *x, float *out) {
+            mmRows(m, x, 0, m.rows, out);
+        };
+
+        // ---- MoE FFN (qwen4exp's own copy so its GEMVs go through mmRows) --
+        // Same routing as computeQwen35MoE: softmax over all experts, top-k,
+        // renormalise, SwiGLU per expert, plus the shared expert with its own
+        // single-token sigmoid gate.  Reimplemented here only because the
+        // shared routine calls QuantizedMatrix directly and therefore cannot be
+        // offloaded.
+        std::vector<float> moeLogits(c.expertCount, 0.0f);
+        std::vector<float> moeProbs(c.expertCount, 0.0f);
+        std::vector<std::pair<float, uint32_t>> moeScored(c.expertCount);
+        std::vector<float> moeGate(c.expertFeedForwardLength, 0.0f);
+        std::vector<float> moeUp(c.expertFeedForwardLength, 0.0f);
+        std::vector<float> moeDown(H, 0.0f);
+        std::vector<float> moeAcc(H, 0.0f);
+        std::vector<float> moeShexpGate(c.expertSharedFeedForwardLength, 0.0f);
+        std::vector<float> moeShexpUp(c.expertSharedFeedForwardLength, 0.0f);
+
+        auto moeFfn = [&](const LayerWeights &lw, const float *x, float *out) {
+            const uint32_t E = c.expertCount;
+            const uint32_t K = c.expertUsedCount;
+            const uint32_t FF = c.expertFeedForwardLength;
+
+            mm(lw.ffnGateInpMoe, x, moeLogits.data());
+            float mx = -std::numeric_limits<float>::infinity();
+            for (uint32_t e = 0; e < E; ++e) mx = std::max(mx, moeLogits[e]);
+            double sum = 0.0;
+            for (uint32_t e = 0; e < E; ++e) {
+                moeProbs[e] = std::exp(moeLogits[e] - mx);
+                sum += moeProbs[e];
+            }
+            const float invSum = static_cast<float>(1.0 / sum);
+            for (uint32_t e = 0; e < E; ++e) moeProbs[e] *= invSum;
+            for (uint32_t e = 0; e < E; ++e) moeScored[e] = {moeProbs[e], e};
+            std::partial_sort(moeScored.begin(), moeScored.begin() + K,
+                              moeScored.end(),
+                              [](const auto &a, const auto &b) {
+                                  return a.first > b.first;
+                              });
+            double wsum = 0.0;
+            for (uint32_t r = 0; r < K; ++r) wsum += moeScored[r].first;
+            const float invW = static_cast<float>(
+                    1.0 / std::max(wsum, 6.103515625e-05));
+
+            std::fill(moeAcc.begin(), moeAcc.end(), 0.0f);
+            for (uint32_t r = 0; r < K; ++r) {
+                const uint32_t e = moeScored[r].second;
+                const float rw = moeScored[r].first * invW;
+                mmRows(lw.ffnGateExps, x, e * FF, FF, moeGate.data());
+                mmRows(lw.ffnUpExps, x, e * FF, FF, moeUp.data());
+                for (uint32_t i = 0; i < FF; ++i) {
+                    const float g = moeGate[i];
+                    moeGate[i] = (g / (1.0f + std::exp(-g))) * moeUp[i];
+                }
+                mmRows(lw.ffnDownExpsMoe, moeGate.data(), e * H, H,
+                       moeDown.data());
+                for (uint32_t i = 0; i < H; ++i) moeAcc[i] += rw * moeDown[i];
+            }
+
+            if (!lw.ffnGateShexp.empty() && !lw.ffnUpShexp.empty() &&
+                !lw.ffnDownShexp.empty()) {
+                float g = 0.0f;
+                if (!lw.ffnGateInpShexp.empty()) {
+                    mm(lw.ffnGateInpShexp, x, &g);
+                }
+                mm(lw.ffnGateShexp, x, moeShexpGate.data());
+                mm(lw.ffnUpShexp, x, moeShexpUp.data());
+                for (uint32_t i = 0; i < c.expertSharedFeedForwardLength; ++i) {
+                    const float v = moeShexpGate[i];
+                    moeShexpGate[i] = (v / (1.0f + std::exp(-v))) * moeShexpUp[i];
+                }
+                mm(lw.ffnDownShexp, moeShexpGate.data(), moeDown.data());
+                const float sg = 1.0f / (1.0f + std::exp(-g));
+                for (uint32_t i = 0; i < H; ++i) moeAcc[i] += sg * moeDown[i];
+            }
+            std::memcpy(out, moeAcc.data(), H * sizeof(float));
         };
 
         // ---- PLE n-gram gather -------------------------------------------
@@ -358,9 +515,9 @@ namespace tinycoder {
                     pleEmbedding(static_cast<int64_t>(pos), tok);
                     if (qw4Trace) std::fprintf(stderr, "[qw4] PLE emb ok emb0=%f\n", pleEmb[0]);
 
-                    w.qwen4PleKey.matMulVec(pleEmb.data(), pleKey.data());
+                    mm(w.qwen4PleKey, pleEmb.data(), pleKey.data());
                     if (qw4Trace) std::fprintf(stderr, "[qw4] PLE key ok key0=%f\n", pleKey[0]);
-                    w.qwen4PleValue.matMulVec(pleEmb.data(), pleValue.data());
+                    mm(w.qwen4PleValue, pleEmb.data(), pleValue.data());
                     for (uint32_t s = 0; s < hc; ++s) {
                         qw4StreamNorm(pleKey.data() + static_cast<size_t>(s) * H,
                                       pleKey.data() + static_cast<size_t>(s) * H,
@@ -466,9 +623,9 @@ namespace tinycoder {
                     auto &convState = kvCache_.q35ConvState[layer];
                     auto &gdnState = kvCache_.q35GdnState[layer];
 
-                    w.qwen4AttnQKVGate.matMulVec(mix.data(), qkvz.data());
+                    mm(w.qwen4AttnQKVGate, mix.data(), qkvz.data());
                     const float *z = qkvz.data() + qkvDim;
-                    w.qwen4SsmBetaAlpha.matMulVec(mix.data(), betaAlpha.data());
+                    mm(w.qwen4SsmBetaAlpha, mix.data(), betaAlpha.data());
                     for (uint32_t hv = 0; hv < nVHeads; ++hv) {
                         beta[hv] = qw4Sigmoid(betaAlpha[hv]);
                         const float a = qw4Softplus(
@@ -601,15 +758,15 @@ namespace tinycoder {
                     if (layer == 0 && ti == 0) {
                         dumpF32("final_output-0", gdnGated.data(), dInner);
                     }
-                    w.ssmOut.matMulVec(gdnGated.data(), blockOut.data());
+                    mm(w.ssmOut, gdnGated.data(), blockOut.data());
                     if (layer == 0 && ti == 0) {
                         dumpF32("linear_attn_out-0", blockOut.data(), H);
                     }
                 } else {
                     // ---- full attention with the Q+gated projection ----
-                    w.attnQ.matMulVec(mix.data(), qg.data());
-                    w.attnK.matMulVec(mix.data(), k.data());
-                    w.attnV.matMulVec(mix.data(), v.data());
+                    mm(w.attnQ, mix.data(), qg.data());
+                    mm(w.attnK, mix.data(), k.data());
+                    mm(w.attnV, mix.data(), v.data());
 
                     for (uint32_t h = 0; h < nHeads; ++h) {
                         const float *qSrc = qg.data() + static_cast<size_t>(h) * 2 * headDim;
@@ -688,7 +845,7 @@ namespace tinycoder {
                         }
                     }
 
-                    w.attnO.matMulVec(attnOut.data(), blockOut.data());
+                    mm(w.attnO, attnOut.data(), blockOut.data());
                 }
 
                 if (qw4Trace && (layer < 3 || layer == nLayer - 2)) {
@@ -702,8 +859,7 @@ namespace tinycoder {
                 if (qw4Trace && (layer < 3 || layer == nLayer - 2)) {
                     std::fprintf(stderr, "[qw4] L%u ffnmix rms=%.6f\n", layer, l2(mix.data(), mix.size()));
                 }
-                computeQwen35MoE(mix.data(), ffnOut.data(), 1, H,
-                                 c.intermediateSize, w, layer);
+                moeFfn(w, mix.data(), ffnOut.data());
                 if (qw4Trace && (layer < 3 || layer == nLayer - 2)) {
                     std::fprintf(stderr, "[qw4] L%u moe rms=%.6f\n", layer, l2(ffnOut.data(), ffnOut.size()));
                 }
@@ -732,7 +888,7 @@ namespace tinycoder {
                 float *row = logits.data() +
                              (computeAllLogits ? ti * vocab : size_t(0));
                 if (!lmHead_.empty()) {
-                    lmHead_.matMulVec(headMix.data(), row);
+                    mm(lmHead_, headMix.data(), row);
                 } else {
                     for (uint32_t id = 0; id < vocab; ++id) {
                         row[id] = quantizedEmbeddings_.dotRow(headMix.data(), id);
