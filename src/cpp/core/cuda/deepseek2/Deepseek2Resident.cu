@@ -435,6 +435,30 @@ namespace tinycoder::deepseek2gpu {
             return R.up(out.data(), out.size(), what);
         }
 
+        // Zero-pad a 2-D K-quant matrix along its COLUMNS to `padCols` (a multiple
+        // of 256).  The dense ffn_down is 8960 wide, i.e. 17.5 x 512, and both the
+        // int8 GEMM (prefill) and the int8 GEMV (decode) require 512-aligned
+        // columns: the dense kernels carry no partial-tile clamp.  A zero weight
+        // block contributes exactly nothing to the dot, so the result is unchanged.
+        const void *uploadWideColsKQ(Resident &R, const QuantizedMatrix &qm,
+                                     uint32_t padCols, const char *what) {
+            const uint32_t be = 256;
+            const uint32_t bb = qm.type == kQ6K   ? 210u
+                                : qm.type == kQ4K ? 144u
+                                                  : 0u;
+            if (bb == 0 || qm.cols % be != 0 || padCols % be != 0 || padCols < qm.cols) {
+                R.err = std::string("column widening needs an aligned K-quant: ") + what;
+                return nullptr;
+            }
+            const size_t srcRow = static_cast<size_t>(qm.cols / be) * bb;
+            const size_t dstRow = static_cast<size_t>(padCols / be) * bb;
+            std::vector<uint8_t> out(static_cast<size_t>(qm.rows) * dstRow, 0);
+            for (uint32_t r = 0; r < qm.rows; ++r)
+                std::memcpy(out.data() + static_cast<size_t>(r) * dstRow,
+                            qm.data.data() + static_cast<size_t>(r) * srcRow, srcRow);
+            return R.up(out.data(), out.size(), what);
+        }
+
         // Zero-pad one 3-D per-head tensor to `padCols` columns.  attn_k_b is 128
         // wide and the int8 expert GEMV wants a 256-wide activation row; a zero
         // block contributes exactly nothing to the dot, so the result is
@@ -647,8 +671,11 @@ namespace tinycoder::deepseek2gpu {
                                         : nullptr;
                     // 8960 cols is 17.5 x 512; the int8 GEMV needs 512-aligned
                     // columns, so widen to 9216 with zero blocks (see helper).
-                    d.denseDown = mat(w.ffnDown, "ffn_down");
-                    d.denseDownCols = w.ffnDown.cols;
+                    const uint32_t padCols = (w.ffnDown.cols + 511u) & ~511u;
+                    d.denseDown = padCols != w.ffnDown.cols
+                                          ? uploadWideColsKQ(R, w.ffnDown, padCols, "ffn_down")
+                                          : mat(w.ffnDown, "ffn_down");
+                    d.denseDownCols = padCols;
                     d.denseDownType = w.ffnDown.type;
                     if (d.gateUpDenseCat == nullptr || d.denseDown == nullptr)
                         return false;
@@ -1377,6 +1404,18 @@ namespace tinycoder::deepseek2gpu {
                              rows, cols, m);
                 return false;
             };
+            // Typed entry point: the dense ffn_down is Q4_K after the d71958c
+            // requant, and it is column-widened, so its width differs from denseFF.
+            auto gemmTyped = [&](uint32_t type, const void *w, const float *x, float *out,
+                                 uint32_t rows, uint32_t cols, const char *what) {
+                if (::tinycoder::gpu::int8Gemm(type, w, x, out, m, rows, cols,
+                                               cols / 256u, static_cast<void *>(st)))
+                    return true;
+                std::fprintf(stderr,
+                             "[ds2pre] int8Gemm refused %s type=%u rows=%u cols=%u m=%u\n",
+                             what, type, rows, cols, m);
+                return false;
+            };
             auto grouped = [&](uint32_t type, const void *w, const float *x, float *out,
                                uint32_t rows, uint32_t cols, const int32_t *counts,
                                const int32_t *off, uint32_t nGroups, const char *what) {
@@ -1690,7 +1729,8 @@ namespace tinycoder::deepseek2gpu {
                                                            R.denseFF,
                                                            2u * R.denseFF);
                     }
-                    if (!gemm(L.denseDown, R.dDenseP, R.dSdP, H, R.denseFF, "ffn_down"))
+                    if (!gemmTyped(L.denseDownType, L.denseDown, R.dDenseP, R.dSdP, H,
+                                   L.denseDownCols, "ffn_down"))
                         return false;
                     kAddResidual<<<(m * H + 255u) / 256u, 256, 0, st>>>(R.dX, R.dSdP, m * H);
                 }
