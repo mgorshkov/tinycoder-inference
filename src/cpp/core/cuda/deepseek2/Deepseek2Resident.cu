@@ -145,6 +145,7 @@ namespace tinycoder::deepseek2gpu {
             return v;
         }
         constexpr uint32_t kQ8_0 = 8;
+        constexpr uint32_t kQ4K = 12;
         constexpr uint32_t kRopeDim = 64;
         constexpr uint32_t kKvRow = 576;// 512 latent + 64 rope
 
@@ -189,6 +190,8 @@ namespace tinycoder::deepseek2gpu {
             const void *denseGate = nullptr;
             const void *denseUp = nullptr;
             const void *denseDown = nullptr;
+            uint32_t denseDownCols = 0;// 512-aligned width actually uploaded
+            uint32_t denseDownType = 0;// Q4_K after the d71958c requant, not Q6_K
             const float *router = nullptr;
             const float *normAttn = nullptr;
             const float *normFfn = nullptr;
@@ -642,7 +645,11 @@ namespace tinycoder::deepseek2gpu {
                                         ? static_cast<const uint8_t *>(d.gateUpDenseCat) +
                                                   w.ffnGate.data.size()
                                         : nullptr;
+                    // 8960 cols is 17.5 x 512; the int8 GEMV needs 512-aligned
+                    // columns, so widen to 9216 with zero blocks (see helper).
                     d.denseDown = mat(w.ffnDown, "ffn_down");
+                    d.denseDownCols = w.ffnDown.cols;
+                    d.denseDownType = w.ffnDown.type;
                     if (d.gateUpDenseCat == nullptr || d.denseDown == nullptr)
                         return false;
                 } else {
@@ -924,6 +931,18 @@ namespace tinycoder::deepseek2gpu {
                              what, rows, cols);
                 return false;
             };
+            // The dense ffn_down is Q4_K after the d71958c requant; passing kQ6K
+            // for it makes the kernel stride 210-byte blocks over 144-byte ones and
+            // fault.  Callers that know the type use this entry point.
+            auto gemvTyped = [&](uint32_t type, const void *w, const void *q8, float *out,
+                                 uint32_t rows, uint32_t cols, const char *what) {
+                if (::tinycoder::gpu::int8GemvQ8(type, w, q8, out, rows, cols,
+                                                 static_cast<void *>(st)))
+                    return true;
+                std::fprintf(stderr, "[ds2gpu] int8GemvQ8 refused %s type=%u rows=%u cols=%u\n",
+                             what, type, rows, cols);
+                return false;
+            };
             auto gemvExp = [&](const void *w, const void *q8, float *out,
                                uint32_t rowsPer, uint32_t cols, uint32_t xStride) {
                 if (::tinycoder::gpu::int8GemvExpertQ8(kQ6K, w, q8, out, rowsPer, cols,
@@ -1085,7 +1104,8 @@ namespace tinycoder::deepseek2gpu {
                         ::tinycoder::gpu::int8GemvQuantize(R.dGu, R.dQ8D, R.denseFF, 1,
                                                            static_cast<void *>(st));
                     }
-                    if (!gemv(L.denseDown, R.dQ8D, R.dSd, R.H, R.denseFF, "ffn_down"))
+                    if (!gemvTyped(L.denseDownType, L.denseDown, R.dQ8D, R.dSd, R.H,
+                                   L.denseDownCols, "ffn_down"))
                         return false;
                     kAddResidual<<<(R.H + 255u) / 256u, 256, 0, st>>>(R.dHidden, R.dSd, R.H);
                 }

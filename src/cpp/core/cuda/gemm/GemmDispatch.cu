@@ -1437,7 +1437,15 @@ namespace tinycoder::gpu {
             default:
                 return false;
         }
-        return checkCudaLaunch("int8 gemm/gemv launch") == cudaSuccess;
+        {
+            const cudaError_t e = cudaGetLastError();
+            if (e != cudaSuccess) {
+                std::fprintf(stderr, "[int8gemv] type=%d rows=%u cols=%u err=%s\n",
+                             (int) type, rows, cols, cudaGetErrorString(e));
+                return false;
+            }
+        }
+        return true;
     }
 
     bool int8GemvExpertQ8(int type, const void *w, const void *q81, float *out,
