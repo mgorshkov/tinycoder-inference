@@ -42,6 +42,13 @@ not a result.
 | [Qwen3.8-27B EXL3 `1.60bpw`](https://huggingface.co/turboderp/Qwen3.8-27B-exl3/tree/SC_1.60bpw_H3) | 9.0 GB | full offload ² | 2 039 ² | 81.8 ² | exllamav3 1.6.6 | — | — | — | — |
 | [GigaChat3.1-10B-A1.8B `q6_K`](https://huggingface.co/ai-sage/GigaChat3.1-10B-A1.8B-GGUF) | 8.17 GB | — | — | — | llama.cpp CUDA | — | — | — | — |
 | [NVIDIA-Nemotron-3.5-Bolt-E4B `Q4_K_M`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB) | 5.8 GB | resident GPU path (gemma4) | — | — | llama.cpp | — | — | — | — |
+| Qwen4-35B-A3B `UD-IQ4_XS` (2-part split) | 29.8 GB | no GPU graph for `qwen4exp` yet | n/r | n/r | n/r | n/r | n/r | — | — |
+
+Qwen4-35B-A3B (`qwen4exp`) has no GPU graph in this engine yet; the first GPU step
+is the device-GEMV parity harness ([tools/qwen4_gpu_gemv_parity.cpp](../../tools/qwen4_gpu_gemv_parity.cpp)).
+Its measured row is CPU-only (pp16 0.70 / tg1 0.68, text gate PASS) in
+[benchmarks/cpu/BENCHMARKS-2X-XEON-E5-2686-V4.md](../cpu/BENCHMARKS-2X-XEON-E5-2686-V4.md).
+`n/r` = not run on this card.
 
 The last two columns are the reason this file exists. Absolute tok/s says nothing about
 whether the kernels are good on this card; the ratio against the **measured** roof does.
