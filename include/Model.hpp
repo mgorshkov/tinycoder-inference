@@ -1070,6 +1070,10 @@ namespace tinycoder {
         // Same for the gemma4 resident path (NVIDIA-Nemotron-3.5-Bolt): it also
         // bypasses the dense GPU adapter, so gpuPathActive() needs a flag.
         bool gemma4GpuRan_ = false;
+        // qwen4exp's streamed path: every GEMV runs on the device while the
+        // control flow stays on the host.  Without this flag the bench labelled
+        // such a run "compute path: CPU" and refused to publish it.
+        bool qwen4GpuRan_ = false;
 #ifdef USE_CUDA
         // Hybrid Inkling path: device-cached weights for the projections while
         // the CPU keeps the loop/conv/attention glue.  Null unless

@@ -1657,6 +1657,7 @@ namespace tinycoder {
         if (inklingGpuRan_) return true;
         if (deepseek2GpuRan_) return true;
         if (gemma4GpuRan_) return true;
+        if (qwen4GpuRan_) return true;
         if (!gpuState_ || !gpuState_->adapter) return false;
         return gpuState_->adapter->gpuPathActive();
     }

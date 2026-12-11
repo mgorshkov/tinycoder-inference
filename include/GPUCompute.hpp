@@ -29,6 +29,7 @@
 
 #include "IModelLoader.hpp"
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #ifdef USE_CUDA
@@ -428,6 +429,30 @@ namespace tinycoder::gpu {
         float debugQGemvRow(uint32_t type, const uint8_t *wRow,
                             uint32_t blocksPerRow, const float *x,
                             uint32_t cols, uint32_t rowBytes);
+
+        /// @brief Stream one row-slice of a host matrix through the device
+        /// decode GEMV and copy the result back.
+        ///
+        /// This is the compute half of the CPU-orchestrated GPU path for a
+        /// checkpoint larger than VRAM: whole matrices are cached on the device
+        /// (up to a byte budget) and row slices -- MoE experts -- are streamed
+        /// through a scratch buffer, so a 30 GB model can use an 11 GB card
+        /// without a device graph.  Activations and control stay on the host.
+        /// @param ggmlType GGML_TYPE_* of the matrix
+        /// @param hostW Host base of the whole matrix
+        /// @param rowBytes Byte stride of one weight row
+        /// @param rowStart First row of the slice
+        /// @param rows Number of rows in the slice (output length)
+        /// @param cols Row width in weights (input length)
+        /// @param hostX Activation, cols floats
+        /// @param hostOut Receives rows floats
+        /// @param errMsg Set when the call fails
+        bool gemvStream(uint32_t ggmlType, const uint8_t *hostW, uint32_t rowBytes,
+                        uint32_t rowStart, uint32_t rows, uint32_t cols,
+                        const float *hostX, float *hostOut, std::string &errMsg);
+
+        /// @brief Release the streamed-matrix cache and scratch buffers.
+        void clearGpuStreamCache();
 
         /// @brief Run ONE quantized GEMV through the device decode kernel with
         /// host-side staging and return the result.
@@ -1046,6 +1071,32 @@ namespace tinycoder::gpu {
         // caller-passed scratch, sized blocksPerRow * kQ8K_STRIDE which amply
         // covers its 64 B/block (kQ8_0x32_STRIDE) layout).  Grown on demand to
         // the largest blocksPerRow.
+        // ---- CPU-orchestrated GPU path: resident matrix cache + scratch ----
+        struct StreamCacheEntry {
+            void *dev = nullptr;
+            uint64_t bytes = 0;
+            uint64_t lastUse = 0;
+        };
+        std::unordered_map<uint64_t, StreamCacheEntry> streamCache_;
+        uint64_t streamCacheBytes_ = 0;
+        uint64_t streamCacheBudget_ = 0;
+        uint64_t streamClock_ = 0;
+        void *streamW_ = nullptr;
+        uint64_t streamWCap_ = 0;
+        void *streamX_ = nullptr;
+        uint64_t streamXCap_ = 0;
+        void *streamO_ = nullptr;
+        uint64_t streamOCap_ = 0;
+        // Pinned staging: a pageable H2D copy of the expert slices runs at
+        // ~2.5 GB/s and was the decode bottleneck (640 MB/token); pinned
+        // memory reaches the bus limit.
+        void *streamPinW_ = nullptr;
+        uint64_t streamPinWCap_ = 0;
+        void *streamPinX_ = nullptr;
+        uint64_t streamPinXCap_ = 0;
+        float *streamPinO_ = nullptr;
+        uint64_t streamPinOCap_ = 0;
+
         uint8_t *q8k_ = nullptr;
         uint64_t q8kBytes_ = 0;
         // Batched-prefill Q8_K scratch for the dense-qwen35 GEMM
