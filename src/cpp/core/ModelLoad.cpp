@@ -1863,6 +1863,9 @@ namespace tinycoder {
                 }
 
                 if (i == config_.pleLayer) {
+                    // ple_key / ple_value stay BF16: the device GEMV now has a
+                    // kTypeBF16 kernel (kQGemvBF16), so converting them to F32
+                    // would spend 134 MB to reach the slower scalar CPU path.
                     layers_[i].qwen4PleKey = loadQuantized(prefix + "ple_key.weight");
                     layers_[i].qwen4PleValue = loadQuantized(prefix + "ple_value.weight");
                     layers_[i].qwen4PleConv1d =

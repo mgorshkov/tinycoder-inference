@@ -151,8 +151,9 @@ not been run.
 GPU: there is no device graph for this architecture yet; the first step
 (`build/qwen4_gpu_gemv_parity`) runs this checkpoint's matrices through the
 device decode GEMV and matches the CPU to the activation-quantisation floor on
-Q6_K/Q8_0/Q5_K/Q4_K/IQ4_XS/F32. BF16 (`ple_key`/`ple_value`) has no device GEMV
-yet, and the 11 GB card needs the hybrid expert-streaming shape.
+Q6_K/Q8_0/Q5_K/Q4_K/IQ4_XS/F32/BF16 (a new `kQGemvBF16`). The device graph
+itself is not written yet, and the 11 GB card needs the hybrid expert-streaming
+shape.
 
 The limits: CPU only, QSA runs dense (exact inside the granted 2048-token
 window, where all 512 pools are selected), the MTP block is bound but not

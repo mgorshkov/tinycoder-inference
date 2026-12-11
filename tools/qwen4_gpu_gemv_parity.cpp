@@ -78,7 +78,7 @@ namespace {
             {"blk.0.ffn_down_exps.weight", 6e-3f},      // Q4_K  524288x512
             {"blk.11.attn_q.weight", 6e-3f},            // Q8_0  8192x2048
             {"blk.11.attn_output.weight", 6e-3f},       // Q8_0  2048x4096
-            {"blk.1.ple_key.weight", 6e-3f},            // BF16  8192x2048 (gap today)
+            {"blk.1.ple_key.weight", 1e-4f},            // BF16  8192x2048 (gap today)
     };
 
 }// namespace
@@ -160,24 +160,17 @@ int main(int argc, char **argv) {
             }
         }
 
-        // Types the device dispatcher does not implement: report, do not
-        // pretend.  launchQGemv has no BF16/F16 case, and a fallthrough there
-        // computes garbage rather than failing.
-        if (info->type == GGML_TYPE_BF16 || info->type == GGML_TYPE_F16) {
-            std::printf("[qwen4-gpu] GAP   %-38s type=%u (no device GEMV)\n",
-                        c.name, info->type);
-            ++gaps;
-            continue;
-        }
+        const uint32_t deviceType = info->type;
+        const uint8_t *deviceW = w;
 
         std::vector<float> dev(rows, 0.0f);
         std::string err;
-        if (!gpu.gemvHostParity(info->type, w, rows, cols, x.data(), dev.data(),
-                                err)) {
+        if (!gpu.gemvHostParity(deviceType, deviceW, rows, cols, x.data(),
+                                dev.data(), err)) {
             // A type the device dispatcher does not implement is a gap to
             // report, not a silent pass.
             std::printf("[qwen4-gpu] GAP   %-38s type=%u %s\n", c.name,
-                        info->type, err.c_str());
+                        deviceType, err.c_str());
             ++gaps;
             continue;
         }
