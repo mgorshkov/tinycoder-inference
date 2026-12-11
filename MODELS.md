@@ -148,6 +148,12 @@ prefill 16.3 s and generation 119.7 s, i.e. **0.43 tok/s each way** on this
 `--n-prompts 512 --n-gen 128` protocol and an interleaved llama.cpp baseline have
 not been run.
 
+GPU: there is no device graph for this architecture yet; the first step
+(`build/qwen4_gpu_gemv_parity`) runs this checkpoint's matrices through the
+device decode GEMV and matches the CPU to the activation-quantisation floor on
+Q6_K/Q8_0/Q5_K/Q4_K/IQ4_XS/F32. BF16 (`ple_key`/`ple_value`) has no device GEMV
+yet, and the 11 GB card needs the hybrid expert-streaming shape.
+
 The limits: CPU only, QSA runs dense (exact inside the granted 2048-token
 window, where all 512 pools are selected), the MTP block is bound but not
 executed, and there are no benchmark rows until the text gate and an interleaved

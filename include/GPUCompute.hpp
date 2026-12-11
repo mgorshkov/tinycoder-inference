@@ -429,6 +429,26 @@ namespace tinycoder::gpu {
                             uint32_t blocksPerRow, const float *x,
                             uint32_t cols, uint32_t rowBytes);
 
+        /// @brief Run ONE quantized GEMV through the device decode kernel with
+        /// host-side staging and return the result.
+        ///
+        /// This is the parity harness for a new architecture: the same weight
+        /// bytes, activation and shape the CPU GEMV uses go through
+        /// launchQGemv, so a type/shape gap in the device kernels is visible
+        /// before any device graph is written.  It allocates, copies and
+        /// synchronises per call -- diagnostic only, never on the forward path.
+        /// @param ggmlType GGML_TYPE_* of the matrix
+        /// @param wHost Host pointer to the whole quantized matrix (rows x cols)
+        /// @param rows Output rows (GGUF shape[1], times shape[2] for 3-D)
+        /// @param cols Row width in weights (GGUF shape[0])
+        /// @param xHost Activation, cols floats
+        /// @param outHost Receives rows floats
+        /// @param errMsg Set when the call fails
+        /// @return true when the kernel ran and the copy back succeeded.
+        bool gemvHostParity(uint32_t ggmlType, const uint8_t *wHost,
+                            uint32_t rows, uint32_t cols, const float *xHost,
+                            float *outHost, std::string &errMsg);
+
         /// @brief Debug: run ONE Q6_K row through kEmbedDequantQ6K (the
         /// token-embedding gather) and return the dequantised floats.
         /// Used to prove the embedding kernel a Q6_K `token_embd` exercises

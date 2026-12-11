@@ -228,7 +228,9 @@ llama.cpp's 17.622 with the same id, and the first four ids agree in order; the
 fifth slot flips by 0.25 logit because this engine quantises activations to Q8_K
 for its CPU GEMV kernels.
 
-Limits that are real today: **CPU only** (no GPU/hybrid path), QSA runs as
+Limits that are real today: **CPU only** — the GPU path does not exist yet (its
+first step, device GEMV parity on this checkpoint's own matrices, passes on every
+quant type the block uses except BF16), QSA runs as
 **dense** attention, which is exact inside the granted 2048-token window (all
 512 pools are selected there) and would diverge beyond it, the MTP block is
 bound but not executed, and a 30 GB checkpoint in 125 GB of RAM runs at about

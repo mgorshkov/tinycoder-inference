@@ -5648,6 +5648,66 @@ namespace tinycoder::gpu {
 
     GPUModel::~GPUModel() { destroy(); }
 
+    bool GPUModel::gemvHostParity(uint32_t ggmlType, const uint8_t *wHost,
+                                  uint32_t rows, uint32_t cols,
+                                  const float *xHost, float *outHost,
+                                  std::string &errMsg) {
+        if (wHost == nullptr || xHost == nullptr || outHost == nullptr ||
+            rows == 0 || cols == 0) {
+            errMsg = "gemvHostParity: null buffer or empty shape";
+            return false;
+        }
+        const uint32_t blockSize = ggmlBlockSize(ggmlType);
+        const uint32_t typeSize = ggmlTypeSize(ggmlType);
+        if (blockSize == 0 || typeSize == 0) {
+            errMsg = "gemvHostParity: unmapped GGML type";
+            return false;
+        }
+        const uint64_t blocksPerRow =
+                (static_cast<uint64_t>(cols) + blockSize - 1) / blockSize;
+        const uint64_t rowBytes = blocksPerRow * typeSize;
+        const uint64_t wBytes = rowBytes * rows;
+
+        void *wDev = nullptr;
+        void *xDev = nullptr;
+        void *oDev = nullptr;
+        auto cleanup = [&](const char *what, cudaError_t e) {
+            if (wDev) cudaFree(wDev);
+            if (xDev) cudaFree(xDev);
+            if (oDev) cudaFree(oDev);
+            if (e != cudaSuccess) {
+                errMsg = std::string("gemvHostParity: ") + what + ": " +
+                         cudaGetErrorString(e);
+                return false;
+            }
+            return true;
+        };
+        cudaError_t e = cudaMalloc(&wDev, wBytes);
+        if (e != cudaSuccess) return cleanup("cudaMalloc(w)", e);
+        e = cudaMalloc(&xDev, static_cast<size_t>(cols) * sizeof(float));
+        if (e != cudaSuccess) return cleanup("cudaMalloc(x)", e);
+        e = cudaMalloc(&oDev, static_cast<size_t>(rows) * sizeof(float));
+        if (e != cudaSuccess) return cleanup("cudaMalloc(out)", e);
+        e = cudaMemcpy(wDev, wHost, wBytes, cudaMemcpyHostToDevice);
+        if (e != cudaSuccess) return cleanup("copy weights", e);
+        e = cudaMemcpy(xDev, xHost, static_cast<size_t>(cols) * sizeof(float),
+                       cudaMemcpyHostToDevice);
+        if (e != cudaSuccess) return cleanup("copy activation", e);
+        e = cudaMemset(oDev, 0, static_cast<size_t>(rows) * sizeof(float));
+        if (e != cudaSuccess) return cleanup("zero output", e);
+
+        launchQGemv(static_cast<int>(ggmlType), wDev, static_cast<const float *>(xDev),
+                    static_cast<float *>(oDev), rows, cols,
+                    static_cast<uint32_t>(rowBytes),
+                    static_cast<uint32_t>(blocksPerRow), q8k_, q8kBytes_);
+        e = cudaDeviceSynchronize();
+        if (e != cudaSuccess) return cleanup("kernel", e);
+        e = cudaMemcpy(outHost, oDev, static_cast<size_t>(rows) * sizeof(float),
+                       cudaMemcpyDeviceToHost);
+        if (e != cudaSuccess) return cleanup("copy result", e);
+        return cleanup("ok", cudaSuccess);
+    }
+
 }// namespace tinycoder::gpu
 
 #endif// USE_CUDA
