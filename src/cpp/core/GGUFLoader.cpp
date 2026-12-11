@@ -25,6 +25,7 @@
 #include "GGUFLoader.hpp"
 #include "MemHints.hpp"
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
@@ -39,6 +40,44 @@
 #endif
 
 namespace tinycoder {
+
+    /// @brief Derive the path of split part `index` (0-based) from the path of
+    /// any part named `<prefix>-NNNNN-of-MMMMM.gguf`: both numbers are replaced
+    /// with the requested part and the total, keeping the zero-padded width of
+    /// the original.  Returns "" when the name has no `-NNNNN-of-MMMMM` tail, so
+    /// the caller can report the naming it cannot follow instead of guessing.
+    static std::string siblingShardPath(const std::string &path, uint32_t index,
+                                        uint32_t count) {
+        const size_t ext = path.rfind(".gguf");
+        const size_t of = path.rfind("-of-");
+        if (ext == std::string::npos || of == std::string::npos || of > ext) return {};
+
+        size_t numStart = of;
+        while (numStart > 0 &&
+               std::isdigit(static_cast<unsigned char>(path[numStart - 1]))) {
+            --numStart;
+        }
+        if (numStart == of) return {};
+        const std::string digits = path.substr(numStart, of - numStart);
+
+        // The total follows "-of-" with the same padding.
+        const size_t totalStart = of + 4;
+        if (totalStart + digits.size() > path.size()) return {};
+        for (size_t i = 0; i < digits.size(); ++i) {
+            if (!std::isdigit(static_cast<unsigned char>(path[totalStart + i])))
+                return {};
+        }
+
+        auto pad = [&](uint32_t v) {
+            std::string s = std::to_string(v);
+            while (s.size() < digits.size()) s.insert(s.begin(), '0');
+            return s;
+        };
+        std::string out = path;
+        out.replace(numStart, digits.size(), pad(index + 1));
+        out.replace(totalStart, digits.size(), pad(count));
+        return out;
+    }
 
     // GGUF magic bytes
     static constexpr uint32_t GGUF_MAGIC = 0x46554747;// "GGUF" little-endian
@@ -218,16 +257,21 @@ namespace tinycoder {
 
     void GGUFLoader::unmapTensorData() {
 #if defined(__linux__)
-        if (mmapPtr_ != nullptr) {
-            ::munmap(mmapPtr_, mmapLen_);
-            mmapPtr_ = nullptr;
-            mmapLen_ = 0;
-            tensorData_ = nullptr;
+        // Every split part owns one mapping (part 0's is mirrored by
+        // mmapPtr_/mmapFd_ but must be released exactly once).
+        for (auto &s: shards_) {
+            if (s.mapPtr != nullptr) {
+                ::munmap(s.mapPtr, s.mapLen);
+            }
+            if (s.fd >= 0) {
+                ::close(s.fd);
+            }
         }
-        if (mmapFd_ >= 0) {
-            ::close(mmapFd_);
-            mmapFd_ = -1;
-        }
+        shards_.clear();
+        mmapPtr_ = nullptr;
+        mmapLen_ = 0;
+        mmapFd_ = -1;
+        tensorData_ = nullptr;
 #else
         // Heap fallback: the vector releases itself.
 #endif
@@ -254,6 +298,45 @@ namespace tinycoder {
         if (!readTensorData())
             return false;
 #endif
+
+        // ---- Multi-part GGUF -------------------------------------------------
+        // The metadata lives in part 0 (the file the caller named); parts 1..n-1
+        // carry only their own tensor payloads.  The qwen4exp checkpoint is split
+        // this way and its second part holds the single 11.5 GB PLE table, so
+        // without this the load binds 911 of 912 tensors and block 1 has no
+        // per-layer embedding to read.
+        shards_.clear();
+#if defined(__linux__)
+        shards_.push_back(Shard{filePath_, tensorData_, mmapPtr_, mmapLen_, mmapFd_});
+#endif
+        uint32_t splitCount = 0;
+        uint32_t splitNo = 0;
+        if (const auto it = metadata_.find("split.count"); it != metadata_.end()) {
+            splitCount = static_cast<uint32_t>(std::stoul(it->second));
+        }
+        if (const auto it = metadata_.find("split.no"); it != metadata_.end()) {
+            splitNo = static_cast<uint32_t>(std::stoul(it->second));
+        }
+        if (splitCount > 1) {
+            if (splitNo != 0) {
+                std::cerr << "[TinyCoder] " << path << " is split part "
+                          << (splitNo + 1) << " of " << splitCount
+                          << "; load the -00001-of- part instead" << std::endl;
+                return false;
+            }
+            for (uint32_t s = 1; s < splitCount; ++s) {
+                const std::string sibling = siblingShardPath(filePath_, s, splitCount);
+                if (sibling.empty()) {
+                    std::cerr << "[TinyCoder] Cannot derive split part " << (s + 1)
+                              << " path from " << filePath_ << std::endl;
+                    return false;
+                }
+                if (!loadExtraShard(sibling, s))
+                    return false;
+            }
+            std::cout << "[TinyCoder] Split GGUF: " << splitCount << " parts, "
+                      << tensorInfos_.size() << " tensors bound" << std::endl;
+        }
 
         file_.close();
         std::cout << "[TinyCoder] Model loaded: " << config_.numLayers
@@ -310,6 +393,24 @@ namespace tinycoder {
         }
     }
 
+    /// @brief Split a comma-separated metadata array (the form readMetadata
+    /// stores whole arrays in) into its elements.  Empty when the string is
+    /// empty, so a missing key yields an empty vector rather than one blank
+    /// token.
+    static std::vector<std::string> splitCsv(const std::string &v) {
+        std::vector<std::string> out;
+        if (v.empty()) return out;
+        size_t pos = 0;
+        while (pos <= v.size()) {
+            const size_t comma = v.find(',', pos);
+            out.push_back(v.substr(pos, comma == std::string::npos ? std::string::npos
+                                                                   : comma - pos));
+            if (comma == std::string::npos) break;
+            pos = comma + 1;
+        }
+        return out;
+    }
+
     bool GGUFLoader::readMetadata() {
         // Suffix test used by the array branches below.  Most per-layer arrays
         // keep only their first element (a legacy shortcut), but a few keys
@@ -317,6 +418,67 @@ namespace tinycoder {
         auto endsWith = [](const std::string &s, const std::string &suffix) {
             return s.size() >= suffix.size() &&
                    s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
+        };
+        // Read a whole numeric array into the comma-separated form parseArchKey
+        // consumes.  Used only for the keys whose every element carries state
+        // (qwen4exp's per-block recurrent mask / pool ratios and the PLE tables);
+        // the legacy shortcut below keeps a single element for everything else.
+        auto readCsvArray = [&](uint32_t elemType, uint64_t n) -> std::string {
+            std::string joined;
+            for (uint64_t j = 0; j < n; ++j) {
+                if (j > 0) joined += ",";
+                switch (elemType) {
+                    case GGUF_TYPE_BOOL: {
+                        uint8_t v = 0;
+                        file_.read(reinterpret_cast<char *>(&v), 1);
+                        joined += v ? "1" : "0";
+                        break;
+                    }
+                    case GGUF_TYPE_INT32: {
+                        int32_t v = 0;
+                        file_.read(reinterpret_cast<char *>(&v), 4);
+                        joined += std::to_string(v);
+                        break;
+                    }
+                    case GGUF_TYPE_UINT32: {
+                        uint32_t v = 0;
+                        file_.read(reinterpret_cast<char *>(&v), 4);
+                        joined += std::to_string(v);
+                        break;
+                    }
+                    case GGUF_TYPE_UINT64: {
+                        uint64_t v = 0;
+                        file_.read(reinterpret_cast<char *>(&v), 8);
+                        joined += std::to_string(v);
+                        break;
+                    }
+                    case GGUF_TYPE_INT64: {
+                        int64_t v = 0;
+                        file_.read(reinterpret_cast<char *>(&v), 8);
+                        joined += std::to_string(v);
+                        break;
+                    }
+                    case GGUF_TYPE_FLOAT32: {
+                        float v = 0;
+                        file_.read(reinterpret_cast<char *>(&v), 4);
+                        joined += std::to_string(v);
+                        break;
+                    }
+                    case GGUF_TYPE_FLOAT64: {
+                        double v = 0;
+                        file_.read(reinterpret_cast<char *>(&v), 8);
+                        joined += std::to_string(v);
+                        break;
+                    }
+                    default:
+                        // Unknown element type: the caller cannot use it, and
+                        // guessing a width would desynchronise the header read.
+                        std::cerr << "[TinyCoder] Unsupported array element type "
+                                  << elemType << " for a preserved key" << std::endl;
+                        return joined;
+                }
+            }
+            return joined;
         };
         for (uint64_t i = 0; i < header_.metadataKVCount; ++i) {
             // Read key
@@ -410,6 +572,21 @@ namespace tinycoder {
                     file_.read(reinterpret_cast<char *>(&arrayType), sizeof(uint32_t));
                     uint64_t arrayLen;
                     file_.read(reinterpret_cast<char *>(&arrayLen), sizeof(uint64_t));
+
+                    // qwen4exp per-block arrays that must survive whole.  The
+                    // first-element store below would make every block look
+                    // like block 0 (the same defect the GLM-5 head_count_kv
+                    // array had before it was preserved), which quietly turns
+                    // 31 recurrent blocks into 31 copies of block 0.
+                    if (endsWith(key, ".attention.recurrent_layers") ||
+                        endsWith(key, ".attention.compress_ratios") ||
+                        endsWith(key, ".ple.layers") ||
+                        endsWith(key, ".ple.layer_multipliers") ||
+                        endsWith(key, ".ple.head_offsets") ||
+                        endsWith(key, ".ple.head_vocab_sizes")) {
+                        metadata_[key] = readCsvArray(arrayType, arrayLen);
+                        break;
+                    }
 
                     // Prism Hadamard-fold arrays are captured whole in prism_
                     // (they are large: sign_values has 28672 entries, weight_names
@@ -842,6 +1019,64 @@ namespace tinycoder {
                     config_.hcSinkhornIters = std::stoul(metadata_[key]);
                 } else if (key == prefix + ".hyper_connection.epsilon") {
                     config_.hcEpsilon = std::stof(metadata_[key]);
+                } else if (key == prefix + ".hyper_connection.low_rank") {
+                    config_.hcLowRank = std::stoul(metadata_[key]);
+                } else if (key == prefix + ".attention.layer_norm_rms_epsilon") {
+                    // qwen4exp (and the qwen2/qwen35 converters) spell the
+                    // RMSNorm epsilon this way; GLM-5 uses
+                    // .attention.layer_norm_epsilon.  Both land in the field the
+                    // norm maths reads.
+                    config_.layerNormEpsilon = std::stof(metadata_[key]);
+                } else if (key == prefix + ".embedding_length_per_layer_input") {
+                    config_.perLayerInputDim = std::stoul(metadata_[key]);
+                } else if (key == prefix + ".attention.recurrent_layers") {
+                    config_.qwen4RecurrentLayers.clear();
+                    for (const std::string &tok: splitCsv(metadata_[key])) {
+                        config_.qwen4RecurrentLayers.push_back(
+                                (tok == "1" || tok == "true") ? 1 : 0);
+                    }
+                } else if (key == prefix + ".attention.compress_ratios") {
+                    config_.qwen4CompressRatios.clear();
+                    for (const std::string &tok: splitCsv(metadata_[key])) {
+                        if (!tok.empty())
+                            config_.qwen4CompressRatios.push_back(
+                                    static_cast<uint32_t>(std::stoul(tok)));
+                    }
+                } else if (key == prefix + ".ple.layers") {
+                    const auto v = splitCsv(metadata_[key]);
+                    config_.pleLayer = v.empty()
+                                               ? 0u
+                                               : static_cast<uint32_t>(std::stoul(v[0]));
+                } else if (key == prefix + ".ple.ngram_size") {
+                    config_.pleNgramSize = std::stoul(metadata_[key]);
+                } else if (key == prefix + ".ple.heads_per_ngram") {
+                    config_.pleHeadsPerNgram = std::stoul(metadata_[key]);
+                } else if (key == prefix + ".ple.conv_kernel") {
+                    config_.pleConvKernel = std::stoul(metadata_[key]);
+                } else if (key == prefix + ".ple.eos_token_id") {
+                    config_.pleEosTokenId = std::stoul(metadata_[key]);
+                } else if (key == prefix + ".ple.image_token_id") {
+                    config_.pleImageTokenId = std::stoul(metadata_[key]);
+                } else if (key == prefix + ".ple.layer_multipliers") {
+                    config_.pleLayerMultipliers.clear();
+                    for (const std::string &tok: splitCsv(metadata_[key])) {
+                        if (!tok.empty())
+                            config_.pleLayerMultipliers.push_back(std::stoull(tok));
+                    }
+                } else if (key == prefix + ".ple.head_offsets") {
+                    config_.pleHeadOffsets.clear();
+                    for (const std::string &tok: splitCsv(metadata_[key])) {
+                        if (!tok.empty())
+                            config_.pleHeadOffsets.push_back(
+                                    static_cast<uint32_t>(std::stoull(tok)));
+                    }
+                } else if (key == prefix + ".ple.head_vocab_sizes") {
+                    config_.pleHeadVocabSizes.clear();
+                    for (const std::string &tok: splitCsv(metadata_[key])) {
+                        if (!tok.empty())
+                            config_.pleHeadVocabSizes.push_back(
+                                    static_cast<uint32_t>(std::stoull(tok)));
+                    }
                 } else if (key == prefix + ".expert_shared_count") {
                     config_.expertSharedCount = std::stoul(metadata_[key]);
                 } else if (key == prefix + ".leading_dense_block_count") {
@@ -931,6 +1166,7 @@ namespace tinycoder {
             parseArchKey("inkling2_loop");
             parseArchKey("deepseek2");
             parseArchKey("glm5-next");
+            parseArchKey("qwen4exp");
         }
 
         // ---- Inkling-2-Mini looped layout -------------------------------
@@ -998,7 +1234,8 @@ namespace tinycoder {
              config_.architecture == ARCH_QWEN35MOE ||
              config_.architecture == ARCH_INKLING2 ||
              config_.architecture == ARCH_INKLING2_LOOP ||
-             config_.architecture == ARCH_GEMMA4) &&
+             config_.architecture == ARCH_GEMMA4 ||
+             config_.architecture == ARCH_QWEN4EXP) &&
             config_.attentionKeyLength > 0) {
             config_.headDim = config_.attentionKeyLength;
         } else {
@@ -1063,6 +1300,110 @@ namespace tinycoder {
         file_.seekg(aligned);
 
         return true;
+    }
+
+    bool GGUFLoader::loadExtraShard(const std::string &path, uint32_t shardIndex) {
+        std::ifstream in(path, std::ios::binary);
+        if (!in.is_open()) {
+            std::cerr << "[TinyCoder] Failed to open split part: " << path
+                      << std::endl;
+            return false;
+        }
+        file_.close();
+        file_ = std::move(in);
+
+        // Split parts repeat the header and (usually) a small metadata block
+        // (split.no / split.count), but never the architecture keys.  Parse
+        // into the same members readHeader/readMetadata/readTensorInfos use and
+        // restore the primary file's state afterwards: letting a part's stub
+        // metadata overwrite the model config is exactly how a 41-block model
+        // becomes a 28-block one.
+        const GGUFHeader savedHeader = header_;
+        auto savedMetadata = metadata_;
+        const ModelConfig savedConfig = config_;
+        const PrismMetadata savedPrism = prism_;
+
+        bool ok = readHeader() && readMetadata();
+        const size_t firstTensor = tensorInfos_.size();
+        if (ok) ok = readTensorInfos();
+        const uint64_t dataOffset = tensorDataOffset_;
+
+        metadata_ = std::move(savedMetadata);
+        config_ = savedConfig;
+        header_ = savedHeader;
+        prism_ = savedPrism;
+        file_.close();
+        if (!ok) {
+            std::cerr << "[TinyCoder] Failed to read split part: " << path
+                      << std::endl;
+            return false;
+        }
+        for (size_t t = firstTensor; t < tensorInfos_.size(); ++t) {
+            tensorInfos_[t].shard = shardIndex;
+        }
+        return mapShardData(path, dataOffset, firstTensor, shardIndex);
+    }
+
+    bool GGUFLoader::mapShardData(const std::string &path, uint64_t dataOffset,
+                                  size_t firstTensor, uint32_t shardIndex) {
+#if defined(__linux__)
+        uint64_t totalSize = 0;
+        for (size_t t = firstTensor; t < tensorInfos_.size(); ++t) {
+            const auto &info = tensorInfos_[t];
+            uint64_t tensorSize = ggmlTypeSize(info.type);
+            const uint32_t blockSize = ggmlBlockSize(info.type);
+            uint64_t numElements = 1;
+            for (auto dim: info.shape) {
+                numElements *= dim;
+            }
+            if (blockSize > 1) {
+                tensorSize = ((numElements + blockSize - 1) / blockSize) * tensorSize;
+            } else {
+                tensorSize = numElements * tensorSize;
+            }
+            totalSize = std::max(totalSize, info.offset + tensorSize);
+        }
+        if (totalSize == 0) {
+            std::cerr << "[TinyCoder] Split part " << (shardIndex + 1)
+                      << " has no tensor data" << std::endl;
+            return false;
+        }
+
+        const int fd = ::open(path.c_str(), O_RDONLY);
+        if (fd < 0) {
+            std::cerr << "[TinyCoder] Failed to open split part for mmap: "
+                      << std::strerror(errno) << std::endl;
+            return false;
+        }
+        // Same page alignment dance as mapTensorData: the tensor section
+        // starts at a 32-byte-aligned offset, mmap needs a page-aligned one.
+        constexpr uint64_t kPageSize = 4096;
+        const uint64_t pageOffset = dataOffset & (kPageSize - 1);
+        const uint64_t mapOffset = dataOffset - pageOffset;
+        const uint64_t mapLength = totalSize + pageOffset;
+        void *mapResult = ::mmap(nullptr, mapLength, PROT_READ | PROT_WRITE,
+                                 MAP_PRIVATE, fd, static_cast<off_t>(mapOffset));
+        if (mapResult == MAP_FAILED) {
+            std::cerr << "[TinyCoder] Failed to mmap split part: "
+                      << std::strerror(errno) << std::endl;
+            ::close(fd);
+            return false;
+        }
+        shards_.push_back(Shard{path,
+                                static_cast<const uint8_t *>(mapResult) + pageOffset,
+                                mapResult, mapLength, fd});
+        std::cout << "[TinyCoder] Mapped split part " << (shardIndex + 1) << ": "
+                  << (mapLength / (1024 * 1024)) << " MB" << std::endl;
+        return true;
+#else
+        (void) path;
+        (void) dataOffset;
+        (void) firstTensor;
+        (void) shardIndex;
+        std::cerr << "[TinyCoder] Split GGUF requires the mmap loader (Linux only)"
+                  << std::endl;
+        return false;
+#endif
     }
 
 #if defined(__linux__)
@@ -1292,6 +1633,9 @@ namespace tinycoder {
         }
 
         const auto &info = tensorInfos_[it->second];
+        if (info.shard < shards_.size() && shards_[info.shard].data != nullptr) {
+            return shards_[info.shard].data + info.offset;
+        }
 #if defined(__linux__)
         return tensorData_ + info.offset;
 #else

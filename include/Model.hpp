@@ -228,6 +228,16 @@ namespace tinycoder {
                 const std::string &prompt, const InferenceParams &params,
                 std::function<bool(int32_t, const std::string &)> callback);
 
+        // Qwen4-35B-A3B (qwen4exp) CPU forward: hc stream residual, GDN /
+        // full-attention blocks, QSA (dense within the granted window), PLE.
+        tinycoder::Array<float> forwardQwen4(const std::vector<int32_t> &tokens,
+                                             bool computeAllLogits);
+        /// Token history for the PLE n-gram hash (the reference reads the
+        /// predecessors from the K/V cells; the engine keeps them here).
+        std::vector<int32_t> qwen4Tokens_;
+        /// PLE depthwise-conv history: [(ple_conv_kernel-1)*dilation rows][hc*n_embd].
+        std::vector<float> qwen4PleConvHist_;
+
         /// @brief Run a forward pass on the GPU (see GPUCompute.hpp).
         /// @param logitsOut Host buffer: vocabSize floats when computeAllLogits is
         ///        false, else seqLen*vocabSize.
@@ -430,6 +440,47 @@ namespace tinycoder {
             tinycoder::Array<float> nextnEnorm;         // hiddenSize (embedding head norm)
             tinycoder::Array<float> nextnHnorm;         // hiddenSize (hidden norm)
             tinycoder::Array<float> nextnSharedHeadNorm;// hiddenSize (shared head norm)
+
+            // ---- Qwen4-35B-A3B (qwen4exp) ----
+            // The recurrent blocks store q, k, v and the gate in ONE quantized
+            // matrix (qwen4exp.attn_qkv_gate: rows are q | k | v | gate) and
+            // beta/alpha in one (ssm_beta_alpha: beta | alpha), unlike qwen35moe
+            // which keeps them separate.  Sliced with matMulVecRows, never
+            // copied: 12288 rows of IQ-family blocks is 25 MB per block.
+            QuantizedMatrix qwen4AttnQKVGate; // hiddenSize -> 12288
+            QuantizedMatrix qwen4SsmBetaAlpha;// hiddenSize -> 64 (32 beta + 32 alpha)
+            // Hyper-connection mixes around attention and around the FFN.  The
+            // residual stream is hcCount*hiddenSize wide.  `up` EXPANDS the
+            // low-rank mix back into the streams (hcLowRank ->
+            // hcCount*hiddenSize) and `down` COMPRESSES the streams into the
+            // low-rank mix plus the per-stream terms (hcCount*hiddenSize ->
+            // hcLowRank + hcCount).  The norm is over the whole
+            // hcCount*hiddenSize row.
+            QuantizedMatrix qwen4HcAttnUp;          // hcLowRank -> hcCount*hiddenSize
+            QuantizedMatrix qwen4HcAttnDown;        // hcCount*hiddenSize -> (hcLowRank + hcCount)
+            tinycoder::Array<float> qwen4HcAttnNorm;// hcCount*hiddenSize
+            QuantizedMatrix qwen4HcFfnUp;
+            QuantizedMatrix qwen4HcFfnDown;
+            tinycoder::Array<float> qwen4HcFfnNorm;
+            // QSA (compressed sparse attention) indexer, full-attention blocks
+            // only: a 4-head query side and a single-head key side scoring
+            // 4-token pools, of which top_k are attended.
+            QuantizedMatrix qwen4IndexerQProj;        // hiddenSize -> indexerHeadCount*indexerKeyLength
+            QuantizedMatrix qwen4IndexerKProj;        // hiddenSize -> indexerKeyLength
+            tinycoder::Array<float> qwen4IndexerQNorm;// indexerKeyLength
+            tinycoder::Array<float> qwen4IndexerKNorm;// indexerKeyLength
+            // Per-layer embedding (PLE) block: n-gram tables and a short conv
+            // over the injected stream.
+            QuantizedMatrix qwen4PleKey;   // hiddenSize -> pleKeyWidth (8192)
+            QuantizedMatrix qwen4PleValue; // hiddenSize -> hiddenSize
+            QuantizedMatrix qwen4PleConv1d;// pleConvKernel x pleKeyWidth (F16 stored as-is)
+            tinycoder::Array<float> qwen4PleNormConv;
+            tinycoder::Array<float> qwen4PleNormKey;
+            tinycoder::Array<float> qwen4PleNormQuery;
+            // MTP block's own hyper-connection head (blk.40.nextn.hc_head_*).
+            QuantizedMatrix qwen4NextnHcHeadUp;
+            QuantizedMatrix qwen4NextnHcHeadDown;
+            tinycoder::Array<float> qwen4NextnHcHeadNorm;
 
             // ---- Inkling-2-Mini extras (empty for other architectures) ----
             InklingLayerWeights inkling;
@@ -995,6 +1046,16 @@ namespace tinycoder {
         QuantizedMatrix perLayerModelProj;       // nEmbdPerLayer*numLayers x hidden
         tinycoder::Array<float> perLayerProjNorm;// nEmbdPerLayer
         uint32_t nEmbdPerLayer = 0;
+        // Qwen4-35B-A3B PLE table: per_layer_token_embd.weight is
+        // [perLayerInputDim (128) x sum(head_vocab_sizes) (160,003,584)] and is
+        // looked up by (head, n-gram value), not by token id like Gemma4's
+        // per-layer inputs.  Kept quantized (IQ4_NL, ~2.3 GB).
+        QuantizedMatrix qwen4PerLayerTokEmbd;
+        // Head-side hyper-connection (output_hc_*): compresses the final
+        // hcCount*hiddenSize stream set to hiddenSize before the LM head.
+        QuantizedMatrix qwen4OutputHcUp;          // hcLowRank -> hcCount*hiddenSize
+        QuantizedMatrix qwen4OutputHcDown;        // hcCount*hiddenSize -> hcLowRank
+        tinycoder::Array<float> qwen4OutputHcNorm;// hcCount*hiddenSize
         // Gemma4 "proportional RoPE": an explicit per-pair frequency factor
         // table (rope_freqs.weight, n_embd_head/2 entries).  ggml multiplies its
         // inverse frequencies by these, so the engine must too -- ignoring them
@@ -1009,6 +1070,10 @@ namespace tinycoder {
         // Same for the gemma4 resident path (NVIDIA-Nemotron-3.5-Bolt): it also
         // bypasses the dense GPU adapter, so gpuPathActive() needs a flag.
         bool gemma4GpuRan_ = false;
+        // qwen4exp's streamed path: every GEMV runs on the device while the
+        // control flow stays on the host.  Without this flag the bench labelled
+        // such a run "compute path: CPU" and refused to publish it.
+        bool qwen4GpuRan_ = false;
 #ifdef USE_CUDA
         // Hybrid Inkling path: device-cached weights for the projections while
         // the CPU keeps the loop/conv/attention glue.  Null unless

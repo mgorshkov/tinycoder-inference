@@ -144,6 +144,27 @@ namespace tinycoder {
             return result;
         }
 
+        // Qwen4-35B-A3B (`qwen4exp`): the GGUF template is a Qwen3-style
+        // <|im_start|>/<|im_end|> framing with macros, a "Reasoning effort is
+        // set to X." system turn and a ' thinking' prefill.  The lightweight
+        // renderer cannot evaluate it and emitted the template SOURCE as the
+        // prompt (1069 chars of Jinja), so the gate's question never reached the
+        // model.  Mirror the template's structure with reasoning effort "off",
+        // which pre-fills an empty think block and asks for the answer directly
+        // (the same reason the qwen35 branch prefills one).
+        if (config_.architecture == ARCH_QWEN4EXP) {
+            std::string result =
+                    "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n";
+            for (const auto &msg: messages) {
+                result += "<|im_start|>" + msg.first + "\n" + msg.second +
+                          "<|im_end|>\n";
+            }
+            if (addGenerationPrompt) {
+                result += "<|im_start|>assistant\n<think></think>";
+            }
+            return result;
+        }
+
         if (config_.architecture == ARCH_QWEN35 || config_.architecture == ARCH_QWEN35MOE) {
             std::string result;
             for (const auto &msg: messages) {

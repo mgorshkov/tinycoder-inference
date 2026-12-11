@@ -33,6 +33,13 @@ not a result.
 | [Qwen3.8-27B EXL3 `1.60bpw`](https://huggingface.co/turboderp/Qwen3.8-27B-exl3/tree/SC_1.60bpw_H3) | 9.0 GB | full offload | — | — | exllamav3 1.6.6 | — | — | — | — |
 | [GigaChat3.1-10B-A1.8B `q6_K`](https://huggingface.co/ai-sage/GigaChat3.1-10B-A1.8B-GGUF) | 8.17 GB | full offload | — | — | llama.cpp CUDA | — | — | — | — |
 | [NVIDIA-Nemotron-3.5-Bolt-E4B `Q4_K_M`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB) | 5.8 GB | resident GPU path (gemma4, `TINYCODER_GEMMA4_GPU=1`) | — | — | llama.cpp | — | — | — | — |
+| Qwen4-35B-A3B `UD-IQ4_XS` (2-part split) | 29.8 GB | streamed GPU path (measured on the 2080 Ti) | n/r | n/r | n/r | n/r | n/r | — | — |
+
+Qwen4-35B-A3B (`qwen4exp`) runs through the engine's streamed GPU path: whole
+matrices are resident on the card (7 GiB budget) and the routed experts' row
+slices are staged per call; `TINYCODER_QWEN4_GPU=0` selects the CPU path. It is
+measured on the 2080 Ti only: [BENCHMARKS-2080TI.md](BENCHMARKS-2080TI.md)
+(pp512 3.9, tg128 3.76, text gate PASS). `n/r` = not run on this card.
 
 The last two columns are the reason this file exists. Absolute tok/s says nothing about whether
 the kernels are good on this card; the ratio against the card's **roof** does. H100 SXM 3 350 GB/s, H100 PCIe 2 000, H200 4 800, H20 4 000. The 132-SM SXM and the 114-SM PCIe part are different rows.

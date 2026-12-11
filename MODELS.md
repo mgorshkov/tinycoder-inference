@@ -112,6 +112,60 @@ today; quantised GPU paths agree with the CPU path on top-5, not on logits
 with a pointer to the tool path; `tools/glm5_forward_probe.cpp` is the reference
 implementation the model path will be ported from.
 
+## Qwen4-35B-A3B (`qwen4exp`)
+
+`/data/models/qwen/qwen4/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf` (+
+`-00002-of-00002.gguf`) is a 41-block hybrid: 31 gated-delta-net blocks and 10
+full-attention blocks carrying the QSA indexer, a 256-expert top-8 MoE in every
+block with a shared expert, four hyper-connection residual streams mixed through
+a rank-256 low rank (the stream is 4 x 2048 = 8192 wide, and the mixer replaces
+the per-block RMSNorm), and the PLE n-gram embedding tables on block 1. The GGUF
+`general.architecture` is `qwen4exp` and the checkpoint ships split in two parts;
+part 2 holds exactly the 11.5 GB PLE table, so the loader reads split GGUFs.
+
+**Status: CPU forward, logits parity checked.** `Model::load` returns true: the
+loader maps all 912 tensors across both parts, binds every tensor the qwen4exp
+path asks for and shape-checks the settled ones (`build/qwen4_load_probe`
+asserts the geometry). The CPU forward runs the hyper-connection mixers, the 30
+gated-delta-net blocks, the 10 full-attention blocks with QSA, the PLE block,
+the 256-expert MoE and the head mixer.
+
+Parity against llama.cpp on the same token ids (`def hello` -> 727, 23066):
+top-1 id 4406 `()` at 17.605 versus the reference's 17.622, the first four ids
+in the same order, the fifth flipping by 0.25 logit (this engine quantises
+activations to Q8_K for its CPU GEMV kernels). Two reference-semantics traps were
+found and fixed on the way: the gated-delta-net pairs value head `hv` with q/k
+head `hv % nKHeads` even though the V-side weights are in grouped order (the
+qwen4exp converter does not permute them), and the PLE convolution window is
+`(kernel-1)*dilation + 1` samples wide.
+
+**It answers.** `tiny_logits_probe <ckpt> "What is the capital of France?" --generate`
+(prefill 7 prompt tokens, 51 generated, CPU, `TINYCODER_GPU=0
+TINYCODER_HOST_F16=0 TINYCODER_PREFETCH=0`) produced "The capital of France is
+Paris. It serves as the country's primary political and cultural center ...",
+prefill 16.3 s and generation 119.7 s, i.e. **0.43 tok/s each way** on this
+36-thread Xeon. That is a working forward, not a benchmark: the canonical
+`--n-prompts 512 --n-gen 128` protocol and an interleaved llama.cpp baseline have
+not been run.
+
+GPU: a **streamed** path runs every GEMV on the card while the control flow
+stays on the host -- whole matrices are cached resident (7 GiB budget) and the
+routed experts' row slices are staged per call, which is what lets a 30 GB
+checkpoint use an 11 GB card. On the 2080 Ti it measures **pp512 4.2 / tg128
+4.00**, against llama.cpp's CPU `-ncmoe 99` 35.76 / 4.27 on the same card;
+`TINYCODER_QWEN4_GPU=0` takes the CPU path. Device GEMV parity on this
+checkpoint's matrices passes for every quant type the block uses
+(`build/qwen4_gpu_gemv_parity`). There is still no device *graph*, so the row is
+PCIe-bound and prefill is token-at-a-time; beating llama.cpp's prefill needs a
+layer-major batched pass (one expert upload per layer, dotted against every
+token that routes to it), not a tuning knob.
+
+The limits: CPU only, QSA runs dense (exact inside the granted 2048-token
+window, where all 512 pools are selected), the MTP block is bound but not
+executed, and there are no benchmark rows until the text gate and an interleaved
+llama.cpp baseline exist. The milestone plan is in
+[docs/specs/2026-12-11-qwen4-35b-a3b.md](docs/specs/2026-12-11-qwen4-35b-a3b.md).
+
 ---
 
 Back to the [README](README.md).

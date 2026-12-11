@@ -9,9 +9,9 @@ that card runs `scripts/gpu_receipt.sh`.
 
 | Card / family | Compute capability | Page | Status |
 |---|---|---|---|
-| RTX 2080 Ti (the reference box) | sm_75 | [BENCHMARKS-2080TI.md](BENCHMARKS-2080TI.md) | **published** — 13 rows |
+| RTX 2080 Ti (the reference box) | sm_75 | [BENCHMARKS-2080TI.md](BENCHMARKS-2080TI.md) | **published** — 14 rows |
 | T4 | sm_75 | [BENCHMARKS-T4.md](BENCHMARKS-T4.md) | template, no card run yet |
-| RTX 3090 | sm_86 | [BENCHMARKS-3090.md](BENCHMARKS-3090.md) | **published** — 13 rows |
+| RTX 3090 | sm_86 | [BENCHMARKS-3090.md](BENCHMARKS-3090.md) | **published** — 14 rows |
 | A10 / A10G / A16 / A2 / A40 | sm_86 | [BENCHMARKS-AMPERE-PRO.md](BENCHMARKS-AMPERE-PRO.md) | template, no card run yet |
 | RTX 4090 | sm_89 | [BENCHMARKS-4090.md](BENCHMARKS-4090.md) | template, no card run yet |
 | L40S / L40 / L20 / L4 | sm_89 | [BENCHMARKS-L40S.md](BENCHMARKS-L40S.md) | template, no card run yet |

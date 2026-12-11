@@ -29,6 +29,7 @@
 
 #include "IModelLoader.hpp"
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #ifdef USE_CUDA
@@ -428,6 +429,73 @@ namespace tinycoder::gpu {
         float debugQGemvRow(uint32_t type, const uint8_t *wRow,
                             uint32_t blocksPerRow, const float *x,
                             uint32_t cols, uint32_t rowBytes);
+
+        /// @brief Stream one row-slice of a host matrix through the device
+        /// decode GEMV and copy the result back.
+        ///
+        /// This is the compute half of the CPU-orchestrated GPU path for a
+        /// checkpoint larger than VRAM: whole matrices are cached on the device
+        /// (up to a byte budget) and row slices -- MoE experts -- are streamed
+        /// through a scratch buffer, so a 30 GB model can use an 11 GB card
+        /// without a device graph.  Activations and control stay on the host.
+        /// @param ggmlType GGML_TYPE_* of the matrix
+        /// @param hostW Host base of the whole matrix
+        /// @param rowBytes Byte stride of one weight row
+        /// @param rowStart First row of the slice
+        /// @param rows Number of rows in the slice (output length)
+        /// @param cols Row width in weights (input length)
+        /// @param hostX Activation, cols floats
+        /// @param hostOut Receives rows floats
+        /// @param errMsg Set when the call fails
+        bool gemvStream(uint32_t ggmlType, const uint8_t *hostW, uint32_t rowBytes,
+                        uint32_t rowStart, uint32_t rows, uint32_t cols,
+                        uint32_t totalRows, const float *hostX, float *hostOut,
+                        std::string &errMsg);
+
+        /// @brief Gather N equal row slices into one staged buffer, run ONE
+        /// GEMV over all of them, and copy the result back.
+        ///
+        /// The MoE routing produces 8 experts per token, each a contiguous
+        /// 512-row block of the same matrix; running them as 8 GEMVs costs 8
+        /// per-call staging latencies (~199 us each, measured).  Gathering the
+        /// slices through the pinned buffer makes it one upload and one launch
+        /// per matrix type, and the result is identical: every output row is
+        /// still a dot of the same activation against its own weight row.
+        /// @param ggmlType GGML_TYPE_* of the matrix
+        /// @param slices Host base pointer of each slice (nSlices entries)
+        /// @param sliceRows Rows per slice
+        /// @param nSlices Number of slices
+        /// @param rowBytes Byte stride of one weight row
+        /// @param cols Row width in weights
+        /// @param hostX Activation, cols floats (shared by every slice)
+        /// @param hostOut Receives nSlices*sliceRows floats, slice by slice
+        bool gemvGathered(uint32_t ggmlType, const uint8_t *const *slices,
+                          uint32_t sliceRows, uint32_t nSlices, uint32_t rowBytes,
+                          uint32_t cols, const float *hostX, float *hostOut,
+                          std::string &errMsg);
+
+        /// @brief Release the streamed-matrix cache and scratch buffers.
+        void clearGpuStreamCache();
+
+        /// @brief Run ONE quantized GEMV through the device decode kernel with
+        /// host-side staging and return the result.
+        ///
+        /// This is the parity harness for a new architecture: the same weight
+        /// bytes, activation and shape the CPU GEMV uses go through
+        /// launchQGemv, so a type/shape gap in the device kernels is visible
+        /// before any device graph is written.  It allocates, copies and
+        /// synchronises per call -- diagnostic only, never on the forward path.
+        /// @param ggmlType GGML_TYPE_* of the matrix
+        /// @param wHost Host pointer to the whole quantized matrix (rows x cols)
+        /// @param rows Output rows (GGUF shape[1], times shape[2] for 3-D)
+        /// @param cols Row width in weights (GGUF shape[0])
+        /// @param xHost Activation, cols floats
+        /// @param outHost Receives rows floats
+        /// @param errMsg Set when the call fails
+        /// @return true when the kernel ran and the copy back succeeded.
+        bool gemvHostParity(uint32_t ggmlType, const uint8_t *wHost,
+                            uint32_t rows, uint32_t cols, const float *xHost,
+                            float *outHost, std::string &errMsg);
 
         /// @brief Debug: run ONE Q6_K row through kEmbedDequantQ6K (the
         /// token-embedding gather) and return the dequantised floats.
@@ -1026,6 +1094,32 @@ namespace tinycoder::gpu {
         // caller-passed scratch, sized blocksPerRow * kQ8K_STRIDE which amply
         // covers its 64 B/block (kQ8_0x32_STRIDE) layout).  Grown on demand to
         // the largest blocksPerRow.
+        // ---- CPU-orchestrated GPU path: resident matrix cache + scratch ----
+        struct StreamCacheEntry {
+            void *dev = nullptr;
+            uint64_t bytes = 0;
+            uint64_t lastUse = 0;
+        };
+        std::unordered_map<uint64_t, StreamCacheEntry> streamCache_;
+        uint64_t streamCacheBytes_ = 0;
+        uint64_t streamCacheBudget_ = 0;
+        uint64_t streamClock_ = 0;
+        void *streamW_ = nullptr;
+        uint64_t streamWCap_ = 0;
+        void *streamX_ = nullptr;
+        uint64_t streamXCap_ = 0;
+        void *streamO_ = nullptr;
+        uint64_t streamOCap_ = 0;
+        // Pinned staging: a pageable H2D copy of the expert slices runs at
+        // ~2.5 GB/s and was the decode bottleneck (640 MB/token); pinned
+        // memory reaches the bus limit.
+        void *streamPinW_ = nullptr;
+        uint64_t streamPinWCap_ = 0;
+        void *streamPinX_ = nullptr;
+        uint64_t streamPinXCap_ = 0;
+        float *streamPinO_ = nullptr;
+        uint64_t streamPinOCap_ = 0;
+
         uint8_t *q8k_ = nullptr;
         uint64_t q8kBytes_ = 0;
         // Batched-prefill Q8_K scratch for the dense-qwen35 GEMM

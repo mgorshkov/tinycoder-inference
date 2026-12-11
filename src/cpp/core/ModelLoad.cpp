@@ -1149,8 +1149,13 @@ namespace tinycoder {
 
         // Gemma4 per-layer input tables (Nemotron-3.5-Bolt).  A second token
         // embedding, a projection to the per-layer width and a norm over each
-        // slice; absent on checkpoints without per-layer inputs.
-        if (loader.getTensor("per_layer_token_embd.weight") != nullptr) {
+        // slice; absent on checkpoints without per-layer inputs.  qwen4exp also
+        // ships a `per_layer_token_embd.weight`, but its table is indexed by
+        // (head, n-gram) with no model projection, so it must not take this
+        // path (it was hard-failing the qwen4 load on the missing
+        // per_layer_model_proj / per_layer_proj_norm tensors).
+        if (config_.architecture == ARCH_GEMMA4 &&
+            loader.getTensor("per_layer_token_embd.weight") != nullptr) {
             perLayerTokEmbd = loadQuantized("per_layer_token_embd.weight");
             perLayerModelProj =
                     loadQuantizedBF16ToF32("per_layer_model_proj.weight");
@@ -1209,6 +1214,29 @@ namespace tinycoder {
         finalNorm_ = loadF32_1D("output_norm.weight");
         if (finalNorm_.empty()) {
             finalNorm_ = loadF32_1D("token_embd_norm.weight");
+        }
+
+        if (config_.architecture == ARCH_QWEN4EXP) {
+            // The head-side hyper-connection and the PLE table are global, not
+            // per block.  The PLE table is the one tensor in split part 2
+            // (11.5 GB, IQ4_NL) and is only read by the PLE block's lookup, so
+            // it stays quantized.
+            qwen4PerLayerTokEmbd = loadQuantized("per_layer_token_embd.weight");
+            qwen4OutputHcDown = loadQuantized("output_hc_down.weight");
+            qwen4OutputHcUp = loadQuantized("output_hc_up.weight");
+            qwen4OutputHcNorm = loadF32_1D("output_hc_norm.weight");
+            if (qwen4PerLayerTokEmbd.empty() || qwen4OutputHcUp.empty() ||
+                qwen4OutputHcDown.empty() || qwen4OutputHcNorm.empty()) {
+                std::cerr << "[TinyCoder] qwen4exp: missing PLE table or head "
+                             "hyper-connection tensors (is split part 2 present?)"
+                          << std::endl;
+                return false;
+            }
+            std::cout << "[TinyCoder] qwen4exp PLE table: "
+                      << qwen4PerLayerTokEmbd.rows << " x "
+                      << qwen4PerLayerTokEmbd.cols
+                      << ", head hyper-connection " << qwen4OutputHcUp.rows << "x"
+                      << qwen4OutputHcUp.cols << std::endl;
         }
 
         if (config_.architecture == ARCH_INKLING2 ||
@@ -1698,6 +1726,177 @@ namespace tinycoder {
                         return false;
                     }
                 }
+            } else if (config_.architecture == ARCH_QWEN4EXP) {
+                // ---- Qwen4-35B-A3B (qwen4exp) ----
+                // Every block owns a 256-expert MoE (top-8) with a shared
+                // expert and two hyper-connection mixers.  A block is either a
+                // gated-delta-net recurrent block or a full-attention block
+                // with the QSA indexer; block 1 also owns the PLE tables and the
+                // last block is the MTP head.
+                //
+                // The residual stream between blocks is hcCount*hiddenSize
+                // wide, which is why the per-block norms are 8192-wide
+                // (hc_*_norm) and there is no attn_norm/ffn_norm tensor: the
+                // hyper-connection mixer replaces both.
+                const bool recurrent = config_.qwen4Recurrent(i);
+                const bool mtp = (i + 1 == config_.numLayers);
+
+                layers_[i].qwen4HcAttnUp = loadQuantized(prefix + "hc_attn_up.weight");
+                layers_[i].qwen4HcAttnDown =
+                        loadQuantized(prefix + "hc_attn_down_inject.weight");
+                layers_[i].qwen4HcAttnNorm = loadF32_1D(prefix + "hc_attn_norm.weight");
+                layers_[i].qwen4HcFfnUp = loadQuantized(prefix + "hc_ffn_up.weight");
+                layers_[i].qwen4HcFfnDown =
+                        loadQuantized(prefix + "hc_ffn_down_inject.weight");
+                layers_[i].qwen4HcFfnNorm = loadF32_1D(prefix + "hc_ffn_norm.weight");
+
+                layers_[i].ffnGateInpMoe = loadQuantized(prefix + "ffn_gate_inp.weight");
+                layers_[i].ffnGateExps = loadQuantized(prefix + "ffn_gate_exps.weight");
+                layers_[i].ffnUpExps = loadQuantized(prefix + "ffn_up_exps.weight");
+                layers_[i].ffnDownExpsMoe =
+                        loadQuantized(prefix + "ffn_down_exps.weight");
+                layers_[i].ffnGateInpShexp =
+                        loadQuantized(prefix + "ffn_gate_inp_shexp.weight");
+                layers_[i].ffnGateShexp =
+                        loadQuantized(prefix + "ffn_gate_shexp.weight");
+                layers_[i].ffnUpShexp = loadQuantized(prefix + "ffn_up_shexp.weight");
+                layers_[i].ffnDownShexp =
+                        loadQuantized(prefix + "ffn_down_shexp.weight");
+
+                if (recurrent) {
+                    layers_[i].qwen4AttnQKVGate =
+                            loadQuantized(prefix + "attn_qkv_gate.weight");
+                    layers_[i].qwen4SsmBetaAlpha =
+                            loadQuantized(prefix + "ssm_beta_alpha.weight");
+                    layers_[i].ssmConv1d = loadQuantized(prefix + "ssm_conv1d.weight");
+                    layers_[i].ssmABroadcast = loadF32_1D(prefix + "ssm_a");
+                    layers_[i].ssmDtBiasFull = loadF32_1D(prefix + "ssm_dt.bias");
+                    layers_[i].ssmNorm = loadF32_1D(prefix + "ssm_norm.weight");
+                    layers_[i].ssmOut = loadQuantized(prefix + "ssm_out.weight");
+
+                    // q | k | v | gate, with q and k keyed by ssmGroupCount
+                    // heads of ssmStateSize and v/gate carrying
+                    // ssmTimeStepRank heads of the same width.
+                    const uint32_t expectQkv =
+                            2u * config_.ssmGroupCount * config_.ssmStateSize +
+                            2u * config_.ssmTimeStepRank * config_.ssmStateSize;
+                    if (layers_[i].qwen4AttnQKVGate.empty() ||
+                        layers_[i].qwen4AttnQKVGate.rows != expectQkv) {
+                        std::cerr << "[TinyCoder] qwen4exp block " << i
+                                  << ": attn_qkv_gate rows "
+                                  << layers_[i].qwen4AttnQKVGate.rows
+                                  << ", expected " << expectQkv << std::endl;
+                        return false;
+                    }
+                    if (layers_[i].qwen4SsmBetaAlpha.empty() ||
+                        layers_[i].qwen4SsmBetaAlpha.rows !=
+                                2u * config_.ssmTimeStepRank) {
+                        std::cerr << "[TinyCoder] qwen4exp block " << i
+                                  << ": ssm_beta_alpha rows "
+                                  << layers_[i].qwen4SsmBetaAlpha.rows
+                                  << ", expected " << (2u * config_.ssmTimeStepRank)
+                                  << std::endl;
+                        return false;
+                    }
+                    if (layers_[i].ssmConv1d.empty() || layers_[i].ssmOut.empty() ||
+                        layers_[i].ssmNorm.empty()) {
+                        std::cerr << "[TinyCoder] qwen4exp block " << i
+                                  << ": missing recurrent tensors" << std::endl;
+                        return false;
+                    }
+                } else {
+                    layers_[i].attnQ = loadQuantized(prefix + "attn_q.weight");
+                    layers_[i].attnK = loadQuantized(prefix + "attn_k.weight");
+                    layers_[i].attnV = loadQuantized(prefix + "attn_v.weight");
+                    layers_[i].attnO = loadQuantized(prefix + "attn_output.weight");
+                    layers_[i].attnQNorm = loadF32_1D(prefix + "attn_q_norm.weight");
+                    layers_[i].attnKNorm = loadF32_1D(prefix + "attn_k_norm.weight");
+
+                    // QSA indexer: q is indexerHeadCount heads of
+                    // indexerKeyLength, k a single such head.
+                    layers_[i].qwen4IndexerQProj =
+                            loadQuantized(prefix + "indexer.q_proj.weight");
+                    layers_[i].qwen4IndexerKProj =
+                            loadQuantized(prefix + "indexer.k_proj.weight");
+                    layers_[i].qwen4IndexerQNorm =
+                            loadF32_1D(prefix + "indexer.q_norm.weight");
+                    layers_[i].qwen4IndexerKNorm =
+                            loadF32_1D(prefix + "indexer.k_norm.weight");
+
+                    const uint32_t expectQ =
+                            2u * config_.numAttentionHeads * config_.attentionKeyLength;
+                    if (layers_[i].attnQ.empty() ||
+                        layers_[i].attnQ.rows != expectQ) {
+                        std::cerr << "[TinyCoder] qwen4exp block " << i
+                                  << ": attn_q rows " << layers_[i].attnQ.rows
+                                  << ", expected " << expectQ
+                                  << " (Q and the attention gate are interleaved "
+                                     "in one tensor)"
+                                  << std::endl;
+                        return false;
+                    }
+                    if (layers_[i].attnK.empty() || layers_[i].attnV.empty() ||
+                        layers_[i].attnO.empty() || layers_[i].qwen4IndexerQProj.empty() ||
+                        layers_[i].qwen4IndexerKProj.empty()) {
+                        std::cerr << "[TinyCoder] qwen4exp block " << i
+                                  << ": missing attention/indexer tensors" << std::endl;
+                        return false;
+                    }
+                }
+
+                if (mtp) {
+                    layers_[i].nextnEhProj = loadQuantized(prefix + "nextn.eh_proj.weight");
+                    layers_[i].nextnEnorm = loadF32_1D(prefix + "nextn.enorm.weight");
+                    layers_[i].nextnHnorm = loadF32_1D(prefix + "nextn.hnorm.weight");
+                    layers_[i].qwen4NextnHcHeadUp =
+                            loadQuantized(prefix + "nextn.hc_head_up.weight");
+                    layers_[i].qwen4NextnHcHeadDown =
+                            loadQuantized(prefix + "nextn.hc_head_down.weight");
+                    layers_[i].qwen4NextnHcHeadNorm =
+                            loadF32_1D(prefix + "nextn.hc_head_norm.weight");
+                    if (layers_[i].nextnEhProj.empty() ||
+                        layers_[i].qwen4NextnHcHeadUp.empty()) {
+                        std::cerr << "[TinyCoder] qwen4exp MTP block " << i
+                                  << ": missing nextn tensors" << std::endl;
+                        return false;
+                    }
+                }
+
+                if (i == config_.pleLayer) {
+                    // ple_key / ple_value stay BF16: the device GEMV now has a
+                    // kTypeBF16 kernel (kQGemvBF16), so converting them to F32
+                    // would spend 134 MB to reach the slower scalar CPU path.
+                    layers_[i].qwen4PleKey = loadQuantized(prefix + "ple_key.weight");
+                    layers_[i].qwen4PleValue = loadQuantized(prefix + "ple_value.weight");
+                    layers_[i].qwen4PleConv1d =
+                            loadQuantized(prefix + "ple_conv1d.weight");
+                    layers_[i].qwen4PleNormConv =
+                            loadF32_1D(prefix + "ple_norm_conv.weight");
+                    layers_[i].qwen4PleNormKey =
+                            loadF32_1D(prefix + "ple_norm_key.weight");
+                    layers_[i].qwen4PleNormQuery =
+                            loadF32_1D(prefix + "ple_norm_query.weight");
+                    if (layers_[i].qwen4PleKey.empty() ||
+                        layers_[i].qwen4PleValue.empty() ||
+                        layers_[i].qwen4PleConv1d.empty()) {
+                        std::cerr << "[TinyCoder] qwen4exp PLE block " << i
+                                  << ": missing ple tensors" << std::endl;
+                        return false;
+                    }
+                }
+
+                if (layers_[i].qwen4HcAttnUp.empty() ||
+                    layers_[i].qwen4HcAttnDown.empty() ||
+                    layers_[i].qwen4HcFfnUp.empty() ||
+                    layers_[i].qwen4HcFfnDown.empty() ||
+                    layers_[i].ffnGateInpMoe.empty() ||
+                    layers_[i].ffnGateExps.empty() || layers_[i].ffnUpExps.empty() ||
+                    layers_[i].ffnDownExpsMoe.empty()) {
+                    std::cerr << "[TinyCoder] qwen4exp block " << i
+                              << ": missing hyper-connection or MoE tensors"
+                              << std::endl;
+                    return false;
+                }
             } else if (config_.architecture == ARCH_INKLING2 ||
                        config_.architecture == ARCH_INKLING2_LOOP) {
                 // ---- Inkling-2-Mini (looped MoE) ----
@@ -1936,7 +2135,8 @@ namespace tinycoder {
         // [(convKernel-1)*convChannels] and per-value-head square [headV, headV]
         // GDN state.  Only recurrent layers allocate it.
         if ((config_.architecture == ARCH_QWEN35 ||
-             config_.architecture == ARCH_QWEN35MOE) &&
+             config_.architecture == ARCH_QWEN35MOE ||
+             config_.architecture == ARCH_QWEN4EXP) &&
             config_.ssmInnerSize > 0 && config_.ssmConvKernel > 1) {
             const uint32_t convChannels =
                     2 * config_.ssmStateSize * config_.ssmGroupCount +
@@ -1945,8 +2145,11 @@ namespace tinycoder {
             kvCache_.q35GdnState.resize(nLayers);
             uint32_t headV = config_.ssmInnerSize / config_.ssmTimeStepRank;
             uint32_t nRecurrent = 0;
+            const bool qwen4 = config_.architecture == ARCH_QWEN4EXP;
             for (uint32_t i = 0; i < nLayers; ++i) {
-                if (!detail::isQwen35RecurrentLayer(config_, i)) {
+                const bool recurrent = qwen4 ? config_.qwen4Recurrent(i)
+                                             : detail::isQwen35RecurrentLayer(config_, i);
+                if (!recurrent) {
                     continue;
                 }
                 kvCache_.q35ConvState[i].assign(
@@ -2239,6 +2442,14 @@ namespace tinycoder {
             rngInitialized_ = false;
             return;
         }
+        // Qwen4 keeps its PLE token history and conv history outside the KV
+        // cache; a cleared session must forget both or the n-gram hash reads
+        // the previous generation's tokens.
+        if (config_.architecture == ARCH_QWEN4EXP) {
+            qwen4Tokens_.clear();
+            std::fill(qwen4PleConvHist_.begin(), qwen4PleConvHist_.end(), 0.0f);
+        }
+
         // Clear KV cache position and reset RNG state
         kvCache_.pos = 0;
         // A cleared window is usable again.

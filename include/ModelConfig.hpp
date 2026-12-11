@@ -55,6 +55,15 @@ namespace tinycoder {
     // forward pass is the next milestone, so it deliberately stays out of
     // isSupportedArchitecture() until that lands.
     static constexpr const char *ARCH_GLM5_NEXT = "glm5-next";
+    // Qwen4-35B-A3B (`general.architecture = "qwen4exp"`): 41 blocks of which
+    // 31 are gated-delta-net recurrent blocks and 10 (plus the MTP block) are
+    // full attention with a QSA compressed/pooled key cache; every block is a
+    // 256-expert MoE (top-8) with a shared expert, the residual stream is four
+    // hyper-connection streams mixed through a 256-wide low rank, and block 1
+    // carries the per-layer n-gram embedding (PLE) tables.  Recognised from the
+    // start so the loader can bind and validate the checkpoint while the
+    // forward pass is implemented; see docs/specs/2026-12-11-qwen4-35b-a3b.md.
+    static constexpr const char *ARCH_QWEN4EXP = "qwen4exp";
 
     /// @brief Check if an architecture string is supported.
     inline bool isSupportedArchitecture(const std::string &arch) {
@@ -68,7 +77,10 @@ namespace tinycoder {
                // Recognised so Model::load can name the tool path instead of
                // reporting an unknown architecture; the Model forward is not
                // implemented yet (see MODELS.md, `glm5-next`).
-               arch == ARCH_GLM5_NEXT;
+               arch == ARCH_GLM5_NEXT ||
+               // Loader first: binds and validates the checkpoint; the forward
+               // pass is the next milestone (see the design doc).
+               arch == ARCH_QWEN4EXP;
     }
 
     /// @brief Check if a model name is in the supported list.
@@ -232,6 +244,48 @@ namespace tinycoder {
         bool expertWeightsNorm = false;      // true (norm_topk_prob)
         std::vector<float> swigluClampExp;   // per block, 10.0
         std::vector<float> swigluClampShexp; // per block, 10.0
+
+        // ---- Qwen4-35B-A3B (qwen4exp) ----
+        // The recurrent/attention split is stored explicitly by the converter
+        // as a per-block BOOL array (`attention.recurrent_layers`), not derived
+        // from an interval: 31 recurrent blocks and 10 full-attention ones,
+        // with block 40 (the MTP head) always full attention.
+        std::vector<uint8_t> qwen4RecurrentLayers;
+        // QSA compressed attention: per-block pool ratio for the key/value
+        // stream (0 = no compression, 4 = one pooled key per four tokens).
+        std::vector<uint32_t> qwen4CompressRatios;
+        // Hyper-connection residual streams: the hidden state between blocks is
+        // `hcCount` parallel streams of `hiddenSize`, mixed through a low-rank
+        // (`hcLowRank`) projection at each block boundary.
+        uint32_t hcLowRank = 0;// 256
+        // Per-layer embedding (PLE) tables: an n-gram hash table per (block,
+        // head) with a short convolution, injected into the PLE block's input.
+        uint32_t perLayerInputDim = 0;            // embedding_length_per_layer_input, 128
+        uint32_t pleLayer = 0;                    // ple.layers[0], 1
+        uint32_t pleNgramSize = 0;                // 3
+        uint32_t pleHeadsPerNgram = 0;            // 8
+        uint32_t pleConvKernel = 0;               // 4
+        uint32_t pleEosTokenId = 0;               // 248044
+        uint32_t pleImageTokenId = 0;             // 248056
+        std::vector<uint64_t> pleLayerMultipliers;// raw converter values (UINT64)
+        std::vector<uint32_t> pleHeadOffsets;
+        std::vector<uint32_t> pleHeadVocabSizes;
+
+        /// @brief Whether a qwen4exp block is a gated-delta-net recurrent block.
+        /// The MTP block is always full attention.  Falls back to the
+        /// `full_attention_interval` rule when the converter did not store the
+        /// explicit mask.
+        bool qwen4Recurrent(uint32_t layer) const {
+            if (layer >= numLayers) return false;
+            if (layer + 1 == numLayers) return false;// MTP block
+            if (!qwen4RecurrentLayers.empty() &&
+                layer < qwen4RecurrentLayers.size()) {
+                return qwen4RecurrentLayers[layer] != 0;
+            }
+            const uint32_t interval =
+                    fullAttentionInterval > 0 ? fullAttentionInterval : 4;
+            return (layer + 1) % interval != 0;
+        }
 
 
         // ---- Gated-delta-net q/k -> value-head pairing order ----

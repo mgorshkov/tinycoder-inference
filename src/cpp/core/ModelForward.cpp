@@ -62,6 +62,13 @@ namespace tinycoder {
             return forwardDeepseek2(tokens, computeAllLogits);
         }
 
+        // Qwen4-35B-A3B keeps an hc-wide residual stream, so its per-block
+        // structure (hyper-connection mixers replace every RMSNorm) does not
+        // fit the dense loop below; see ModelForwardQwen4.cpp.
+        if (config_.architecture == ARCH_QWEN4EXP) {
+            return forwardQwen4(tokens, computeAllLogits);
+        }
+
         // gemma4 (NVIDIA-Nemotron-3.5-Bolt) keeps its whole network on the device;
         // an empty result means the path is unavailable and the CPU loop below
         // runs instead.

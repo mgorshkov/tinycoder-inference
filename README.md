@@ -207,6 +207,41 @@ All are fetched automatically; no system packages beyond a compiler, CMake, and 
 Supported formats, checkpoints and the Inkling-2-Mini specifics are in
 [MODELS.md](MODELS.md).
 
+### Qwen4-35B-A3B (`qwen4exp`)
+
+The engine reads the Unsloth `Qwen4-35B-A3B-UD-IQ4_XS` checkpoint: a 41-block
+hybrid of 31 gated-delta-net and 10 full-attention blocks, a 256-expert top-8
+MoE with a shared expert in every block, four hyper-connection residual streams
+(4 x 2048 wide, mixed through a rank-256 low rank, which replaces the per-block
+RMSNorm), the QSA pooled-key indexer and the PLE n-gram embedding tables on
+block 1. The checkpoint ships as a two-part split GGUF and both parts are loaded;
+part 2 holds the 11.5 GB PLE table.
+
+**CPU forward implemented, logits parity checked.** The loader binds the whole
+checkpoint (`build/qwen4_load_probe` asserts the geometry: 41 blocks, 2048
+hidden, 16 Q / 2 KV heads, 256 experts top-8, 4 hyper-connection streams, PLE on
+block 1) and the CPU path runs a token-at-a-time forward: hyper-connection
+mixers, gated-delta-net and full-attention blocks, QSA, PLE, MoE and the
+head-side mixer. Measured against llama.cpp on the same token ids (`def hello`
+-> `727, 23066`), the top-1 continuation is id 4406 `()` at logit 17.605 versus
+llama.cpp's 17.622 with the same id, and the first four ids agree in order; the
+fifth slot flips by 0.25 logit because this engine quantises activations to Q8_K
+for its CPU GEMV kernels.
+
+Two paths: a **streamed GPU path** (every GEMV on the card, whole matrices
+cached resident, top-k experts gathered per layer — pp512 4.2 / tg128 4.00 on
+the 2080 Ti) and the CPU path (`TINYCODER_QWEN4_GPU=0`, 0.70 / 0.68 pp16/tg1).
+
+Limits that are real today: the GPU path is host-orchestrated rather than a
+device graph, so it is PCIe-bound and prefill is token-at-a-time, QSA runs as
+**dense** attention, which is exact inside the granted 2048-token window (all
+512 pools are selected there) and would diverge beyond it, the MTP block is
+bound but not executed, and a 30 GB checkpoint in 125 GB of RAM runs at about
+0.4 tok/s in both directions on this box (a 7-token factual question answers
+correctly: "The capital of France is Paris ..."). No benchmark rows are published until the text gate and the
+interleaved llama.cpp baseline exist. The milestone plan is in
+[docs/specs/2026-12-11-qwen4-35b-a3b.md](docs/specs/2026-12-11-qwen4-35b-a3b.md).
+
 ## Usage (C++ API)
 
 ```cpp
