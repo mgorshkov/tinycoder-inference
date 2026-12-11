@@ -964,6 +964,37 @@ bool launchQGemvFusedGUQ81(int type, const void *wg, const void *wu,
     return checkCudaLaunch("launchQGemv") == cudaSuccess;
 }
 
+// ---- BF16 GEMV (kTypeBF16) -----------------------------------------------
+// A bfloat16 weight is the top half of the fp32 bit pattern, so the decode is
+// one shift: no tables, no block scales.  One warp per row, fp32 accumulation,
+// a warp shuffle reduction.  Added for qwen4exp's PLE matrices (ple_key /
+// ple_value), which are BF16 and had no device GEMV at all -- the dispatcher's
+// default branch silently zeroed the output, which is the worst failure mode.
+__global__ void __launch_bounds__(256) kQGemvBF16(
+        const uint8_t *__restrict__ w, const float *__restrict__ x,
+        float *__restrict__ out, uint32_t rows, uint32_t cols,
+        uint32_t rowBytes) {
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t warp = threadIdx.x >> 5u;
+    const uint32_t row = blockIdx.x * (blockDim.x >> 5u) + warp;
+    if (row >= rows) {
+        return;
+    }
+    const uint16_t *rowW =
+            reinterpret_cast<const uint16_t *>(w + static_cast<size_t>(row) * rowBytes);
+    float acc = 0.0f;
+    for (uint32_t i = lane; i < cols; i += 32u) {
+        const uint32_t bits = static_cast<uint32_t>(rowW[i]) << 16;
+        acc += __uint_as_float(bits) * x[i];
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        acc += __shfl_down_sync(0xffffffffu, acc, off);
+    }
+    if (lane == 0u) {
+        out[row] = acc;
+    }
+}
+
 void launchQGemv(int type, const void *wq, const float *x, float *out,
                  uint32_t rows, uint32_t cols, uint32_t rowBytes,
                  uint32_t blocksPerRow, uint8_t *&q8k,
@@ -1708,6 +1739,11 @@ void launchQGemv(int type, const void *wq, const float *x, float *out,
         // buffer was uploaded with exactly this layout.
         kQ35F32Gemv<<<rows, 256, 0, g_stream>>>(
                 x, static_cast<const float *>(wq), out, rows, cols);
+    } else if (type == kTypeBF16) {
+        // qwen4exp's PLE key/value matrices: 2-byte weights, one warp per row.
+        const uint32_t bf16Blocks = (rows + 7u) / 8u;
+        kQGemvBF16<<<bf16Blocks, 256, 0, g_stream>>>(
+                static_cast<const uint8_t *>(wq), x, out, rows, cols, rowBytes);
     } else {
         cudaMemsetAsync(out, 0, sizeof(float) * rows, g_stream);
     }

@@ -34,6 +34,7 @@
 // GGML type codes (GGUFLoader.hpp).
 constexpr uint32_t kTypeF32 = 0;
 constexpr uint32_t kTypeF16 = 1;
+constexpr uint32_t kTypeBF16 = 30;
 constexpr uint32_t kTypeQ5_0 = 6;
 constexpr uint32_t kTypeQ8_0 = 8;
 constexpr uint32_t kTypeQ2K = 10;
