@@ -219,6 +219,19 @@ namespace {
         auto t1 = nowMs();
         prefillMsOut = t1 - t0;
 
+        // A forward that refuses (does not fit the window, or a path that fails)
+        // returns an empty array.  Dereferencing it crashed the bench inside
+        // argmaxTop and the SIGSEGV then read as "the engine crashed" rather than
+        // "the engine declined" -- report it, and let the caller count the row as
+        // failed instead of measuring garbage.
+        if (logits.size() < static_cast<size_t>(vocabSize)) {
+            fprintf(stderr, "\n[bench] forward refused (%s): empty logits for %d tokens\n",
+                    model.contextFull() ? "prompt does not fit the window"
+                                        : "no logits produced",
+                    (int) prompt.size());
+            return RepResult{0.0, 0};// an empty rep: no tokens, nothing timed
+        }
+
         // Decode loop — THE measured region.
         double tDec0 = nowMs();
         int32_t tok = argmaxTop(logits.data(), vocabSize);
