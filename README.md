@@ -325,6 +325,11 @@ The `EXL3*` codec/reader/tokenizer tests are **always run** — they no longer r
 
 Contributions are welcome, including **LLM-assisted** ones. Work produced with a coding agent is held to the same standard as any other contribution, so the author is responsible for everything a change does, whether or not they wrote each line themselves.
 
+The project is currently looking for:
+
+- **Testers and reporters.** Run the engine on your hardware and report the numbers: the benchmark pages under `benchmarks/` list many GPUs as "receipt pending" because no card has run the measurements here. `scripts/gpu_receipt.sh [arch]` runs the self-test, the parity probes and the text gate on your machine and turns one of those rows into evidence. If something breaks, crashes, produces wrong output or is slower than it should be, open a GitHub issue with the GPU, the driver and CUDA versions, the model, the exact command and its output.
+- **Contributors.** Anyone who wants to take part is welcome to send pull requests, whether for a bug fix, a new kernel, support for another model architecture or a documentation improvement.
+
 Before you open a pull request:
 
 - **Test the change thoroughly.** "It compiles" and "it runs" are not evidence. A change to a compute path needs the correctness gates that cover it: the unit suite, the parity probe for the kernel you touched, the logits probe on a short and a long prompt, and the text gate on a real checkpoint. See [Testing](#testing) and the "Correctness verification" section of [AGENTS.md](AGENTS.md).
