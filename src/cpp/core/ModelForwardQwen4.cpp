@@ -75,6 +75,7 @@
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <utility>
 #include <vector>
 
 namespace tinycoder {
@@ -291,14 +292,18 @@ namespace tinycoder {
             }
         };
 
-        auto hcCombine = [&](const float *block, const float *inj) {
+        auto hcCombineInto = [&](float *resPtr, const float *block,
+                                 const float *inj) {
             for (uint32_t s = 0; s < hc; ++s) {
                 const float w = 2.0f * qw4Sigmoid(inj[s]);
-                float *dst = res.data() + static_cast<size_t>(s) * H;
+                float *dst = resPtr + static_cast<size_t>(s) * H;
                 for (uint32_t i = 0; i < H; ++i) {
                     dst[i] += block[i] * w;
                 }
             }
+        };
+        auto hcCombine = [&](const float *block, const float *inj) {
+            hcCombineInto(res.data(), block, inj);
         };
 
         // GPU-path diagnostics and strictness.  The CPU path is no longer a
@@ -356,7 +361,7 @@ namespace tinycoder {
                 const auto t0 = std::chrono::steady_clock::now();
                 const bool ok = qwen4GpuModel()->gemvStream(
                         m.type, m.data.data(), static_cast<uint32_t>(bpr * ts),
-                        rowStart, nRows, m.cols, m.rows, x, out, gerr);
+                        rowStart, nRows, m.cols, x, out, gerr);
                 if (gpuProf) {
                     const double ms =
                             std::chrono::duration<double, std::milli>(
@@ -567,430 +572,725 @@ namespace tinycoder {
                 computeAllLogits ? tokens.size() : size_t(1),
                 static_cast<size_t>(vocab)});
 
-        for (size_t ti = 0; ti < tokens.size(); ++ti) {
-            const int32_t tok = tokens[ti];
-            const size_t pos = kvCache_.pos + ti;
+        struct TokenCtx {
+            float *res;
+            float *mix;
+            float *inject;
+            float *blockOut;
+            size_t pos;
+            int32_t tok;
+            size_t ti;
+        };
+        auto runFront = [&](uint32_t layer, TokenCtx &tc) {
+            const LayerWeights &w = layers_[layer];
+            if (layer == c.pleLayer) {
+                if (qw4Trace) {
+                    std::fprintf(stderr, "[qw4] PLE begin: key %ux%u type=%u value %ux%u type=%u conv %ux%u type=%u hist=%zu\n",
+                                 w.qwen4PleKey.rows, w.qwen4PleKey.cols, w.qwen4PleKey.type,
+                                 w.qwen4PleValue.rows, w.qwen4PleValue.cols, w.qwen4PleValue.type,
+                                 w.qwen4PleConv1d.rows, w.qwen4PleConv1d.cols, w.qwen4PleConv1d.type,
+                                 qwen4PleConvHist_.size());
+                }
+                pleEmbedding(static_cast<int64_t>(tc.pos), tc.tok);
+                if (qw4Trace) std::fprintf(stderr, "[qw4] PLE emb ok emb0=%f\n", pleEmb[0]);
 
-            // ---- token embedding, broadcast over the hc streams ----
-            if (tok < 0 ||
-                tok >= static_cast<int32_t>(quantizedEmbeddings_.vocabSize)) {
-                std::cerr << "[TinyCoder] qwen4exp: token " << tok
-                          << " outside the embedding table" << std::endl;
-                return tinycoder::Array<float>{};
+                mm(w.qwen4PleKey, pleEmb.data(), pleKey.data());
+                if (qw4Trace) std::fprintf(stderr, "[qw4] PLE key ok key0=%f\n", pleKey[0]);
+                mm(w.qwen4PleValue, pleEmb.data(), pleValue.data());
+                for (uint32_t s = 0; s < hc; ++s) {
+                    qw4StreamNorm(pleKey.data() + static_cast<size_t>(s) * H,
+                                  pleKey.data() + static_cast<size_t>(s) * H,
+                                  w.qwen4PleNormKey.data() +
+                                          static_cast<size_t>(s) * H,
+                                  H);
+                    qw4StreamNorm(tc.res + static_cast<size_t>(s) * H,
+                                  pleQuery.data() + static_cast<size_t>(s) * H,
+                                  w.qwen4PleNormQuery.data() +
+                                          static_cast<size_t>(s) * H,
+                                  H);
+                }
+                if (qw4Trace) std::fprintf(stderr, "[qw4] PLE value+norms ok\n");
+                const float invSqrt = 1.0f / std::sqrt(static_cast<float>(H));
+                for (uint32_t s = 0; s < hc; ++s) {
+                    double dot = 0.0;
+                    for (uint32_t i = 0; i < H; ++i) {
+                        dot += static_cast<double>(pleKey[static_cast<size_t>(s) * H + i]) *
+                               pleQuery[static_cast<size_t>(s) * H + i];
+                    }
+                    const float sv = static_cast<float>(dot) * invSqrt;
+                    const float mag =
+                            std::sqrt(std::max(std::abs(sv), 1e-6f));
+                    const float gate = qw4Sigmoid((sv < 0.0f ? -1.0f : 1.0f) * mag);
+                    for (uint32_t i = 0; i < H; ++i) {
+                        pleGated[static_cast<size_t>(s) * H + i] =
+                                pleValue[i] * gate;
+                    }
+                }
+                // norm over the gated value, then the dilated depthwise conv
+                for (uint32_t s = 0; s < hc; ++s) {
+                    qw4StreamNorm(
+                            pleGated.data() + static_cast<size_t>(s) * H,
+                            pleNorm.data() + static_cast<size_t>(s) * H,
+                            w.qwen4PleNormConv.data() +
+                                    static_cast<size_t>(s) * H,
+                            H);
+                }
+                if (qw4Trace) std::fprintf(stderr, "[qw4] PLE gate ok\n");
+                if (qw4Trace) std::fprintf(stderr, "[qw4] PLE conv-norm ok n0=%f\n", pleNorm[0]);
+                // shift the window left and append this token at the end
+                std::memmove(qwen4PleConvHist_.data(),
+                             qwen4PleConvHist_.data() + hcDim,
+                             static_cast<size_t>(pleHist) * hcDim *
+                                     sizeof(float));
+                std::memcpy(qwen4PleConvHist_.data() +
+                                    static_cast<size_t>(pleHist) * hcDim,
+                            pleNorm.data(), hcDim * sizeof(float));
+                // ple_conv1d is stored F16 (the converter squeezes the
+                // kernel); read it through halfToFloat rather than
+                // reinterpreting the bytes as float, which read 4x past
+                // the tensor.
+                if (qw4Trace) std::fprintf(stderr, "[qw4] PLE history shifted ptr=%p bytes=%zu\n",
+                                           (const void *) w.qwen4PleConv1d.data.data(),
+                                           w.qwen4PleConv1d.data.size());
+                const bool convF16 = w.qwen4PleConv1d.type == GGML_TYPE_F16;
+                const float *convW = convF16
+                                             ? nullptr
+                                             : reinterpret_cast<const float *>(
+                                                       w.qwen4PleConv1d.data.data());
+                const uint16_t *convW16 =
+                        convF16 ? reinterpret_cast<const uint16_t *>(
+                                          w.qwen4PleConv1d.data.data())
+                                : nullptr;
+                for (uint32_t ch = 0; ch < hcDim; ++ch) {
+                    float acc = 0.0f;
+                    for (uint32_t k = 0; k < pleKernel; ++k) {
+                        // tap k reads (pleKernel-1-k)*dilation positions back
+                        const uint32_t back = (pleKernel - 1 - k) * pleDil;
+                        const uint32_t row = pleHist - back;
+                        const size_t wi = static_cast<size_t>(ch) * pleKernel + k;
+                        const float wv = convF16
+                                                 ? GGMLDequantize::halfToFloat(convW16[wi])
+                                                 : convW[wi];
+                        acc += wv *
+                               qwen4PleConvHist_[static_cast<size_t>(row) * hcDim + ch];
+                    }
+                    pleConv[ch] = acc;
+                }
+                if (qw4Trace) std::fprintf(stderr, "[qw4] PLE conv loop ok c0=%f\n", pleConv[0]);
+                siluSIMD(pleConv.data(), hcDim);
+                for (size_t i = 0; i < static_cast<size_t>(hcDim); ++i) {
+                    tc.res[i] += pleGated[i] + pleConv[i];
+                }
+                if (qw4Trace) std::fprintf(stderr, "[qw4] PLE conv+add ok\n");
             }
-            const auto embRow = quantizedEmbeddings_.getRow(tok);
-            for (uint32_t s = 0; s < hc; ++s) {
-                std::memcpy(res.data() + static_cast<size_t>(s) * H,
-                            embRow.data(), H * sizeof(float));
+
+            if (qw4Trace && (layer < 3 || layer == nLayer - 2)) {
+                std::fprintf(stderr, "[qw4] L%u res rms=%.6f\n", layer, l2(tc.res, res.size()));
             }
-            if (!qw4Dump.empty()) {
-                std::memcpy(qw4DumpInit.data() + ti * hcDim, res.data(),
-                            hcDim * sizeof(float));
+
+            // ---- attention mixer + block ----
+            hcMix(tc.res, w.qwen4HcAttnNorm, w.qwen4HcAttnDown,
+                  w.qwen4HcAttnUp, tc.mix, tc.inject);
+            if (qw4Trace && (layer < 3 || layer == nLayer - 2)) {
+                std::fprintf(stderr, "[qw4] L%u mix rms=%.6f inj0=%.4f\n", layer,
+                             l2(tc.mix, mix.size()), tc.inject[0]);
             }
-            if (qw4Trace) std::fprintf(stderr, "[qw4] tok=%d pos=%zu emb ok\n", tok, pos);
 
-            if (gpuFailed) break;
-            for (uint32_t layer = 0; layer + 1 < nLayer; ++layer) {
-                const LayerWeights &w = layers_[layer];
+            std::fill(blockOut.begin(), blockOut.end(), 0.0f);
+            if (c.qwen4Recurrent(layer)) {
+                // ---- gated delta net ----
+                auto &convState = kvCache_.q35ConvState[layer];
+                auto &gdnState = kvCache_.q35GdnState[layer];
 
-                // ---- PLE block (before the attention mixer) ----
-                if (layer == c.pleLayer) {
-                    if (qw4Trace) {
-                        std::fprintf(stderr, "[qw4] PLE begin: key %ux%u type=%u value %ux%u type=%u conv %ux%u type=%u hist=%zu\n",
-                                     w.qwen4PleKey.rows, w.qwen4PleKey.cols, w.qwen4PleKey.type,
-                                     w.qwen4PleValue.rows, w.qwen4PleValue.cols, w.qwen4PleValue.type,
-                                     w.qwen4PleConv1d.rows, w.qwen4PleConv1d.cols, w.qwen4PleConv1d.type,
-                                     qwen4PleConvHist_.size());
-                    }
-                    pleEmbedding(static_cast<int64_t>(pos), tok);
-                    if (qw4Trace) std::fprintf(stderr, "[qw4] PLE emb ok emb0=%f\n", pleEmb[0]);
-
-                    mm(w.qwen4PleKey, pleEmb.data(), pleKey.data());
-                    if (qw4Trace) std::fprintf(stderr, "[qw4] PLE key ok key0=%f\n", pleKey[0]);
-                    mm(w.qwen4PleValue, pleEmb.data(), pleValue.data());
-                    for (uint32_t s = 0; s < hc; ++s) {
-                        qw4StreamNorm(pleKey.data() + static_cast<size_t>(s) * H,
-                                      pleKey.data() + static_cast<size_t>(s) * H,
-                                      w.qwen4PleNormKey.data() +
-                                              static_cast<size_t>(s) * H,
-                                      H);
-                        qw4StreamNorm(res.data() + static_cast<size_t>(s) * H,
-                                      pleQuery.data() + static_cast<size_t>(s) * H,
-                                      w.qwen4PleNormQuery.data() +
-                                              static_cast<size_t>(s) * H,
-                                      H);
-                    }
-                    if (qw4Trace) std::fprintf(stderr, "[qw4] PLE value+norms ok\n");
-                    const float invSqrt = 1.0f / std::sqrt(static_cast<float>(H));
-                    for (uint32_t s = 0; s < hc; ++s) {
-                        double dot = 0.0;
-                        for (uint32_t i = 0; i < H; ++i) {
-                            dot += static_cast<double>(pleKey[static_cast<size_t>(s) * H + i]) *
-                                   pleQuery[static_cast<size_t>(s) * H + i];
-                        }
-                        const float sv = static_cast<float>(dot) * invSqrt;
-                        const float mag =
-                                std::sqrt(std::max(std::abs(sv), 1e-6f));
-                        const float gate = qw4Sigmoid((sv < 0.0f ? -1.0f : 1.0f) * mag);
-                        for (uint32_t i = 0; i < H; ++i) {
-                            pleGated[static_cast<size_t>(s) * H + i] =
-                                    pleValue[i] * gate;
-                        }
-                    }
-                    // norm over the gated value, then the dilated depthwise conv
-                    for (uint32_t s = 0; s < hc; ++s) {
-                        qw4StreamNorm(
-                                pleGated.data() + static_cast<size_t>(s) * H,
-                                pleNorm.data() + static_cast<size_t>(s) * H,
-                                w.qwen4PleNormConv.data() +
-                                        static_cast<size_t>(s) * H,
-                                H);
-                    }
-                    if (qw4Trace) std::fprintf(stderr, "[qw4] PLE gate ok\n");
-                    if (qw4Trace) std::fprintf(stderr, "[qw4] PLE conv-norm ok n0=%f\n", pleNorm[0]);
-                    // shift the window left and append this token at the end
-                    std::memmove(qwen4PleConvHist_.data(),
-                                 qwen4PleConvHist_.data() + hcDim,
-                                 static_cast<size_t>(pleHist) * hcDim *
-                                         sizeof(float));
-                    std::memcpy(qwen4PleConvHist_.data() +
-                                        static_cast<size_t>(pleHist) * hcDim,
-                                pleNorm.data(), hcDim * sizeof(float));
-                    // ple_conv1d is stored F16 (the converter squeezes the
-                    // kernel); read it through halfToFloat rather than
-                    // reinterpreting the bytes as float, which read 4x past
-                    // the tensor.
-                    if (qw4Trace) std::fprintf(stderr, "[qw4] PLE history shifted ptr=%p bytes=%zu\n",
-                                               (const void *) w.qwen4PleConv1d.data.data(),
-                                               w.qwen4PleConv1d.data.size());
-                    const bool convF16 = w.qwen4PleConv1d.type == GGML_TYPE_F16;
-                    const float *convW = convF16
-                                                 ? nullptr
-                                                 : reinterpret_cast<const float *>(
-                                                           w.qwen4PleConv1d.data.data());
-                    const uint16_t *convW16 =
-                            convF16 ? reinterpret_cast<const uint16_t *>(
-                                              w.qwen4PleConv1d.data.data())
-                                    : nullptr;
-                    for (uint32_t ch = 0; ch < hcDim; ++ch) {
-                        float acc = 0.0f;
-                        for (uint32_t k = 0; k < pleKernel; ++k) {
-                            // tap k reads (pleKernel-1-k)*dilation positions back
-                            const uint32_t back = (pleKernel - 1 - k) * pleDil;
-                            const uint32_t row = pleHist - back;
-                            const size_t wi = static_cast<size_t>(ch) * pleKernel + k;
-                            const float wv = convF16
-                                                     ? GGMLDequantize::halfToFloat(convW16[wi])
-                                                     : convW[wi];
-                            acc += wv *
-                                   qwen4PleConvHist_[static_cast<size_t>(row) * hcDim + ch];
-                        }
-                        pleConv[ch] = acc;
-                    }
-                    if (qw4Trace) std::fprintf(stderr, "[qw4] PLE conv loop ok c0=%f\n", pleConv[0]);
-                    siluSIMD(pleConv.data(), hcDim);
-                    for (size_t i = 0; i < static_cast<size_t>(hcDim); ++i) {
-                        res[i] += pleGated[i] + pleConv[i];
-                    }
-                    if (qw4Trace) std::fprintf(stderr, "[qw4] PLE conv+add ok\n");
+                mm(w.qwen4AttnQKVGate, tc.mix, qkvz.data());
+                const float *z = qkvz.data() + qkvDim;
+                mm(w.qwen4SsmBetaAlpha, tc.mix, betaAlpha.data());
+                for (uint32_t hv = 0; hv < nVHeads; ++hv) {
+                    beta[hv] = qw4Sigmoid(betaAlpha[hv]);
+                    const float a = qw4Softplus(
+                            betaAlpha[nVHeads + hv] + w.ssmDtBiasFull.data()[hv]);
+                    gateV[hv] = a * w.ssmABroadcast.data()[hv];
                 }
 
-                if (qw4Trace && (layer < 3 || layer == nLayer - 2)) {
-                    std::fprintf(stderr, "[qw4] L%u res rms=%.6f\n", layer, l2(res.data(), res.size()));
+                // conv over [history | qkv], silu
+                std::memcpy(convInput.data(), convState.data(),
+                            static_cast<size_t>(convKernel - 1) * convChannels *
+                                    sizeof(float));
+                std::memcpy(convInput.data() +
+                                    static_cast<size_t>(convKernel - 1) * convChannels,
+                            qkvz.data(), qkvDim * sizeof(float));
+                const float *convW = reinterpret_cast<const float *>(
+                        w.ssmConv1d.data.data());
+                for (uint32_t ch = 0; ch < convChannels; ++ch) {
+                    float acc = 0.0f;
+                    for (uint32_t k = 0; k < convKernel; ++k) {
+                        acc += convW[static_cast<size_t>(ch) * convKernel + k] *
+                               convInput[static_cast<size_t>(k) * convChannels + ch];
+                    }
+                    convOut[ch] = acc;
+                }
+                siluSIMD(convOut.data(), convChannels);
+                if (layer == 0 && tc.ti == 0) {
+                    dumpF32("conv_output_silu-0", convOut.data(), convChannels);
+                    dumpF32("beta_sigmoid-0", beta.data(), nVHeads);
+                }
+                std::memmove(convState.data(),
+                             convState.data() + convChannels,
+                             static_cast<size_t>(convKernel - 2) * convChannels *
+                                     sizeof(float));
+                std::memcpy(convState.data() +
+                                    static_cast<size_t>(convKernel - 2) * convChannels,
+                            qkvz.data(), qkvDim * sizeof(float));
+
+                const float *convQ = convOut.data();
+                const float *convK = convOut.data() + keyDim;
+                const float *convV = convOut.data() + 2 * keyDim;
+
+                // L2-norm per k-head, then pair value heads (grouped order:
+                // the qwen4exp converter does NOT reorder the V side).
+                for (uint32_t hv = 0; hv < nVHeads; ++hv) {
+                    // llama.cpp's gated-delta-net op pairs value head hv
+                    // with q/k head hv % nKHeads (the kernel's iq1 =
+                    // iv1 % neq1), while v/beta/alpha/A/dt/z/ssm_out stay in
+                    // the file's (grouped) order: the qwen4exp converter
+                    // does not permute the V side.  Using the grouped
+                    // pairing here produced the right magnitudes but the
+                    // wrong heads (final_output maxdiff 2.2 vs the
+                    // reference).
+                    const uint32_t hk = hv % nKHeads;
+                    const float *qSrc = convQ + static_cast<size_t>(hk) * headK;
+                    const float *kSrc = convK + static_cast<size_t>(hk) * headK;
+                    double sq = 0.0, sk = 0.0;
+                    for (uint32_t d = 0; d < headK; ++d) {
+                        sq += static_cast<double>(qSrc[d]) * qSrc[d];
+                        sk += static_cast<double>(kSrc[d]) * kSrc[d];
+                    }
+                    const float iq = static_cast<float>(
+                            1.0 / std::sqrt(std::max(sq, static_cast<double>(eps))));
+                    const float ik = static_cast<float>(
+                            1.0 / std::sqrt(std::max(sk, static_cast<double>(eps))));
+                    float *qDst = qN.data() + static_cast<size_t>(hv) * headK;
+                    float *kDst = kN.data() + static_cast<size_t>(hv) * headK;
+                    for (uint32_t d = 0; d < headK; ++d) {
+                        qDst[d] = qSrc[d] * iq;
+                        kDst[d] = kSrc[d] * ik;
+                    }
+                    std::memcpy(vN.data() + static_cast<size_t>(hv) * headV,
+                                convV + static_cast<size_t>(hv) * headV,
+                                headV * sizeof(float));
                 }
 
-                // ---- attention mixer + block ----
-                hcMix(res.data(), w.qwen4HcAttnNorm, w.qwen4HcAttnDown,
-                      w.qwen4HcAttnUp, mix.data(), inject.data());
-                if (qw4Trace && (layer < 3 || layer == nLayer - 2)) {
-                    std::fprintf(stderr, "[qw4] L%u mix rms=%.6f inj0=%.4f\n", layer,
-                                 l2(mix.data(), mix.size()), inject[0]);
+                if (layer == 0 && tc.ti == 0) {
+                    dumpF32("q_conv_predelta-0", qN.data(), qN.size());
+                    dumpF32("k_conv_predelta-0", kN.data(), kN.size());
+                    dumpF32("v_conv_predelta-0", vN.data(), vN.size());
+                }
+                // gated delta net recurrence (state stored transposed:
+                // M[j*headV + i] = S[i][j])
+                const float scale = 1.0f / std::sqrt(static_cast<float>(headV));
+                for (uint32_t hv = 0; hv < nVHeads; ++hv) {
+                    float *state =
+                            gdnState.data() + static_cast<size_t>(hv) * headV * headV;
+                    const float *qHead = qN.data() + static_cast<size_t>(hv) * headK;
+                    const float *kHead = kN.data() + static_cast<size_t>(hv) * headK;
+                    const float *vHead = vN.data() + static_cast<size_t>(hv) * headV;
+                    const float decay = std::exp(gateV[hv]);
+                    for (uint32_t i = 0; i < headV * headV; ++i) {
+                        state[i] *= decay;
+                    }
+                    for (uint32_t j = 0; j < headV; ++j) {
+                        double sum = 0.0;
+                        const float *rowJ = state + static_cast<size_t>(j) * headV;
+                        for (uint32_t i = 0; i < headV; ++i) {
+                            sum += static_cast<double>(rowJ[i]) * kHead[i];
+                        }
+                        gdnOut[j] = (vHead[j] - static_cast<float>(sum)) * beta[hv];
+                    }
+                    for (uint32_t j = 0; j < headV; ++j) {
+                        float dj = gdnOut[j];
+                        float *rowJ = state + static_cast<size_t>(j) * headV;
+                        for (uint32_t i = 0; i < headV; ++i) {
+                            rowJ[i] += dj * kHead[i];
+                        }
+                    }
+                    float *outHead =
+                            gdnNorm.data() + static_cast<size_t>(hv) * headV;
+                    for (uint32_t j = 0; j < headV; ++j) {
+                        double sum = 0.0;
+                        const float *rowJ = state + static_cast<size_t>(j) * headV;
+                        for (uint32_t i = 0; i < headV; ++i) {
+                            sum += static_cast<double>(rowJ[i]) * qHead[i];
+                        }
+                        outHead[j] = static_cast<float>(sum) * scale;
+                    }
                 }
 
-                std::fill(blockOut.begin(), blockOut.end(), 0.0f);
-                if (c.qwen4Recurrent(layer)) {
-                    // ---- gated delta net ----
-                    auto &convState = kvCache_.q35ConvState[layer];
-                    auto &gdnState = kvCache_.q35GdnState[layer];
+                // gated RMSNorm: rms(out, ssm_norm) * sigmoid(z)
+                for (uint32_t hv = 0; hv < nVHeads; ++hv) {
+                    rmsNormSIMD(gdnNorm.data() + static_cast<size_t>(hv) * headV,
+                                gdnOut.data() + static_cast<size_t>(hv) * headV,
+                                w.ssmNorm.data(), headV);
+                }
+                for (uint32_t i = 0; i < dInner; ++i) {
+                    gdnGated[i] = gdnOut[i] * qw4Sigmoid(z[i]);
+                }
+                if (layer == 0 && tc.ti == 0) {
+                    dumpF32("final_output-0", gdnGated.data(), dInner);
+                }
+                mm(w.ssmOut, gdnGated.data(), tc.blockOut);
+                if (layer == 0 && tc.ti == 0) {
+                    dumpF32("linear_attn_out-0", tc.blockOut, H);
+                }
+            } else {
+                // ---- full attention with the Q+gated projection ----
+                mm(w.attnQ, tc.mix, qg.data());
+                mm(w.attnK, tc.mix, k.data());
+                mm(w.attnV, tc.mix, v.data());
 
-                    mm(w.qwen4AttnQKVGate, mix.data(), qkvz.data());
-                    const float *z = qkvz.data() + qkvDim;
-                    mm(w.qwen4SsmBetaAlpha, mix.data(), betaAlpha.data());
-                    for (uint32_t hv = 0; hv < nVHeads; ++hv) {
-                        beta[hv] = qw4Sigmoid(betaAlpha[hv]);
-                        const float a = qw4Softplus(
-                                betaAlpha[nVHeads + hv] + w.ssmDtBiasFull.data()[hv]);
-                        gateV[hv] = a * w.ssmABroadcast.data()[hv];
-                    }
+                for (uint32_t h = 0; h < nHeads; ++h) {
+                    const float *qSrc = qg.data() + static_cast<size_t>(h) * 2 * headDim;
+                    float *qDst = q.data() + static_cast<size_t>(h) * headDim;
+                    rmsNormSIMD(qSrc, qDst, w.attnQNorm.data(), headDim);
+                }
+                for (uint32_t h = 0; h < nKVHeads; ++h) {
+                    float *kDst = k.data() + static_cast<size_t>(h) * headDim;
+                    rmsNormSIMD(kDst, kDst, w.attnKNorm.data(), headDim);
+                }
 
-                    // conv over [history | qkv], silu
-                    std::memcpy(convInput.data(), convState.data(),
-                                static_cast<size_t>(convKernel - 1) * convChannels *
-                                        sizeof(float));
-                    std::memcpy(convInput.data() +
-                                        static_cast<size_t>(convKernel - 1) * convChannels,
-                                qkvz.data(), qkvDim * sizeof(float));
-                    const float *convW = reinterpret_cast<const float *>(
-                            w.ssmConv1d.data.data());
-                    for (uint32_t ch = 0; ch < convChannels; ++ch) {
-                        float acc = 0.0f;
-                        for (uint32_t k = 0; k < convKernel; ++k) {
-                            acc += convW[static_cast<size_t>(ch) * convKernel + k] *
-                                   convInput[static_cast<size_t>(k) * convChannels + ch];
-                        }
-                        convOut[ch] = acc;
-                    }
-                    siluSIMD(convOut.data(), convChannels);
-                    if (layer == 0 && ti == 0) {
-                        dumpF32("conv_output_silu-0", convOut.data(), convChannels);
-                        dumpF32("beta_sigmoid-0", beta.data(), nVHeads);
-                    }
-                    std::memmove(convState.data(),
-                                 convState.data() + convChannels,
-                                 static_cast<size_t>(convKernel - 2) * convChannels *
-                                         sizeof(float));
-                    std::memcpy(convState.data() +
-                                        static_cast<size_t>(convKernel - 2) * convChannels,
-                                qkvz.data(), qkvDim * sizeof(float));
+                applyMRoPE(q.data(), k.data(), 1, 1, nHeads, nKVHeads,
+                           static_cast<uint32_t>(tc.pos));
 
-                    const float *convQ = convOut.data();
-                    const float *convK = convOut.data() + keyDim;
-                    const float *convV = convOut.data() + 2 * keyDim;
+                const uint32_t maxSeq = c.maxSeqLen;
+                float *kCache = kvCache_.k.data() +
+                                static_cast<size_t>(hostKvSlot(layer)) *
+                                        maxSeq * nKVHeads * headDim;
+                float *vCache = kvCache_.v.data() +
+                                static_cast<size_t>(hostKvSlot(layer)) *
+                                        maxSeq * nKVHeads * headDim;
+                std::memcpy(kCache + tc.pos * nKVHeads * headDim, k.data(),
+                            static_cast<size_t>(nKVHeads) * headDim * sizeof(float));
+                std::memcpy(vCache + tc.pos * nKVHeads * headDim, v.data(),
+                            static_cast<size_t>(nKVHeads) * headDim * sizeof(float));
 
-                    // L2-norm per k-head, then pair value heads (grouped order:
-                    // the qwen4exp converter does NOT reorder the V side).
-                    for (uint32_t hv = 0; hv < nVHeads; ++hv) {
-                        // llama.cpp's gated-delta-net op pairs value head hv
-                        // with q/k head hv % nKHeads (the kernel's iq1 =
-                        // iv1 % neq1), while v/beta/alpha/A/dt/z/ssm_out stay in
-                        // the file's (grouped) order: the qwen4exp converter
-                        // does not permute the V side.  Using the grouped
-                        // pairing here produced the right magnitudes but the
-                        // wrong heads (final_output maxdiff 2.2 vs the
-                        // reference).
-                        const uint32_t hk = hv % nKHeads;
-                        const float *qSrc = convQ + static_cast<size_t>(hk) * headK;
-                        const float *kSrc = convK + static_cast<size_t>(hk) * headK;
-                        double sq = 0.0, sk = 0.0;
-                        for (uint32_t d = 0; d < headK; ++d) {
-                            sq += static_cast<double>(qSrc[d]) * qSrc[d];
-                            sk += static_cast<double>(kSrc[d]) * kSrc[d];
-                        }
-                        const float iq = static_cast<float>(
-                                1.0 / std::sqrt(std::max(sq, static_cast<double>(eps))));
-                        const float ik = static_cast<float>(
-                                1.0 / std::sqrt(std::max(sk, static_cast<double>(eps))));
-                        float *qDst = qN.data() + static_cast<size_t>(hv) * headK;
-                        float *kDst = kN.data() + static_cast<size_t>(hv) * headK;
-                        for (uint32_t d = 0; d < headK; ++d) {
-                            qDst[d] = qSrc[d] * iq;
-                            kDst[d] = kSrc[d] * ik;
-                        }
-                        std::memcpy(vN.data() + static_cast<size_t>(hv) * headV,
-                                    convV + static_cast<size_t>(hv) * headV,
-                                    headV * sizeof(float));
-                    }
-
-                    if (layer == 0 && ti == 0) {
-                        dumpF32("q_conv_predelta-0", qN.data(), qN.size());
-                        dumpF32("k_conv_predelta-0", kN.data(), kN.size());
-                        dumpF32("v_conv_predelta-0", vN.data(), vN.size());
-                    }
-                    // gated delta net recurrence (state stored transposed:
-                    // M[j*headV + i] = S[i][j])
-                    const float scale = 1.0f / std::sqrt(static_cast<float>(headV));
-                    for (uint32_t hv = 0; hv < nVHeads; ++hv) {
-                        float *state =
-                                gdnState.data() + static_cast<size_t>(hv) * headV * headV;
-                        const float *qHead = qN.data() + static_cast<size_t>(hv) * headK;
-                        const float *kHead = kN.data() + static_cast<size_t>(hv) * headK;
-                        const float *vHead = vN.data() + static_cast<size_t>(hv) * headV;
-                        const float decay = std::exp(gateV[hv]);
-                        for (uint32_t i = 0; i < headV * headV; ++i) {
-                            state[i] *= decay;
-                        }
-                        for (uint32_t j = 0; j < headV; ++j) {
-                            double sum = 0.0;
-                            const float *rowJ = state + static_cast<size_t>(j) * headV;
-                            for (uint32_t i = 0; i < headV; ++i) {
-                                sum += static_cast<double>(rowJ[i]) * kHead[i];
-                            }
-                            gdnOut[j] = (vHead[j] - static_cast<float>(sum)) * beta[hv];
-                        }
-                        for (uint32_t j = 0; j < headV; ++j) {
-                            float dj = gdnOut[j];
-                            float *rowJ = state + static_cast<size_t>(j) * headV;
-                            for (uint32_t i = 0; i < headV; ++i) {
-                                rowJ[i] += dj * kHead[i];
-                            }
-                        }
-                        float *outHead =
-                                gdnNorm.data() + static_cast<size_t>(hv) * headV;
-                        for (uint32_t j = 0; j < headV; ++j) {
-                            double sum = 0.0;
-                            const float *rowJ = state + static_cast<size_t>(j) * headV;
-                            for (uint32_t i = 0; i < headV; ++i) {
-                                sum += static_cast<double>(rowJ[i]) * qHead[i];
-                            }
-                            outHead[j] = static_cast<float>(sum) * scale;
-                        }
-                    }
-
-                    // gated RMSNorm: rms(out, ssm_norm) * sigmoid(z)
-                    for (uint32_t hv = 0; hv < nVHeads; ++hv) {
-                        rmsNormSIMD(gdnNorm.data() + static_cast<size_t>(hv) * headV,
-                                    gdnOut.data() + static_cast<size_t>(hv) * headV,
-                                    w.ssmNorm.data(), headV);
-                    }
-                    for (uint32_t i = 0; i < dInner; ++i) {
-                        gdnGated[i] = gdnOut[i] * qw4Sigmoid(z[i]);
-                    }
-                    if (layer == 0 && ti == 0) {
-                        dumpF32("final_output-0", gdnGated.data(), dInner);
-                    }
-                    mm(w.ssmOut, gdnGated.data(), blockOut.data());
-                    if (layer == 0 && ti == 0) {
-                        dumpF32("linear_attn_out-0", blockOut.data(), H);
-                    }
-                } else {
-                    // ---- full attention with the Q+gated projection ----
-                    mm(w.attnQ, mix.data(), qg.data());
-                    mm(w.attnK, mix.data(), k.data());
-                    mm(w.attnV, mix.data(), v.data());
-
-                    for (uint32_t h = 0; h < nHeads; ++h) {
-                        const float *qSrc = qg.data() + static_cast<size_t>(h) * 2 * headDim;
-                        float *qDst = q.data() + static_cast<size_t>(h) * headDim;
-                        rmsNormSIMD(qSrc, qDst, w.attnQNorm.data(), headDim);
-                    }
-                    for (uint32_t h = 0; h < nKVHeads; ++h) {
-                        float *kDst = k.data() + static_cast<size_t>(h) * headDim;
-                        rmsNormSIMD(kDst, kDst, w.attnKNorm.data(), headDim);
-                    }
-
-                    applyMRoPE(q.data(), k.data(), 1, 1, nHeads, nKVHeads,
-                               static_cast<uint32_t>(pos));
-
-                    const uint32_t maxSeq = c.maxSeqLen;
-                    float *kCache = kvCache_.k.data() +
-                                    static_cast<size_t>(hostKvSlot(layer)) *
-                                            maxSeq * nKVHeads * headDim;
-                    float *vCache = kvCache_.v.data() +
-                                    static_cast<size_t>(hostKvSlot(layer)) *
-                                            maxSeq * nKVHeads * headDim;
-                    std::memcpy(kCache + pos * nKVHeads * headDim, k.data(),
-                                static_cast<size_t>(nKVHeads) * headDim * sizeof(float));
-                    std::memcpy(vCache + pos * nKVHeads * headDim, v.data(),
-                                static_cast<size_t>(nKVHeads) * headDim * sizeof(float));
-
-                    constexpr float LOG2E = 1.4426950408889634f;
-                    const uint32_t cacheLen = static_cast<uint32_t>(pos) + 1;
-                    for (uint32_t g = 0; g < nKVHeads; ++g) {
-                        for (uint32_t h = 0; h < nGroups; ++h) {
-                            const uint32_t qHead = g * nGroups + h;
-                            const float *qPtr =
-                                    q.data() + static_cast<size_t>(qHead) * headDim;
-                            std::fill(attnAcc.begin(), attnAcc.end(), 0.0f);
-                            float m = -std::numeric_limits<float>::infinity();
-                            float l = 0.0f;
-                            for (uint32_t cs = 0; cs < cacheLen; ++cs) {
-                                const float *kPtr = kCache +
-                                                    (static_cast<size_t>(cs) * nKVHeads + g) * headDim;
-                                float score =
-                                        dotProductFMA(qPtr, kPtr, headDim) * kqScale;
-                                if (score > m) {
-                                    const float mNew = score;
-                                    const float a = std::exp2f((m - mNew) * LOG2E);
-                                    for (uint32_t d = 0; d < headDim; ++d) {
-                                        attnAcc[d] *= a;
-                                    }
-                                    l *= a;
-                                    m = mNew;
-                                }
-                                const float p = std::exp2f((score - m) * LOG2E);
-                                l += p;
-                                const float *vPtr = vCache +
-                                                    (static_cast<size_t>(cs) * nKVHeads + g) * headDim;
+                constexpr float LOG2E = 1.4426950408889634f;
+                const uint32_t cacheLen = static_cast<uint32_t>(tc.pos) + 1;
+                for (uint32_t g = 0; g < nKVHeads; ++g) {
+                    for (uint32_t h = 0; h < nGroups; ++h) {
+                        const uint32_t qHead = g * nGroups + h;
+                        const float *qPtr =
+                                q.data() + static_cast<size_t>(qHead) * headDim;
+                        std::fill(attnAcc.begin(), attnAcc.end(), 0.0f);
+                        float m = -std::numeric_limits<float>::infinity();
+                        float l = 0.0f;
+                        for (uint32_t cs = 0; cs < cacheLen; ++cs) {
+                            const float *kPtr = kCache +
+                                                (static_cast<size_t>(cs) * nKVHeads + g) * headDim;
+                            float score =
+                                    dotProductFMA(qPtr, kPtr, headDim) * kqScale;
+                            if (score > m) {
+                                const float mNew = score;
+                                const float a = std::exp2f((m - mNew) * LOG2E);
                                 for (uint32_t d = 0; d < headDim; ++d) {
-                                    attnAcc[d] += p * vPtr[d];
+                                    attnAcc[d] *= a;
                                 }
+                                l *= a;
+                                m = mNew;
                             }
-                            const float inv = 1.0f / l;
-                            float *oPtr = attnOut.data() +
-                                          static_cast<size_t>(qHead) * headDim;
+                            const float p = std::exp2f((score - m) * LOG2E);
+                            l += p;
+                            const float *vPtr = vCache +
+                                                (static_cast<size_t>(cs) * nKVHeads + g) * headDim;
                             for (uint32_t d = 0; d < headDim; ++d) {
-                                oPtr[d] = attnAcc[d] * inv;
+                                attnAcc[d] += p * vPtr[d];
                             }
                         }
-                    }
-
-                    // sigmoid output gate, per (head, dim)
-                    for (uint32_t h = 0; h < nHeads; ++h) {
-                        const float *gateSrc =
-                                qg.data() + static_cast<size_t>(h) * 2 * headDim +
-                                headDim;
-                        float *oPtr = attnOut.data() + static_cast<size_t>(h) * headDim;
+                        const float inv = 1.0f / l;
+                        float *oPtr = attnOut.data() +
+                                      static_cast<size_t>(qHead) * headDim;
                         for (uint32_t d = 0; d < headDim; ++d) {
-                            oPtr[d] *= qw4Sigmoid(gateSrc[d]);
+                            oPtr[d] = attnAcc[d] * inv;
                         }
                     }
-
-                    mm(w.attnO, attnOut.data(), blockOut.data());
                 }
 
-                if (qw4Trace && (layer < 3 || layer == nLayer - 2)) {
-                    std::fprintf(stderr, "[qw4] L%u block rms=%.6f\n", layer, l2(blockOut.data(), blockOut.size()));
+                // sigmoid output gate, per (head, dim)
+                for (uint32_t h = 0; h < nHeads; ++h) {
+                    const float *gateSrc =
+                            qg.data() + static_cast<size_t>(h) * 2 * headDim +
+                            headDim;
+                    float *oPtr = attnOut.data() + static_cast<size_t>(h) * headDim;
+                    for (uint32_t d = 0; d < headDim; ++d) {
+                        oPtr[d] *= qw4Sigmoid(gateSrc[d]);
+                    }
                 }
-                hcCombine(blockOut.data(), inject.data());
 
-                // ---- FFN mixer + MoE ----
-                hcMix(res.data(), w.qwen4HcFfnNorm, w.qwen4HcFfnDown,
-                      w.qwen4HcFfnUp, mix.data(), inject.data());
-                if (qw4Trace && (layer < 3 || layer == nLayer - 2)) {
-                    std::fprintf(stderr, "[qw4] L%u ffnmix rms=%.6f\n", layer, l2(mix.data(), mix.size()));
+                mm(w.attnO, attnOut.data(), tc.blockOut);
+            }
+
+            if (qw4Trace && (layer < 3 || layer == nLayer - 2)) {
+                std::fprintf(stderr, "[qw4] L%u block rms=%.6f\n", layer, l2(tc.blockOut, blockOut.size()));
+            }
+            hcCombineInto(tc.res, tc.blockOut, tc.inject);
+
+            // ---- FFN mixer + MoE ----
+            hcMix(tc.res, w.qwen4HcFfnNorm, w.qwen4HcFfnDown,
+                  w.qwen4HcFfnUp, tc.mix, tc.inject);
+            if (qw4Trace && (layer < 3 || layer == nLayer - 2)) {
+                std::fprintf(stderr, "[qw4] L%u ffnmix rms=%.6f\n", layer, l2(tc.mix, mix.size()));
+            }
+        };
+
+        // ---- layer-major batched prefill path ----------------------------
+        // The token-major loop below is correct but feeds the prompt one token
+        // at a time, so every token re-reads the expert slices it routes to and
+        // prefill is PCIe-bound.  This path runs a whole layer for every token
+        // first (the GDN recurrence, the KV append and the PLE conv window stay
+        // in token order, so the result is unchanged), then gathers the tokens
+        // that route to each expert and runs ONE grouped GEMM per expert
+        // (gemmGrouped) instead of one staged GEMV per (token, expert).
+        // Decode (N == 1) and TINYCODER_QWEN4_BATCH=0 keep the token-major path.
+        const bool useBatch =
+                useGpu && tokens.size() > 1 &&
+                (std::getenv("TINYCODER_QWEN4_BATCH") == nullptr ||
+                 std::getenv("TINYCODER_QWEN4_BATCH")[0] != '0');
+#ifdef USE_CUDA
+        if (useBatch) {
+            const size_t N = tokens.size();
+            for (size_t ti = 0; ti < N; ++ti) {
+                const int32_t tok = tokens[ti];
+                if (tok < 0 ||
+                    tok >= static_cast<int32_t>(quantizedEmbeddings_.vocabSize)) {
+                    std::cerr << "[TinyCoder] qwen4exp: token " << tok
+                              << " outside the embedding table" << std::endl;
+                    return tinycoder::Array<float>{};
                 }
-                moeFfn(w, mix.data(), ffnOut.data());
-                if (qw4Trace && (layer < 3 || layer == nLayer - 2)) {
-                    std::fprintf(stderr, "[qw4] L%u moe rms=%.6f\n", layer, l2(ffnOut.data(), ffnOut.size()));
-                }
-                hcCombine(ffnOut.data(), inject.data());
-                if (layer == 0 && ti == 0) {
-                    dumpF32("ffn_out-0", ffnOut.data(), H);
-                    dumpF32("hc_combine-0", res.data(), hcDim);
+            }
+            // Pre-append the prompt so pleEmbedding sees its predecessors; the
+            // lookup only ever reads indices < pos, so this is identical to
+            // appending after each token's pass.
+            for (size_t ti = 0; ti < N; ++ti) qwen4Tokens_.push_back(tokens[ti]);
+
+            std::vector<float> resAll(N * hcDim, 0.0f);
+            std::vector<float> mixAll(N * H, 0.0f);
+            std::vector<float> injectAll(N * hc, 0.0f);
+            std::vector<float> blockOutAll(N * H, 0.0f);
+            std::vector<float> ffnOutAll(N * H, 0.0f);
+            std::vector<float> moeAccAll(N * H, 0.0f);
+            std::vector<float> groupX(N * H, 0.0f);
+            std::vector<float> groupG(N * c.expertFeedForwardLength, 0.0f);
+            std::vector<float> groupU(N * c.expertFeedForwardLength, 0.0f);
+            std::vector<float> groupD(N * H, 0.0f);
+            std::vector<float> moeShexpG(N, 0.0f);
+            std::vector<uint32_t> tokExpert(N * c.expertUsedCount, 0);
+            std::vector<float> tokWeight(N * c.expertUsedCount, 0.0f);
+
+            for (size_t ti = 0; ti < N; ++ti) {
+                const auto embRow = quantizedEmbeddings_.getRow(tokens[ti]);
+                for (uint32_t s = 0; s < hc; ++s) {
+                    std::memcpy(resAll.data() + ti * hcDim +
+                                        static_cast<size_t>(s) * H,
+                                embRow.data(), H * sizeof(float));
                 }
                 if (!qw4Dump.empty()) {
-                    std::memcpy(qw4Dump[layer].data() + ti * hcDim, res.data(),
-                                hcDim * sizeof(float));
+                    std::memcpy(qw4DumpInit.data() + ti * hcDim,
+                                resAll.data() + ti * hcDim, hcDim * sizeof(float));
                 }
             }
 
-            // ---- head mixer (its own norm; there is no output_norm) ----
-            std::vector<float> headMix(H, 0.0f);
-            hcMix(res.data(), qwen4OutputHcNorm, qwen4OutputHcDown,
-                  qwen4OutputHcUp, headMix.data(), nullptr);
+            for (uint32_t layer = 0; layer + 1 < nLayer; ++layer) {
+                const LayerWeights &w = layers_[layer];
+                for (size_t ti = 0; ti < N; ++ti) {
+                    TokenCtx tc{resAll.data() + ti * hcDim,
+                                mixAll.data() + ti * H,
+                                injectAll.data() + ti * hc,
+                                blockOutAll.data() + ti * H,
+                                kvCache_.pos + ti, tokens[ti], ti};
+                    runFront(layer, tc);
+                }
+                if (gpuFailed) break;
 
-            if (!qw4Dump.empty()) {
-                std::memcpy(qw4DumpHead.data() + ti * H, headMix.data(),
-                            H * sizeof(float));
-            }
-            const bool wantRow = computeAllLogits || ti + 1 == tokens.size();
-            if (wantRow) {
-                float *row = logits.data() +
-                             (computeAllLogits ? ti * vocab : size_t(0));
-                if (!lmHead_.empty()) {
-                    mm(lmHead_, headMix.data(), row);
-                } else {
-                    for (uint32_t id = 0; id < vocab; ++id) {
-                        row[id] = quantizedEmbeddings_.dotRow(headMix.data(), id);
+                const uint32_t E = c.expertCount;
+                const uint32_t K = c.expertUsedCount;
+                const uint32_t FF = c.expertFeedForwardLength;
+
+                // Route every token (per-token router GEMV, bit-identical to
+                // the token-major path, so the top-k membership is unchanged).
+                for (size_t ti = 0; ti < N; ++ti) {
+                    const float *x = mixAll.data() + ti * H;
+                    mm(w.ffnGateInpMoe, x, moeLogits.data());
+                    float mx = -std::numeric_limits<float>::infinity();
+                    for (uint32_t e = 0; e < E; ++e) mx = std::max(mx, moeLogits[e]);
+                    double sum = 0.0;
+                    for (uint32_t e = 0; e < E; ++e) {
+                        moeProbs[e] = std::exp(moeLogits[e] - mx);
+                        sum += moeProbs[e];
+                    }
+                    const float invSum = static_cast<float>(1.0 / sum);
+                    for (uint32_t e = 0; e < E; ++e) moeProbs[e] *= invSum;
+                    for (uint32_t e = 0; e < E; ++e) moeScored[e] = {moeProbs[e], e};
+                    std::partial_sort(moeScored.begin(), moeScored.begin() + K,
+                                      moeScored.end(),
+                                      [](const auto &a, const auto &b) {
+                                          return a.first > b.first;
+                                      });
+                    double wsum = 0.0;
+                    for (uint32_t r = 0; r < K; ++r) wsum += moeScored[r].first;
+                    const float invW = static_cast<float>(
+                            1.0 / std::max(wsum, 6.103515625e-05));
+                    for (uint32_t r = 0; r < K; ++r) {
+                        tokExpert[ti * K + r] = moeScored[r].second;
+                        tokWeight[ti * K + r] = moeScored[r].first * invW;
+                    }
+                }
+                std::fill(moeAccAll.begin(), moeAccAll.end(), 0.0f);
+
+                // CSR: expert -> the (token, rank) items routed to it.
+                std::vector<uint32_t> start(E + 1, 0);
+                for (size_t ti = 0; ti < N; ++ti) {
+                    for (uint32_t r = 0; r < K; ++r) ++start[tokExpert[ti * K + r] + 1];
+                }
+                for (uint32_t e = 0; e < E; ++e) start[e + 1] += start[e];
+                std::vector<uint32_t> cursor(start.begin(), start.end());
+                std::vector<std::pair<uint32_t, uint32_t>> items(N * K);
+                for (size_t ti = 0; ti < N; ++ti) {
+                    for (uint32_t r = 0; r < K; ++r) {
+                        const uint32_t e = tokExpert[ti * K + r];
+                        items[cursor[e]++] = {static_cast<uint32_t>(ti), r};
+                    }
+                }
+
+                const uint32_t gbs = ggmlBlockSize(w.ffnGateExps.type);
+                const uint64_t gbpr =
+                        (static_cast<uint64_t>(w.ffnGateExps.cols) + gbs - 1) / gbs;
+                const uint32_t gateRowBytes =
+                        static_cast<uint32_t>(gbpr * ggmlTypeSize(w.ffnGateExps.type));
+                const uint32_t dbs = ggmlBlockSize(w.ffnDownExpsMoe.type);
+                const uint64_t dbpr =
+                        (static_cast<uint64_t>(w.ffnDownExpsMoe.cols) + dbs - 1) / dbs;
+                const uint32_t downRowBytes =
+                        static_cast<uint32_t>(dbpr * ggmlTypeSize(w.ffnDownExpsMoe.type));
+
+                std::string gerr;
+                for (uint32_t e = 0; e < E && !gpuFailed; ++e) {
+                    const uint32_t b = start[e], en = start[e + 1];
+                    const uint32_t m = en - b;
+                    if (m == 0) continue;
+                    for (uint32_t i = 0; i < m; ++i) {
+                        const uint32_t ti = items[b + i].first;
+                        std::memcpy(groupX.data() + static_cast<size_t>(i) * H,
+                                    mixAll.data() + static_cast<size_t>(ti) * H,
+                                    H * sizeof(float));
+                    }
+                    bool ok = qwen4GpuModel()->gemmGrouped(
+                            w.ffnGateExps.type, w.ffnGateExps.data.data(),
+                            gateRowBytes, e * FF, FF, w.ffnGateExps.cols, m,
+                            groupX.data(), groupG.data(), gerr);
+                    ok = ok && qwen4GpuModel()->gemmGrouped(
+                                       w.ffnUpExps.type, w.ffnUpExps.data.data(),
+                                       gateRowBytes, e * FF, FF, w.ffnUpExps.cols, m,
+                                       groupX.data(), groupU.data(), gerr);
+                    if (ok) {
+                        for (uint32_t i = 0; i < m; ++i) {
+                            for (uint32_t j = 0; j < FF; ++j) {
+                                const float g = groupG[static_cast<size_t>(i) * FF + j];
+                                groupG[static_cast<size_t>(i) * FF + j] =
+                                        (g / (1.0f + std::exp(-g))) *
+                                        groupU[static_cast<size_t>(i) * FF + j];
+                            }
+                        }
+                        ok = qwen4GpuModel()->gemmGrouped(
+                                w.ffnDownExpsMoe.type, w.ffnDownExpsMoe.data.data(),
+                                downRowBytes, e * H, H, w.ffnDownExpsMoe.cols, m,
+                                groupG.data(), groupD.data(), gerr);
+                    }
+                    if (!ok) {
+                        std::fprintf(stderr,
+                                     "[qwen4] batched expert GEMM failed: %s\n",
+                                     gerr.c_str());
+                        gpuFailed = true;
+                        break;
+                    }
+                    for (uint32_t i = 0; i < m; ++i) {
+                        const uint32_t ti = items[b + i].first;
+                        const uint32_t r = items[b + i].second;
+                        const float rw = tokWeight[ti * K + r];
+                        const float *d = groupD.data() + static_cast<size_t>(i) * H;
+                        float *acc = moeAccAll.data() + static_cast<size_t>(ti) * H;
+                        for (uint32_t j = 0; j < H; ++j) acc[j] += rw * d[j];
+                    }
+                }
+
+                // Shared expert: dense over all tokens, so no gather.
+                if (!gpuFailed && !w.ffnGateShexp.empty() &&
+                    !w.ffnUpShexp.empty() && !w.ffnDownShexp.empty()) {
+                    const uint32_t SFF = c.expertSharedFeedForwardLength;
+                    const uint32_t sbs = ggmlBlockSize(w.ffnGateShexp.type);
+                    const uint64_t sbpr =
+                            (static_cast<uint64_t>(w.ffnGateShexp.cols) + sbs - 1) / sbs;
+                    const uint32_t sRowBytes = static_cast<uint32_t>(
+                            sbpr * ggmlTypeSize(w.ffnGateShexp.type));
+                    if (!w.ffnGateInpShexp.empty()) {
+                        for (size_t ti = 0; ti < N; ++ti) {
+                            mm(w.ffnGateInpShexp, mixAll.data() + ti * H,
+                               moeShexpG.data() + ti);
+                        }
+                    }
+                    bool ok = qwen4GpuModel()->gemmGrouped(
+                            w.ffnGateShexp.type, w.ffnGateShexp.data.data(), sRowBytes,
+                            0, SFF, w.ffnGateShexp.cols, static_cast<uint32_t>(N),
+                            mixAll.data(), groupG.data(), gerr);
+                    ok = ok && qwen4GpuModel()->gemmGrouped(
+                                       w.ffnUpShexp.type, w.ffnUpShexp.data.data(),
+                                       sRowBytes, 0, SFF, w.ffnUpShexp.cols,
+                                       static_cast<uint32_t>(N), mixAll.data(),
+                                       groupU.data(), gerr);
+                    if (ok) {
+                        for (size_t i = 0; i < static_cast<size_t>(N) * SFF; ++i) {
+                            const float g = groupG[i];
+                            groupG[i] = (g / (1.0f + std::exp(-g))) * groupU[i];
+                        }
+                        const uint32_t dsb = ggmlBlockSize(w.ffnDownShexp.type);
+                        const uint64_t dpr =
+                                (static_cast<uint64_t>(w.ffnDownShexp.cols) + dsb - 1) /
+                                dsb;
+                        const uint32_t dRowBytes = static_cast<uint32_t>(
+                                dpr * ggmlTypeSize(w.ffnDownShexp.type));
+                        ok = qwen4GpuModel()->gemmGrouped(
+                                w.ffnDownShexp.type, w.ffnDownShexp.data.data(),
+                                dRowBytes, 0, H, w.ffnDownShexp.cols,
+                                static_cast<uint32_t>(N), groupG.data(),
+                                groupD.data(), gerr);
+                        if (ok) {
+                            for (size_t ti = 0; ti < N; ++ti) {
+                                const float sg =
+                                        1.0f / (1.0f + std::exp(-moeShexpG[ti]));
+                                const float *d = groupD.data() + ti * H;
+                                float *acc = moeAccAll.data() + ti * H;
+                                for (uint32_t j = 0; j < H; ++j) acc[j] += sg * d[j];
+                            }
+                        }
+                    }
+                    if (!ok) {
+                        std::fprintf(stderr,
+                                     "[qwen4] batched shared expert failed: %s\n",
+                                     gerr.c_str());
+                        gpuFailed = true;
+                    }
+                }
+                if (gpuFailed) break;
+
+                for (size_t ti = 0; ti < N; ++ti) {
+                    std::memcpy(ffnOutAll.data() + ti * H, moeAccAll.data() + ti * H,
+                                H * sizeof(float));
+                    hcCombineInto(resAll.data() + ti * hcDim,
+                                  ffnOutAll.data() + ti * H,
+                                  injectAll.data() + ti * hc);
+                    if (!qw4Dump.empty()) {
+                        std::memcpy(qw4Dump[layer].data() + ti * hcDim,
+                                    resAll.data() + ti * hcDim, hcDim * sizeof(float));
+                    }
+                }
+            }// layer
+
+            if (!gpuFailed) {
+                for (size_t ti = 0; ti < N; ++ti) {
+                    std::vector<float> headMix(H, 0.0f);
+                    hcMix(resAll.data() + ti * hcDim, qwen4OutputHcNorm,
+                          qwen4OutputHcDown, qwen4OutputHcUp, headMix.data(), nullptr);
+                    if (!qw4Dump.empty()) {
+                        std::memcpy(qw4DumpHead.data() + ti * H, headMix.data(),
+                                    H * sizeof(float));
+                    }
+                    const bool wantRow = computeAllLogits || ti + 1 == N;
+                    if (wantRow) {
+                        float *row =
+                                logits.data() + (computeAllLogits ? ti * vocab : size_t(0));
+                        if (!lmHead_.empty()) {
+                            mm(lmHead_, headMix.data(), row);
+                        } else {
+                            for (uint32_t id = 0; id < vocab; ++id) {
+                                row[id] = quantizedEmbeddings_.dotRow(headMix.data(), id);
+                            }
+                        }
                     }
                 }
             }
-
-            // The PLE hash reads the predecessors from this history; appending
-            // per token keeps it aligned with kvCache_.pos + ti inside a
-            // multi-token prefill as well as across decode steps.
-            qwen4Tokens_.push_back(tok);
         }
+#endif// USE_CUDA
+
+        if (!useBatch)
+            for (size_t ti = 0; ti < tokens.size(); ++ti) {
+                const int32_t tok = tokens[ti];
+                const size_t pos = kvCache_.pos + ti;
+
+                // ---- token embedding, broadcast over the hc streams ----
+                if (tok < 0 ||
+                    tok >= static_cast<int32_t>(quantizedEmbeddings_.vocabSize)) {
+                    std::cerr << "[TinyCoder] qwen4exp: token " << tok
+                              << " outside the embedding table" << std::endl;
+                    return tinycoder::Array<float>{};
+                }
+                const auto embRow = quantizedEmbeddings_.getRow(tok);
+                for (uint32_t s = 0; s < hc; ++s) {
+                    std::memcpy(res.data() + static_cast<size_t>(s) * H,
+                                embRow.data(), H * sizeof(float));
+                }
+                if (!qw4Dump.empty()) {
+                    std::memcpy(qw4DumpInit.data() + ti * hcDim, res.data(),
+                                hcDim * sizeof(float));
+                }
+                if (qw4Trace) std::fprintf(stderr, "[qw4] tok=%d pos=%zu emb ok\n", tok, pos);
+
+                if (gpuFailed) break;
+                for (uint32_t layer = 0; layer + 1 < nLayer; ++layer) {
+                    const LayerWeights &w = layers_[layer];
+
+                    // ---- PLE block (before the attention mixer) ----
+                    TokenCtx tc{res.data(), mix.data(), inject.data(),
+                                blockOut.data(), pos, tok, ti};
+                    runFront(layer, tc);
+                    moeFfn(w, mix.data(), ffnOut.data());
+                    if (qw4Trace && (layer < 3 || layer == nLayer - 2)) {
+                        std::fprintf(stderr, "[qw4] L%u moe rms=%.6f\n", layer, l2(ffnOut.data(), ffnOut.size()));
+                    }
+                    hcCombine(ffnOut.data(), inject.data());
+                    if (layer == 0 && ti == 0) {
+                        dumpF32("ffn_out-0", ffnOut.data(), H);
+                        dumpF32("hc_combine-0", res.data(), hcDim);
+                    }
+                    if (!qw4Dump.empty()) {
+                        std::memcpy(qw4Dump[layer].data() + ti * hcDim, res.data(),
+                                    hcDim * sizeof(float));
+                    }
+                }
+
+                // ---- head mixer (its own norm; there is no output_norm) ----
+                std::vector<float> headMix(H, 0.0f);
+                hcMix(res.data(), qwen4OutputHcNorm, qwen4OutputHcDown,
+                      qwen4OutputHcUp, headMix.data(), nullptr);
+
+                if (!qw4Dump.empty()) {
+                    std::memcpy(qw4DumpHead.data() + ti * H, headMix.data(),
+                                H * sizeof(float));
+                }
+                const bool wantRow = computeAllLogits || ti + 1 == tokens.size();
+                if (wantRow) {
+                    float *row = logits.data() +
+                                 (computeAllLogits ? ti * vocab : size_t(0));
+                    if (!lmHead_.empty()) {
+                        mm(lmHead_, headMix.data(), row);
+                    } else {
+                        for (uint32_t id = 0; id < vocab; ++id) {
+                            row[id] = quantizedEmbeddings_.dotRow(headMix.data(), id);
+                        }
+                    }
+                }
+
+                // The PLE hash reads the predecessors from this history; appending
+                // per token keeps it aligned with kvCache_.pos + ti inside a
+                // multi-token prefill as well as across decode steps.
+                qwen4Tokens_.push_back(tok);
+            }
 
         if (gpuFailed) {
             std::cerr << "[qwen4] forward refused: a device GEMV failed and the "
