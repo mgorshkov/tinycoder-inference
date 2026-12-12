@@ -24,7 +24,7 @@
 
 /*
  * TinyCoder CUDA GPU offload engine -- streamed GEMV path
- * 
+ *
  * gemvStream / gemvHostParity / clearGpuStreamCache: the host-staged GEMV
  * used by the qwen4exp CPU-orchestrated GPU path (resident matrix cache
  * plus per-call expert row slices) and the device-GEMV parity harness.
@@ -193,6 +193,179 @@ namespace tinycoder::gpu {
         return true;
     }
 
+    // Batched grouped GEMM for the layer-major prefill MoE: one weight slice
+    // (rows x cols, taken at rowStart) is uploaded once and dotted against m
+    // activation rows.  The slice is streamed through the same scratch the
+    // per-token gemvStream uses -- each expert slice is consumed by exactly one
+    // grouped GEMM per layer, so a resident cache would only churn the budget.
+    bool GPUModel::gemmGrouped(uint32_t ggmlType, const uint8_t *hostW,
+                               uint32_t rowBytes, uint32_t rowStart,
+                               uint32_t rows, uint32_t cols, uint32_t m,
+                               const float *hostX, float *hostOut,
+                               std::string &errMsg) {
+        if (hostW == nullptr || hostX == nullptr || hostOut == nullptr || rows == 0 ||
+            cols == 0 || m == 0 || rowBytes == 0) {
+            errMsg = "gemmGrouped: null buffer or empty shape";
+            return false;
+        }
+        const uint32_t blockSize = ggmlBlockSize(ggmlType);
+        const uint32_t typeSize = ggmlTypeSize(ggmlType);
+        if (blockSize == 0 || typeSize == 0) {
+            errMsg = "gemmGrouped: unmapped GGML type";
+            return false;
+        }
+        const uint64_t blocksPerRow =
+                (static_cast<uint64_t>(cols) + blockSize - 1) / blockSize;
+        const uint64_t wBytes = static_cast<uint64_t>(rows) * rowBytes;
+        const uint64_t xBytes = static_cast<uint64_t>(m) * cols * sizeof(float);
+        const uint64_t oBytes = static_cast<uint64_t>(m) * rows * sizeof(float);
+        cudaError_t e = cudaSuccess;
+
+        // Weight slice: device scratch + pinned staging.
+        if (streamWCap_ < wBytes) {
+            if (streamW_) cudaFree(streamW_);
+            streamW_ = nullptr;
+            streamWCap_ = 0;
+            e = cudaMalloc(&streamW_, wBytes);
+            if (e != cudaSuccess) {
+                errMsg = std::string("gemmGrouped: cudaMalloc(w): ") +
+                         cudaGetErrorString(e);
+                return false;
+            }
+            streamWCap_ = wBytes;
+        }
+        if (streamPinWCap_ < wBytes) {
+            if (streamPinW_) cudaFreeHost(streamPinW_);
+            streamPinW_ = nullptr;
+            streamPinWCap_ = 0;
+            e = cudaHostAlloc(&streamPinW_, wBytes, cudaHostAllocDefault);
+            if (e != cudaSuccess) {
+                errMsg = std::string("gemmGrouped: cudaHostAlloc(w): ") +
+                         cudaGetErrorString(e);
+                return false;
+            }
+            streamPinWCap_ = wBytes;
+        }
+        std::memcpy(streamPinW_,
+                    hostW + static_cast<size_t>(rowStart) * rowBytes, wBytes);
+
+        // Activation: device scratch + pinned staging.
+        if (streamXCap_ < xBytes) {
+            if (streamX_) cudaFree(streamX_);
+            streamX_ = nullptr;
+            streamXCap_ = 0;
+            e = cudaMalloc(&streamX_, xBytes);
+            if (e != cudaSuccess) {
+                errMsg = std::string("gemmGrouped: cudaMalloc(x): ") +
+                         cudaGetErrorString(e);
+                return false;
+            }
+            streamXCap_ = xBytes;
+        }
+        if (streamPinXCap_ < xBytes) {
+            if (streamPinX_) cudaFreeHost(streamPinX_);
+            streamPinX_ = nullptr;
+            streamPinXCap_ = 0;
+            e = cudaHostAlloc(&streamPinX_, xBytes, cudaHostAllocDefault);
+            if (e != cudaSuccess) {
+                errMsg = std::string("gemmGrouped: cudaHostAlloc(x): ") +
+                         cudaGetErrorString(e);
+                return false;
+            }
+            streamPinXCap_ = xBytes;
+        }
+        std::memcpy(streamPinX_, hostX, xBytes);
+
+        // Result: device scratch + pinned staging.
+        if (streamOCap_ < oBytes) {
+            if (streamO_) cudaFree(streamO_);
+            streamO_ = nullptr;
+            streamOCap_ = 0;
+            e = cudaMalloc(&streamO_, oBytes);
+            if (e != cudaSuccess) {
+                errMsg = std::string("gemmGrouped: cudaMalloc(out): ") +
+                         cudaGetErrorString(e);
+                return false;
+            }
+            streamOCap_ = oBytes;
+        }
+        if (streamPinOCap_ < oBytes) {
+            if (streamPinO_) cudaFreeHost(streamPinO_);
+            streamPinO_ = nullptr;
+            streamPinOCap_ = 0;
+            e = cudaHostAlloc(&streamPinO_, oBytes, cudaHostAllocDefault);
+            if (e != cudaSuccess) {
+                errMsg = std::string("gemmGrouped: cudaHostAlloc(out): ") +
+                         cudaGetErrorString(e);
+                return false;
+            }
+            streamPinOCap_ = oBytes;
+        }
+
+        // Q8_K activation scratch for launchQGemm, one block-row per token.
+        const uint64_t q8kNeed =
+                static_cast<uint64_t>(m) * blocksPerRow * kQ8K_STRIDE;
+        if (q8kBatch_ == nullptr || q8kBatchBytes_ < q8kNeed) {
+            if (q8kBatch_) cudaFree(q8kBatch_);
+            q8kBatch_ = nullptr;
+            q8kBatchBytes_ = 0;
+            e = cudaMalloc(&q8kBatch_, q8kNeed);
+            if (e != cudaSuccess) {
+                errMsg = std::string("gemmGrouped: cudaMalloc(q8k): ") +
+                         cudaGetErrorString(e);
+                return false;
+            }
+            q8kBatchBytes_ = q8kNeed;
+        }
+
+        if (g_stream == nullptr) cudaStreamCreate(&g_stream);
+        e = cudaMemcpyAsync(streamW_, streamPinW_, wBytes,
+                            cudaMemcpyHostToDevice, g_stream);
+        if (e == cudaSuccess) {
+            e = cudaMemcpyAsync(streamX_, streamPinX_, xBytes,
+                                cudaMemcpyHostToDevice, g_stream);
+        }
+        if (e != cudaSuccess) {
+            errMsg = std::string("gemmGrouped: upload: ") + cudaGetErrorString(e);
+            return false;
+        }
+        bool ok = launchQGemm(static_cast<int>(ggmlType), streamW_,
+                              static_cast<const float *>(streamX_),
+                              static_cast<float *>(streamO_), m, rows, cols,
+                              rowBytes, static_cast<uint32_t>(blocksPerRow),
+                              q8kBatch_, q8kBatchBytes_);
+        if (!ok) {
+            // launchQGemm covers the K/IQ quants, plus the int8 tensor-core path
+            // for Q4_K/Q5_K/Q6_K/Q8_0 when seqLen >= 8.  Q8_0 below that (and any
+            // type it does not cover) has no batched kernel, so fall back to one
+            // GEMV per activation row -- correct, just slower.  A fault inside a
+            // GEMV surfaces at the sync below.
+            const float *xg = static_cast<const float *>(streamX_);
+            float *og = static_cast<float *>(streamO_);
+            for (uint32_t i = 0; i < m; ++i) {
+                launchQGemv(static_cast<int>(ggmlType), streamW_,
+                            xg + static_cast<size_t>(i) * cols,
+                            og + static_cast<size_t>(i) * rows, rows, cols, rowBytes,
+                            static_cast<uint32_t>(blocksPerRow), q8k_, q8kBytes_);
+            }
+            ok = true;
+        }
+        e = cudaMemcpyAsync(streamPinO_, streamO_, oBytes, cudaMemcpyDeviceToHost,
+                            g_stream);
+        if (e != cudaSuccess) {
+            errMsg = std::string("gemmGrouped: copy result: ") +
+                     cudaGetErrorString(e);
+            return false;
+        }
+        e = cudaStreamSynchronize(g_stream);
+        if (e != cudaSuccess) {
+            errMsg = std::string("gemmGrouped: sync: ") + cudaGetErrorString(e);
+            return false;
+        }
+        std::memcpy(hostOut, streamPinO_, oBytes);
+        return true;
+    }
+
     void GPUModel::clearGpuStreamCache() {
         for (auto &kv: streamCache_) {
             if (kv.second.dev) cudaFree(kv.second.dev);
@@ -205,6 +378,9 @@ namespace tinycoder::gpu {
         if (streamO_) cudaFree(streamO_);
         streamW_ = streamX_ = streamO_ = nullptr;
         streamWCap_ = streamXCap_ = streamOCap_ = 0;
+        if (q8kBatch_) cudaFree(q8kBatch_);
+        q8kBatch_ = nullptr;
+        q8kBatchBytes_ = 0;
         if (streamPinW_) cudaFreeHost(streamPinW_);
         if (streamPinX_) cudaFreeHost(streamPinX_);
         if (streamPinO_) cudaFreeHost(streamPinO_);
@@ -214,8 +390,7 @@ namespace tinycoder::gpu {
 
     bool GPUModel::gemvStream(uint32_t ggmlType, const uint8_t *hostW,
                               uint32_t rowBytes, uint32_t rowStart, uint32_t rows,
-                              uint32_t cols, uint32_t totalRows,
-                              const float *hostX, float *hostOut,
+                              uint32_t cols, const float *hostX, float *hostOut,
                               std::string &errMsg) {
         if (hostW == nullptr || hostX == nullptr || hostOut == nullptr ||
             rows == 0 || cols == 0 || rowBytes == 0) {

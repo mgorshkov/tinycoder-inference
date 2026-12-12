@@ -449,8 +449,7 @@ namespace tinycoder::gpu {
         /// @param errMsg Set when the call fails
         bool gemvStream(uint32_t ggmlType, const uint8_t *hostW, uint32_t rowBytes,
                         uint32_t rowStart, uint32_t rows, uint32_t cols,
-                        uint32_t totalRows, const float *hostX, float *hostOut,
-                        std::string &errMsg);
+                        const float *hostX, float *hostOut, std::string &errMsg);
 
         /// @brief Gather N equal row slices into one staged buffer, run ONE
         /// GEMV over all of them, and copy the result back.
@@ -473,6 +472,14 @@ namespace tinycoder::gpu {
                           uint32_t sliceRows, uint32_t nSlices, uint32_t rowBytes,
                           uint32_t cols, const float *hostX, float *hostOut,
                           std::string &errMsg);
+
+        /// @brief Batched grouped GEMM: out[m][rows] = X[m][cols] @ W[rows][cols]^T
+        /// with the weight slice staged/cached on the device.  One expert
+        /// upload per (layer, expert), dotted against every token routed to it.
+        bool gemmGrouped(uint32_t ggmlType, const uint8_t *hostW, uint32_t rowBytes,
+                         uint32_t rowStart, uint32_t rows, uint32_t cols,
+                         uint32_t m, const float *hostX, float *hostOut,
+                         std::string &errMsg);
 
         /// @brief Release the streamed-matrix cache and scratch buffers.
         void clearGpuStreamCache();
@@ -1119,6 +1126,9 @@ namespace tinycoder::gpu {
         uint64_t streamPinXCap_ = 0;
         float *streamPinO_ = nullptr;
         uint64_t streamPinOCap_ = 0;
+        // Batched grouped-GEMM (qwen4exp layer-major prefill MoE) Q8_K scratch.
+        uint8_t *q8kBatch_ = nullptr;
+        uint64_t q8kBatchBytes_ = 0;
 
         uint8_t *q8k_ = nullptr;
         uint64_t q8kBytes_ = 0;
