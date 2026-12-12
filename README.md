@@ -321,6 +321,21 @@ TINYCODER_EXL3_CHECKPOINT=~/qwen3.8-27B-exl3-1.60bpw \
 
 The `EXL3*` codec/reader/tokenizer tests are **always run** — they no longer require a model. Only the model-dependent suites (`ModelTest`, `ReferenceCompareTest`, `GPUCpuCompareTest`, `Qwen35Test`, `GGUFMetadataTest`, …) skip themselves when `TINYCODER_MODEL_PATH` (or `--model-path`) is unset or unresolvable; when it is unset the test binary falls back to the first existing default checkpoint (`qwen2.5` GGUF references, then the `qwen3.8-27B-exl3-1.60bpw` directory). Pointing `TINYCODER_MODEL_PATH` at an EXL3 directory exercises the full format-neutral `Model::load` path, including the Hugging Face `tokenizer.json` tokenizer.
 
+## Contributing
+
+Contributions are welcome, including **LLM-assisted** ones. Work produced with a coding agent is held to the same standard as any other contribution, so the author is responsible for everything a change does, whether or not they wrote each line themselves.
+
+Before you open a pull request:
+
+- **Test the change thoroughly.** "It compiles" and "it runs" are not evidence. A change to a compute path needs the correctness gates that cover it: the unit suite, the parity probe for the kernel you touched, the logits probe on a short and a long prompt, and the text gate on a real checkpoint. See [Testing](#testing) and the "Correctness verification" section of [AGENTS.md](AGENTS.md).
+- **Never slow down a published benchmark result.** Every row in the `benchmarks/` files is a contract: after your change, each row your change can affect must be as fast as or faster than the number already in that file, measured with that file's protocol. A change that makes the engine faster on one card must not make it slower on another. If a correctness fix has to cost speed, say so in the pull request and update the benchmark row in the same change.
+- **Report what you measured.** Give the before and after numbers, the hardware, the command and the spread over several runs. A result you could not reproduce on the committed tree does not belong in the request.
+- **Say what did not work.** A measured negative result is as useful as a positive one, and recording it keeps the next person from repeating it.
+
+Pull requests are **reviewed thoroughly**: expect the code to be read closely, the reasoning behind a performance claim to be checked against the hardware's limits, and any number in the description to be re-measured. A pull request may be closed when its testing or benchmark evidence is incomplete.
+
+Build rules, the benchmark protocol and the verification steps are described in detail in [AGENTS.md](AGENTS.md).
+
 ## License
 
 MIT License — see [LICENSE](LICENSE).
