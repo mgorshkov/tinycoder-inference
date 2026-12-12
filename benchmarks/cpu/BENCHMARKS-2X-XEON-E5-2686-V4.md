@@ -70,7 +70,7 @@ question never reached the model. `formatChat` now builds the Qwen
 `<|im_start|>` framing with reasoning effort "off" (empty think block) for
 `qwen4exp`, the same treatment `qwen35`/`glm5-next` get. This row is the CPU
 path (`TINYCODER_QWEN4_GPU=0`); the GPU path's numbers are in the 2080 Ti page
-(pp512 25.2 / tg128 5.13).
+(pp512 43.8 / tg128 5.2).
 
 The GLM-5.3-Flash row is the `glm5-next` CPU reference path (no CUDA kernels;
 101.8 GB does not fit the card). Its text gate passes:

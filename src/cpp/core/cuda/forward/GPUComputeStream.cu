@@ -225,33 +225,80 @@ namespace tinycoder::gpu {
         static uint64_t ggCalls = 0;
         const auto ggT0 = std::chrono::steady_clock::now();
 
-        // Weight slice: device scratch + pinned staging.
-        if (streamWCap_ < wBytes) {
-            if (streamW_) cudaFree(streamW_);
-            streamW_ = nullptr;
-            streamWCap_ = 0;
-            e = cudaMalloc(&streamW_, wBytes);
-            if (e != cudaSuccess) {
-                errMsg = std::string("gemmGrouped: cudaMalloc(w): ") +
-                         cudaGetErrorString(e);
-                return false;
+        // A whole-matrix request (rowStart == 0) is served from the resident
+        // cache under the same key and byte budget gemvStream uses: the
+        // layer-major front applies each of its matrices once per layer, so
+        // without this the front would be re-staged once per layer per pass.
+        // A row slice (an expert) is consumed once per layer and stays streamed.
+        void *wDev = nullptr;
+        bool resident = false;
+        if (rowStart == 0) {
+            const uint64_t key = reinterpret_cast<uint64_t>(hostW) ^
+                                 (static_cast<uint64_t>(ggmlType) << 56) ^
+                                 (static_cast<uint64_t>(rows) << 24) ^
+                                 static_cast<uint64_t>(cols);
+            auto it = streamCache_.find(key);
+            if (it != streamCache_.end() && it->second.bytes >= wBytes) {
+                wDev = it->second.dev;
+                it->second.lastUse = ++streamClock_;
+                resident = true;
+            } else {
+                if (streamCacheBudget_ == 0) {
+                    const char *be = std::getenv("TINYCODER_QWEN4_GPU_CACHE_MB");
+                    streamCacheBudget_ =
+                            (be != nullptr ? static_cast<uint64_t>(std::atoll(be))
+                                           : 7168ull) *
+                            1024ull * 1024ull;
+                }
+                if (streamCacheBytes_ + wBytes <= streamCacheBudget_) {
+                    void *dev = nullptr;
+                    e = cudaMalloc(&dev, wBytes);
+                    if (e == cudaSuccess) {
+                        e = cudaMemcpy(dev, hostW, wBytes, cudaMemcpyHostToDevice);
+                        if (e == cudaSuccess) {
+                            streamCache_[key] = {dev, wBytes, ++streamClock_};
+                            streamCacheBytes_ += wBytes;
+                            wDev = dev;
+                            resident = true;
+                        } else {
+                            cudaFree(dev);
+                        }
+                    }
+                    // Outside the budget or out of device memory: stream it.
+                    e = cudaSuccess;
+                }
             }
-            streamWCap_ = wBytes;
         }
-        if (streamPinWCap_ < wBytes) {
-            if (streamPinW_) cudaFreeHost(streamPinW_);
-            streamPinW_ = nullptr;
-            streamPinWCap_ = 0;
-            e = cudaHostAlloc(&streamPinW_, wBytes, cudaHostAllocDefault);
-            if (e != cudaSuccess) {
-                errMsg = std::string("gemmGrouped: cudaHostAlloc(w): ") +
-                         cudaGetErrorString(e);
-                return false;
+        if (!resident) {
+            // Weight slice: device scratch + pinned staging.
+            if (streamWCap_ < wBytes) {
+                if (streamW_) cudaFree(streamW_);
+                streamW_ = nullptr;
+                streamWCap_ = 0;
+                e = cudaMalloc(&streamW_, wBytes);
+                if (e != cudaSuccess) {
+                    errMsg = std::string("gemmGrouped: cudaMalloc(w): ") +
+                             cudaGetErrorString(e);
+                    return false;
+                }
+                streamWCap_ = wBytes;
             }
-            streamPinWCap_ = wBytes;
+            if (streamPinWCap_ < wBytes) {
+                if (streamPinW_) cudaFreeHost(streamPinW_);
+                streamPinW_ = nullptr;
+                streamPinWCap_ = 0;
+                e = cudaHostAlloc(&streamPinW_, wBytes, cudaHostAllocDefault);
+                if (e != cudaSuccess) {
+                    errMsg = std::string("gemmGrouped: cudaHostAlloc(w): ") +
+                             cudaGetErrorString(e);
+                    return false;
+                }
+                streamPinWCap_ = wBytes;
+            }
+            std::memcpy(streamPinW_,
+                        hostW + static_cast<size_t>(rowStart) * rowBytes, wBytes);
+            wDev = streamW_;
         }
-        std::memcpy(streamPinW_,
-                    hostW + static_cast<size_t>(rowStart) * rowBytes, wBytes);
 
         // Activation: device scratch + pinned staging.
         if (streamXCap_ < xBytes) {
@@ -323,8 +370,10 @@ namespace tinycoder::gpu {
         }
 
         if (g_stream == nullptr) cudaStreamCreate(&g_stream);
-        e = cudaMemcpyAsync(streamW_, streamPinW_, wBytes,
-                            cudaMemcpyHostToDevice, g_stream);
+        if (!resident) {
+            e = cudaMemcpyAsync(streamW_, streamPinW_, wBytes,
+                                cudaMemcpyHostToDevice, g_stream);
+        }
         if (e == cudaSuccess) {
             e = cudaMemcpyAsync(streamX_, streamPinX_, xBytes,
                                 cudaMemcpyHostToDevice, g_stream);
@@ -334,11 +383,28 @@ namespace tinycoder::gpu {
             return false;
         }
         const auto ggT1 = std::chrono::steady_clock::now();
-        bool ok = launchQGemm(static_cast<int>(ggmlType), streamW_,
-                              static_cast<const float *>(streamX_),
-                              static_cast<float *>(streamO_), m, rows, cols,
-                              rowBytes, static_cast<uint32_t>(blocksPerRow),
-                              q8kBatch_, q8kBatchBytes_);
+        // TINYCODER_QWEN4_GEMM_GEMV skips the batched kernel and runs the
+        // decode GEMV once per token (same kernel gemvStream uses, on the
+        // same resident weights).  It is the control arm for a batched-GEMM
+        // numeric bisect: with it set, a mismatch against the token-major
+        // path cannot come from launchQGemm.  1 = every call, 2 = whole-matrix
+        // calls only (the front's projections), 3 = row slices only (the
+        // experts).
+        static const int ggGemvMode = [] {
+            const char *e = std::getenv("TINYCODER_QWEN4_GEMM_GEMV");
+            return e != nullptr ? std::atoi(e) : 0;
+        }();
+        const bool ggRowGemv =
+                ggGemvMode == 1 || (ggGemvMode == 2 && rowStart == 0) ||
+                (ggGemvMode == 3 && rowStart != 0);
+        bool ok = ggRowGemv ? false
+                            : launchQGemm(
+                                      static_cast<int>(ggmlType), wDev,
+                                      static_cast<const float *>(streamX_),
+                                      static_cast<float *>(streamO_), m, rows,
+                                      cols, rowBytes,
+                                      static_cast<uint32_t>(blocksPerRow),
+                                      q8kBatch_, q8kBatchBytes_);
         if (!ok) {
             // launchQGemm covers the K/IQ quants, plus the int8 tensor-core path
             // for Q4_K/Q5_K/Q6_K/Q8_0 when seqLen >= 8.  Q8_0 below that (and any
@@ -348,7 +414,7 @@ namespace tinycoder::gpu {
             const float *xg = static_cast<const float *>(streamX_);
             float *og = static_cast<float *>(streamO_);
             for (uint32_t i = 0; i < m; ++i) {
-                launchQGemv(static_cast<int>(ggmlType), streamW_,
+                launchQGemv(static_cast<int>(ggmlType), wDev,
                             xg + static_cast<size_t>(i) * cols,
                             og + static_cast<size_t>(i) * rows, rows, cols, rowBytes,
                             static_cast<uint32_t>(blocksPerRow), q8k_, q8kBytes_);
