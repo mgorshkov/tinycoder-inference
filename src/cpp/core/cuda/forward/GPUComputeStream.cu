@@ -220,6 +220,10 @@ namespace tinycoder::gpu {
         const uint64_t xBytes = static_cast<uint64_t>(m) * cols * sizeof(float);
         const uint64_t oBytes = static_cast<uint64_t>(m) * rows * sizeof(float);
         cudaError_t e = cudaSuccess;
+        const bool ggProf = std::getenv("TINYCODER_QWEN4_GPU_PROF") != nullptr;
+        static double ggStageMs = 0.0, ggGemmMs = 0.0, ggDownMs = 0.0;
+        static uint64_t ggCalls = 0;
+        const auto ggT0 = std::chrono::steady_clock::now();
 
         // Weight slice: device scratch + pinned staging.
         if (streamWCap_ < wBytes) {
@@ -329,6 +333,7 @@ namespace tinycoder::gpu {
             errMsg = std::string("gemmGrouped: upload: ") + cudaGetErrorString(e);
             return false;
         }
+        const auto ggT1 = std::chrono::steady_clock::now();
         bool ok = launchQGemm(static_cast<int>(ggmlType), streamW_,
                               static_cast<const float *>(streamX_),
                               static_cast<float *>(streamO_), m, rows, cols,
@@ -350,6 +355,7 @@ namespace tinycoder::gpu {
             }
             ok = true;
         }
+        const auto ggT2 = std::chrono::steady_clock::now();
         e = cudaMemcpyAsync(streamPinO_, streamO_, oBytes, cudaMemcpyDeviceToHost,
                             g_stream);
         if (e != cudaSuccess) {
@@ -361,6 +367,25 @@ namespace tinycoder::gpu {
         if (e != cudaSuccess) {
             errMsg = std::string("gemmGrouped: sync: ") + cudaGetErrorString(e);
             return false;
+        }
+        if (ggProf) {
+            const auto ggT3 = std::chrono::steady_clock::now();
+            ggStageMs +=
+                    std::chrono::duration<double, std::milli>(ggT1 - ggT0).count();
+            ggGemmMs +=
+                    std::chrono::duration<double, std::milli>(ggT2 - ggT1).count();
+            ggDownMs +=
+                    std::chrono::duration<double, std::milli>(ggT3 - ggT2).count();
+            ++ggCalls;
+            if ((ggCalls & 0x1FFFu) == 0u) {
+                std::fprintf(stderr,
+                             "[qwen4] gemmGrouped prof: %llu calls; stage %.0f us, "
+                             "gemm %.0f us, download+sync %.0f us (per call)\n",
+                             static_cast<unsigned long long>(ggCalls),
+                             ggStageMs * 1000.0 / static_cast<double>(ggCalls),
+                             ggGemmMs * 1000.0 / static_cast<double>(ggCalls),
+                             ggDownMs * 1000.0 / static_cast<double>(ggCalls));
+            }
         }
         std::memcpy(hostOut, streamPinO_, oBytes);
         return true;

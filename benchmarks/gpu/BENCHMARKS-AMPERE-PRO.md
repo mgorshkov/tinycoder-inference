@@ -39,7 +39,7 @@ Qwen4-35B-A3B (`qwen4exp`) runs through the engine's streamed GPU path: whole
 matrices are resident on the card (7 GiB budget) and the routed experts' row
 slices are staged per call; `TINYCODER_QWEN4_GPU=0` selects the CPU path. It is
 measured on the 2080 Ti only: [BENCHMARKS-2080TI.md](BENCHMARKS-2080TI.md)
-(pp512 13.0, tg128 4.26, text gate PASS). `n/r` = not run on this card.
+(pp512 25.2, tg128 5.13, text gate PASS). `n/r` = not run on this card.
 
 The last two columns are the reason this file exists. Absolute tok/s says nothing about whether
 the kernels are good on this card; the ratio against the card's **roof** does. These are four different cards under one compute capability: A10 600 GB/s, A10G 600, A16 4×200, A2 200, A40 696. The receipt derives the roof from the device name; a name it does not know falls back to the arch maximum and prints which source it used.

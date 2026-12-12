@@ -29,7 +29,7 @@ with the old and new path in the same binary.
 | [Qwen3.8-27B EXL3 `1.60bpw`](https://huggingface.co/turboderp/Qwen3.8-27B-exl3/tree/SC_1.60bpw_H3) | 8.6 GB | full offload | **727.9 tok/s** | **30.10 tok/s** | exllamav3 1.6.6 | 716.8 tok/s | 23.67 tok/s |
 | [GigaChat3.1-10B-A1.8B `q6_K`](https://huggingface.co/ai-sage/GigaChat3.1-10B-A1.8B-GGUF) | 8.17 GB | resident GPU graph (`deepseek2`, opt-in) | **2,508.8 tok/s** | **178.91 tok/s** | llama.cpp CUDA | 2,491.0 tok/s | 174.54 tok/s |
 | [NVIDIA-Nemotron-3.5-Bolt-E4B `Q4_K_M`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB) | 5.8 GB | resident GPU path (gemma4) | 2,988.9 tok/s | 96.33 tok/s | llama.cpp CUDA | **5,602.18 tok/s** | **108.35 tok/s** |
-| Qwen4-35B-A3B `UD-IQ4_XS` (2-part split) | 29.8 GB | hybrid streamed: resident dense matrices, layer-major batched expert prefill | 13.0 | 4.26 | llama.cpp `-ncmoe 99` | **35.76** | **4.27** |
+| Qwen4-35B-A3B `UD-IQ4_XS` (2-part split) | 29.8 GB | hybrid streamed: resident dense matrices, layer-major batched expert prefill, pooled GDN/attention | 25.2 | **5.13** | llama.cpp `-ncmoe 99` | **35.76** | 4.27 |
 
 Qwen4-35B-A3B (`qwen4exp`) row method. The engine's GPU path for it is
 **host-orchestrated, not a device graph**: every GEMV runs on the card through
@@ -38,25 +38,30 @@ the routed experts' row slices are staged through pinned memory per call, so a
 30 GB checkpoint runs on an 11 GB card. `TINYCODER_QWEN4_GPU=0` takes the CPU
 path (its pp16 0.70 / tg1 0.68 row is in
 [benchmarks/cpu/BENCHMARKS-2X-XEON-E5-2686-V4.md](../cpu/BENCHMARKS-2X-XEON-E5-2686-V4.md)).
-Three separate `--reps 1` processes, spread pp512 12.8-13.3, tg128 4.24-4.28;
+Three separate `--reps 1` processes, spread pp512 24.8-25.8, tg128 5.11-5.16;
 text gate PASS (answers "Paris") on this path, logits bit-identical to the
-per-expert path. Decode is unchanged token-at-a-time: the top-k experts are
-gathered into one staged upload per matrix type (`gemvGathered`), which cut
-streamed GEMV time from 182 to 58 ms per token. Prefill is now **layer-major
+per-expert path. Decode is token-at-a-time: the top-k experts are gathered into
+one staged upload per matrix type (`gemvGathered`). Prefill is **layer-major
 batched** (`TINYCODER_QWEN4_BATCH`, default on for N>1): the prompt's tokens are
 processed a layer at a time, the router runs per token, and each layer's routed
 experts are gathered into a CSR list and run as grouped GEMMs (`gemmGrouped`) --
 gate and up for every (expert, token) pair, then down -- so each expert's rows
-cross PCIe once per layer instead of once per token. That took pp512 from 4.2 to
-13.0. The baseline is `llama-bench -p 512
+cross PCIe once per layer instead of once per token. On top of that, the
+gated-delta-net recurrence and the full-attention score loop run **one head per
+CPU-pool task** (`parallelForChunks`, the 32 value heads and 16 query heads are
+independent): the recurrence fell from 17.9 s to 1.4 s and the attention loop
+from 2.8 s to 0.5 s on a 512-token prefill. Together these took pp512 from 4.2 to
+25.2. The baseline is `llama-bench -p 512
 -n 128 -t 36 -ngl 99 -ncmoe 99 -r 3` on the same card in the same session; it
 reports backend CPU because the checkpoint does not fit 11 GB, so its experts
 run on the CPU. The engine and the baseline were measured sequentially, not
-interleaved. Physics: decode is 4.26 tok/s against ~2.6 GB of weights touched per
-token, ~11 GB/s, i.e. this row is PCIe-bound (the expert slices). Prefill is
-still short of llama.cpp's 35.76 because each layer's expert uploads are
-serialised behind host orchestration; pushing it further needs larger staged
-tiles per expert, not a tuning knob.
+interleaved. Physics: decode is 5.13 tok/s against ~2.6 GB of weights touched per
+token, ~13 GB/s, i.e. this row is PCIe-bound (the expert slices). Prefill's
+remaining gap to llama.cpp's 35.76 is the front's per-token `gemvStream`
+round-trips (~32% of prefill) and the expert uploads' per-call latency (~29%:
+stage 113 us + GEMM 13 us + download+sync 230 us per call, so the GEMM is 3% of
+the cost). Batching the front's dense projections across tokens is the next
+lever.
 
 The Qwen3.5-4B row and the re-measured 1.5B / 9B rows were taken on the same reference
 box (driver 595.91.07) with three alternating pairs of `llama-bench -p 512 -n 128 -t 36 -r 1
