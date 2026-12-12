@@ -24,7 +24,7 @@
 
 /*
  * TinyCoder CUDA GPU offload engine -- dense forward
- * 
+ *
  * GPUModel::forward: the qwen2/qwen35/qwen35moe dense decode+prefill
  * forward.  The CUDA-graph decode path is in GPUComputeGraph.cu, the
  * qwen35moe hybrid prefix in GPUComputeMoePrefix.cu and the streamed GEMV
@@ -1614,8 +1614,18 @@ namespace tinycoder::gpu {
                     graphCaptureFailed_ = true;
                 }
             } else {
-                std::fprintf(stderr, "[gpu] CUDA-graph instantiate failed\n");
+                // Stream capture only RECORDED this token's kernels -- it does
+                // not execute them -- and the graph was never instantiated, so
+                // nothing has been computed: the KV row and the logits are
+                // unwritten.  Undo the host-side position advance and re-run
+                // the whole forward eagerly (graphCaptureFailed_ makes the
+                // recursive call skip capture and take the eager path).
+                std::fprintf(stderr,
+                             "[gpu] CUDA-graph instantiate failed; running this "
+                             "token eagerly\n");
                 graphCaptureFailed_ = true;
+                kvPos_ -= seqLen;
+                return forward(tokens, computeAllLogits, logitsOut, errMsg);
             }
             TIMING_TAG("forward complete (graph captured)");
             return true;
