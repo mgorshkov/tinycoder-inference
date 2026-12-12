@@ -24,7 +24,7 @@
 
 /*
  * TinyCoder CUDA GPU offload engine -- CUDA-graph decode and lifecycle
- * 
+ *
  * Graph scratch, capture/replay of the decode graph, hidden-state copy out,
  * KV reset and destroy().
  *
@@ -186,6 +186,8 @@ namespace tinycoder::gpu {
         cudaGraphDestroy(static_cast<cudaGraph_t>(graph_));
         graph_ = nullptr;
         if (e != cudaSuccess) {
+            std::fprintf(stderr, "[gpu] cudaGraphInstantiate failed: %s\n",
+                         cudaGetErrorString(e));
             graphExec_ = nullptr;
             return false;
         }
