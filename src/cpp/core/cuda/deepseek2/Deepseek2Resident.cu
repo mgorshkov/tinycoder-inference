@@ -1807,6 +1807,22 @@ namespace tinycoder::deepseek2gpu {
         g_res = nullptr;
     }
 
+    // sm_86 (RTX 3090) graph replay diverges from the eager token path: the
+    // gate answers a different question while the same kernels eager are
+    // correct.  Keep the graph off on that arch until capture is fixed.
+    bool ds2GraphArchOK() {
+        // Asked once per process.  Both callers run it on every forward call, and
+        // a driver query per token is not free on a path that keeps the graph.
+        static const bool ok = [] {
+            int dev = 0;
+            if (cudaGetDevice(&dev) != cudaSuccess) return true;
+            cudaDeviceProp p{};
+            if (cudaGetDeviceProperties(&p, dev) != cudaSuccess) return true;
+            return !(p.major == 8 && p.minor == 6);
+        }();
+        return ok;
+    }
+
     int residentForward(const Model &model, const std::vector<int32_t> &tokens,
                         uint32_t startPos, bool computeAllLogits, float *logits,
                         std::string *outErr) {
@@ -1830,7 +1846,7 @@ namespace tinycoder::deepseek2gpu {
             return 0;
         }
         if (tokens.empty()) return 0;
-        if (R->graph == nullptr && !R->graphReady &&
+        if (R->graph == nullptr && !R->graphReady && ds2GraphArchOK() &&
             std::getenv("TINYCODER_DS2_NOGRAPH") == nullptr) {
             std::fprintf(stderr, "[ds2gpu] capturing token graph...\n");
             captureGraph(*R);
@@ -1847,7 +1863,7 @@ namespace tinycoder::deepseek2gpu {
         // still needs every row, so it keeps the per-token graph.
         static const bool noBatch = std::getenv("TINYCODER_DS2_NOBATCH") != nullptr;
         if (n >= 8 && !computeAllLogits && !noBatch) {
-            if (R->graph == nullptr && !R->graphReady &&
+            if (R->graph == nullptr && !R->graphReady && ds2GraphArchOK() &&
                 std::getenv("TINYCODER_DS2_NOGRAPH") == nullptr) {
                 captureGraph(*R);
             }
