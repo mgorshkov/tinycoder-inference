@@ -12,9 +12,10 @@ CUDA 13.0.88, driver 580.178.04,
 `tinycoder_bench --n-prompts 512 --n-gen 128 --threads 32`; each row's baseline is from the
 same card and session. Three alternating pairs, the same procedure the published table uses.
 The rows are the 2026-12-04 session (GPU1, locked) except Bonsai, whose baseline was not
-measured there and stays paired with its 2026-12-02 R1 session. TinyCoder runs its
-defaults, including the sm_86 int8 prefill for Q4_K/Q5_K, the IQ types and the two Q6_K
-shapes; both columns come from this one session.
+measured there and stays paired with its 2026-12-02 R1 session, Nemotron (2026-12-11
+session) and GigaChat (2026-12-13 session, eager resident path); both are detailed in §4.
+TinyCoder runs its defaults, including the sm_86 int8 prefill for Q4_K/Q5_K, the IQ types
+and the two Q6_K shapes; both columns come from this one session.
 
 | Model | File size | GPU mode TinyCoder | **TinyCoder pp512** | **TinyCoder tg128** | Baseline engine | **Baseline pp512** | **Baseline tg128** |
 |---|---|---|---|---|---|---|---|
@@ -29,7 +30,7 @@ shapes; both columns come from this one session.
 | [Ornith-1.5-35B-A3B `q8_0`](https://huggingface.co/AtomicChat/Ornith-1.5-35B-A3B-GGUF/resolve/main/Ornith-1.5-35B-A3B-Q8_0.gguf) | 36.9 GB | **CPU experts + staged slice** | 147 | 21.1 | llama.cpp `-ncmoe 99` | **232** | **21.9** |
 | [Inkling-2-Mini `iq2_xxs`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/Inkling-2-Mini-UD-IQ2_XXS.gguf) | 8.5 GB | full offload | **1 669** | 60.9 | llama.cpp, Unsloth branch | 1 407 | **62.0** |
 | [Qwen3.8-27B EXL3 `1.60bpw`](https://huggingface.co/turboderp/Qwen3.8-27B-exl3/tree/SC_1.60bpw_H3) | 9.0 GB | full offload | 934 | 37.0 | exllamav3 1.6.6 | **1 215** | **59.2** |
-| [GigaChat3.1-10B-A1.8B `q6_K`](https://huggingface.co/ai-sage/GigaChat3.1-10B-A1.8B-GGUF) | 8.17 GB | — (GPU graph segfaults; CPU-only, pp512 80.4 / tg128 12.2 @32t) | — | — | llama.cpp CUDA | — | — |
+| [GigaChat3.1-10B-A1.8B `q6_K`](https://huggingface.co/ai-sage/GigaChat3.1-10B-A1.8B-GGUF) | 8.17 GB | resident GPU path (graph off on sm_86) | 2 760 | 198.2 | llama.cpp CUDA | **7 561** | **274.3** |
 | [NVIDIA-Nemotron-3.5-Bolt-E4B `Q4_K_M`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB) | 5.8 GB | resident GPU path (gemma4) | **4 940** | 113.2 | llama.cpp | 4 140 | **137.3** |
 | [Qwen4-35B-A3B `UD-IQ4_XS` (2-part split), part 1](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf) · [part 2](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf) | 29.8 GB | streamed GPU path (2-part split) | 77 | 8.97 | llama.cpp | **249** | **27.1** |
 
@@ -42,13 +43,14 @@ measured on the 2080 Ti only: [BENCHMARKS-2080TI.md](BENCHMARKS-2080TI.md)
 ## Where TinyCoder is slower
 
 Decode: Bonsai `pq2_0` 77.4 vs 86.0 (−10%), `ptq1_0` 77.5 vs 98.0 (−21%), EXL3 37.3 vs 59.5
-(−37%), Ornith-9B 125.0 vs 126.4 (−1.1%), Inkling 60.9 vs 62.0 (−1.8%); ahead on 35B
-(20.7 vs 20.2, +2.5%) and on the five small Qwen rows (+13.6% / +19.7% / +3.9% / +4.8% / +1.7%).
+(−37%), GigaChat 198.2 vs 274.3 (−27.7%), Ornith-9B 125.0 vs 126.4 (−1.1%), Inkling 60.9
+vs 62.0 (−1.8%); ahead on 35B (20.7 vs 20.2, +2.5%) and on the five small Qwen rows
+(+13.6% / +19.7% / +3.9% / +4.8% / +1.7%).
 Prefill: ahead on 1.5B `q2_k` (+6.0%) and Inkling (+18.6%); behind llama.cpp on 1.5B `iq3_xxs`
 (−13.8%), Qwen3.5-4B (−18.4%), 7B `iq2_s` (−4.9%), 7B `iq3_xxs` (−6.5%), Ornith-9B (−12.3%),
-35B (−30.9%), PrismML on Bonsai (−14.6% / −18.2%) and exllamav3 on EXL3 (−23.9%). The 35B row is
-not like-for-like: TinyCoder stages a per-layer expert slice to the GPU while the llama.cpp
-baseline keeps the experts on the CPU.
+35B (−30.9%), PrismML on Bonsai (−14.6% / −18.2%), exllamav3 on EXL3 (−23.9%) and GigaChat
+(−63.5%). The 35B row is not like-for-like: TinyCoder stages a per-layer expert slice to the
+GPU while the llama.cpp baseline keeps the experts on the CPU.
 
 Where a row loses prefill it is not the dispatch: on 4B the default, `DISPATCH=1` and a no-twins
 run all land at ~6.2 K while forcing cuBLAS drops to 4.8 K, so the cost sits in the 128-row tile
@@ -118,16 +120,23 @@ Each baseline must be built for `sm_86` and run on this card, in the same sessio
 The 2026-11-29 stand ran all three baselines on its own 3090 (§1), but that session is
 not in this repository; §4 still governs a published row.
 
-### GigaChat and Nemotron: what is withheld, and why
+### GigaChat and Nemotron: the two rows with a caveat
 
-- **GigaChat3.1-10B-A1.8B** — the GPU row is withheld. The resident `deepseek2` graph
-  **segfaults on its first forward** on both boxes: the bench prints `resident weights
-  uploaded`, `capturing token graph...`, `capture ready`, then dies with SIGSEGV
-  (exit 139). A GPU figure cannot be published for a path that crashes. The CPU path is
-  gate-green and was measured on this card at **pp512 80.4 / tg128 12.2** (32 threads),
-  but a CPU number does not belong in this card's GPU columns, so it is recorded here
-  and the columns stay dashes. The earlier `2 771 / 219.0` row is withdrawn: those
-  numbers came from a tree whose resident path no longer exists.
+- **GigaChat3.1-10B-A1.8B** — the row is the 2026-12-13 session (`2 760 / 198.2` against
+  `7 561 / 274.3`), measured on the tree that skips CUDA graph capture on cc 8.6
+  (`ds2GraphArchOK` in `src/cpp/core/cuda/deepseek2/Deepseek2Resident.cu`). On this card
+  graph replay diverged from the eager token path: the gate answered a different question
+  while the same kernels run eagerly were correct. The row therefore describes the
+  **eager** resident path, which is what "graph off on sm_86" in the GPU mode column
+  records; the text gate passes on that tree. The reporter's package carries the row
+  only, with no per-run spread and no session log, so under the lesson below this pair
+  is a single-session result. The CPU path is gate-green and was measured on this card
+  at **pp512 80.4 / tg128 12.2** (32 threads); a CPU number does not belong in this
+  card's GPU columns, so it is recorded here. Two earlier states of the row, so that
+  neither is restored: the resident `deepseek2` graph **segfaulted on its first forward**
+  on both boxes (SIGSEGV, exit 139, after `capture ready`), which is why the GPU row
+  was withheld; and the `2 771 / 219.0` row is withdrawn, because those numbers came
+  from a tree whose resident path no longer exists.
 - **NVIDIA-Nemotron-3.5-Bolt-E4B** — the row is published from the session of
   2026-12-11 (`4 940 / 113.2` against `4 140 / 137.3`), and its **baseline is the
   weakest number in this table**. The same checkpoint measured `11 174` for prefill in
