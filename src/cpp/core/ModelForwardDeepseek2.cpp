@@ -635,9 +635,13 @@ namespace tinycoder {
                                     : qAbsAll.data();
                     // Heads are independent and write disjoint lora-slices of
                     // vLatAll, so the head loop is parallel.  It ran serially and
-                    // cost 36 ms of a 296 ms GigaChat prefill.  The debug
-                    // accumulators (accQA/accQP) sum across heads, so dumpLayer
-                    // runs keep the serial order.
+                    // cost 36 ms of a 296 ms GigaChat prefill.
+                    // One condition for the [mlasum] trace: it sums debug
+                    // accumulators over the heads, so they are kept only for it
+                    // and only then is the loop below serial -- added from
+                    // several threads they are a data race, not merely
+                    // reordered.
+                    const bool traceSums = dumpLayer && mlaVerbose();
                     auto attnHead = [&](uint32_t hd, float *qAbsP, float *qVecP,
                                         float *scoresP, float *vLatP) {
                         const uint32_t qStride = nope + rope;// 192, not lora+rope (576)
@@ -725,18 +729,19 @@ namespace tinycoder {
                         }
                         std::memcpy(vLatAll.data() + static_cast<size_t>(hd) * lora, vLatP,
                                     lora * sizeof(float));
-                        if (dumpLayer) {
+                        if (traceSums) {
                             for (uint32_t i = 0; i < lora; ++i) accQA += qAbs[i];
                             for (uint32_t i = lora; i < kRow; ++i) accQP += qVec[i];
                         }
                     };
 
-                    // Serial until its shared scratch is proven thread-safe: the
-                    // parallel form made GigaChat's text gate fail 4/4 (it passed
-                    // 4/4 before).  This is a data race on scratch, not an
-                    // accumulation-order artefact, so a barrier cannot fix it --
-                    // the buffers the loop touches must be per-thread first.
-                    const bool headSerial = dumpLayer;
+                    // The condition used to be `dumpLayer` alone, which is true
+                    // for layers 0, 1 and 3 on EVERY forward: three of the 26
+                    // layers ran this loop on one thread in a normal run while
+                    // the other 23 used the pool.  That cost GigaChat Q4_K_M
+                    // 51.5 -> 68 tok/s pp512 and 19.6 -> 22.1 tg128 (36 threads,
+                    // three runs each).
+                    const bool headSerial = traceSums;
                     if (headSerial) {
                         for (uint32_t hd = 0; hd < NH; ++hd) {
                             attnHead(hd, qAbs.data(), qVec.data(), scores.data(),

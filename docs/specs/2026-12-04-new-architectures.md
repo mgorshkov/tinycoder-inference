@@ -35,7 +35,9 @@ then two benchmark rows. Days, not hours — and the CPU and GPU paths are separ
 
 ## GigaChat3.1-10B-A1.8B `q6_K` — `deepseek2`, a new architecture
 
-414 tensors, 26 blocks, hidden 1 536, and a different attention entirely:
+414 tensors, 26 blocks, hidden 1 536, and a different attention entirely. The
+`Q4_K_M` checkpoint of the same model has the same architecture and shape and
+runs through the same code; only the tensor types differ.
 
 ```
 attention.key_length_mla = 192, kv_lora_rank = 512, key_length 576, value_length 512

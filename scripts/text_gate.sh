@@ -62,6 +62,10 @@ MODELS=(
   # The MLA forward is new, so the flag is required until it is load-enabled by
   # default.
   "/data/models/gigachat/GigaChat3.1-10B-A1.8B-q6_K.gguf|Paris|gigachat deepseek2|"
+  # Same architecture and shape as q6_K.  Its row is in the CPU table, and its
+  # type mix (Q5_0 attn_k_b, Q4_K attn_v_b) is the one the grouped MLA paths had
+  # to be extended for.
+  "/data/models/gigachat/GigaChat3.1-10B-A1.8B-q4_K_M.gguf|Paris|gigachat q4_K_M|"
   # GLM-5.3-Flash (glm5-next, 320B-A18B, 101.8 GB IQ2_XXS). CPU-only path; the
   # gate is slow because the reference loop is scalar. It has a CPU benchmark
   # diagnostic and must pass here before its row leaves n/r.

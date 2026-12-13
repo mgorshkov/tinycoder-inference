@@ -1017,6 +1017,66 @@ the dot, is the wall at short sequences.
    dominates once the cache is long.
 4. **Memory interleave**, after a full CPU-row re-measure (see above).
 
+## The reporter's pp512 / tg128 protocol: two findings
+
+A reporter without a GPU measured GigaChat (Q4_K_M, Q6_K) and Nemotron Q4_K_M on an
+i9-9900K with both protocols (pp16 / tg1 and pp512 / tg128) and found pp512 to be
+the weakest ratio against llama.cpp (0.32-0.44). Profiled on this box at 36 threads
+with `TINYCODER_PROFILE=1 --n-prompts 512 --n-gen 0`:
+
+- **Nemotron: the final-logit softcap ran over every prompt row.** `forward()`
+  writes logits for the last row only, but the gemma4 softcap loop applied `tanh`
+  to all `seqLen` rows, so its cost grew linearly with the prompt: 124 ms per
+  call at 32 tokens, 508 at 128, 1,896 at 512, over values the engine never
+  computed. Restricted to the rows that hold logits: pp512 **70.6 -> 94.8** in a
+  same-window A/B, tg128 unchanged (8.30 -> 8.18). Gates pass.
+- **GigaChat: the attention head loop ran on one thread for three layers of every
+  forward.** The loop is parallel over the 32 heads, but it was made serial
+  whenever `dumpLayer` was set, and that flag is true for layers 0, 1 and 3. Its
+  only purpose was to keep a debug trace's per-head sums in a fixed order, so
+  three of the 26 layers paid for a trace that is off in a normal run. Tied to
+  the trace's own flag (and the debug sums with it, since added from several
+  threads they would be a data race), in a same-window A/B at 36 threads, three
+  runs each:
+
+  | protocol | before (tok/s) | after (tok/s) |
+  |---|---|---|
+  | pp512 | 51.3-51.7 | 67.4-68.6 |
+  | tg128 | 19.5-19.8 | 22.0-22.3 |
+  | pp16 | 60.0-60.6 | 61.0-61.5 |
+  | tg1 | 27.5-28.1 | 28.0-28.2 |
+
+  Per 512-token forward, the stage profiler shows `ds_scores` 3,584 -> 1,104 ms
+  and the rest of `ds_token` unchanged (`ds_vb` 806 -> 782, `ds_ffn` 431 -> 443,
+  remainder 1,855 -> 1,841). Nemotron is not affected: pp512 88.5-90.1 against
+  89.5-90.4, tg128 8.15-8.73 against 8.11-8.27, three runs each.
+
+  Measurements taken on the defective build, which describe the defect and not
+  the stage: `ds_scores` grew with the square of the prompt (85 ms at 64 tokens,
+  265 at 128, 972 at 256, 3,624 at 512), and fewer threads were slower for pp512
+  (41.9-42.5 at 18 threads, 44.1-44.2 at 27, 51.1-51.8 at 36). Both are what
+  three serial layers produce. The throughput derived from the 3,624 ms reading,
+  about 35 GFLOP/s, is withdrawn: by arithmetic the stage is 126 GFLOP per
+  forward, so the fixed build runs it at about 114 GFLOP/s.
+
+  **Still open.** `ds_scores` is now about a quarter of the token loop
+  (1,104 of 4,170 ms). Each of the 32 heads streams the layer's cache separately
+  for every token, so a pass ordered by cache row with all heads inside is the
+  next candidate; it needs a `perf` profile first, which was not taken.
+
+**Falsified: splitting `attentionFused` by query head.** Nemotron decode grows
+from 70 ms to 117 ms per token between a 16- and a 512-token context, and the
+growth is in `attentionFused` (0.03 -> 0.75 ms per layer). The kernel splits its
+work by (token, KV group), so decode had one task per KV head (2 on Nemotron).
+Splitting by query head instead (8 tasks, identical per-head arithmetic) changed
+nothing: 116.7 ms per token at a 512-token context against 117.4 before, tg128
+8.20-8.56 against 8.35-8.94. Thread count is not what limits that stage.
+Reverted; the cause of the context-dependent cost is still open.
+
+The bench also took its first decode token from logit row 0, which the engine
+does not write for a prompt longer than one token. It now reads the last row, as
+generation does. No speed change; it is a harness correctness fix.
+
 ## Reproduction
 
 ```bash
@@ -1040,4 +1100,46 @@ TINYCODER_MODEL_PATH=/data/models/nemotron/NVIDIA-Nemotron-3.5-Bolt-E4B-Q4_K_M.g
   --gtest_filter='FullQuestions/SampleQuestionTest.AnswersQuestion/1'
 ```
 
-Both gates pass and print "Paris". The unit suite reports 123 passed / 0 failed.
+Both gates pass and print "Paris". The unit suite reports 133 run, 120 passed, 0
+failed (the rest need a checkpoint and skip without `TINYCODER_MODEL_PATH`).
+
+## Re-measure in one window, and where the checkpoint's pages sit
+
+Both GigaChat checkpoints (`q6_K` and `Q4_K_M`) and Nemotron `Q4_K_M` were
+re-measured with both engines alternating in one window
+([`scripts/cpu_ab_bench.sh`](../../scripts/cpu_ab_bench.sh)); the published rows
+are in [`benchmarks/cpu/BENCHMARKS-2X-XEON-E5-2686-V4.md`](../../benchmarks/cpu/BENCHMARKS-2X-XEON-E5-2686-V4.md).
+Medians, llama.cpp `7bc93942`, 36 threads:
+
+| checkpoint | protocol | TinyCoder pp / tg | llama.cpp pp / tg |
+|---|---|---|---|
+| GigaChat `q6_K` | pp16 / tg1 | 53.7 / 22.0 | 62.9 / 17.5 |
+| GigaChat `Q4_K_M` | pp16 / tg1 | 61.5 / 28.1 | 79.9 / 21.4 |
+| Nemotron `Q4_K_M` | pp16 / tg1 | 82.3 / 14.7 | 110.8 / 11.2 |
+| GigaChat `q6_K` | pp512 / tg128 | 63.6 / 19.5 | 126.4 / 17.1 |
+| GigaChat `Q4_K_M` | pp512 / tg128 | 68.5 / 25.4 | 128.3 / 26.0 |
+| Nemotron `Q4_K_M` | pp512 / tg128 | 88.6 / 7.9 | 198.1 / 12.0 |
+
+llama.cpp is faster on prefill for all three and on decode for Nemotron; this
+engine is faster on decode for both GigaChat checkpoints, except that at
+`tg128` the `Q4_K_M` pair is 25.4 against 26.0, inside the round-to-round spread
+(22.2-25.7 against 23.8-27.4), so that pair does not separate the engines.
+
+**Where the file's pages sit moves both engines.** This engine maps the
+checkpoint, so its page-cache pages are the weights while it runs, and the loader
+touches them from one thread. After a single-threaded read, 99.9% of GigaChat
+`q6_K` was on one socket and the same two binaries read lower: llama.cpp pp16 45
+against 62, this engine 50 / 18 against 53 / 22. Reading the file with
+`numactl --interleave=all cat` spreads the pages, and the script does that before
+the first round. A byte-identical copy on local NVMe was slower (40 / 17), not
+faster, which is why the table keeps the NFS file. The earlier published pair for
+`q6_K` (60.4 / 27.1 for this engine against 61.5 / 19.2) did not reproduce: llama's
+pp16 did, this engine's figure did not in any placement of the pages, with the
+pre-fix binary (`0bf3e42`) or the fixed one, with `TINYCODER_HOST_F16` on or off,
+or with the engine's own memory interleaved. The row is replaced; the cause of
+the earlier reading is not known.
+
+The fix above is visible in the `pp512` rows only as the after column of its own
+A/B; this engine's prefill as a share of llama.cpp's, from the medians above, is
+0.74-0.85 at `pp16` and 0.45-0.53 at `pp512`. A long prompt is still where the
+gap is widest.

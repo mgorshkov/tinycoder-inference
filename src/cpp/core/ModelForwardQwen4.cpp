@@ -376,7 +376,8 @@ namespace tinycoder {
         // per-call device GEMV cost.
         const bool gpuProf = std::getenv("TINYCODER_QWEN4_GPU_PROF") != nullptr;
         const char *fbEnv = std::getenv("TINYCODER_QWEN4_GPU_FALLBACK");
-        const bool gpuFallback = fbEnv != nullptr && fbEnv[0] != '0';
+        // Read only by the device GEMV helpers, which exist under USE_CUDA.
+        [[maybe_unused]] const bool gpuFallback = fbEnv != nullptr && fbEnv[0] != '0';
         double gpuMsTotal = 0.0;
         double gpuMsStream = 0.0;
         uint64_t gpuCalls = 0;
@@ -476,6 +477,9 @@ namespace tinycoder {
             mmRows(m, x, 0, m.rows, out);
         };
 
+        // The batched layer-major prefill that calls bmm is device-only, so the
+        // lambda is compiled only with CUDA; otherwise it is dead code.
+#ifdef USE_CUDA
         // Batched projection: out[mRows][rows] = W(rows x cols) @ x[mRows][cols].
         // The layer-major prefill applies each front matrix to all N prompt
         // tokens in one call, so the N per-token gemvStream round-trips collapse
@@ -564,6 +568,7 @@ namespace tinycoder {
             (void) mRows;
             return false;
         };
+#endif
 
         // ---- MoE FFN (qwen4exp's own copy so its GEMVs go through mmRows) --
         // Same routing as computeQwen35MoE: softmax over all experts, top-k,
@@ -618,8 +623,10 @@ namespace tinycoder {
                     1.0 / std::max(wsum, 6.103515625e-05));
 
             std::fill(moeAcc.begin(), moeAcc.end(), 0.0f);
-#ifdef USE_CUDA
+            // Declared outside USE_CUDA because the per-expert loop below reads
+            // it; a CPU-only build has no gathered path and takes the fallback.
             bool gathered = false;
+#ifdef USE_CUDA
             if (useGpu && lw.ffnGateExps.type == lw.ffnUpExps.type) {
                 const uint32_t gbs = ggmlBlockSize(lw.ffnGateExps.type);
                 const uint64_t gbpr =

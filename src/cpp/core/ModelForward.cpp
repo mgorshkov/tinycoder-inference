@@ -1898,7 +1898,13 @@ namespace tinycoder {
             // per token on ONE thread (~5-10 ms of Nemotron's decode).  Rows are
             // independent, so spread them over the pool; the arithmetic (and
             // therefore the logits) is unchanged.
-            for (uint32_t s = 0; s < seqLen; ++s) {
+            // Only the rows the LM head wrote carry logits (every row when
+            // computeAllLogits, else the last one).  The loop ran over all
+            // seqLen rows, so a 512-token prompt paid 511 extra tanh passes
+            // over 262k uninitialised values: 1.9 s per prefill on
+            // Nemotron-3.5-Bolt, growing linearly with the prompt, for output
+            // nobody computes.
+            for (uint32_t s = logitStart; s < logitStart + logitCount; ++s) {
                 float *logitRow = logitsData + s * vocabSize;
                 ThreadPool::current().parallelForSlab(0, vocabSize, [&](uint32_t i) {
                     logitRow[i] = std::tanh(logitRow[i] * invCap) * cap;

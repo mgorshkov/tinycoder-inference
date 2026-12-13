@@ -28,6 +28,7 @@ with the old and new path in the same binary.
 | [Inkling-2-Mini `iq2_xxs`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/Inkling-2-Mini-UD-IQ2_XXS.gguf) | 8.5 GB | full offload | **1,201.7 tok/s** | **47.98 tok/s** | llama.cpp CUDA (`-ngl 99`, ctx 2048) | 883.6 tok/s | 44.3 tok/s |
 | [Qwen3.8-27B EXL3 `1.60bpw`](https://huggingface.co/turboderp/Qwen3.8-27B-exl3/tree/SC_1.60bpw_H3) | 8.6 GB | full offload | **727.9 tok/s** | **30.10 tok/s** | exllamav3 1.6.6 | 716.8 tok/s | 23.67 tok/s |
 | [GigaChat3.1-10B-A1.8B `q6_K`](https://huggingface.co/ai-sage/GigaChat3.1-10B-A1.8B-GGUF) | 8.17 GB | resident GPU graph (`deepseek2`, opt-in) | **2,508.8 tok/s** | **178.91 tok/s** | llama.cpp CUDA | 2,491.0 tok/s | 174.54 tok/s |
+| [GigaChat3.1-10B-A1.8B `Q4_K_M`](https://huggingface.co/ai-sage/GigaChat3.1-10B-A1.8B-GGUF) | 6.03 GB | — | — | — | llama.cpp CUDA | — | — | — |
 | [NVIDIA-Nemotron-3.5-Bolt-E4B `Q4_K_M`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB) | 5.8 GB | resident GPU path (gemma4) | 2,988.9 tok/s | 96.33 tok/s | llama.cpp CUDA | **5,602.18 tok/s** | **108.35 tok/s** |
 | [Qwen4-35B-A3B `UD-IQ4_XS` (2-part split), part 1](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf) · [part 2](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf) | 29.8 GB | hybrid streamed: layer-major batched prefill (device front, GDN recurrence and experts) | **204.5** | **5.1** | llama.cpp `-ncmoe 99` | 32.56 | 2.05 |
 
@@ -290,10 +291,13 @@ script passes.
 
 
 **GigaChat3.1-10B-A1.8B (`deepseek2` MLA + 64-expert MoE).** Both columns are real and
-measured on this card: canonical protocol (`--n-prompts 512 --n-gen 128 --threads 36`,
+measured on this card, for the `q6_K` checkpoint: canonical protocol
+(`--n-prompts 512 --n-gen 128 --threads 36`,
 three warm reps, spread `+-0.0` prefill and `+-0.14` decode) -> TinyCoder **pp512 2,508.8 /
 tg128 178.91** against llama.cpp CUDA **2,491.0 / 174.54**: **+0.7% prefill, +2.5%
-decode**.
+decode**. The `Q4_K_M` checkpoint has not been measured on this card; its row is
+empty until it is, and its CPU numbers are in the
+[CPU table](../cpu/BENCHMARKS-2X-XEON-E5-2686-V4.md).
 
 The baseline is `llama-bench` from a CUDA build of llama.cpp
 (`~/git/llama.cpp/build-cuda`, `-DGGML_CUDA=ON`; the default build in that checkout is
