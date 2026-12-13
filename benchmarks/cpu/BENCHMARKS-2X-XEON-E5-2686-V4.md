@@ -31,7 +31,7 @@ All tok/s. `pp16` is 16 prompt tokens; `tg1` is one decoded token.
 | [NVIDIA-Nemotron-3.5-Bolt-E4B `Q4_K_M`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB) | 5.8 GB | 84.7 | 9.3 | **114.8** | **11.6** |
 | [GigaChat3.1-10B-A1.8B `q6_K`](https://huggingface.co/ai-sage/GigaChat3.1-10B-A1.8B-GGUF) | 8.17 GB | **60.4** | **27.1** | 61.5 | 19.2 |
 | [GLM-5.3-Flash `UD-IQ2_XXS`](https://huggingface.co/unsloth/GLM-5.3-Flash-GGUF) | 101.8 GB | 1.03 | 0.46 | **2.17** | **0.72** |
-| Qwen4-35B-A3B `UD-IQ4_XS` (2-part split, `qwen4exp`) § | 29.8 GB | 0.70 | 0.68 | **17.44** | **3.17** |
+| [Qwen4-35B-A3B `UD-IQ4_XS` (2-part split, `qwen4exp`), part 1](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf) · [part 2](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf) § | 29.8 GB | 0.70 | 0.68 | **17.44** | **3.17** |
 
 The TinyCoder columns were re-measured with a CPU-only TinyCoder build
 (`-DENABLE_CUDA=OFF`, `build-cpu/`) at 36 threads; they are not a CUDA-build
