@@ -16,6 +16,7 @@ that card runs `scripts/gpu_receipt.sh`.
 | RTX 4090 | sm_89 | [BENCHMARKS-4090.md](BENCHMARKS-4090.md) | template, no card run yet |
 | L40S / L40 / L20 / L4 | sm_89 | [BENCHMARKS-L40S.md](BENCHMARKS-L40S.md) | template, no card run yet |
 | RTX 5090 | sm_120 | [BENCHMARKS-5090.md](BENCHMARKS-5090.md) | two reported rows, not published |
+| RTX 5060 (8 GB) | sm_120 | [BENCHMARKS-5060.md](BENCHMARKS-5060.md) | four reported rows, not published; no baseline measured |
 | A100 / A800 / A30 | sm_80 | [BENCHMARKS-A100.md](BENCHMARKS-A100.md) | template, no card run yet |
 | H100 / H200 / H800 / H20 / GH200 | sm_90 | [BENCHMARKS-H100.md](BENCHMARKS-H100.md) | template, no card run yet |
 | B100 / B200 / GB200 | sm_100 | [BENCHMARKS-B200.md](BENCHMARKS-B200.md) | template, no card run yet |

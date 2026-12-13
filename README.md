@@ -113,8 +113,9 @@ GPU performance against llama.cpp and exllamav3 — the comparison table, the me
 protocol, and the procedure used for the exllamav3 baseline — lives in
 [BENCHMARKS-2080TI.md](benchmarks/gpu/BENCHMARKS-2080TI.md), with the Ampere table in
 [BENCHMARKS-3090.md](benchmarks/gpu/BENCHMARKS-3090.md) and the Ada/Blackwell templates in
-[BENCHMARKS-4090.md](benchmarks/gpu/BENCHMARKS-4090.md) and
-[BENCHMARKS-5090.md](benchmarks/gpu/BENCHMARKS-5090.md) (row list and publication rules fixed;
+[BENCHMARKS-4090.md](benchmarks/gpu/BENCHMARKS-4090.md),
+[BENCHMARKS-5090.md](benchmarks/gpu/BENCHMARKS-5090.md) and
+[BENCHMARKS-5060.md](benchmarks/gpu/BENCHMARKS-5060.md) (row list and publication rules fixed;
 measurement cells stay empty until a card session runs the receipt). The datacenter cards have
 their own pages — [T4](benchmarks/gpu/BENCHMARKS-T4.md),
 [A100/A800/A30](benchmarks/gpu/BENCHMARKS-A100.md),
@@ -165,6 +166,7 @@ toolkit that could (`sm_100`/`sm_120` need CUDA ≥ 12.8, `sm_103` ≥ 12.9, Rub
 | Orin Nano (Jetson) | sm_87 | measured |
 | L4 / L20 / L40 / L40S | sm_89 | native; receipt pending |
 | RTX 4090 / 5090 | sm_89 / sm_120 | native when built for the card |
+| RTX 5060 (8 GB) | sm_120 | native; four rows reported in [BENCHMARKS-5060.md](benchmarks/gpu/BENCHMARKS-5060.md), not published (no baseline measured, one unit test fails on the card) |
 | H100 / H200 / H800 / H20 / GH200 | sm_90 | native; receipt pending |
 | B100 / B200 / GB200 | sm_100 | native; receipt pending |
 | B300 / GB300 | sm_103 | native; receipt pending |
