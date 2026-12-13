@@ -183,6 +183,7 @@ namespace tinycoder::deepseek2gpu {
             const void *attnO = nullptr;
             const void *gateExps = nullptr;
             const void *upExps = nullptr;
+            const void *gateUpExpsCat = nullptr;
             const void *downExps = nullptr;
             const void *gateShexp = nullptr;
             const void *upShexp = nullptr;
@@ -290,6 +291,7 @@ namespace tinycoder::deepseek2gpu {
             float *dXg = nullptr;    // [chunk*topK][H]
             float *dGateP = nullptr; // [chunk*topK][eFF]
             float *dUpP = nullptr;   // [chunk*topK][eFF]
+            float *dGuExpP = nullptr;// [chunk*topK][2*eFF]
             float *dActP = nullptr;  // [chunk*topK][eFF]
             float *dDownP = nullptr; // [chunk*topK][H]
             float *dGuP = nullptr;   // [chunk][max(2*eFF, 2*denseFF)]
@@ -682,11 +684,24 @@ namespace tinycoder::deepseek2gpu {
                 } else {
                     d.gateExps = mat(w.ffnGateExps, "ffn_gate_exps");
                     d.upExps = mat(w.ffnUpExps, "ffn_up_exps");
+                    if (w.ffnGateExps.data.size() == w.ffnUpExps.data.size() &&
+                        R.nExp > 0 && w.ffnGateExps.data.size() % R.nExp == 0) {
+                        const size_t eb = w.ffnGateExps.data.size() / R.nExp;
+                        std::vector<uint8_t> cat(2 * w.ffnGateExps.data.size());
+                        for (uint32_t e = 0; e < R.nExp; ++e) {
+                            std::memcpy(cat.data() + static_cast<size_t>(e) * 2 * eb,
+                                        w.ffnGateExps.data.data() + static_cast<size_t>(e) * eb, eb);
+                            std::memcpy(cat.data() + static_cast<size_t>(e) * 2 * eb + eb,
+                                        w.ffnUpExps.data.data() + static_cast<size_t>(e) * eb, eb);
+                        }
+                        d.gateUpExpsCat = R.up(cat.data(), cat.size(), "ffn_gate_up_exps");
+                    }
                     d.downExps = mat(w.ffnDownExps, "ffn_down_exps");
                     d.gateUpShexpCat = concat2(R, w.ffnGateShexp, w.ffnUpShexp,
                                                "ffn_gate_shexp+up");
                     d.downShexp = mat(w.ffnDownShexp, "ffn_down_shexp");
                     if (d.gateExps == nullptr || d.upExps == nullptr ||
+                        d.gateUpExpsCat == nullptr ||
                         d.downExps == nullptr || d.gateUpShexpCat == nullptr ||
                         d.downShexp == nullptr)
                         return false;
@@ -851,6 +866,7 @@ namespace tinycoder::deepseek2gpu {
                 R.dXg = pfl((pairs + 128u) * R.H);
                 R.dGateP = pfl((pairs + 128u) * R.eFF);
                 R.dUpP = pfl((pairs + 128u) * R.eFF);
+                R.dGuExpP = pfl((pairs + 128u) * 2u * R.eFF);
                 R.dActP = pfl((pairs + 128u) * R.eFF);
                 R.dDownP = pfl((pairs + 128u) * R.H);
                 R.dGuP = pfl(M * std::max(2u * R.eFF, 2u * R.denseFF));
@@ -866,7 +882,7 @@ namespace tinycoder::deepseek2gpu {
                     R.dPairRow == nullptr || R.dCounts == nullptr || R.dOff == nullptr ||
                     R.dCur == nullptr || R.dTotal == nullptr || R.dHeadOff == nullptr ||
                     R.dHeadCnt == nullptr || R.dXg == nullptr || R.dGateP == nullptr ||
-                    R.dUpP == nullptr || R.dActP == nullptr || R.dDownP == nullptr ||
+                    R.dUpP == nullptr || R.dGuExpP == nullptr || R.dActP == nullptr || R.dDownP == nullptr ||
                     R.dGuP == nullptr || R.dEaP == nullptr || R.dSdP == nullptr ||
                     R.dDenseP == nullptr) {
                     R.err = "prefill buffer allocation failed";
@@ -1619,19 +1635,13 @@ namespace tinycoder::deepseek2gpu {
                             if (c == 0) continue;
                             const uint32_t cq = std::max(c, 8u);
                             const size_t o = static_cast<size_t>(off[e]);
-                            const uint8_t *wg = static_cast<const uint8_t *>(L.gateExps) +
-                                                e * expertBytes;
-                            const uint8_t *wu = static_cast<const uint8_t *>(L.upExps) +
-                                                e * expertBytes;
+                            const uint8_t *wgu = static_cast<const uint8_t *>(L.gateUpExpsCat) +
+                                                 e * 2u * expertBytes;
                             const uint8_t *wd = static_cast<const uint8_t *>(L.downExps) +
                                                 e * expertBytesDown;
-                            if (!::tinycoder::gpu::int8Gemm(kQ6K, wg, R.dXg + o * H,
-                                                            R.dGateP + o * R.eFF, cq, R.eFF,
-                                                            H, H / 256u,
-                                                            static_cast<void *>(st)) ||
-                                !::tinycoder::gpu::int8Gemm(kQ6K, wu, R.dXg + o * H,
-                                                            R.dUpP + o * R.eFF, cq, R.eFF,
-                                                            H, H / 256u,
+                            if (!::tinycoder::gpu::int8Gemm(kQ6K, wgu, R.dXg + o * H,
+                                                            R.dGuExpP + o * 2u * R.eFF,
+                                                            cq, 2u * R.eFF, H, H / 256u,
                                                             static_cast<void *>(st))) {
                                 std::fprintf(stderr, "[ds2pre] expert %u gemm refused (c=%u)\n",
                                              e, c);
@@ -1643,8 +1653,8 @@ namespace tinycoder::deepseek2gpu {
                     }
                     {
                         const dim3 gs((R.eFF + 255u) / 256u, pairs);
-                        kDs2eSiluBatch<<<gs, 256, 0, st>>>(R.dGateP, R.dUpP, R.dActP,
-                                                           R.eFF, R.eFF, R.eFF);
+                        kDs2eSiluBatch<<<gs, 256, 0, st>>>(R.dGuExpP, R.dGuExpP + R.eFF, R.dActP,
+                                                           R.eFF, R.eFF, 2u * R.eFF);
                     }
                     if (!psk("pmoe")) {
                         // Down projection: same grouping, counts already on the host.
