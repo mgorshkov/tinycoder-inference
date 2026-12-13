@@ -238,8 +238,14 @@ namespace {
         }
 
         // Decode loop — THE measured region.
+        // The engine writes logits only for the last prompt row (the other rows
+        // of the [seqLen, vocabSize] array are uninitialised), so the first
+        // generated token comes from the LAST row.  Reading row 0 sampled
+        // uninitialised memory for every prompt longer than one token; on a
+        // MoE that token decides the expert routing of the whole decode.
         double tDec0 = nowMs();
-        int32_t tok = argmaxTop(logits.data(), vocabSize);
+        int32_t tok = argmaxTop(logits.data() + (logits.size() - vocabSize),
+                                vocabSize);
         // TINYCODER_DUMP_TOKENS=1: print the greedy continuation so an A/B of
         // two execution paths can be diffed token-for-token.
         const char *dumpTok = std::getenv("TINYCODER_DUMP_TOKENS");
