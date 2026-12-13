@@ -30,7 +30,7 @@ and the two Q6_K shapes; both columns come from this one session.
 | [Ornith-1.5-35B-A3B `q8_0`](https://huggingface.co/AtomicChat/Ornith-1.5-35B-A3B-GGUF/resolve/main/Ornith-1.5-35B-A3B-Q8_0.gguf) | 36.9 GB | **CPU experts + staged slice** | 147 | 21.1 | llama.cpp `-ncmoe 99` | **232** | **21.9** |
 | [Inkling-2-Mini `iq2_xxs`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/Inkling-2-Mini-UD-IQ2_XXS.gguf) | 8.5 GB | full offload | **1 669** | 60.9 | llama.cpp, Unsloth branch | 1 407 | **62.0** |
 | [Qwen3.8-27B EXL3 `1.60bpw`](https://huggingface.co/turboderp/Qwen3.8-27B-exl3/tree/SC_1.60bpw_H3) | 9.0 GB | full offload | 934 | 37.0 | exllamav3 1.6.6 | **1 215** | **59.2** |
-| [GigaChat3.1-10B-A1.8B `q6_K`](https://huggingface.co/ai-sage/GigaChat3.1-10B-A1.8B-GGUF) | 8.17 GB | resident GPU path (graph off on sm_86; gate+up fused) | 2 698 | 178.1 | llama.cpp CUDA | **7 561** | **274.3** |
+| [GigaChat3.1-10B-A1.8B `q6_K`](https://huggingface.co/ai-sage/GigaChat3.1-10B-A1.8B-GGUF) | 8.17 GB | resident GPU path (graph off on sm_86; gate+up fused) | 2 698 | 178.1 | llama.cpp CUDA | **6 186** | **247.2** |
 | [NVIDIA-Nemotron-3.5-Bolt-E4B `Q4_K_M`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB) | 5.8 GB | resident GPU path (gemma4) | **4 940** | 113.2 | llama.cpp | 4 140 | **137.3** |
 | [Qwen4-35B-A3B `UD-IQ4_XS` (2-part split), part 1](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf) · [part 2](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf) | 29.8 GB | streamed GPU path (2-part split) | 77 | 8.97 | llama.cpp | **249** | **27.1** |
 
@@ -43,13 +43,13 @@ measured on the 2080 Ti only: [BENCHMARKS-2080TI.md](BENCHMARKS-2080TI.md)
 ## Where TinyCoder is slower
 
 Decode: Bonsai `pq2_0` 77.4 vs 86.0 (−10%), `ptq1_0` 77.5 vs 98.0 (−21%), EXL3 37.3 vs 59.5
-(−37%), GigaChat 178.1 vs 274.3 (−35.1%), Ornith-9B 125.0 vs 126.4 (−1.1%), Inkling 60.9
+(−37%), GigaChat 178.1 vs 247.2 (−28.0%), Ornith-9B 125.0 vs 126.4 (−1.1%), Inkling 60.9
 vs 62.0 (−1.8%); ahead on 35B (20.7 vs 20.2, +2.5%) and on the five small Qwen rows
 (+13.6% / +19.7% / +3.9% / +4.8% / +1.7%).
 Prefill: ahead on 1.5B `q2_k` (+6.0%) and Inkling (+18.6%); behind llama.cpp on 1.5B `iq3_xxs`
 (−13.8%), Qwen3.5-4B (−18.4%), 7B `iq2_s` (−4.9%), 7B `iq3_xxs` (−6.5%), Ornith-9B (−12.3%),
 35B (−30.9%), PrismML on Bonsai (−14.6% / −18.2%), exllamav3 on EXL3 (−23.9%) and GigaChat
-(−64.3%). The 35B row is not like-for-like: TinyCoder stages a per-layer expert slice to the
+(−56.4%). The 35B row is not like-for-like: TinyCoder stages a per-layer expert slice to the
 GPU while the llama.cpp baseline keeps the experts on the CPU.
 
 Where a row loses prefill it is not the dispatch: on 4B the default, `DISPATCH=1` and a no-twins
@@ -123,8 +123,9 @@ not in this repository; §4 still governs a published row.
 ### GigaChat and Nemotron: the two rows with a caveat
 
 - **GigaChat3.1-10B-A1.8B** — the row is the 2026-12-13 gate+up fusion session (`2 698 / 178.1`
-  against `7 561 / 274.3`), measured by the reporter on `3e75948` at 1590 MHz / 300 W over
-  three pairs, with the GigaChat text gate passing on the 3090. That tree also skips CUDA
+  against `6 186 / 247.2`), measured by the reporter on `3e75948` at 1590 MHz / 300 W over
+  three pairs, with the GigaChat text gate passing on the 3090. The llama.cpp baseline was
+  re-measured by the reporter at the same clock (1590 MHz, three pairs). That tree also skips CUDA
   graph capture on cc 8.6
   (`ds2GraphArchOK` in `src/cpp/core/cuda/deepseek2/Deepseek2Resident.cu`). On this card
   graph replay diverged from the eager token path: the gate answered a different question
@@ -140,7 +141,9 @@ not in this repository; §4 still governs a published row.
   was withheld; the `2 771 / 219.0` row is withdrawn, because those numbers came
   from a tree whose resident path no longer exists; and `2 760 / 198.2` is the same
   eager path on the tree before the gate+up fusion, not measured in the same session
-  as the fusion row that replaced it.
+  as the fusion row that replaced it. The baseline that row was paired with,
+  `7 561 / 274.3`, was replaced by a llama.cpp run at the fusion row's clock (1590 MHz,
+  three pairs), so that both columns are measured under the same conditions.
 - **NVIDIA-Nemotron-3.5-Bolt-E4B** — the row is published from the session of
   2026-12-11 (`4 940 / 113.2` against `4 140 / 137.3`), and its **baseline is the
   weakest number in this table**. The same checkpoint measured `11 174` for prefill in
