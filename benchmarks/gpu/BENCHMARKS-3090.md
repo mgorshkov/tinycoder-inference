@@ -11,45 +11,55 @@ Measured 2026-12-02/03 on a rented RTX 3090 (GPU1) with the SM clock locked at 1
 CUDA 13.0.88, driver 580.178.04,
 `tinycoder_bench --n-prompts 512 --n-gen 128 --threads 32`; each row's baseline is from the
 same card and session. Three alternating pairs, the same procedure the published table uses.
-The rows are the 2026-12-04 session (GPU1, locked) except Bonsai, whose baseline was not
-measured there and stays paired with its 2026-12-02 R1 session, Nemotron (2026-12-11
-session) and GigaChat (2026-12-13 session, eager resident path); both are detailed in §4.
-TinyCoder runs its defaults, including the sm_86 int8 prefill for Q4_K/Q5_K, the IQ types
-and the two Q6_K shapes; both columns come from this one session.
+Inkling (2026-12-04 session, GPU1, locked) and Nemotron (2026-12-11 session, detailed in
+§4) keep the earlier sessions described above; the other twelve rows are the 2026-12-14
+reporter session described below. TinyCoder runs its defaults, including the sm_86 int8
+prefill for Q4_K/Q5_K, the IQ types and the two Q6_K shapes; both columns of a row come
+from one session.
+
+The 2026-12-14 session re-measured twelve rows, both columns each: driver 595, SM clock
+1590 MHz at 300 W, three alternating pairs. Its TinyCoder column was built with CUDA
+separable compilation **off** (a non-RDC build), which is not this tree's default build.
+Most of the numbers it replaced were taken with the clock locked at 1845 MHz, so a row is
+compared across its two columns and never against an earlier edition of itself. The
+reporter's package carries the rows only: no per-run spread, no session log and no
+text-gate result for the non-RDC build.
 
 | Model | File size | GPU mode TinyCoder | **TinyCoder pp512** | **TinyCoder tg128** | Baseline engine | **Baseline pp512** | **Baseline tg128** |
 |---|---|---|---|---|---|---|---|
-| [Qwen2.5-Coder-1.5B `q2_k`](https://huggingface.co/unsloth/Qwen2.5-Coder-1.5B-Instruct-GGUF/resolve/main/Qwen2.5-Coder-1.5B-Instruct-Q2_K.gguf) | 0.68 GB | full offload | **14 886** | **450.2** | llama.cpp | 13 654 | 397.4 |
-| [Qwen2.5-Coder-1.5B `iq3_xxs`](https://huggingface.co/ggml-org/Qwen2.5-Coder-1.5B-IQ3_XXS-GGUF/resolve/main/qwen2.5-coder-1.5b-iq3_xxs-imat.gguf) | 0.67 GB | full offload | **16 866** | **430.5** | llama.cpp | 15 722 | 361.7 |
-| [Qwen3.5-4B `Q4_K_M`](https://huggingface.co/LocalScribe/Qwen3.5-4B-Q4_K_M.gguf/resolve/main/Qwen3.5-4B-Q4_K_M.gguf) | 2.6 GB | full offload | 6 250 | **203.7** | llama.cpp | **8 024** | 191.0 |
-| [Qwen2.5-Coder-7B `iq2_s`](https://huggingface.co/ThomasBaruzier/Qwen2.5-Coder-7B-Instruct-GGUF/resolve/main/Qwen2.5-Coder-7B-Instruct-IQ2_S.gguf) | 2.6 GB | full offload | **4 821** | **188.0** | llama.cpp | 4 702 | 180.1 |
-| [Qwen2.5-Coder-7B `iq3_xxs`](https://huggingface.co/ThomasBaruzier/Qwen2.5-Coder-7B-Instruct-GGUF/resolve/main/Qwen2.5-Coder-7B-Instruct-IQ3_XXS.gguf) | 3.1 GB | full offload | **5 537** | **176.2** | llama.cpp | 5 263 | 173.7 |
-| [Ternary-Bonsai-2-27B `pq2_0` (Prism)](https://huggingface.co/prism-ml/Ternary-Bonsai-2-27B-gguf/resolve/main/Ternary-Bonsai-2-27B-PQ2_0.gguf) | 7.2 GB | full offload | 1 430 | 77.2 | PrismML llama.cpp (fork) | **1 646** | **85.8** |
-| [Ternary-Bonsai-2-27B `ptq1_0` (Prism)](https://huggingface.co/prism-ml/Ternary-Bonsai-2-27B-gguf/resolve/main/Ternary-Bonsai-2-27B-PTQ1_0.gguf) | 5.9 GB | full offload · 7.2 GB resident PQ2 layout | 1 430 | 77.2 | PrismML llama.cpp (fork) | **1 720** | **97.6** |
-| [Ornith-1.5-9B `q4_k_m`](https://huggingface.co/bartowski/Ornith-1.5-9B-GGUF/resolve/main/Ornith-1.5-9B-Q4_K_M.gguf) | 5.9 GB | full offload | 4 398 | **128.3** | llama.cpp | **4 934** | 125.7 |
-| [Ornith-1.5-35B-A3B `q8_0`](https://huggingface.co/AtomicChat/Ornith-1.5-35B-A3B-GGUF/resolve/main/Ornith-1.5-35B-A3B-Q8_0.gguf) | 36.9 GB | **CPU experts + staged slice** | 147 | 21.1 | llama.cpp `-ncmoe 99` | **232** | **21.9** |
+| [Qwen2.5-Coder-1.5B `q2_k`](https://huggingface.co/unsloth/Qwen2.5-Coder-1.5B-Instruct-GGUF/resolve/main/Qwen2.5-Coder-1.5B-Instruct-Q2_K.gguf) | 0.68 GB | full offload | **13 154** | **407.5** | llama.cpp | 12 685 | 356.9 |
+| [Qwen2.5-Coder-1.5B `iq3_xxs`](https://huggingface.co/ggml-org/Qwen2.5-Coder-1.5B-IQ3_XXS-GGUF/resolve/main/qwen2.5-coder-1.5b-iq3_xxs-imat.gguf) | 0.67 GB | full offload | 14 889 | **390.7** | llama.cpp | **15 817** | 323.3 |
+| [Qwen3.5-4B `Q4_K_M`](https://huggingface.co/LocalScribe/Qwen3.5-4B-Q4_K_M.gguf/resolve/main/Qwen3.5-4B-Q4_K_M.gguf) | 2.6 GB | full offload | 6 002 | **193.5** | llama.cpp | **6 823** | 179.9 |
+| [Qwen2.5-Coder-7B `iq2_s`](https://huggingface.co/ThomasBaruzier/Qwen2.5-Coder-7B-Instruct-GGUF/resolve/main/Qwen2.5-Coder-7B-Instruct-IQ2_S.gguf) | 2.6 GB | full offload | 4 148 | **160.3** | llama.cpp | **4 188** | 159.5 |
+| [Qwen2.5-Coder-7B `iq3_xxs`](https://huggingface.co/ThomasBaruzier/Qwen2.5-Coder-7B-Instruct-GGUF/resolve/main/Qwen2.5-Coder-7B-Instruct-IQ3_XXS.gguf) | 3.1 GB | full offload | 4 483 | **151.1** | llama.cpp | **5 134** | 147.8 |
+| [Ternary-Bonsai-2-27B `pq2_0` (Prism)](https://huggingface.co/prism-ml/Ternary-Bonsai-2-27B-gguf/resolve/main/Ternary-Bonsai-2-27B-PQ2_0.gguf) | 7.2 GB | full offload | 1 265 | 70.8 | PrismML llama.cpp (fork) | **1 457** | **75.3** |
+| [Ternary-Bonsai-2-27B `ptq1_0` (Prism)](https://huggingface.co/prism-ml/Ternary-Bonsai-2-27B-gguf/resolve/main/Ternary-Bonsai-2-27B-PTQ1_0.gguf) | 5.9 GB | full offload · 7.2 GB resident PQ2 layout | 1 268 | 70.9 | PrismML llama.cpp (fork) | **1 531** | **92.5** |
+| [Ornith-1.5-9B `q4_k_m`](https://huggingface.co/bartowski/Ornith-1.5-9B-GGUF/resolve/main/Ornith-1.5-9B-Q4_K_M.gguf) | 5.9 GB | full offload | 3 978 | **121.4** | llama.cpp | **4 050** | 118.1 |
+| [Ornith-1.5-35B-A3B `q8_0`](https://huggingface.co/AtomicChat/Ornith-1.5-35B-A3B-GGUF/resolve/main/Ornith-1.5-35B-A3B-Q8_0.gguf) | 36.9 GB | **CPU experts + staged slice** | 135 | **18.2** | llama.cpp `-ncmoe 99` | **220** | 18.0 |
 | [Inkling-2-Mini `iq2_xxs`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/Inkling-2-Mini-UD-IQ2_XXS.gguf) | 8.5 GB | full offload | **1 669** | 60.9 | llama.cpp, Unsloth branch | 1 407 | **62.0** |
-| [Qwen3.8-27B EXL3 `1.60bpw`](https://huggingface.co/turboderp/Qwen3.8-27B-exl3/tree/SC_1.60bpw_H3) | 9.0 GB | full offload | 934 | 37.0 | exllamav3 1.6.6 | **1 215** | **59.2** |
-| [GigaChat3.1-10B-A1.8B `q6_K`](https://huggingface.co/ai-sage/GigaChat3.1-10B-A1.8B-GGUF) | 8.17 GB | resident GPU path (graph off on sm_86; gate+up fused) | 2 698 | 178.1 | llama.cpp CUDA | **6 186** | **247.2** |
+| [Qwen3.8-27B EXL3 `1.60bpw`](https://huggingface.co/turboderp/Qwen3.8-27B-exl3/tree/SC_1.60bpw_H3) | 9.0 GB | full offload | 840 | 35.8 | exllamav3 1.6.6 | **1 046** | **52.2** |
+| [GigaChat3.1-10B-A1.8B `q6_K`](https://huggingface.co/ai-sage/GigaChat3.1-10B-A1.8B-GGUF) | 8.17 GB | resident GPU path (graph off on sm_86; gate+up fused; non-RDC build) | 2 942 | 179.4 | llama.cpp CUDA | **7 128** | **250.7** |
 | [NVIDIA-Nemotron-3.5-Bolt-E4B `Q4_K_M`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB) | 5.8 GB | resident GPU path (gemma4) | **4 940** | 113.2 | llama.cpp | 4 140 | **137.3** |
-| [Qwen4-35B-A3B `UD-IQ4_XS` (2-part split), part 1](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf) · [part 2](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf) | 29.8 GB | streamed GPU path (2-part split) | 77 | 8.97 | llama.cpp | **249** | **27.1** |
+| [Qwen4-35B-A3B `UD-IQ4_XS` (2-part split), part 1](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf) · [part 2](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf) | 29.8 GB | streamed GPU path (2-part split) | 78 | 8.59 | llama.cpp | **278** | **22.2** |
 
 Qwen4-35B-A3B (`qwen4exp`) runs through the engine's streamed GPU path: whole
 matrices are resident on the card (7 GiB budget) and the routed experts' row
 slices are staged per call; `TINYCODER_QWEN4_GPU=0` selects the CPU path. It is
-measured on the 2080 Ti only: [BENCHMARKS-2080TI.md](BENCHMARKS-2080TI.md)
+also measured on the 2080 Ti: [BENCHMARKS-2080TI.md](BENCHMARKS-2080TI.md)
 (pp512 43.8, tg128 5.2, text gate PASS). `n/r` = not run on this card.
 
 ## Where TinyCoder is slower
 
-Decode: Bonsai `pq2_0` 77.4 vs 86.0 (−10%), `ptq1_0` 77.5 vs 98.0 (−21%), EXL3 37.3 vs 59.5
-(−37%), GigaChat 178.1 vs 247.2 (−28.0%), Ornith-9B 125.0 vs 126.4 (−1.1%), Inkling 60.9
-vs 62.0 (−1.8%); ahead on 35B (20.7 vs 20.2, +2.5%) and on the five small Qwen rows
-(+13.6% / +19.7% / +3.9% / +4.8% / +1.7%).
-Prefill: ahead on 1.5B `q2_k` (+6.0%) and Inkling (+18.6%); behind llama.cpp on 1.5B `iq3_xxs`
-(−13.8%), Qwen3.5-4B (−18.4%), 7B `iq2_s` (−4.9%), 7B `iq3_xxs` (−6.5%), Ornith-9B (−12.3%),
-35B (−30.9%), PrismML on Bonsai (−14.6% / −18.2%), exllamav3 on EXL3 (−23.9%) and GigaChat
-(−56.4%). The 35B row is not like-for-like: TinyCoder stages a per-layer expert slice to the
+Decode: behind on Bonsai `pq2_0` 70.8 vs 75.3 (−6.0%), `ptq1_0` 70.9 vs 92.5 (−23.4%),
+EXL3 35.8 vs 52.2 (−31.4%), GigaChat 179.4 vs 250.7 (−28.4%), Nemotron 113.2 vs 137.3
+(−17.6%), Qwen4-35B-A3B 8.59 vs 22.2 (−61.3%) and Inkling 60.9 vs 62.0 (−1.8%); ahead on
+Ornith-9B (121.4 vs 118.1, +2.8%), 35B (18.2 vs 18.0, +1.1%) and the five small Qwen rows
+(+14.2% / +20.8% / +7.6% / +0.5% / +2.2%).
+Prefill: ahead on 1.5B `q2_k` (+3.7%), Inkling (+18.6%) and Nemotron (+19.3%); behind on
+1.5B `iq3_xxs` (−5.9%), Qwen3.5-4B (−12.0%), 7B `iq2_s` (−1.0%), 7B `iq3_xxs` (−12.7%),
+Ornith-9B (−1.8%), 35B (−38.6%), Qwen4-35B-A3B (−71.9%), PrismML on Bonsai
+(−13.2% / −17.2%), exllamav3 on EXL3 (−19.7%) and llama.cpp CUDA on GigaChat (−58.7%).
+The 35B row is not like-for-like: TinyCoder stages a per-layer expert slice to the
 GPU while the llama.cpp baseline keeps the experts on the CPU.
 
 Where a row loses prefill it is not the dispatch: on 4B the default, `DISPATCH=1` and a no-twins
@@ -122,28 +132,31 @@ not in this repository; §4 still governs a published row.
 
 ### GigaChat and Nemotron: the two rows with a caveat
 
-- **GigaChat3.1-10B-A1.8B** — the row is the 2026-12-13 gate+up fusion session (`2 698 / 178.1`
-  against `6 186 / 247.2`), measured by the reporter on `3e75948` at 1590 MHz / 300 W over
-  three pairs, with the GigaChat text gate passing on the 3090. The llama.cpp baseline was
-  re-measured by the reporter at the same clock (1590 MHz, three pairs). That tree also skips CUDA
+- **GigaChat3.1-10B-A1.8B** — the row is the 2026-12-14 reporter session (`2 942 / 179.4`
+  against `7 128 / 250.7`): non-RDC build, driver 595, 1590 MHz / 300 W over three pairs.
+  The llama.cpp prefill baseline is unstable on this card: it has read 6 228–7 606 across
+  the reporter's runs, while its decode stayed within 247–274, so the prefill gap on this
+  row is approximate and the decode gap is the one to hold to. That tree also skips CUDA
   graph capture on cc 8.6
   (`ds2GraphArchOK` in `src/cpp/core/cuda/deepseek2/Deepseek2Resident.cu`). On this card
   graph replay diverged from the eager token path: the gate answered a different question
   while the same kernels run eagerly were correct. The row therefore describes the
   **eager** resident path, which is what "graph off on sm_86" in the GPU mode column
-  records; the text gate passes on that tree. The reporter's package carries the row
-  only, with no per-run spread and no session log, so under the lesson below this pair
-  is a single-session result. The CPU path is gate-green and was measured on this card
+  records. The text gate passed on the gate+up fusion tree (`3e75948`); the reporter's
+  package for the non-RDC build carries no gate result, so until a gate is run on that
+  build this row does not meet rule 1 of §2. The package carries the row only, with no
+  per-run spread and no session log, so under the lesson below this pair is a
+  single-session result. The CPU path is gate-green and was measured on this card
   at **pp512 80.4 / tg128 12.2** (32 threads); a CPU number does not belong in this
-  card's GPU columns, so it is recorded here. Three earlier states of the row, so that
+  card's GPU columns, so it is recorded here. Four earlier states of the row, so that
   none is restored: the resident `deepseek2` graph **segfaulted on its first forward**
   on both boxes (SIGSEGV, exit 139, after `capture ready`), which is why the GPU row
   was withheld; the `2 771 / 219.0` row is withdrawn, because those numbers came
-  from a tree whose resident path no longer exists; and `2 760 / 198.2` is the same
-  eager path on the tree before the gate+up fusion, not measured in the same session
-  as the fusion row that replaced it. The baseline that row was paired with,
-  `7 561 / 274.3`, was replaced by a llama.cpp run at the fusion row's clock (1590 MHz,
-  three pairs), so that both columns are measured under the same conditions.
+  from a tree whose resident path no longer exists; `2 760 / 198.2` is the same eager
+  path on the tree before the gate+up fusion, paired with `7 561 / 274.3`; and
+  `2 698 / 178.1` is the gate+up fusion row that the present row replaces, measured by
+  the reporter on `3e75948` at the same clock (1590 MHz / 300 W, three pairs, GigaChat
+  text gate passing on the 3090) against `6 186 / 247.2`.
 - **NVIDIA-Nemotron-3.5-Bolt-E4B** — the row is published from the session of
   2026-12-11 (`4 940 / 113.2` against `4 140 / 137.3`), and its **baseline is the
   weakest number in this table**. The same checkpoint measured `11 174` for prefill in
