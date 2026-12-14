@@ -86,6 +86,8 @@ namespace {
                 return "IQ3_S";
             case 22:
                 return "IQ2_S";
+            case 23:
+                return "IQ4_XS";
             case 142:
                 return "PQ2_0";
             case 143:
@@ -218,9 +220,11 @@ int main(int argc, char **argv) {
     std::vector<Shape> shapes;
     for (const auto &rec: loader.tensorRecords()) {
         if (shapes.size() >= opt.maxShapes) break;
-        if (rec.shape.size() != 2) continue;
+        if (rec.shape.size() != 2 && rec.shape.size() != 3) continue;
         const uint32_t cols = rec.shape[0];
-        const uint32_t rows = rec.shape[1];
+        const uint32_t rows = rec.shape.size() == 2
+                                      ? rec.shape[1]
+                                      : rec.shape[1] * rec.shape[2];
         // int8Gemm handles these; a GEMV-only type would report "unsupported"
         // and fall back, which is a different question than the one asked here.
         // Every type int8Gemm/int8Gemv claim to handle: Q8_0, the K-quants,
@@ -229,7 +233,7 @@ int main(int argc, char **argv) {
         // checkpoints probed two shapes and looked clean.
         if (rec.type != 8 && rec.type != 12 && rec.type != 13 && rec.type != 14 &&
             rec.type != 22 && rec.type != 21 && rec.type != 17 && rec.type != 18 &&
-            rec.type != 142 && rec.type != 143) {
+            rec.type != 23 && rec.type != 142 && rec.type != 143) {
             continue;
         }
         const uint32_t blockSize = tinycoder::ggmlBlockSize(rec.type);

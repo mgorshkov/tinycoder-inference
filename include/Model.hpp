@@ -232,6 +232,13 @@ namespace tinycoder {
         // full-attention blocks, QSA (dense within the granted window), PLE.
         tinycoder::Array<float> forwardQwen4(const std::vector<int32_t> &tokens,
                                              bool computeAllLogits);
+        /// @brief Layer-major batched prefill for N > 1 prompt tokens (the
+        /// useBatch branch of forwardQwen4).  `ctx` and `fns` are tuples of
+        /// lvalue references to forwardQwen4's locals and helper lambdas; the
+        /// definition is in ModelForwardQwen4Batch.hpp.  Returns false where
+        /// forwardQwen4 must return an empty result early.
+        template<class Ctx, class Fns>
+        bool qwen4BatchPrefill(Ctx &&ctx, Fns &&fns);
         /// Token history for the PLE n-gram hash (the reference reads the
         /// predecessors from the K/V cells; the engine keeps them here).
         std::vector<int32_t> qwen4Tokens_;

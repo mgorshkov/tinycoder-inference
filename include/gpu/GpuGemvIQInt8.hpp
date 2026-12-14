@@ -759,6 +759,14 @@ __global__ void kDequantF16(const uint8_t *__restrict__ w,
 __global__ void kQ35F32Gemv(const float *x, const float *w, float *out,
                             uint32_t rows, uint32_t cols);
 
+// Forward declaration: defined after kQGemvBF16 below.
+template<int T>
+__global__ void kQGemmBF16Batch(const uint8_t *__restrict__ w,
+                                const float *__restrict__ x,
+                                float *__restrict__ out, uint32_t rows,
+                                uint32_t cols, uint32_t rowBytes,
+                                uint32_t seqLen);
+
 // Batched prefill GEMM: out[seqLen][rows] = X[seqLen][cols] @ W^T.
 // Quantizes every token's activation to Q8_K once (into the caller's
 // batched scratch) and runs kQGemmKxQ8K for the K-quant family, reading
@@ -776,6 +784,21 @@ bool launchQGemm(int type, const void *wq, const float *x, float *out,
     if (std::getenv("TINYCODER_INT8_DBG") != nullptr)
         std::fprintf(stderr, "[qgemm] type=%u k=%u n=%u m=%u\n", type, cols, rows,
                      seqLen);
+    if (type == kTypeBF16) {
+        constexpr int kT = 8;
+        dim3 bgrid((rows + 7u) / 8u, (seqLen + kT - 1) / kT);
+        kQGemmBF16Batch<kT><<<bgrid, 256, 0, g_stream>>>(
+                static_cast<const uint8_t *>(wq), x, out, rows, cols, rowBytes,
+                seqLen);
+        cudaError_t be = cudaGetLastError();
+        if (be != cudaSuccess) {
+            latchCudaFault("kQGemmBF16Batch", be);
+            std::fprintf(stderr, "kQGemmBF16Batch: %s\n",
+                         cudaGetErrorString(be));
+            return false;
+        }
+        return true;
+    }
     // ---- the int8 tensor-core INT8 path (int8 tensor cores, default ON) --------
     // A full shared-memory-tiled mul_mat_q: 128-token tiles on Turing
     // (stream-k), Q8_1 INT8-layout activations, mma.s8.m8n8k16 over the
@@ -788,7 +811,7 @@ bool launchQGemm(int type, const void *wq, const float *x, float *out,
     // bit-exact integer GEMM.
     if ((type == kTypeQ4K || type == kTypeQ5K || type == kTypeQ6K ||
          type == kTypeQ8_0 || type == kTypeIQ2S ||
-         type == kTypeIQ3_XXS) &&
+         type == kTypeIQ3_XXS || type == kTypeIQ4XS) &&
         seqLen >= 8 && (cols & 511u) == 0u &&
         int8Gemm(type, wq, x, out, seqLen, rows, cols, blocksPerRow,
                  reinterpret_cast<void *>(g_stream))) {
@@ -825,6 +848,19 @@ bool launchQGemm(int type, const void *wq, const float *x, float *out,
     // grid.x covers rows in 8-row blocks; grid.y steps 4 tokens/group.
     dim3 grid((rows + 7) / 8, (seqLen + 3) / 4);
     const uint32_t aStride = static_cast<uint32_t>(actStride);
+    if (type == kTypeQ6K && blocksPerRow == 1u) {
+        kQGemmQ6KxQ8K_K256<<<grid, block, 0, g_stream>>>(
+                static_cast<const uint8_t *>(wq), q8kBatch, out, rows, rowBytes,
+                aStride, seqLen);
+        cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) {
+            latchCudaFault("kQGemmQ6KxQ8K_K256", e);
+            std::fprintf(stderr, "kQGemmQ6KxQ8K_K256: %s\n",
+                         cudaGetErrorString(e));
+            return false;
+        }
+        return true;
+    }
     if (type == kTypeQ4K) {
         kQGemmKxQ8K<kTypeQ4K><<<grid, block, 0, g_stream>>>(
                 static_cast<const uint8_t *>(wq), q8kBatch, out, rows,
@@ -992,6 +1028,54 @@ __global__ void __launch_bounds__(256) kQGemvBF16(
     }
     if (lane == 0u) {
         out[row] = acc;
+    }
+}
+
+// Batched BF16 GEMV: kQGemvBF16's exact per-(row, token) lane chain and
+// shfl_down reduction tree, but one warp loads each BF16 weight once and
+// dots it against T tokens.  The old per-token loop re-read the 32 MB PLE key
+// matrix for every prompt token (512x); sharing the weight decode over 8
+// tokens cuts that traffic 8x while keeping every output byte-identical.
+template<int T>
+__global__ void __launch_bounds__(256) kQGemmBF16Batch(
+        const uint8_t *__restrict__ w, const float *__restrict__ x,
+        float *__restrict__ out, uint32_t rows, uint32_t cols,
+        uint32_t rowBytes, uint32_t seqLen) {
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t warp = threadIdx.x >> 5u;
+    const uint32_t row = blockIdx.x * (blockDim.x >> 5u) + warp;
+    if (row >= rows) return;
+    const uint32_t tokBase = blockIdx.y * static_cast<uint32_t>(T);
+    uint32_t tokIdx[T];
+    bool tokValid[T];
+    const float *xRow[T];
+    float acc[T];
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        const uint32_t tok = tokBase + static_cast<uint32_t>(t);
+        tokValid[t] = tok < seqLen;
+        tokIdx[t] = tokValid[t] ? tok : 0u;
+        xRow[t] = x + static_cast<size_t>(tokIdx[t]) * cols;
+        acc[t] = 0.0f;
+    }
+    const uint16_t *rowW = reinterpret_cast<const uint16_t *>(
+            w + static_cast<size_t>(row) * rowBytes);
+    for (uint32_t i = lane; i < cols; i += 32u) {
+        const float wf =
+                __uint_as_float(static_cast<uint32_t>(rowW[i]) << 16);
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            acc[t] = __fmaf_rn(wf, xRow[t][i], acc[t]);
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        for (int off = 16; off > 0; off >>= 1) {
+            acc[t] += __shfl_down_sync(0xffffffffu, acc[t], off);
+        }
+        if (lane == 0u && tokValid[t]) {
+            out[static_cast<size_t>(tokIdx[t]) * rows + row] = acc[t];
+        }
     }
 }
 

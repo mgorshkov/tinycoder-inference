@@ -997,6 +997,124 @@ __global__ void kQGemmKxQ8K(const uint8_t *__restrict__ w,
     }
 }
 
+// ---- Batched Q6_K (one 256-column block per row) x Q8_K GEMM -----------
+// Same launch geometry, per-(row, token, Iid) arithmetic and 8-lane shuffle
+// tree as kQGemmKxQ8K<kTypeQ6K>, but the four token lane groups of a warp
+// share one weight decode: only lane group rr==0 (lanes 0..7) reads the
+// 210-byte Q6_K block, decodes the 32 weights of its Iid sub-block into
+// packed bytes and broadcasts them to the other token groups via shfl.
+// The integer dot becomes 8 dp4a per token (exact same int32 sum).
+// Requires blocksPerRow == 1 (hcMix up 8192x256).
+__global__ void __launch_bounds__(256) kQGemmQ6KxQ8K_K256(
+        const uint8_t *__restrict__ w, const uint8_t *__restrict__ x,
+        float *__restrict__ out, uint32_t rows, uint32_t rowBytes,
+        uint32_t actStride, uint32_t seqLen) {
+    const uint32_t lane = threadIdx.x;
+    const uint32_t rr = lane >> 3u;
+    const uint32_t Iid = lane & 7u;
+    const uint32_t row = blockIdx.x * blockDim.y + threadIdx.y;
+    // All 8 rows of the block share the same 4 token activations; stage the
+    // four Q8_K blocks once in shared memory instead of re-reading them from
+    // L2 for every row.
+    __shared__ __align__(16) uint8_t sAct[4][kQ8K_STRIDE];
+    {
+        const uint32_t tid = threadIdx.y * blockDim.x + threadIdx.x;
+        constexpr uint32_t kWords = kQ8K_STRIDE / 4u;
+        for (uint32_t w = tid; w < 4u * kWords; w += blockDim.x * blockDim.y) {
+            const uint32_t ti = w / kWords;
+            const uint32_t off = w % kWords;
+            uint32_t tok = blockIdx.y * 4u + ti;
+            if (tok >= seqLen) tok = 0u;
+            reinterpret_cast<uint32_t *>(sAct[ti])[off] =
+                    *reinterpret_cast<const uint32_t *>(
+                            x + static_cast<uint64_t>(tok) * actStride +
+                            off * 4u);
+        }
+    }
+    __syncthreads();
+    if (row >= rows) return;
+    const uint8_t *blkW = w + static_cast<uint64_t>(row) * rowBytes;
+    uint32_t w4[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    int sca[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    float d = 0.0f;
+    int s0 = 0, s1 = 0;
+    if (rr == 0u) {
+        d = __half2float(*reinterpret_cast<const __half *>(blkW + 208));
+        const int8_t *sc = reinterpret_cast<const int8_t *>(blkW + 192);
+        s0 = static_cast<int>(sc[2u * Iid]);
+        s1 = static_cast<int>(sc[2u * Iid + 1u]);
+        uint32_t W[2][2], H[2];
+#pragma unroll
+        for (uint32_t a = 0; a < 2; ++a) {
+            H[a] = kxWideU32(blkW + 128u + 32u * a + 4u * Iid);
+#pragma unroll
+            for (uint32_t c = 0; c < 2; ++c) {
+                W[a][c] = kxWideU32(blkW + 32u * a + 64u * c + 4u * Iid);
+            }
+        }
+#pragma unroll
+        for (uint32_t c = 0; c < 2; ++c) {
+            const uint32_t hw = H[c];
+#pragma unroll
+            for (uint32_t s = 0; s < 4; ++s) {
+                const uint32_t idx = 4u * c + s;
+                const uint32_t qw = W[s & 1u][c];
+                const uint32_t nibShift = ((s & 2u) != 0u) ? 4u : 0u;
+                const uint32_t hiShift = 2u * s;
+                uint32_t packed = 0;
+#pragma unroll
+                for (uint32_t k = 0; k < 4; ++k) {
+                    const uint32_t b8 = (qw >> (8u * k + nibShift)) & 0xFu;
+                    const uint32_t h2 = (hw >> (8u * k + hiShift)) & 3u;
+                    packed |= (b8 | (h2 << 4)) << (8u * k);
+                }
+                w4[idx] = packed;
+                sca[idx] = (Iid < 4u) ? static_cast<int>(sc[2u * idx])
+                                      : static_cast<int>(sc[2u * idx + 1u]);
+            }
+        }
+    }
+#pragma unroll
+    for (uint32_t idx = 0; idx < 8; ++idx) {
+        w4[idx] = __shfl_sync(0xffffffffu, w4[idx], Iid);
+        sca[idx] = __shfl_sync(0xffffffffu, sca[idx], Iid);
+    }
+    d = __shfl_sync(0xffffffffu, d, Iid);
+    s0 = __shfl_sync(0xffffffffu, s0, Iid);
+    s1 = __shfl_sync(0xffffffffu, s1, Iid);
+    const uint32_t tok = blockIdx.y * 4u + rr;
+    const bool tokValid = tok < seqLen;
+    const uint8_t *blkA = &sAct[rr][0];
+    const int16_t *bsums = reinterpret_cast<const int16_t *>(blkA + kQ8K_B);
+    const float d8 = *reinterpret_cast<const float *>(blkA + kQ8K_D);
+    const int bprod = s0 * static_cast<int>(bsums[2u * Iid]) +
+                      s1 * static_cast<int>(bsums[2u * Iid + 1u]);
+    const float kOff = (-32.0f * d) * d8;
+    float acc = kOff * static_cast<float>(bprod);
+    const float k2 = d * d8;
+#pragma unroll
+    for (uint32_t c = 0; c < 2; ++c) {
+        int sumi = 0;
+#pragma unroll
+        for (uint32_t s = 0; s < 4; ++s) {
+            const uint32_t idx = 4u * c + s;
+            const uint32_t yw = *reinterpret_cast<const uint32_t *>(
+                    blkA + 32u * idx + 4u * Iid);
+            const int acc4 = __dp4a(static_cast<int>(w4[idx]),
+                                    static_cast<int>(yw), 0);
+            sumi += sca[idx] * acc4;
+        }
+        acc = fmaf(k2, static_cast<float>(sumi), acc);
+    }
+    const float sumf = __fadd_rn(0.0f, acc);
+    const float p = sumf + __shfl_xor_sync(0xffffffffu, sumf, 4);
+    const float q = p + __shfl_xor_sync(0xffffffffu, p, 1);
+    const float r = q + __shfl_xor_sync(0xffffffffu, q, 2);
+    if (Iid == 0u && tokValid) {
+        out[static_cast<uint64_t>(tok) * rows + row] = r;
+    }
+}
+
 // ---- Q5_K row GEMV (Q8_K activation), 4 ROWS PER WARP (2026-10-12).
 // Direct analogue of kQGemvQ6KxQ8K_4xW for the Q5_K LM head.  The
 // generic kQGemvKxQ8K<kTypeQ5K> runs one row per warp and only

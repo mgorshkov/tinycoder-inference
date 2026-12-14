@@ -139,6 +139,12 @@ __global__ void int8GemmFixupIQ3XXSTile128(float *, const float *, int, int, int
 __global__ void int8GemmFixupIQ3STile32(float *, const float *, int, int, int, int, int);
 __global__ void int8GemmFixupIQ3STile64(float *, const float *, int, int, int, int, int);
 __global__ void int8GemmFixupIQ3STile128(float *, const float *, int, int, int, int, int);
+__global__ void int8GemmStreamKIQ4XSTile32(const char *, const int *, float *, float *, int, int, int, int, int, int, int);
+__global__ void int8GemmStreamKIQ4XSTile64(const char *, const int *, float *, float *, int, int, int, int, int, int, int);
+__global__ void int8GemmStreamKIQ4XSTile128(const char *, const int *, float *, float *, int, int, int, int, int, int, int);
+__global__ void int8GemmFixupIQ4XSTile32(float *, const float *, int, int, int, int, int);
+__global__ void int8GemmFixupIQ4XSTile64(float *, const float *, int, int, int, int, int);
+__global__ void int8GemmFixupIQ4XSTile128(float *, const float *, int, int, int, int, int);
 
 void int8QuantizeQ8Ds4(const void *x_f32, const int32_t *ids,
                        void *vy, int type_x, int64_t ne00,
@@ -237,6 +243,7 @@ namespace tinycoder::gpu {
         constexpr int kTypeIQ2S_ = 22;
         constexpr int kTypeIQ2XS_ = 17;
         constexpr int kTypeIQ3S_ = 21;
+        constexpr int kTypeIQ4XS_ = 23;
         constexpr int kTypeIQ3XXS_ = 18;
         constexpr int kTypeIQ2XXS_ = 16;
         constexpr int kTypeIQ1S_ = 19;
@@ -302,6 +309,7 @@ namespace tinycoder::gpu {
             // (INT8_MMA_TILE_X_K_Q8_0); 76 ints/row covers it.
             const bool q8Tile = type == kTypeQ6K_ || type == kTypeQ8_0_ ||
                                 type == kTypeIQ3XXS_ || type == kTypeIQ3S_ ||
+                                type == kTypeIQ4XS_ ||
                                 type == kTypePQ2_0_ || type == kTypePTQ1_0_;
             const size_t tileXK = q8Tile ? 76u : 84u;
             const size_t nbsIds = static_cast<size_t>(tileX) * sizeof(int);
@@ -394,6 +402,14 @@ namespace tinycoder::gpu {
                     setSmemAttrImpl(int8GemmStreamKIQ3STile64, bytes);
                 else
                     setSmemAttrImpl(int8GemmStreamKIQ3STile32, bytes);
+            }
+            if (type == kTypeIQ4XS_) {
+                if (tileX == 128)
+                    setSmemAttrImpl(int8GemmStreamKIQ4XSTile128, bytes);
+                else if (tileX == 64)
+                    setSmemAttrImpl(int8GemmStreamKIQ4XSTile64, bytes);
+                else
+                    setSmemAttrImpl(int8GemmStreamKIQ4XSTile32, bytes);
             }
             if (tileX == 128) return setSmemAttrImpl(int8GemmStreamKQ6KTile128, bytes);
             if (tileX == 64) return setSmemAttrImpl(int8GemmStreamKQ6KTile64, bytes);
@@ -596,6 +612,16 @@ namespace tinycoder::gpu {
                 else
                     int8GemmStreamKIQ3STile32<<<grid, block, smem, s>>>(
                             wc, yq, out, fixup, k, n, m, strideRowX, m, n, m);
+            } else if (type == kTypeIQ4XS_) {
+                if (tileX == 128)
+                    int8GemmStreamKIQ4XSTile128<<<grid, block, smem, s>>>(
+                            wc, yq, out, fixup, k, n, m, strideRowX, m, n, m);
+                else if (tileX == 64)
+                    int8GemmStreamKIQ4XSTile64<<<grid, block, smem, s>>>(
+                            wc, yq, out, fixup, k, n, m, strideRowX, m, n, m);
+                else
+                    int8GemmStreamKIQ4XSTile32<<<grid, block, smem, s>>>(
+                            wc, yq, out, fixup, k, n, m, strideRowX, m, n, m);
             } else {
                 // A type that passed int8Gemm's supported-type guard but has no
                 // branch here is exactly the defect the Q6_K omission was: the
@@ -668,6 +694,13 @@ namespace tinycoder::gpu {
                     int8GemmFixupIQ3STile64<<<grid, fblock, 0, s>>>(out, fixup, k, n, m, n, m);
                 else
                     int8GemmFixupIQ3STile32<<<grid, fblock, 0, s>>>(out, fixup, k, n, m, n, m);
+            } else if (type == kTypeIQ4XS_) {
+                if (tileX == 128)
+                    int8GemmFixupIQ4XSTile128<<<grid, fblock, 0, s>>>(out, fixup, k, n, m, n, m);
+                else if (tileX == 64)
+                    int8GemmFixupIQ4XSTile64<<<grid, fblock, 0, s>>>(out, fixup, k, n, m, n, m);
+                else
+                    int8GemmFixupIQ4XSTile32<<<grid, fblock, 0, s>>>(out, fixup, k, n, m, n, m);
             } else {
                 if (tileX == 128)
                     int8GemmFixupQ6KTile128<<<grid, fblock, 0, s>>>(out, fixup, k, n, m, n, m);
@@ -943,6 +976,9 @@ namespace tinycoder::gpu {
         // the routing decision and the GEMM cannot disagree.
         if (type == kTypeIQ2XS_) return iq2xsInt8Enabled();
         if (type == kTypeQ8_0_) return g_q8GemmEnabled;
+        // IQ4_XS is handled by int8Gemm for the prefill path but deliberately
+        // stays out of this predicate so the uploader's fp16-twin and decode
+        // decisions are unchanged (int8Gemv has no IQ4_XS kernel).
         return type == kTypeQ4K_ || type == kTypeQ5K_ || type == kTypeQ6K_ ||
                type == kTypeQ8_0_ || type == kTypeIQ2S_ || type == kTypeIQ3XXS_ ||
                type == kTypeIQ3S_ || type == kTypeIQ2XS_ ||
@@ -965,7 +1001,7 @@ namespace tinycoder::gpu {
         // TINYCODER_IQ2XS_INT8=0 forces the old fallback, =1 forces int8.
         // One gate for "would int8Gemm accept this type on THIS device":
         // supported-type list + per-arch IQ2_XS rule + the Q8_0 A/B switch.
-        if (!int8GemmTypeUsable(type)) return false;
+        if (type != kTypeIQ4XS_ && !int8GemmTypeUsable(type)) return false;
         // Kept as an A/B switch only.  The "broken sm_75 Q80 tile loader"
         // (illegal access on Ornith-9B-Q8_0) was not a Q8_0 defect: it was the
         // partial-row-tile read refused a few lines below, and it hit whichever
@@ -1030,7 +1066,7 @@ namespace tinycoder::gpu {
         cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
         if (type == kTypeQ6K_ || type == kTypeQ8_0_ || type == kTypeIQ2S_ ||
             type == kTypeIQ2XS_ || type == kTypeIQ3XXS_ ||
-            type == kTypeIQ3S_ || type == kTypePQ2_0_ ||
+            type == kTypeIQ3S_ || type == kTypeIQ4XS_ || type == kTypePQ2_0_ ||
             type == kTypePTQ1_0_) {
             int8QuantizeQ8D4(
                     x, nullptr, g_yq, type, static_cast<int64_t>(cols),

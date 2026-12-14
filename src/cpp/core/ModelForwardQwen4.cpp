@@ -90,6 +90,28 @@ namespace tinycoder {
             static gpu::GPUModel *model = new gpu::GPUModel();
             return model;
         }
+
+        /// @brief Page-locked float buffer for the qwen4exp batched-prefill GDN
+        /// path.  The device recurrence reads q/k/v and writes its gated output
+        /// directly from/to these buffers, so they must stay page-locked for
+        /// async copies.
+        struct Q4PinnedF32 {
+            float *ptr = nullptr;
+            bool alloc(size_t count) {
+                if (ptr != nullptr) return true;
+                void *p = nullptr;
+                cudaError_t e = cudaHostAlloc(&p, count * sizeof(float),
+                                              cudaHostAllocDefault);
+                if (e != cudaSuccess) return false;
+                ptr = static_cast<float *>(p);
+                return true;
+            }
+            ~Q4PinnedF32() {
+                if (ptr != nullptr) cudaFreeHost(ptr);
+            }
+            float *data() { return ptr; }
+            const float *data() const { return ptr; }
+        };
     }// namespace
 #endif
 
@@ -123,7 +145,26 @@ namespace tinycoder {
             }
         }
 
+
+        struct TokenCtx {
+            float *res;
+            float *mix;
+            float *inject;
+            float *blockOut;
+            size_t pos;
+            int32_t tok;
+            size_t ti;
+        };
     }// namespace
+
+}// namespace tinycoder
+
+// The layer-major batched prefill (the useBatch branch of forwardQwen4) is a
+// member template; its definition is included here, in this namespace, after
+// the anonymous-namespace helpers it calls.
+#include "ModelForwardQwen4Batch.hpp"
+
+namespace tinycoder {
 
     tinycoder::Array<float> Model::forwardQwen4(const std::vector<int32_t> &tokens,
                                                 bool computeAllLogits) {
@@ -440,8 +481,9 @@ namespace tinycoder {
         // tokens in one call, so the N per-token gemvStream round-trips collapse
         // to one staged upload + one batched GEMM + one sync per matrix per
         // layer.  The GEMM kernel is the same launchQGemm the expert path uses.
-        auto bmm = [&](const QuantizedMatrix &m, const float *xAll, float *outAll,
-                       uint32_t mRows, std::string &gerr) -> bool {
+        auto bmmDev = [&](const QuantizedMatrix &m, const float *xAll,
+                          const float *devX, float *outAll, uint32_t mRows,
+                          std::string &gerr) -> bool {
 #ifdef USE_CUDA
             if (useGpu && !m.empty()) {
                 const uint32_t bs = ggmlBlockSize(m.type);
@@ -451,7 +493,7 @@ namespace tinycoder {
                 const auto t0 = std::chrono::steady_clock::now();
                 const bool ok = qwen4GpuModel()->gemmGrouped(
                         m.type, m.data.data(), static_cast<uint32_t>(bpr * ts), 0,
-                        m.rows, m.cols, mRows, xAll, outAll, gerr);
+                        m.rows, m.cols, mRows, xAll, outAll, gerr, devX);
                 if (gpuProf) {
                     gpuMsTotal += std::chrono::duration<double, std::milli>(
                                           std::chrono::steady_clock::now() - t0)
@@ -476,6 +518,51 @@ namespace tinycoder {
                             outAll + static_cast<size_t>(i) * m.rows);
             }
             return true;
+        };
+        auto bmm = [&](const QuantizedMatrix &m, const float *xAll, float *outAll,
+                       uint32_t mRows, std::string &gerr) -> bool {
+            return bmmDev(m, xAll, nullptr, outAll, mRows, gerr);
+        };
+        // Batched projection whose result stays on the device (for the
+        // device-resident GDN front / hc_combine chain): no D2H copy, no sync.
+        auto bmmDevOut = [&](const QuantizedMatrix &m, const float *xAll,
+                             const float *devX, float *devOut,
+                             uint32_t mRows, std::string &gerr) -> bool {
+#ifdef USE_CUDA
+            if (useGpu && !m.empty()) {
+                const uint32_t bs = ggmlBlockSize(m.type);
+                const uint32_t ts = ggmlTypeSize(m.type);
+                const uint64_t bpr =
+                        (static_cast<uint64_t>(m.cols) + bs - 1) / bs;
+                const auto t0 = std::chrono::steady_clock::now();
+                const bool ok = qwen4GpuModel()->gemmGrouped(
+                        m.type, m.data.data(), static_cast<uint32_t>(bpr * ts), 0,
+                        m.rows, m.cols, mRows, xAll, nullptr, gerr, devX,
+                        devOut);
+                if (gpuProf) {
+                    gpuMsTotal += std::chrono::duration<double, std::milli>(
+                                          std::chrono::steady_clock::now() - t0)
+                                          .count();
+                    ++gpuCalls;
+                }
+                if (ok) return true;
+                static bool reportedBO = false;
+                if (!reportedBO) {
+                    reportedBO = true;
+                    std::fprintf(stderr,
+                                 "[qwen4] device-output batched gemm FAILED: "
+                                 "%s (reported once)\n",
+                                 gerr.c_str());
+                }
+                return false;
+            }
+#endif
+            (void) m;
+            (void) xAll;
+            (void) devX;
+            (void) devOut;
+            (void) mRows;
+            return false;
         };
 
         // ---- MoE FFN (qwen4exp's own copy so its GEMVs go through mmRows) --
@@ -647,34 +734,16 @@ namespace tinycoder {
                 computeAllLogits ? tokens.size() : size_t(1),
                 static_cast<size_t>(vocab)});
 
-        struct TokenCtx {
-            float *res;
-            float *mix;
-            float *inject;
-            float *blockOut;
-            size_t pos;
-            int32_t tok;
-            size_t ti;
-        };
         // ---- per-layer-embedding block (the PLE block only) ---------------
         // The n-gram hash and the dilated conv window advance in token order,
         // so both prefill paths call this once per token, in sequence.
-        auto pleBlock = [&](const LayerWeights &w, TokenCtx &tc) {
-            if (qw4Trace) {
-                std::fprintf(stderr, "[qw4] PLE begin: key %ux%u type=%u value %ux%u type=%u conv %ux%u type=%u hist=%zu\n",
-                             w.qwen4PleKey.rows, w.qwen4PleKey.cols, w.qwen4PleKey.type,
-                             w.qwen4PleValue.rows, w.qwen4PleValue.cols, w.qwen4PleValue.type,
-                             w.qwen4PleConv1d.rows, w.qwen4PleConv1d.cols, w.qwen4PleConv1d.type,
-                             qwen4PleConvHist_.size());
-            }
-            pleEmbedding(static_cast<int64_t>(tc.pos), tc.tok);
-            if (qw4Trace) std::fprintf(stderr, "[qw4] PLE emb ok emb0=%f\n", pleEmb[0]);
-
-            mm(w.qwen4PleKey, pleEmb.data(), pleKey.data());
-            if (qw4Trace) std::fprintf(stderr, "[qw4] PLE key ok key0=%f\n", pleKey[0]);
-            mm(w.qwen4PleValue, pleEmb.data(), pleValue.data());
+        // Tail of the PLE block after the key/value projections, shared by
+        // the token path and the batched prefill (which runs one GEMM over
+        // the prompt and then walks the conv window in token order).
+        auto pleBlockRest = [&](const LayerWeights &w, TokenCtx &tc,
+                                const float *keyRaw, const float *valueRaw) {
             for (uint32_t s = 0; s < hc; ++s) {
-                qw4StreamNorm(pleKey.data() + static_cast<size_t>(s) * H,
+                qw4StreamNorm(keyRaw + static_cast<size_t>(s) * H,
                               pleKey.data() + static_cast<size_t>(s) * H,
                               w.qwen4PleNormKey.data() +
                                       static_cast<size_t>(s) * H,
@@ -699,7 +768,7 @@ namespace tinycoder {
                 const float gate = qw4Sigmoid((sv < 0.0f ? -1.0f : 1.0f) * mag);
                 for (uint32_t i = 0; i < H; ++i) {
                     pleGated[static_cast<size_t>(s) * H + i] =
-                            pleValue[i] * gate;
+                            valueRaw[i] * gate;
                 }
             }
             // norm over the gated value, then the dilated depthwise conv
@@ -757,7 +826,22 @@ namespace tinycoder {
             for (size_t i = 0; i < static_cast<size_t>(hcDim); ++i) {
                 tc.res[i] += pleGated[i] + pleConv[i];
             }
-            if (qw4Trace) std::fprintf(stderr, "[qw4] PLE conv+add ok\n");
+            if (qw4Trace) std::fprintf(stderr, "[qw4] PLE conv+add ok\n"); };
+        auto pleBlock = [&](const LayerWeights &w, TokenCtx &tc) {
+            if (qw4Trace) {
+                std::fprintf(stderr, "[qw4] PLE begin: key %ux%u type=%u value %ux%u type=%u conv %ux%u type=%u hist=%zu\n",
+                             w.qwen4PleKey.rows, w.qwen4PleKey.cols, w.qwen4PleKey.type,
+                             w.qwen4PleValue.rows, w.qwen4PleValue.cols, w.qwen4PleValue.type,
+                             w.qwen4PleConv1d.rows, w.qwen4PleConv1d.cols, w.qwen4PleConv1d.type,
+                             qwen4PleConvHist_.size());
+            }
+            pleEmbedding(static_cast<int64_t>(tc.pos), tc.tok);
+            if (qw4Trace) std::fprintf(stderr, "[qw4] PLE emb ok emb0=%f\n", pleEmb[0]);
+
+            mm(w.qwen4PleKey, pleEmb.data(), pleKey.data());
+            if (qw4Trace) std::fprintf(stderr, "[qw4] PLE key ok key0=%f\n", pleKey[0]);
+            mm(w.qwen4PleValue, pleEmb.data(), pleValue.data());
+            pleBlockRest(w, tc, pleKey.data(), pleValue.data());
         };
 
         // One value head's gated-delta-net step, shared by both prefill paths so
@@ -831,9 +915,7 @@ namespace tinycoder {
                 l += p;
                 const float *vPtr =
                         vCache + (static_cast<size_t>(cs) * nKVHeads + g) * headDim;
-                for (uint32_t d = 0; d < headDim; ++d) {
-                    acc[d] += p * vPtr[d];
-                }
+                accumulateFMA(acc, vPtr, p, headDim);
             }
             const float inv = 1.0f / l;
             for (uint32_t d = 0; d < headDim; ++d) out[d] = acc[d] * inv;
@@ -1084,775 +1166,20 @@ namespace tinycoder {
                  std::getenv("TINYCODER_QWEN4_BATCH")[0] != '0');
 #ifdef USE_CUDA
         if (useBatch) {
-            const size_t N = tokens.size();
-            for (size_t ti = 0; ti < N; ++ti) {
-                const int32_t tok = tokens[ti];
-                if (tok < 0 ||
-                    tok >= static_cast<int32_t>(quantizedEmbeddings_.vocabSize)) {
-                    std::cerr << "[TinyCoder] qwen4exp: token " << tok
-                              << " outside the embedding table" << std::endl;
-                    return tinycoder::Array<float>{};
-                }
-            }
-            // Pre-append the prompt so pleEmbedding sees its predecessors; the
-            // lookup only ever reads indices < pos, so this is identical to
-            // appending after each token's pass.
-            for (size_t ti = 0; ti < N; ++ti) qwen4Tokens_.push_back(tokens[ti]);
-
-            std::vector<float> resAll(N * hcDim, 0.0f);
-            std::vector<float> mixAll(N * H, 0.0f);
-            std::vector<float> injectAll(N * hc, 0.0f);
-            std::vector<float> blockOutAll(N * H, 0.0f);
-            std::vector<float> ffnOutAll(N * H, 0.0f);
-            std::vector<float> moeAccAll(N * H, 0.0f);
-            std::vector<float> groupX(N * H, 0.0f);
-            std::vector<float> groupG(N * c.expertFeedForwardLength, 0.0f);
-            std::vector<float> groupU(N * c.expertFeedForwardLength, 0.0f);
-            std::vector<float> groupD(N * H, 0.0f);
-            std::vector<float> moeShexpG(N, 0.0f);
-            std::vector<float> routerLogitsAll(N * c.expertCount, 0.0f);
-            std::vector<uint32_t> tokExpert(N * c.expertUsedCount, 0);
-            std::vector<float> tokWeight(N * c.expertUsedCount, 0.0f);
-
-            // Layer-major front scratch: per-token copies of the vectors the
-            // batched projections produce/consume.
-            std::vector<float> xnAll(N * hcDim, 0.0f);
-            std::vector<float> loInjAll(N * (hcLR + hc), 0.0f);
-            std::vector<float> loAll(N * hcLR, 0.0f);
-            std::vector<float> hcGateAll(N * hcDim, 0.0f);
-            std::vector<float> qkvzAll(N * (qkvDim + valueDim), 0.0f);
-            std::vector<float> betaAlphaAll(N * 2 * nVHeads, 0.0f);
-            std::vector<float> gdnGatedAll(N * dInner, 0.0f);
-            std::vector<float> qgAll(
-                    N * static_cast<size_t>(nHeads) * 2 * headDim, 0.0f);
-            std::vector<float> kAll(
-                    N * static_cast<size_t>(nKVHeads) * headDim, 0.0f);
-            std::vector<float> vAll(
-                    N * static_cast<size_t>(nKVHeads) * headDim, 0.0f);
-            std::vector<float> attnOutAll(
-                    N * static_cast<size_t>(nHeads) * headDim, 0.0f);
-            const uint32_t nTok = static_cast<uint32_t>(N);
-            // GDN: the conv window as one padded array ([state | qkv rows]),
-            // per-token conv output and normalised q/k/v, per-token beta and
-            // decay.  Attention: compacted Q (one RoPE call for the prompt)
-            // and one softmax accumulator per (token, query head).
-            std::vector<float> convPad((static_cast<size_t>(convKernel - 1) + N) *
-                                               convChannels,
-                                       0.0f);
-            std::vector<float> convOutAll(N * convChannels, 0.0f);
-            std::vector<float> qNAll(N * static_cast<size_t>(nVHeads) * headK, 0.0f);
-            std::vector<float> kNAll(N * static_cast<size_t>(nVHeads) * headK, 0.0f);
-            std::vector<float> vNAll(N * static_cast<size_t>(nVHeads) * headV, 0.0f);
-            std::vector<float> betaAll(N * nVHeads, 0.0f);
-            std::vector<float> gateVAll(N * nVHeads, 0.0f);
-            std::vector<float> qAll(N * static_cast<size_t>(nHeads) * headDim, 0.0f);
-            std::vector<float> attnAccAll(
-                    N * static_cast<size_t>(nHeads) * headDim, 0.0f);
-
-            // The hyper-connection mixer for all N tokens: per-stream RMSNorm,
-            // batched down projection, silu, batched up projection, then the
-            // gated per-stream mean.  Identical arithmetic to hcMix, hoisted so
-            // its two GEMMs batch across the prompt.
-            auto hcMixBatch = [&](const tinycoder::Array<float> &normW,
-                                  const QuantizedMatrix &down,
-                                  const QuantizedMatrix &up, std::string &gerr) {
-                // Token loops go to the pool: the per-stream RMSNorm and the
-                // gated mean are 2 x 8192 floats per token per layer, which is
-                // seconds per pass when run on one thread.
-                ThreadPool::current().parallelFor(0, nTok, [&](uint32_t ti) {
-                    for (uint32_t s = 0; s < hc; ++s) {
-                        qw4StreamNorm(resAll.data() + ti * hcDim +
-                                              static_cast<size_t>(s) * H,
-                                      xnAll.data() + ti * hcDim +
-                                              static_cast<size_t>(s) * H,
-                                      normW.data() + static_cast<size_t>(s) * H,
-                                      H);
-                    }
-                });
-                if (!bmm(down, xnAll.data(), loInjAll.data(), nTok, gerr)) {
-                    return false;
-                }
-                const float invHc = 1.0f / static_cast<float>(hc);
-                ThreadPool::current().parallelFor(0, nTok, [&](uint32_t ti) {
-                    float *li = loInjAll.data() + ti * (hcLR + hc);
-                    for (uint32_t i = 0; i < hcLR + hc; ++i) li[i] *= invHc;
-                    std::memcpy(loAll.data() + ti * hcLR, li,
-                                hcLR * sizeof(float));
-                    std::memcpy(injectAll.data() + ti * hc, li + hcLR,
-                                hc * sizeof(float));
-                    siluSIMD(loAll.data() + ti * hcLR, hcLR);
-                });
-                if (!bmm(up, loAll.data(), hcGateAll.data(), nTok, gerr)) {
-                    return false;
-                }
-                ThreadPool::current().parallelFor(0, nTok, [&](uint32_t ti) {
-                    const float *x = xnAll.data() + ti * hcDim;
-                    const float *g = hcGateAll.data() + ti * hcDim;
-                    float *om = mixAll.data() + ti * H;
-                    for (uint32_t i = 0; i < H; ++i) {
-                        float acc = 0.0f;
-                        for (uint32_t s = 0; s < hc; ++s) {
-                            const size_t idx = static_cast<size_t>(s) * H + i;
-                            acc += x[idx] * qw4Sigmoid(g[idx]);
-                        }
-                        om[i] = acc * invHc;
-                    }
-                });
-                if (dumpMixTag != nullptr) {
-                    dumpMix(dumpMixTag, xnAll.data(), loInjAll.data(),
-                            hcGateAll.data(), mixAll.data());
-                }
-                return true;
-            };
-            for (size_t ti = 0; ti < N; ++ti) {
-                const auto embRow = quantizedEmbeddings_.getRow(tokens[ti]);
-                for (uint32_t s = 0; s < hc; ++s) {
-                    std::memcpy(resAll.data() + ti * hcDim +
-                                        static_cast<size_t>(s) * H,
-                                embRow.data(), H * sizeof(float));
-                }
-                if (!qw4Dump.empty()) {
-                    std::memcpy(qw4DumpInit.data() + ti * hcDim,
-                                resAll.data() + ti * hcDim, hcDim * sizeof(float));
-                }
-            }
-
-            for (uint32_t layer = 0; layer + 1 < nLayer; ++layer) {
-                const LayerWeights &w = layers_[layer];
-                const auto bgT0 = std::chrono::steady_clock::now();
-                // Layer-major front: each dense projection sees every prompt
-                // token in one batched call, and only the stateful parts (the
-                // PLE conv window, the GDN recurrence, the KV append and the
-                // softmax) walk the tokens in order.  Same arithmetic as
-                // runFront, phase by phase.
-                std::string gerr;
-                const bool frontOk = [&]() -> bool {
-                    if (layer == c.pleLayer) {
-                        const auto fPleT = std::chrono::steady_clock::now();
-                        for (size_t ti = 0; ti < N; ++ti) {
-                            TokenCtx tc{resAll.data() + ti * hcDim,
-                                        mixAll.data() + ti * H,
-                                        injectAll.data() + ti * hc,
-                                        blockOutAll.data() + ti * H,
-                                        kvCache_.pos + ti, tokens[ti], ti};
-                            pleBlock(w, tc);
-                        }
-                        if (gpuProf) {
-                            fPleMs += std::chrono::duration<double, std::milli>(
-                                              std::chrono::steady_clock::now() -
-                                              fPleT)
-                                              .count();
-                        }
-                    }
-                    dumpMixTag = (layer == 0) ? "batch" : nullptr;
-                    if (!hcMixBatch(w.qwen4HcAttnNorm, w.qwen4HcAttnDown,
-                                    w.qwen4HcAttnUp, gerr)) {
-                        dumpMixTag = nullptr;
-                        std::fprintf(stderr,
-                                     "[qwen4] batched attention mixer failed: %s\n",
-                                     gerr.c_str());
-                        return false;
-                    }
-                    dumpMixTag = nullptr;
-
-                    if (c.qwen4Recurrent(layer)) {
-                        // ---- gated delta net ----
-                        auto &convState = kvCache_.q35ConvState[layer];
-                        auto &gdnState = kvCache_.q35GdnState[layer];
-                        if (!bmm(w.qwen4AttnQKVGate, mixAll.data(),
-                                 qkvzAll.data(), nTok, gerr) ||
-                            !bmm(w.qwen4SsmBetaAlpha, mixAll.data(),
-                                 betaAlphaAll.data(), nTok, gerr)) {
-                            std::fprintf(stderr,
-                                         "[qwen4] batched GDN projection failed: "
-                                         "%s\n",
-                                         gerr.c_str());
-                            return false;
-                        }
-
-                        // The conv window for token ti is [qkv(ti-3) .. qkv(ti)],
-                        // with the first rows taken from the stored state, so
-                        // every token's window is a slice of one padded array
-                        // and the tokens are independent.  The state after the
-                        // prompt is the last convKernel-1 rows of that array:
-                        // the same thing the shift-per-token loop leaves.
-                        const uint32_t convHist = convKernel - 1;
-                        std::memcpy(convPad.data(), convState.data(),
-                                    static_cast<size_t>(convHist) * convChannels *
-                                            sizeof(float));
-                        // The fused rows are qkvDim + valueDim wide (z, the
-                        // sigmoid gate, follows q|k|v in each row), so the
-                        // conv input is gathered with that stride.
-                        for (uint32_t ti = 0; ti < nTok; ++ti) {
-                            std::memcpy(
-                                    convPad.data() +
-                                            (static_cast<size_t>(convHist) +
-                                             ti) *
-                                                    convChannels,
-                                    qkvzAll.data() +
-                                            static_cast<size_t>(ti) *
-                                                    (qkvDim + valueDim),
-                                    qkvDim * sizeof(float));
-                        }
-                        const float *gdnConvW = reinterpret_cast<const float *>(
-                                w.ssmConv1d.data.data());
-                        ThreadPool::current().parallelFor(0, nTok, [&](uint32_t ti) {
-                            const float *rows =
-                                    convPad.data() +
-                                    static_cast<size_t>(ti) * convChannels;
-                            float *dst = convOutAll.data() +
-                                         static_cast<size_t>(ti) * convChannels;
-                            for (uint32_t ch = 0; ch < convChannels; ++ch) {
-                                float acc = 0.0f;
-                                for (uint32_t k = 0; k < convKernel; ++k) {
-                                    acc += gdnConvW[static_cast<size_t>(ch) *
-                                                            convKernel +
-                                                    k] *
-                                           rows[static_cast<size_t>(k) *
-                                                        convChannels +
-                                                ch];
-                                }
-                                dst[ch] = acc;
-                            }
-                            siluSIMD(dst, convChannels);
-                        });
-                        std::memcpy(convState.data(),
-                                    convPad.data() +
-                                            static_cast<size_t>(nTok) *
-                                                    convChannels,
-                                    static_cast<size_t>(convHist) *
-                                            convChannels * sizeof(float));
-
-                        // Per-token scalars first, then the head-parallel part.
-                        const float *dtBias = w.ssmDtBiasFull.data();
-                        const float *ssmA = w.ssmABroadcast.data();
-                        for (uint32_t ti = 0; ti < nTok; ++ti) {
-                            const float *ba = betaAlphaAll.data() +
-                                              static_cast<size_t>(ti) * 2 *
-                                                      nVHeads;
-                            float *betaRow = betaAll.data() +
-                                             static_cast<size_t>(ti) * nVHeads;
-                            float *gateRow = gateVAll.data() +
-                                             static_cast<size_t>(ti) * nVHeads;
-                            for (uint32_t hv = 0; hv < nVHeads; ++hv) {
-                                betaRow[hv] = qw4Sigmoid(ba[hv]);
-                                const float a =
-                                        qw4Softplus(ba[nVHeads + hv] + dtBias[hv]);
-                                gateRow[hv] = a * ssmA[hv];
-                            }
-                        }
-
-                        // L2-norm per k-head and pair value heads (grouped
-                        // order, see runFront): tokens are independent here.
-                        const auto fGdnT = std::chrono::steady_clock::now();
-                        ThreadPool::current().parallelFor(0, nTok, [&](uint32_t ti) {
-                            const float *convRow =
-                                    convOutAll.data() +
-                                    static_cast<size_t>(ti) * convChannels;
-                            const float *convQ = convRow;
-                            const float *convK = convRow + keyDim;
-                            const float *convV = convRow + 2 * keyDim;
-                            const size_t row = static_cast<size_t>(ti) * nVHeads;
-                            for (uint32_t hv = 0; hv < nVHeads; ++hv) {
-                                const uint32_t hk = hv % nKHeads;
-                                const float *qSrc =
-                                        convQ + static_cast<size_t>(hk) * headK;
-                                const float *kSrc =
-                                        convK + static_cast<size_t>(hk) * headK;
-                                double sq = 0.0, sk = 0.0;
-                                for (uint32_t d = 0; d < headK; ++d) {
-                                    sq += static_cast<double>(qSrc[d]) * qSrc[d];
-                                    sk += static_cast<double>(kSrc[d]) * kSrc[d];
-                                }
-                                const float iq = static_cast<float>(
-                                        1.0 / std::sqrt(std::max(
-                                                      sq, static_cast<double>(eps))));
-                                const float ik = static_cast<float>(
-                                        1.0 / std::sqrt(std::max(
-                                                      sk, static_cast<double>(eps))));
-                                float *qDst = qNAll.data() + (row + hv) * headK;
-                                float *kDst = kNAll.data() + (row + hv) * headK;
-                                for (uint32_t d = 0; d < headK; ++d) {
-                                    qDst[d] = qSrc[d] * iq;
-                                    kDst[d] = kSrc[d] * ik;
-                                }
-                                std::memcpy(vNAll.data() + (row + hv) * headV,
-                                            convV + static_cast<size_t>(hv) *
-                                                            headV,
-                                            headV * sizeof(float));
-                            }
-                        });
-                        if (layer == 0) {
-                            dumpF32("conv_output_silu-0", convOutAll.data(),
-                                    convChannels);
-                            dumpF32("beta_sigmoid-0", betaAll.data(), nVHeads);
-                            dumpF32("q_conv_predelta-0", qNAll.data(),
-                                    nVHeads * headK);
-                            dumpF32("k_conv_predelta-0", kNAll.data(),
-                                    nVHeads * headK);
-                            dumpF32("v_conv_predelta-0", vNAll.data(),
-                                    nVHeads * headV);
-                        }
-
-                        // gated delta net recurrence (state stored transposed:
-                        // M[j*headV + i] = S[i][j]).  One value head per task
-                        // as in runFront, but each task now walks the whole
-                        // prompt: a head's state depends only on that head's
-                        // earlier tokens, so this is one dispatch per layer
-                        // instead of one per token, and the per-head arithmetic
-                        // and its order are unchanged.
-                        const float gdnScale =
-                                1.0f / std::sqrt(static_cast<float>(headV));
-                        ThreadPool::current().parallelForChunks(
-                                nVHeads, [&](uint32_t hv) {
-                                    // One value head per task, each walking the
-                                    // whole prompt: a head's state depends only
-                                    // on that head's earlier tokens.
-                                    for (uint32_t ti = 0; ti < nTok; ++ti) {
-                                        const size_t row =
-                                                static_cast<size_t>(ti) * nVHeads;
-                                        gdnHeadStep(
-                                                gdnState.data() +
-                                                        static_cast<size_t>(hv) *
-                                                                headV * headV,
-                                                qNAll.data() + (row + hv) * headK,
-                                                kNAll.data() + (row + hv) * headK,
-                                                vNAll.data() + (row + hv) * headV,
-                                                qkvzAll.data() +
-                                                        static_cast<size_t>(ti) *
-                                                                (qkvDim + valueDim) +
-                                                        qkvDim +
-                                                        static_cast<size_t>(hv) *
-                                                                headV,
-                                                betaAll.data()[row + hv],
-                                                std::exp(gateVAll.data()[row + hv]),
-                                                gdnScale, w.ssmNorm.data(),
-                                                gdnOut.data() +
-                                                        static_cast<size_t>(hv) *
-                                                                headV,
-                                                gdnNorm.data() +
-                                                        static_cast<size_t>(hv) *
-                                                                headV,
-                                                gdnGatedAll.data() +
-                                                        static_cast<size_t>(ti) *
-                                                                dInner +
-                                                        static_cast<size_t>(hv) *
-                                                                headV);
-                                    }
-                                });
-                        if (gpuProf) {
-                            fGdnRecMs +=
-                                    std::chrono::duration<double, std::milli>(
-                                            std::chrono::steady_clock::now() -
-                                            fGdnT)
-                                            .count();
-                        }
-                        if (layer == 0) {
-                            dumpF32("final_output-0", gdnGatedAll.data(),
-                                    dInner);
-                        }
-                        if (!bmm(w.ssmOut, gdnGatedAll.data(),
-                                 blockOutAll.data(), nTok, gerr)) {
-                            std::fprintf(stderr,
-                                         "[qwen4] batched ssm_out failed: %s\n",
-                                         gerr.c_str());
-                            return false;
-                        }
-                        if (layer == 0) {
-                            dumpF32("linear_attn_out-0", blockOutAll.data(), H);
-                        }
-                    } else {
-                        // ---- full attention with the Q+gated projection ----
-                        const size_t qgStride =
-                                static_cast<size_t>(nHeads) * 2 * headDim;
-                        if (!bmm(w.attnQ, mixAll.data(), qgAll.data(), nTok,
-                                 gerr) ||
-                            !bmm(w.attnK, mixAll.data(), kAll.data(), nTok,
-                                 gerr) ||
-                            !bmm(w.attnV, mixAll.data(), vAll.data(), nTok,
-                                 gerr)) {
-                            std::fprintf(stderr,
-                                         "[qwen4] batched attention projection "
-                                         "failed: %s\n",
-                                         gerr.c_str());
-                            return false;
-                        }
-                        // Q is compacted out of the interleaved [q | gate]
-                        // rows so the whole prompt's RoPE is one call.
-                        ThreadPool::current().parallelFor(0, nTok, [&](uint32_t ti) {
-                            const float *qgRow =
-                                    qgAll.data() +
-                                    static_cast<size_t>(ti) * qgStride;
-                            float *qDst = qAll.data() +
-                                          static_cast<size_t>(ti) * nHeads *
-                                                  headDim;
-                            for (uint32_t h = 0; h < nHeads; ++h) {
-                                rmsNormSIMD(
-                                        qgRow + static_cast<size_t>(h) * 2 *
-                                                        headDim,
-                                        qDst + static_cast<size_t>(h) *
-                                                        headDim,
-                                        w.attnQNorm.data(), headDim);
-                            }
-                            float *kDst = kAll.data() +
-                                          static_cast<size_t>(ti) * nKVHeads *
-                                                  headDim;
-                            for (uint32_t h = 0; h < nKVHeads; ++h) {
-                                rmsNormSIMD(kDst + static_cast<size_t>(h) *
-                                                            headDim,
-                                            kDst + static_cast<size_t>(h) *
-                                                            headDim,
-                                            w.attnKNorm.data(), headDim);
-                            }
-                        });
-                        const uint32_t pos0 = static_cast<uint32_t>(kvCache_.pos);
-                        if (config_.headDim == headDim) {
-                            applyMRoPE(qAll.data(), kAll.data(), nTok, nTok,
-                                       nHeads, nKVHeads, pos0);
-                        } else {
-                            for (uint32_t ti = 0; ti < nTok; ++ti) {
-                                applyMRoPE(qAll.data() +
-                                                   static_cast<size_t>(ti) *
-                                                           nHeads * headDim,
-                                           kAll.data() +
-                                                   static_cast<size_t>(ti) *
-                                                           nKVHeads * headDim,
-                                           1, 1, nHeads, nKVHeads,
-                                           pos0 + ti);
-                            }
-                        }
-                        const uint32_t maxSeq = c.maxSeqLen;
-                        float *kCache = kvCache_.k.data() +
-                                        static_cast<size_t>(hostKvSlot(layer)) *
-                                                maxSeq * nKVHeads * headDim;
-                        float *vCache = kvCache_.v.data() +
-                                        static_cast<size_t>(hostKvSlot(layer)) *
-                                                maxSeq * nKVHeads * headDim;
-                        std::memcpy(kCache + static_cast<size_t>(pos0) *
-                                                     nKVHeads * headDim,
-                                    kAll.data(),
-                                    static_cast<size_t>(nTok) * nKVHeads *
-                                            headDim * sizeof(float));
-                        std::memcpy(vCache + static_cast<size_t>(pos0) *
-                                                     nKVHeads * headDim,
-                                    vAll.data(),
-                                    static_cast<size_t>(nTok) * nKVHeads *
-                                            headDim * sizeof(float));
-
-                        const auto fAttnT = std::chrono::steady_clock::now();
-                        // One (token, query head) pair per task: every pair
-                        // owns its softmax accumulator and its output slice,
-                        // and reads only the KV rows at or before its token,
-                        // which are all stored by now.  The dynamic index
-                        // keeps the longer (later-token) rows from piling up
-                        // on one thread.
-                        ThreadPool::current().parallelFor(
-                                0, nTok * nHeads, [&](uint32_t idx) {
-                                    const uint32_t ti = idx / nHeads;
-                                    const uint32_t qHead = idx % nHeads;
-                                    attnHeadStep(
-                                            qAll.data() +
-                                                    static_cast<size_t>(ti) *
-                                                            nHeads * headDim +
-                                                    static_cast<size_t>(qHead) *
-                                                            headDim,
-                                            kCache, vCache, qHead / nGroups,
-                                            pos0 + ti + 1,
-                                            qgAll.data() +
-                                                    static_cast<size_t>(ti) *
-                                                            qgStride +
-                                                    static_cast<size_t>(qHead) * 2 *
-                                                            headDim +
-                                                    headDim,
-                                            attnAccAll.data() +
-                                                    static_cast<size_t>(idx) *
-                                                            headDim,
-                                            attnOutAll.data() +
-                                                    static_cast<size_t>(ti) *
-                                                            nHeads * headDim +
-                                                    static_cast<size_t>(qHead) *
-                                                            headDim);
-                                });
-                        if (gpuProf) {
-                            fAttnLoopMs +=
-                                    std::chrono::duration<double, std::milli>(
-                                            std::chrono::steady_clock::now() -
-                                            fAttnT)
-                                            .count();
-                        }
-                        if (!bmm(w.attnO, attnOutAll.data(),
-                                 blockOutAll.data(), nTok, gerr)) {
-                            std::fprintf(stderr,
-                                         "[qwen4] batched attn_output failed: "
-                                         "%s\n",
-                                         gerr.c_str());
-                            return false;
-                        }
-                    }
-
-                    ThreadPool::current().parallelFor(0, nTok, [&](uint32_t ti) {
-                        hcCombineInto(resAll.data() + ti * hcDim,
-                                      blockOutAll.data() + ti * H,
-                                      injectAll.data() + ti * hc);
-                    });
-                    if (!hcMixBatch(w.qwen4HcFfnNorm, w.qwen4HcFfnDown,
-                                    w.qwen4HcFfnUp, gerr)) {
-                        std::fprintf(stderr,
-                                     "[qwen4] batched FFN mixer failed: %s\n",
-                                     gerr.c_str());
-                        return false;
-                    }
-                    return true;
-                }();
-                if (!frontOk) gpuFailed = true;
-                if (gpuProf) {
-                    bgMsFront += std::chrono::duration<double, std::milli>(
-                                         std::chrono::steady_clock::now() - bgT0)
-                                         .count();
-                }
-                if (gpuFailed) break;
-
-                const uint32_t E = c.expertCount;
-                const uint32_t K = c.expertUsedCount;
-                const uint32_t FF = c.expertFeedForwardLength;
-
-                const auto bgT1 = std::chrono::steady_clock::now();
-                // Router logits for the whole prompt in one call; the
-                // softmax / top-k / renormalise below is the token-major code
-                // on the same per-token row.
-                if (!bmm(w.ffnGateInpMoe, mixAll.data(), routerLogitsAll.data(),
-                         nTok, gerr)) {
-                    std::fprintf(stderr, "[qwen4] batched router failed: %s\n",
-                                 gerr.c_str());
-                    gpuFailed = true;
-                    break;
-                }
-                for (size_t ti = 0; ti < N; ++ti) {
-                    float *routerRow = routerLogitsAll.data() + ti * E;
-                    float mx = -std::numeric_limits<float>::infinity();
-                    for (uint32_t e = 0; e < E; ++e) mx = std::max(mx, routerRow[e]);
-                    double sum = 0.0;
-                    for (uint32_t e = 0; e < E; ++e) {
-                        moeProbs[e] = std::exp(routerRow[e] - mx);
-                        sum += moeProbs[e];
-                    }
-                    const float invSum = static_cast<float>(1.0 / sum);
-                    for (uint32_t e = 0; e < E; ++e) moeProbs[e] *= invSum;
-                    for (uint32_t e = 0; e < E; ++e) moeScored[e] = {moeProbs[e], e};
-                    std::partial_sort(moeScored.begin(), moeScored.begin() + K,
-                                      moeScored.end(),
-                                      [](const auto &a, const auto &b) {
-                                          return a.first > b.first;
-                                      });
-                    double wsum = 0.0;
-                    for (uint32_t r = 0; r < K; ++r) wsum += moeScored[r].first;
-                    const float invW = static_cast<float>(
-                            1.0 / std::max(wsum, 6.103515625e-05));
-                    for (uint32_t r = 0; r < K; ++r) {
-                        tokExpert[ti * K + r] = moeScored[r].second;
-                        tokWeight[ti * K + r] = moeScored[r].first * invW;
-                    }
-                }
-                std::fill(moeAccAll.begin(), moeAccAll.end(), 0.0f);
-
-                // CSR: expert -> the (token, rank) items routed to it.
-                std::vector<uint32_t> start(E + 1, 0);
-                for (size_t ti = 0; ti < N; ++ti) {
-                    for (uint32_t r = 0; r < K; ++r) ++start[tokExpert[ti * K + r] + 1];
-                }
-                for (uint32_t e = 0; e < E; ++e) start[e + 1] += start[e];
-                std::vector<uint32_t> cursor(start.begin(), start.end());
-                std::vector<std::pair<uint32_t, uint32_t>> items(N * K);
-                for (size_t ti = 0; ti < N; ++ti) {
-                    for (uint32_t r = 0; r < K; ++r) {
-                        const uint32_t e = tokExpert[ti * K + r];
-                        items[cursor[e]++] = {static_cast<uint32_t>(ti), r};
-                    }
-                }
-                if (gpuProf) {
-                    bgMsRoute += std::chrono::duration<double, std::milli>(
-                                         std::chrono::steady_clock::now() - bgT1)
-                                         .count();
-                }
-
-                const uint32_t gbs = ggmlBlockSize(w.ffnGateExps.type);
-                const uint64_t gbpr =
-                        (static_cast<uint64_t>(w.ffnGateExps.cols) + gbs - 1) / gbs;
-                const uint32_t gateRowBytes =
-                        static_cast<uint32_t>(gbpr * ggmlTypeSize(w.ffnGateExps.type));
-                const uint32_t dbs = ggmlBlockSize(w.ffnDownExpsMoe.type);
-                const uint64_t dbpr =
-                        (static_cast<uint64_t>(w.ffnDownExpsMoe.cols) + dbs - 1) / dbs;
-                const uint32_t downRowBytes =
-                        static_cast<uint32_t>(dbpr * ggmlTypeSize(w.ffnDownExpsMoe.type));
-
-                const auto bgT2 = std::chrono::steady_clock::now();
-                for (uint32_t e = 0; e < E && !gpuFailed; ++e) {
-                    const uint32_t b = start[e], en = start[e + 1];
-                    const uint32_t m = en - b;
-                    if (m == 0) continue;
-                    for (uint32_t i = 0; i < m; ++i) {
-                        const uint32_t ti = items[b + i].first;
-                        std::memcpy(groupX.data() + static_cast<size_t>(i) * H,
-                                    mixAll.data() + static_cast<size_t>(ti) * H,
-                                    H * sizeof(float));
-                    }
-                    bool ok = qwen4GpuModel()->gemmGrouped(
-                            w.ffnGateExps.type, w.ffnGateExps.data.data(),
-                            gateRowBytes, e * FF, FF, w.ffnGateExps.cols, m,
-                            groupX.data(), groupG.data(), gerr);
-                    ok = ok && qwen4GpuModel()->gemmGrouped(
-                                       w.ffnUpExps.type, w.ffnUpExps.data.data(),
-                                       gateRowBytes, e * FF, FF, w.ffnUpExps.cols, m,
-                                       groupX.data(), groupU.data(), gerr);
-                    if (ok) {
-                        for (uint32_t i = 0; i < m; ++i) {
-                            for (uint32_t j = 0; j < FF; ++j) {
-                                const float g = groupG[static_cast<size_t>(i) * FF + j];
-                                groupG[static_cast<size_t>(i) * FF + j] =
-                                        (g / (1.0f + std::exp(-g))) *
-                                        groupU[static_cast<size_t>(i) * FF + j];
-                            }
-                        }
-                        ok = qwen4GpuModel()->gemmGrouped(
-                                w.ffnDownExpsMoe.type, w.ffnDownExpsMoe.data.data(),
-                                downRowBytes, e * H, H, w.ffnDownExpsMoe.cols, m,
-                                groupG.data(), groupD.data(), gerr);
-                    }
-                    if (!ok) {
-                        std::fprintf(stderr,
-                                     "[qwen4] batched expert GEMM failed: %s\n",
-                                     gerr.c_str());
-                        gpuFailed = true;
-                        break;
-                    }
-                    for (uint32_t i = 0; i < m; ++i) {
-                        const uint32_t ti = items[b + i].first;
-                        const uint32_t r = items[b + i].second;
-                        const float rw = tokWeight[ti * K + r];
-                        const float *d = groupD.data() + static_cast<size_t>(i) * H;
-                        float *acc = moeAccAll.data() + static_cast<size_t>(ti) * H;
-                        for (uint32_t j = 0; j < H; ++j) acc[j] += rw * d[j];
-                    }
-                    if (gpuProf) bgGemmCalls += 3;
-                }
-                if (gpuProf) {
-                    bgMsGemm += std::chrono::duration<double, std::milli>(
-                                        std::chrono::steady_clock::now() - bgT2)
-                                        .count();
-                }
-
-                // Shared expert: dense over all tokens, so no gather.
-                const auto bgT3 = std::chrono::steady_clock::now();
-                if (!gpuFailed && !w.ffnGateShexp.empty() &&
-                    !w.ffnUpShexp.empty() && !w.ffnDownShexp.empty()) {
-                    const uint32_t SFF = c.expertSharedFeedForwardLength;
-                    const uint32_t sbs = ggmlBlockSize(w.ffnGateShexp.type);
-                    const uint64_t sbpr =
-                            (static_cast<uint64_t>(w.ffnGateShexp.cols) + sbs - 1) / sbs;
-                    const uint32_t sRowBytes = static_cast<uint32_t>(
-                            sbpr * ggmlTypeSize(w.ffnGateShexp.type));
-                    if (!w.ffnGateInpShexp.empty()) {
-                        if (!bmm(w.ffnGateInpShexp, mixAll.data(),
-                                 moeShexpG.data(), nTok, gerr)) {
-                            std::fprintf(stderr,
-                                         "[qwen4] batched shexp gate failed: %s\n",
-                                         gerr.c_str());
-                            gpuFailed = true;
-                        }
-                    }
-                    bool ok = !gpuFailed &&
-                              qwen4GpuModel()->gemmGrouped(
-                                      w.ffnGateShexp.type, w.ffnGateShexp.data.data(), sRowBytes,
-                                      0, SFF, w.ffnGateShexp.cols, static_cast<uint32_t>(N),
-                                      mixAll.data(), groupG.data(), gerr);
-                    ok = ok && qwen4GpuModel()->gemmGrouped(
-                                       w.ffnUpShexp.type, w.ffnUpShexp.data.data(),
-                                       sRowBytes, 0, SFF, w.ffnUpShexp.cols,
-                                       static_cast<uint32_t>(N), mixAll.data(),
-                                       groupU.data(), gerr);
-                    if (ok) {
-                        for (size_t i = 0; i < static_cast<size_t>(N) * SFF; ++i) {
-                            const float g = groupG[i];
-                            groupG[i] = (g / (1.0f + std::exp(-g))) * groupU[i];
-                        }
-                        const uint32_t dsb = ggmlBlockSize(w.ffnDownShexp.type);
-                        const uint64_t dpr =
-                                (static_cast<uint64_t>(w.ffnDownShexp.cols) + dsb - 1) /
-                                dsb;
-                        const uint32_t dRowBytes = static_cast<uint32_t>(
-                                dpr * ggmlTypeSize(w.ffnDownShexp.type));
-                        ok = qwen4GpuModel()->gemmGrouped(
-                                w.ffnDownShexp.type, w.ffnDownShexp.data.data(),
-                                dRowBytes, 0, H, w.ffnDownShexp.cols,
-                                static_cast<uint32_t>(N), groupG.data(),
-                                groupD.data(), gerr);
-                        if (ok) {
-                            for (size_t ti = 0; ti < N; ++ti) {
-                                const float sg =
-                                        1.0f / (1.0f + std::exp(-moeShexpG[ti]));
-                                const float *d = groupD.data() + ti * H;
-                                float *acc = moeAccAll.data() + ti * H;
-                                for (uint32_t j = 0; j < H; ++j) acc[j] += sg * d[j];
-                            }
-                        }
-                    }
-                    if (!ok) {
-                        std::fprintf(stderr,
-                                     "[qwen4] batched shared expert failed: %s\n",
-                                     gerr.c_str());
-                        gpuFailed = true;
-                    }
-                    if (gpuProf) bgGemmCalls += 3;
-                }
-                if (gpuProf) {
-                    bgMsShexp += std::chrono::duration<double, std::milli>(
-                                         std::chrono::steady_clock::now() - bgT3)
-                                         .count();
-                }
-                if (gpuFailed) break;
-
-                const auto bgT4 = std::chrono::steady_clock::now();
-                for (size_t ti = 0; ti < N; ++ti) {
-                    std::memcpy(ffnOutAll.data() + ti * H, moeAccAll.data() + ti * H,
-                                H * sizeof(float));
-                    hcCombineInto(resAll.data() + ti * hcDim,
-                                  ffnOutAll.data() + ti * H,
-                                  injectAll.data() + ti * hc);
-                    if (!qw4Dump.empty()) {
-                        std::memcpy(qw4Dump[layer].data() + ti * hcDim,
-                                    resAll.data() + ti * hcDim, hcDim * sizeof(float));
-                    }
-                }
-                if (gpuProf) {
-                    bgMsCombine += std::chrono::duration<double, std::milli>(
-                                           std::chrono::steady_clock::now() - bgT4)
-                                           .count();
-                }
-            }// layer
-
-            if (!gpuFailed) {
-                for (size_t ti = 0; ti < N; ++ti) {
-                    std::vector<float> headMix(H, 0.0f);
-                    hcMix(resAll.data() + ti * hcDim, qwen4OutputHcNorm,
-                          qwen4OutputHcDown, qwen4OutputHcUp, headMix.data(), nullptr);
-                    if (!qw4Dump.empty()) {
-                        std::memcpy(qw4DumpHead.data() + ti * H, headMix.data(),
-                                    H * sizeof(float));
-                    }
-                    const bool wantRow = computeAllLogits || ti + 1 == N;
-                    if (wantRow) {
-                        float *row =
-                                logits.data() + (computeAllLogits ? ti * vocab : size_t(0));
-                        if (!lmHead_.empty()) {
-                            mm(lmHead_, headMix.data(), row);
-                        } else {
-                            for (uint32_t id = 0; id < vocab; ++id) {
-                                row[id] = quantizedEmbeddings_.dotRow(headMix.data(), id);
-                            }
-                        }
-                    }
-                }
+            if (!qwen4BatchPrefill(
+                        std::forward_as_tuple(
+                                tokens, computeAllLogits, H, bgGemmCalls, bgMsCombine, bgMsFront,
+                                bgMsGemm, bgMsRoute, bgMsShexp, bmmDevOut, c, convChannels,
+                                convKernel, dInner, dumpMixTag, eps, fAttnLoopMs, fGdnRecMs,
+                                fPleMs, gdnNorm, gdnOut, gpuFailed, gpuFallback, gpuProf, hc,
+                                hcDim, hcLR, headDim, headK, headV, k, keyDim, kqScale, logits,
+                                nGroups, nHeads, nKHeads, nKVHeads, nLayer, nVHeads, pleDil,
+                                pleEmb, pleHist, pleKernel, pleWidth, qkvDim, qw4Dump,
+                                qw4DumpHead, qw4DumpInit, res, v, valueDim, vocab),
+                        std::forward_as_tuple(
+                                dumpF32, dumpMix, hcCombineInto, mm, bmmDev, bmm, pleEmbedding,
+                                gdnHeadStep))) {
+                return tinycoder::Array<float>{};
             }
         }
 #endif// USE_CUDA

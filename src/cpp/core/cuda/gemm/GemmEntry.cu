@@ -257,6 +257,7 @@ DEFINE_INT8_SK_PAIR(TC_TYPE_IQ3_XXS, IQ3XXS)
 // dequant-to-fp16 + cuBLAS: 0.456 ms/layer against 0.29 for the same 3584x3584
 // shape through int8.
 DEFINE_INT8_SK_PAIR(TC_TYPE_IQ3_S, IQ3S)
+DEFINE_INT8_SK_PAIR(TC_TYPE_IQ4_XS, IQ4XS)
 
 
 // ---------------------------------------------------------------------------
