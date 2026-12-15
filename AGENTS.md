@@ -125,6 +125,14 @@ sm_75 constraints that repeatedly matter:
    correct per-file flags in CMake. Split where the dependencies already are, not at the line
    where the counter crosses 2,000.
 
+7. **Every comment is written in English.** Comments in any source file (`.cpp`, `.cu`, `.cuh`,
+   `.hpp`, `.h`, scripts, CMake) are English, whatever language the conversation, the reporter's
+   message or the patch being applied was in. A comment in another language is translated when the
+   code is added, not left for later: this tree is read by people and agents who do not share that
+   language, and a rule, a measured number or a warning nobody can read is the same as no comment.
+   Identifiers, strings printed at runtime and text inside test fixtures are not comments and are
+   outside this rule.
+
 ## Benchmarking
 
 **The only comparable protocol** (default environment, no env vars):
@@ -518,6 +526,11 @@ PATH=/tmp/exl3venv/bin:$PATH /tmp/exl3venv/bin/python scripts/exl3_ask.py <check
 - **Never claim a number the committed tree cannot reproduce.** If a speed was measured with an env
   knob, on another card, or on a build that is no longer the one being committed, either say so in
   the same sentence or leave the number out.
+- **Commit messages are written in English.** One line, subject only, in English, whatever language
+  the work was discussed or reported in. `git log --oneline` is how the next reader finds a
+  change (`git log --grep` for the defect or the number), and a message in another language is
+  invisible to that search. A reporter's summary in another language is not copied into the
+  message; its numbers and what changed are restated in English instead.
 
 ## Evidence ledger
 
