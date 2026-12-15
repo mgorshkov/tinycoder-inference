@@ -256,9 +256,21 @@ TEST(Gemma4GpuTest, GeluMulMatchesCpu) {
     cudaStreamSynchronize(0);
     std::vector<float> got(n);
     cudaMemcpy(got.data(), dg, n * 4, cudaMemcpyDeviceToHost);
+    // The bound is relative to the operands, not absolute.  The kernel's tanhf is
+    // a libdevice polynomial (on CUDA 12.4: FFMA chain + MUFU.EX2), so the error of
+    // gelu(v) * up scales with |0.5 * v * up|, while an absolute bound does not.
+    // This draw reaches |ref| = 32, where an absolute 1e-5 is 2.6 float ulp.  The
+    // absolute form passed on sm_75 / CUDA 12.4 at 1.9e-6 and was reported failing
+    // on an sm_86 / CUDA 13.1 build; that failure was not reproduced here, so this
+    // bound is scale-invariant but its size is still a statement about this box.
+    // Measured here: 3.4e-7 per unit of max(1, |0.5 * v * up|).  The sigmoid-form
+    // GELU, a wrong formula, sits at 1.0 on the same scale.
     double worst = 0.0;
-    for (uint32_t i = 0; i < n; ++i) worst = std::max(worst, std::fabs(double(got[i] - ref[i])));
-    EXPECT_LT(worst, 1e-5) << "max abs diff " << worst;
+    for (uint32_t i = 0; i < n; ++i) {
+        const double scale = std::max(1.0, 0.5 * std::fabs(double(gate[i]) * up[i]));
+        worst = std::max(worst, std::fabs(double(got[i]) - ref[i]) / scale);
+    }
+    EXPECT_LT(worst, 1e-5) << "max diff per unit of operand magnitude " << worst;
     cudaFree(dg);
     cudaFree(du);
 }

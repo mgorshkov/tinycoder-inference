@@ -508,6 +508,11 @@ PATH=/tmp/exl3venv/bin:$PATH /tmp/exl3venv/bin/python scripts/exl3_ask.py <check
   story of how a bug was found — belongs in the design doc, the plan and the ledger, which is where
   knowledge is supposed to survive. A message that needs a body has become a document in the wrong
   place.
+- **A commit message is at most 255 characters, subject included.** The body check alone does not
+  bound it: a subject can run to 500 characters and still pass, and `git log --oneline` shows only
+  the first screen width, so the numbers a reader looks for are cut off. `./scripts/check_commit_msg.sh`
+  enforces both rules and exits non-zero for an over-long subject. Shorten it by moving the detail
+  to the design doc or the ledger, not by dropping the numbers.
 - Every release is one commit whose one-line message names the feature and its verified numbers.
 - When amending, replace the one-line message; there is no body to rewrite.
 - **Never claim a number the committed tree cannot reproduce.** If a speed was measured with an env

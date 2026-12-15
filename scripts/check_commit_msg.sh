@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
-# Check that commit messages are a single line (AGENTS.md, "Versioning and commits").
+# Check that commit messages are a single line of at most 255 characters
+# (AGENTS.md, "Versioning and commits").
 #
-# The rule is one line, subject only -- no body, no paragraphs. Prose alone was not
-# enough to keep it, so this makes it checkable.
+# The rules are one line, subject only -- no body, no paragraphs -- and at most 255
+# characters.  Prose alone was not enough to keep them, so this makes them checkable.
 #
 #   ./scripts/check_commit_msg.sh              # all commits on this branch vs main
 #   ./scripts/check_commit_msg.sh <rev-range>  # e.g. main..HEAD, or HEAD~3..HEAD
 #   ./scripts/check_commit_msg.sh <sha>        # one commit
 #
-# Exits 0 when every message is one line, 1 otherwise, and prints the offenders with
-# the first extra line they carry.
+# Exits 0 when every message is one line and within the limit, 1 otherwise, and
+# prints the offenders with the first extra line they carry or their length.
 set -uo pipefail
 
 range="${1:-origin/main..HEAD}"
@@ -33,6 +34,8 @@ fi
 
 bad=0
 checked=0
+# Longest allowed subject, in characters.
+maxLen=255
 for sha in $shas; do
     checked=$((checked + 1))
     # Body lines, i.e. everything after the subject, ignoring the trailing blank.
@@ -44,11 +47,16 @@ for sha in $shas; do
         echo "     subject: ${subject}"
         git log -1 --format='%b' "$sha" | grep '[^[:space:]]' | head -2 | sed 's/^/     extra:   /'
     fi
+    len="${#subject}"
+    if [ "$len" -gt "$maxLen" ]; then
+        bad=$((bad + 1))
+        echo "FAIL ${sha:0:9}  subject is ${len} characters, limit ${maxLen}"
+    fi
 done
 
 if [ "$bad" -eq 0 ]; then
-    echo "check_commit_msg: ${checked} commit(s) in '$range' are one line — OK"
+    echo "check_commit_msg: ${checked} commit(s) in '$range' are one line and within ${maxLen} characters — OK"
     exit 0
 fi
-echo "check_commit_msg: ${bad} of ${checked} commit(s) carry a body; squash or amend them" >&2
+echo "check_commit_msg: ${bad} of ${checked} commit(s) carry a body or exceed ${maxLen} characters; squash, amend or shorten them" >&2
 exit 1
