@@ -1,0 +1,1349 @@
+/*
+ ⚡ TinyCoder AI
+
+ Copyright (c) 2026 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
+
+ Permission is hereby granted, free of charge, to any person obtaining a copy
+ of this software and associated documentation files (the "Software"), to deal
+ in the Software without restriction, including without limitation the rights
+ to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ copies of the Software, and to permit persons to whom the Software is
+ furnished to do so, subject to the following conditions:
+
+ The above copyright notice and this permission notice shall be included in all
+ copies or substantial portions of the Software.
+
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ SOFTWARE.
+*/
+
+/*
+
+ * TinyCoder CUDA GPU offload engine -- qwen4exp decode path
+ *
+ * gemvGathered / gemvMulti / qwen4MoeDecode: the single-token projections of
+ * the qwen4exp CPU-orchestrated GPU path -- dense matrix groups sharing one
+ * activation, the gathered expert GEMV and the fused decode MoE pass -- on
+ * resident whole matrices; an expert buffer is filled slice by slice on
+ * first use.
+ *
+ * Split out of GPUComputeStream.cu at the 2000-line rule, a pure movement.
+ * The shared kernels/device helpers live in GPUComputeInternal.hpp (anonymous
+ * namespace, so each translation unit gets its own internal-linkage copy).
+ * The resident-cache helpers (streamCacheKey, ensureStreamCacheBudget), the
+ * streamed GEMV (gemvStream, gemvHostParity), clearGpuStreamCache and the
+ * layer-major batched grouped GEMM (gemmGrouped, qwen4Moe*) stay in
+ * GPUComputeStream.cu.
+ */
+
+#ifdef USE_CUDA
+
+#include "EXL3Kernels.hpp"
+#include "GPUComputeInternal.hpp"
+
+#include <cublasLt.h>
+#include <cublas_v2.h>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <mutex>
+#include <string>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
+namespace tinycoder::gpu {
+    // Expert-indexed Q8_1 GEMV helpers from gemv/Gemv.cu (extern "C"), used by
+    // the whole-matrix resident expert fast path of gemvGathered.
+    extern "C" void gemvLaunchQuantizeQ8F32(const void *x, void *vy, int kx,
+                                            int kx_padded, int num_rows,
+                                            void *stream);
+    extern "C" void gemvLaunchQ80F32Plain(const void *vx, const void *vy,
+                                          void *dst, int ncols_x, int nrows_x,
+                                          int stride_col_y, int stride_col_dst,
+                                          int b_size, void *stream);
+    extern "C" void gemvLaunchQ4KF32Plain(const void *vx, const void *vy,
+                                          void *dst, int ncols_x, int nrows_x,
+                                          int stride_col_y, int stride_col_dst,
+                                          int b_size, void *stream);
+    extern "C" void gemvLaunchQ5KF32Plain(const void *vx, const void *vy,
+                                          void *dst, int ncols_x, int nrows_x,
+                                          int stride_col_y, int stride_col_dst,
+                                          int b_size, void *stream);
+    extern "C" void gemvLaunchExpertQ4K(const void *vx, const void *vy,
+                                        void *dst, int ncols_x, int nrows_x,
+                                        int stride_col_y, const int *rowIdx,
+                                        int rowsPer, void *stream);
+    extern "C" void gemvLaunchExpertQ5K(const void *vx, const void *vy,
+                                        void *dst, int ncols_x, int nrows_x,
+                                        int stride_col_y, const int *rowIdx,
+                                        int rowsPer, void *stream);
+
+    namespace {
+        // Expert-indexed Q8_K row GEMV for the gathered decode path, bit-exact
+        // with kQGemvKxQ8K: same block-batched independent accumulators, same
+        // in-block kxQ8KBlockDot, same store.  The weight row of expert u
+        // (rowIdx[u]) is rowIdx[u]*rowsPer + local row; the activation is
+        // shared (xStrideBytes == 0) or one Q8_K row per expert.
+        template<int TYPE>
+        __global__ void kQwen4ExpertRowsQ8K(const uint8_t *__restrict__ w,
+                                            const uint8_t *__restrict__ xq,
+                                            const int *__restrict__ rowIdx,
+                                            float *__restrict__ out,
+                                            uint32_t totalRows,
+                                            uint32_t rowsPer,
+                                            uint32_t blocksPerRow,
+                                            uint32_t rowBytes,
+                                            uint32_t xStrideBytes) {
+            const uint32_t outRow = blockIdx.x * blockDim.y + threadIdx.y;
+            if (outRow >= totalRows) return;
+            const uint32_t u = outRow / rowsPer;
+            const uint32_t rr = outRow - u * rowsPer;
+            const uint32_t row =
+                    static_cast<uint32_t>(rowIdx[u]) * rowsPer + rr;
+            const uint8_t *rp =
+                    w + static_cast<uint64_t>(row) * rowBytes;
+            const uint8_t *xp =
+                    xq + static_cast<uint64_t>(u) * xStrideBytes;
+            const uint32_t lane = threadIdx.x;
+            float sumf = 0.0f;
+            constexpr uint32_t kBlkBytes =
+                    (TYPE == kTypeQ4K)     ? kQ4K_BYTES
+                    : (TYPE == kTypeQ5K)   ? kQ5K_BYTES
+                    : (TYPE == kTypeIQ4XS) ? kIQ4XS_BYTES
+                                           : kQ6K_BYTES;
+            uint32_t b = 0;
+            for (; b + 4u <= blocksPerRow; b += 4u) {
+                float r0 = 0.0f, r1 = 0.0f, r2 = 0.0f, r3 = 0.0f;
+                kxQ8KBlockDot<TYPE>(
+                        r0, rp + static_cast<uint64_t>(b + 0u) * kBlkBytes,
+                        xp + static_cast<uint64_t>(b + 0u) * kQ8K_STRIDE, lane);
+                kxQ8KBlockDot<TYPE>(
+                        r1, rp + static_cast<uint64_t>(b + 1u) * kBlkBytes,
+                        xp + static_cast<uint64_t>(b + 1u) * kQ8K_STRIDE, lane);
+                kxQ8KBlockDot<TYPE>(
+                        r2, rp + static_cast<uint64_t>(b + 2u) * kBlkBytes,
+                        xp + static_cast<uint64_t>(b + 2u) * kQ8K_STRIDE, lane);
+                kxQ8KBlockDot<TYPE>(
+                        r3, rp + static_cast<uint64_t>(b + 3u) * kBlkBytes,
+                        xp + static_cast<uint64_t>(b + 3u) * kQ8K_STRIDE, lane);
+                if (TYPE == kTypeQ6K) {
+                    sumf = r0 + sumf;
+                    sumf = r1 + sumf;
+                    sumf = r2 + sumf;
+                    sumf = r3 + sumf;
+                } else if (lane == 0) {
+                    sumf = r0 + sumf;
+                    sumf = r1 + sumf;
+                    sumf = r2 + sumf;
+                    sumf = r3 + sumf;
+                }
+            }
+            for (; b < blocksPerRow; ++b) {
+                kxQ8KBlockDot<TYPE>(
+                        sumf, rp + static_cast<uint64_t>(b) * kBlkBytes,
+                        xp + static_cast<uint64_t>(b) * kQ8K_STRIDE, lane);
+            }
+            if (TYPE == kTypeQ4K || TYPE == kTypeQ5K ||
+                TYPE == kTypeIQ4XS) {
+                if (lane == 0) out[outRow] = sumf;
+            } else {
+                const float p = sumf + __shfl_xor_sync(0xffffffffu, sumf, 4);
+                const float q = p + __shfl_xor_sync(0xffffffffu, p, 1);
+                const float r = q + __shfl_xor_sync(0xffffffffu, q, 2);
+                if (lane == 0) out[outRow] = r;
+            }
+        }
+
+        // Four-rows-per-warp variant of kQwen4ExpertRowsQ8K: lanes 0-7,
+        // 8-15, 16-23 and 24-31 each own one row (GROUPED kxQ8KBlockDot), so
+        // all 32 lanes work instead of the 8 active lanes of the 1-row kernel.
+        // Per-row integer/float arithmetic and reduction order are identical.
+        template<int TYPE>
+        __global__ void kQwen4ExpertRowsQ8K4W(const uint8_t *__restrict__ w,
+                                              const uint8_t *__restrict__ xq,
+                                              const int *__restrict__ rowIdx,
+                                              float *__restrict__ out,
+                                              uint32_t totalRows,
+                                              uint32_t rowsPer,
+                                              uint32_t blocksPerRow,
+                                              uint32_t rowBytes,
+                                              uint32_t xStrideBytes) {
+            const uint32_t warpId = blockIdx.x * blockDim.y + threadIdx.y;
+            const uint32_t lane = threadIdx.x;
+            const uint32_t group = lane >> 3u;
+            const uint32_t Iid = lane & 7u;
+            const uint32_t baseRow = warpId * 4u;
+            if (baseRow >= totalRows) return;
+            const uint32_t row = baseRow + group;
+            const bool valid = row < totalRows;
+            const uint32_t rowSafe = valid ? row : totalRows - 1u;
+            const uint32_t u = rowSafe / rowsPer;
+            const uint32_t rr = rowSafe - u * rowsPer;
+            const uint32_t wrow =
+                    static_cast<uint32_t>(rowIdx[u]) * rowsPer + rr;
+            const uint8_t *rp =
+                    w + static_cast<uint64_t>(wrow) * rowBytes;
+            const uint8_t *xp =
+                    xq + static_cast<uint64_t>(u) * xStrideBytes;
+            constexpr uint32_t kBlkBytes =
+                    (TYPE == kTypeQ4K)     ? kQ4K_BYTES
+                    : (TYPE == kTypeQ5K)   ? kQ5K_BYTES
+                    : (TYPE == kTypeIQ4XS) ? kIQ4XS_BYTES
+                                           : kQ6K_BYTES;
+            float sumf = 0.0f;
+            uint32_t b = 0;
+            for (; b + 4u <= blocksPerRow; b += 4u) {
+                float r0 = 0.0f, r1 = 0.0f, r2 = 0.0f, r3 = 0.0f;
+                kxQ8KBlockDot<TYPE, false, true>(
+                        r0, rp + static_cast<uint64_t>(b + 0u) * kBlkBytes,
+                        xp + static_cast<uint64_t>(b + 0u) * kQ8K_STRIDE, lane);
+                kxQ8KBlockDot<TYPE, false, true>(
+                        r1, rp + static_cast<uint64_t>(b + 1u) * kBlkBytes,
+                        xp + static_cast<uint64_t>(b + 1u) * kQ8K_STRIDE, lane);
+                kxQ8KBlockDot<TYPE, false, true>(
+                        r2, rp + static_cast<uint64_t>(b + 2u) * kBlkBytes,
+                        xp + static_cast<uint64_t>(b + 2u) * kQ8K_STRIDE, lane);
+                kxQ8KBlockDot<TYPE, false, true>(
+                        r3, rp + static_cast<uint64_t>(b + 3u) * kBlkBytes,
+                        xp + static_cast<uint64_t>(b + 3u) * kQ8K_STRIDE, lane);
+                if (Iid == 0u) {
+                    sumf = r0 + sumf;
+                    sumf = r1 + sumf;
+                    sumf = r2 + sumf;
+                    sumf = r3 + sumf;
+                }
+            }
+            for (; b < blocksPerRow; ++b) {
+                kxQ8KBlockDot<TYPE, false, true>(
+                        sumf, rp + static_cast<uint64_t>(b) * kBlkBytes,
+                        xp + static_cast<uint64_t>(b) * kQ8K_STRIDE, lane);
+            }
+            if (Iid == 0u && valid) out[row] = sumf;
+        }
+
+        // Fused decode MoE epilogue: SwiGLU over the [K][ff] gate/up slabs and
+        // the weighted rank-major sum of the [K][hidden] down output.  The
+        // weighted sum uses the CPU reference's mul-then-add order (no FMA
+        // contraction), one thread per hidden element looping the ranks.
+        __global__ void kQwen4DecodeSwiGlu(const float *__restrict__ gate,
+                                           const float *__restrict__ up,
+                                           float *__restrict__ out,
+                                           uint32_t n) {
+            for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n;
+                 i += blockDim.x * gridDim.x) {
+                const float g = gate[i];
+                out[i] = (g / (1.0f + expf(-g))) * up[i];
+            }
+        }
+
+        __global__ void kQwen4DecodeWeightedSum(
+                const float *__restrict__ down, const float *__restrict__ wgt,
+                float *__restrict__ acc, uint32_t K, uint32_t hidden) {
+            for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+                 i < hidden; i += blockDim.x * gridDim.x) {
+                float a = 0.0f;
+                for (uint32_t r = 0; r < K; ++r) {
+                    a = __fadd_rn(
+                            __fmul_rn(wgt[r],
+                                      down[static_cast<size_t>(r) * hidden + i]),
+                            a);
+                }
+                acc[i] = a;
+            }
+        }
+    }// namespace
+
+    bool GPUModel::gemvGathered(uint32_t ggmlType, const uint8_t *const *slices,
+                                uint32_t sliceRows, uint32_t nSlices,
+                                uint32_t rowBytes, uint32_t cols,
+                                const float *hostX, float *hostOut,
+                                std::string &errMsg,
+                                uint32_t xSliceStrideFloats,
+                                const uint8_t *matrixBase,
+                                uint32_t matrixRows) {
+        if (slices == nullptr || hostX == nullptr || hostOut == nullptr ||
+            sliceRows == 0 || nSlices == 0 || cols == 0 || rowBytes == 0) {
+            errMsg = "gemvGathered: null buffer or empty shape";
+            return false;
+        }
+        const uint32_t blockSize = ggmlBlockSize(ggmlType);
+        const uint32_t typeSize = ggmlTypeSize(ggmlType);
+        if (blockSize == 0 || typeSize == 0) {
+            errMsg = "gemvGathered: unmapped GGML type";
+            return false;
+        }
+        const uint64_t blocksPerRow =
+                (static_cast<uint64_t>(cols) + blockSize - 1) / blockSize;
+        const uint32_t rows = sliceRows * nSlices;
+        const uint64_t sliceBytes = static_cast<uint64_t>(sliceRows) * rowBytes;
+        const uint64_t xFloats =
+                xSliceStrideFloats == 0
+                        ? static_cast<uint64_t>(cols)
+                        : static_cast<uint64_t>(nSlices - 1) *
+                                          xSliceStrideFloats +
+                                  cols;
+        const uint64_t xBytes = xFloats * sizeof(float);
+        const uint64_t oBytes = static_cast<uint64_t>(rows) * sizeof(float);
+
+        ensureStreamCacheBudget();
+        if (g_stream == nullptr) cudaStreamCreate(&g_stream);
+
+        // Common activation/output staging.  The activation is uploaded once on
+        // g_stream; every path below orders its work after this copy.
+        if (streamPinXCap_ < xBytes) {
+            if (streamPinX_) cudaFreeHost(streamPinX_);
+            streamPinX_ = nullptr;
+            streamPinXCap_ = 0;
+            cudaError_t e =
+                    cudaHostAlloc(&streamPinX_, xBytes, cudaHostAllocDefault);
+            if (e != cudaSuccess) {
+                errMsg = std::string("gemvGathered: cudaHostAlloc(x): ") +
+                         cudaGetErrorString(e);
+                return false;
+            }
+            streamPinXCap_ = xBytes;
+        }
+        std::memcpy(streamPinX_, hostX, xBytes);
+        if (streamXCap_ < xBytes) {
+            if (streamX_) cudaFree(streamX_);
+            streamX_ = nullptr;
+            streamXCap_ = 0;
+            cudaError_t e = cudaMalloc(&streamX_, xBytes);
+            if (e != cudaSuccess) {
+                errMsg = std::string("gemvGathered: cudaMalloc(x): ") +
+                         cudaGetErrorString(e);
+                return false;
+            }
+            streamXCap_ = xBytes;
+        }
+        if (streamOCap_ < oBytes) {
+            if (streamO_) cudaFree(streamO_);
+            streamO_ = nullptr;
+            streamOCap_ = 0;
+            cudaError_t e = cudaMalloc(&streamO_, oBytes);
+            if (e != cudaSuccess) {
+                errMsg = std::string("gemvGathered: cudaMalloc(out): ") +
+                         cudaGetErrorString(e);
+                return false;
+            }
+            streamOCap_ = oBytes;
+        }
+        if (streamPinOCap_ < oBytes) {
+            if (streamPinO_) cudaFreeHost(streamPinO_);
+            streamPinO_ = nullptr;
+            streamPinOCap_ = 0;
+            cudaError_t e =
+                    cudaHostAlloc(&streamPinO_, oBytes, cudaHostAllocDefault);
+            if (e != cudaSuccess) {
+                errMsg = std::string("gemvGathered: cudaHostAlloc(out): ") +
+                         cudaGetErrorString(e);
+                return false;
+            }
+            streamPinOCap_ = oBytes;
+        }
+        cudaError_t e = cudaMemcpyAsync(streamX_, streamPinX_, xBytes,
+                                        cudaMemcpyHostToDevice, g_stream);
+        if (e != cudaSuccess) {
+            errMsg = std::string("gemvGathered: upload x: ") +
+                     cudaGetErrorString(e);
+            return false;
+        }
+
+        // Fast path: the whole source matrix is resident on the device (a
+        // single contiguous buffer, filled slice-by-slice on first use), so
+        // one expert-indexed Q5_K GEMV launch computes every slice.  Bit-exact
+        // with the per-slice launchQGemv path: same Q8_1 quantize, same
+        // vec_dot, same four-warp reduction order.
+        if (matrixBase != nullptr && matrixRows != 0 &&
+            (ggmlType == kTypeQ5K || ggmlType == kTypeQ4K ||
+             ggmlType == kTypeIQ4XS) &&
+            (matrixRows % sliceRows) == 0 &&
+            (xSliceStrideFloats == 0 || xSliceStrideFloats == cols)) {
+            const uint64_t fullBytes =
+                    static_cast<uint64_t>(matrixRows) * rowBytes;
+            const uint64_t fkey = streamCacheKey(matrixBase, ggmlType, 0,
+                                                 matrixRows, cols);
+            auto fit = streamCache_.find(fkey);
+            if (fit == streamCache_.end()) {
+                if (streamCacheBytes_ + fullBytes <= streamCacheBudget_) {
+                    void *dev = nullptr;
+                    if (cudaMalloc(&dev, fullBytes) == cudaSuccess) {
+                        StreamCacheEntry ent;
+                        ent.dev = dev;
+                        ent.bytes = fullBytes;
+                        ent.lastUse = ++streamClock_;
+                        const uint32_t totalSlices = matrixRows / sliceRows;
+                        ent.valid.assign((totalSlices + 63u) / 64u, 0ull);
+                        fit = streamCache_.emplace(fkey, std::move(ent)).first;
+                        streamCacheBytes_ += fullBytes;
+                    }
+                }
+            }
+            if (fit != streamCache_.end() && fit->second.bytes >= fullBytes &&
+                !fit->second.valid.empty()) {
+                StreamCacheEntry &ent = fit->second;
+                const uint32_t totalSlices = matrixRows / sliceRows;
+                std::vector<int> eids(nSlices, 0);
+                bool offsetsOk = true;
+                for (uint32_t s = 0; s < nSlices; ++s) {
+                    const intptr_t off = slices[s] - matrixBase;
+                    if (off < 0 ||
+                        (static_cast<uint64_t>(off) % sliceBytes) != 0) {
+                        offsetsOk = false;
+                        break;
+                    }
+                    const uint64_t e = static_cast<uint64_t>(off) / sliceBytes;
+                    if (e >= totalSlices) {
+                        offsetsOk = false;
+                        break;
+                    }
+                    eids[s] = static_cast<int>(e);
+                }
+                if (offsetsOk) {
+                    ent.lastUse = ++streamClock_;
+                    bool anyMiss = false;
+                    for (uint32_t s = 0; s < nSlices; ++s) {
+                        const uint32_t eid = static_cast<uint32_t>(eids[s]);
+                        if (!(ent.valid[eid >> 6u] &
+                              (1ull << (eid & 63u)))) {
+                            anyMiss = true;
+                            break;
+                        }
+                    }
+                    if (anyMiss) {
+                        const uint64_t wBytes = sliceBytes * nSlices;
+                        if (streamPinWCap_ < wBytes) {
+                            if (streamPinW_) cudaFreeHost(streamPinW_);
+                            streamPinW_ = nullptr;
+                            streamPinWCap_ = 0;
+                            cudaError_t ce = cudaHostAlloc(
+                                    &streamPinW_, wBytes,
+                                    cudaHostAllocDefault);
+                            if (ce != cudaSuccess) {
+                                errMsg = std::string(
+                                                 "gemvGathered: cudaHostAlloc: ") +
+                                         cudaGetErrorString(ce);
+                                return false;
+                            }
+                            streamPinWCap_ = wBytes;
+                        }
+                        for (uint32_t s = 0; s < nSlices; ++s) {
+                            const uint32_t eid =
+                                    static_cast<uint32_t>(eids[s]);
+                            if (ent.valid[eid >> 6u] &
+                                (1ull << (eid & 63u))) {
+                                continue;
+                            }
+                            std::memcpy(static_cast<uint8_t *>(streamPinW_) +
+                                                s * sliceBytes,
+                                        slices[s], sliceBytes);
+                        }
+                        for (uint32_t s = 0; s < nSlices; ++s) {
+                            const uint32_t eid =
+                                    static_cast<uint32_t>(eids[s]);
+                            if (ent.valid[eid >> 6u] &
+                                (1ull << (eid & 63u))) {
+                                continue;
+                            }
+                            uint8_t *dst = static_cast<uint8_t *>(ent.dev) +
+                                           static_cast<uint64_t>(eid) *
+                                                   sliceBytes;
+                            cudaError_t ce = cudaMemcpyAsync(
+                                    dst,
+                                    static_cast<uint8_t *>(streamPinW_) +
+                                            s * sliceBytes,
+                                    sliceBytes, cudaMemcpyHostToDevice,
+                                    g_stream);
+                            if (ce != cudaSuccess) {
+                                errMsg = std::string(
+                                                 "gemvGathered: upload slice: ") +
+                                         cudaGetErrorString(ce);
+                                return false;
+                            }
+                            ent.valid[eid >> 6u] |=
+                                    (1ull << (eid & 63u));
+                        }
+                    }
+                    const uint64_t idxBytes =
+                            static_cast<uint64_t>(nSlices) * sizeof(int);
+                    if (streamRowIdxPinCap_ < idxBytes) {
+                        if (streamRowIdxPin_) cudaFreeHost(streamRowIdxPin_);
+                        streamRowIdxPin_ = nullptr;
+                        streamRowIdxPinCap_ = 0;
+                        cudaError_t ce = cudaHostAlloc(
+                                &streamRowIdxPin_, idxBytes,
+                                cudaHostAllocDefault);
+                        if (ce != cudaSuccess) {
+                            errMsg = std::string(
+                                             "gemvGathered: rowIdx pin: ") +
+                                     cudaGetErrorString(ce);
+                            return false;
+                        }
+                        streamRowIdxPinCap_ = idxBytes;
+                    }
+                    std::memcpy(streamRowIdxPin_, eids.data(), idxBytes);
+                    if (streamRowIdxCap_ < idxBytes) {
+                        if (streamRowIdxDev_) cudaFree(streamRowIdxDev_);
+                        streamRowIdxDev_ = nullptr;
+                        streamRowIdxCap_ = 0;
+                        cudaError_t ce = cudaMalloc(&streamRowIdxDev_, idxBytes);
+                        if (ce != cudaSuccess) {
+                            errMsg = std::string(
+                                             "gemvGathered: rowIdx cudaMalloc: ") +
+                                     cudaGetErrorString(ce);
+                            return false;
+                        }
+                        streamRowIdxCap_ = idxBytes;
+                    }
+                    cudaError_t ce = cudaMemcpyAsync(
+                            streamRowIdxDev_, streamRowIdxPin_, idxBytes,
+                            cudaMemcpyHostToDevice, g_stream);
+                    if (ce != cudaSuccess) {
+                        errMsg = std::string("gemvGathered: rowIdx upload: ") +
+                                 cudaGetErrorString(ce);
+                        return false;
+                    }
+                    const uint32_t colsPadded = (cols + 511u) & ~511u;
+                    const uint32_t qRanks =
+                            xSliceStrideFloats == 0 ? 1u : nSlices;
+                    const uint64_t qNeed =
+                            ggmlType == kTypeIQ4XS
+                                    ? static_cast<uint64_t>(qRanks) *
+                                              blocksPerRow * kQ8K_STRIDE
+                                    : static_cast<uint64_t>(qRanks) *
+                                              (colsPadded / 32u) * 36ull;
+                    if (streamQ81Cap_ < qNeed) {
+                        if (streamQ81_) cudaFree(streamQ81_);
+                        streamQ81_ = nullptr;
+                        streamQ81Cap_ = 0;
+                        cudaError_t ce = cudaMalloc(&streamQ81_, qNeed);
+                        if (ce != cudaSuccess) {
+                            errMsg = std::string(
+                                             "gemvGathered: q81 cudaMalloc: ") +
+                                     cudaGetErrorString(ce);
+                            return false;
+                        }
+                        streamQ81Cap_ = qNeed;
+                    }
+                    if (ggmlType == kTypeIQ4XS) {
+                        const uint32_t qStride = static_cast<uint32_t>(
+                                blocksPerRow * kQ8K_STRIDE);
+                        dim3 qgrid(static_cast<uint32_t>(blocksPerRow),
+                                   qRanks);
+                        kQuantizeQ8K_Batch<<<qgrid, 256, 0, g_stream>>>(
+                                static_cast<const float *>(streamX_),
+                                static_cast<uint8_t *>(streamQ81_),
+                                static_cast<uint32_t>(cols), qRanks, qStride);
+                        const uint32_t xStrideBytes =
+                                xSliceStrideFloats == 0 ? 0u : qStride;
+                        dim3 block(32, 8);
+                        dim3 grid((rows + 31u) / 32u);
+                        kQwen4ExpertRowsQ8K4W<kTypeIQ4XS>
+                                <<<grid, block, 0, g_stream>>>(
+                                        static_cast<const uint8_t *>(ent.dev),
+                                        static_cast<const uint8_t *>(streamQ81_),
+                                        streamRowIdxDev_,
+                                        static_cast<float *>(streamO_), rows,
+                                        sliceRows,
+                                        static_cast<uint32_t>(blocksPerRow),
+                                        rowBytes, xStrideBytes);
+                    } else {
+                        gemvLaunchQuantizeQ8F32(streamX_, streamQ81_,
+                                                static_cast<int>(cols),
+                                                static_cast<int>(colsPadded),
+                                                static_cast<int>(qRanks),
+                                                reinterpret_cast<void *>(g_stream));
+                        const int strideColY =
+                                xSliceStrideFloats == 0
+                                        ? 0
+                                        : static_cast<int>(colsPadded / 32u);
+                        if (ggmlType == kTypeQ4K) {
+                            gemvLaunchExpertQ4K(
+                                    ent.dev, streamQ81_, streamO_,
+                                    static_cast<int>(cols),
+                                    static_cast<int>(rows), strideColY,
+                                    streamRowIdxDev_,
+                                    static_cast<int>(sliceRows),
+                                    reinterpret_cast<void *>(g_stream));
+                        } else {
+                            gemvLaunchExpertQ5K(
+                                    ent.dev, streamQ81_, streamO_,
+                                    static_cast<int>(cols),
+                                    static_cast<int>(rows), strideColY,
+                                    streamRowIdxDev_,
+                                    static_cast<int>(sliceRows),
+                                    reinterpret_cast<void *>(g_stream));
+                        }
+                    }
+                    const cudaError_t le = cudaGetLastError();
+                    if (le != cudaSuccess) {
+                        errMsg = std::string("gemvGathered: launch: ") +
+                                 cudaGetErrorString(le);
+                        return false;
+                    }
+                    ce = cudaMemcpyAsync(streamPinO_, streamO_, oBytes,
+                                         cudaMemcpyDeviceToHost, g_stream);
+                    if (ce != cudaSuccess) {
+                        errMsg = std::string("gemvGathered: copy result: ") +
+                                 cudaGetErrorString(ce);
+                        return false;
+                    }
+                    ce = cudaStreamSynchronize(g_stream);
+                    if (ce != cudaSuccess) {
+                        errMsg = std::string("gemvGathered: sync: ") +
+                                 cudaGetErrorString(ce);
+                        return false;
+                    }
+                    std::memcpy(hostOut, streamPinO_, oBytes);
+                    return true;
+                }
+            }
+        }
+
+        // Per-slice cache path (fallback for other quant types, small cards
+        // whose budget cannot hold a whole expert matrix, or non-uniform
+        // slices).  Each slice is cached individually once the expert set is
+        // warm; misses are staged through pinned memory.
+        std::vector<void *> wPtrs(nSlices, nullptr);
+        std::vector<uint64_t> keys(nSlices, 0);
+        bool anyMiss = false;
+        for (uint32_t s = 0; s < nSlices; ++s) {
+            keys[s] = streamCacheKey(slices[s], ggmlType, 0, sliceRows, cols);
+            auto it = streamCache_.find(keys[s]);
+            if (it != streamCache_.end() && it->second.bytes >= sliceBytes) {
+                it->second.lastUse = ++streamClock_;
+                wPtrs[s] = it->second.dev;
+            } else {
+                anyMiss = true;
+            }
+        }
+        if (anyMiss) {
+            const uint64_t wBytes = sliceBytes * nSlices;
+            if (streamPinWCap_ < wBytes) {
+                if (streamPinW_) cudaFreeHost(streamPinW_);
+                streamPinW_ = nullptr;
+                streamPinWCap_ = 0;
+                cudaError_t ce =
+                        cudaHostAlloc(&streamPinW_, wBytes, cudaHostAllocDefault);
+                if (ce != cudaSuccess) {
+                    errMsg = std::string("gemvGathered: cudaHostAlloc: ") +
+                             cudaGetErrorString(ce);
+                    return false;
+                }
+                streamPinWCap_ = wBytes;
+            }
+            for (uint32_t s = 0; s < nSlices; ++s) {
+                if (wPtrs[s] != nullptr) continue;
+                std::memcpy(static_cast<uint8_t *>(streamPinW_) + s * sliceBytes,
+                            slices[s], sliceBytes);
+            }
+            bool needScratch = false;
+            for (uint32_t s = 0; s < nSlices; ++s) {
+                if (wPtrs[s] != nullptr) continue;
+                if (streamCacheBytes_ + sliceBytes <= streamCacheBudget_) {
+                    void *dev = nullptr;
+                    if (cudaMalloc(&dev, sliceBytes) == cudaSuccess) {
+                        cudaError_t ce = cudaMemcpyAsync(
+                                dev,
+                                static_cast<uint8_t *>(streamPinW_) +
+                                        s * sliceBytes,
+                                sliceBytes, cudaMemcpyHostToDevice, g_stream);
+                        if (ce == cudaSuccess) {
+                            streamCache_[keys[s]] = {dev, sliceBytes, ++streamClock_, {}};
+                            streamCacheBytes_ += sliceBytes;
+                            wPtrs[s] = dev;
+                            continue;
+                        }
+                        cudaFree(dev);
+                    }
+                }
+                needScratch = true;
+            }
+            if (needScratch) {
+                if (streamWCap_ < wBytes) {
+                    cudaStreamSynchronize(g_stream);
+                    if (streamW_) cudaFree(streamW_);
+                    streamW_ = nullptr;
+                    streamWCap_ = 0;
+                    cudaError_t ce = cudaMalloc(&streamW_, wBytes);
+                    if (ce != cudaSuccess) {
+                        errMsg = std::string("gemvGathered: cudaMalloc(w): ") +
+                                 cudaGetErrorString(ce);
+                        return false;
+                    }
+                    streamWCap_ = wBytes;
+                }
+                for (uint32_t s = 0; s < nSlices; ++s) {
+                    if (wPtrs[s] != nullptr) continue;
+                    uint8_t *dst = static_cast<uint8_t *>(streamW_) +
+                                   static_cast<uint64_t>(s) * sliceBytes;
+                    cudaError_t ce = cudaMemcpyAsync(
+                            dst,
+                            static_cast<uint8_t *>(streamPinW_) +
+                                    s * sliceBytes,
+                            sliceBytes, cudaMemcpyHostToDevice, g_stream);
+                    if (ce != cudaSuccess) {
+                        errMsg = std::string("gemvGathered: upload w: ") +
+                                 cudaGetErrorString(ce);
+                        return false;
+                    }
+                    wPtrs[s] = dst;
+                }
+            }
+        }
+        for (uint32_t s = 0; s < nSlices; ++s) {
+            const uint64_t xOff =
+                    xSliceStrideFloats == 0
+                            ? 0
+                            : static_cast<uint64_t>(s) * xSliceStrideFloats;
+            launchQGemv(static_cast<int>(ggmlType), wPtrs[s],
+                        static_cast<const float *>(streamX_) + xOff,
+                        static_cast<float *>(streamO_) +
+                                static_cast<uint64_t>(s) * sliceRows,
+                        sliceRows, cols, rowBytes,
+                        static_cast<uint32_t>(blocksPerRow), q8k_, q8kBytes_);
+        }
+        e = cudaMemcpyAsync(streamPinO_, streamO_, oBytes, cudaMemcpyDeviceToHost,
+                            g_stream);
+        if (e != cudaSuccess) {
+            errMsg = std::string("gemvGathered: copy result: ") +
+                     cudaGetErrorString(e);
+            return false;
+        }
+        e = cudaStreamSynchronize(g_stream);
+        if (e != cudaSuccess) {
+            errMsg = std::string("gemvGathered: sync: ") + cudaGetErrorString(e);
+            return false;
+        }
+        std::memcpy(hostOut, streamPinO_, oBytes);
+        return true;
+    }
+
+    bool GPUModel::gemvMulti(const GemvMultiDesc *items, uint32_t count,
+                             const float *hostX, std::string &errMsg) {
+        if (items == nullptr || count == 0 || hostX == nullptr) {
+            errMsg = "gemvMulti: null buffer or empty group";
+            return false;
+        }
+        const uint32_t cols = items[0].cols;
+        if (cols == 0) {
+            errMsg = "gemvMulti: zero cols";
+            return false;
+        }
+        const uint64_t xBytes = static_cast<uint64_t>(cols) * sizeof(float);
+        ensureStreamCacheBudget();
+        if (g_stream == nullptr) cudaStreamCreate(&g_stream);
+
+        std::vector<uint32_t> hitIdx;
+        hitIdx.reserve(count);
+        for (uint32_t i = 0; i < count; ++i) {
+            const GemvMultiDesc &it = items[i];
+            if (it.hostW == nullptr || it.hostOut == nullptr ||
+                it.rows == 0 || it.rowBytes == 0 || it.cols != cols) {
+                errMsg = "gemvMulti: invalid item";
+                return false;
+            }
+            const uint32_t bs = ggmlBlockSize(it.ggmlType);
+            const uint32_t ts = ggmlTypeSize(it.ggmlType);
+            if (bs == 0 || ts == 0) {
+                errMsg = "gemvMulti: unmapped GGML type";
+                return false;
+            }
+            const uint64_t wBytes =
+                    static_cast<uint64_t>(it.rows) * it.rowBytes;
+            const uint64_t key = streamCacheKey(it.hostW, it.ggmlType, 0,
+                                                it.rows, cols);
+            auto cit = streamCache_.find(key);
+            if (cit != streamCache_.end() && cit->second.bytes >= wBytes) {
+                cit->second.lastUse = ++streamClock_;
+                hitIdx.push_back(i);
+            } else {
+                std::string sub;
+                if (!gemvStream(it.ggmlType, it.hostW, it.rowBytes, 0, it.rows,
+                                cols, hostX, it.hostOut, sub)) {
+                    errMsg = std::string("gemvMulti: miss fallback: ") + sub;
+                    return false;
+                }
+            }
+        }
+        if (hitIdx.empty()) return true;
+
+        if (streamPinXCap_ < xBytes) {
+            if (streamPinX_) cudaFreeHost(streamPinX_);
+            streamPinX_ = nullptr;
+            streamPinXCap_ = 0;
+            cudaError_t ce =
+                    cudaHostAlloc(&streamPinX_, xBytes, cudaHostAllocDefault);
+            if (ce != cudaSuccess) {
+                errMsg = std::string("gemvMulti: cudaHostAlloc(x): ") +
+                         cudaGetErrorString(ce);
+                return false;
+            }
+            streamPinXCap_ = xBytes;
+        }
+        std::memcpy(streamPinX_, hostX, xBytes);
+        if (streamXCap_ < xBytes) {
+            if (streamX_) cudaFree(streamX_);
+            streamX_ = nullptr;
+            streamXCap_ = 0;
+            cudaError_t ce = cudaMalloc(&streamX_, xBytes);
+            if (ce != cudaSuccess) {
+                errMsg = std::string("gemvMulti: cudaMalloc(x): ") +
+                         cudaGetErrorString(ce);
+                return false;
+            }
+            streamXCap_ = xBytes;
+        }
+        uint64_t totalRows = 0;
+        for (uint32_t i: hitIdx) totalRows += items[i].rows;
+        const uint64_t oBytes = totalRows * sizeof(float);
+        if (streamOCap_ < oBytes) {
+            if (streamO_) cudaFree(streamO_);
+            streamO_ = nullptr;
+            streamOCap_ = 0;
+            cudaError_t ce = cudaMalloc(&streamO_, oBytes);
+            if (ce != cudaSuccess) {
+                errMsg = std::string("gemvMulti: cudaMalloc(out): ") +
+                         cudaGetErrorString(ce);
+                return false;
+            }
+            streamOCap_ = oBytes;
+        }
+        if (streamPinOCap_ < oBytes) {
+            if (streamPinO_) cudaFreeHost(streamPinO_);
+            streamPinO_ = nullptr;
+            streamPinOCap_ = 0;
+            cudaError_t ce =
+                    cudaHostAlloc(&streamPinO_, oBytes, cudaHostAllocDefault);
+            if (ce != cudaSuccess) {
+                errMsg = std::string("gemvMulti: cudaHostAlloc(out): ") +
+                         cudaGetErrorString(ce);
+                return false;
+            }
+            streamPinOCap_ = oBytes;
+        }
+        cudaError_t ce = cudaMemcpyAsync(streamX_, streamPinX_, xBytes,
+                                         cudaMemcpyHostToDevice, g_stream);
+        if (ce != cudaSuccess) {
+            errMsg = std::string("gemvMulti: upload x: ") +
+                     cudaGetErrorString(ce);
+            return false;
+        }
+
+        const bool int8Avail = int8GemmAvailable();
+        const uint32_t colsPadded = (cols + 511u) & ~511u;
+        const bool anyInt8 =
+                int8Avail &&
+                std::any_of(hitIdx.begin(), hitIdx.end(), [&](uint32_t i) {
+                    const uint32_t t = items[i].ggmlType;
+                    return t == kTypeQ8_0 || t == kTypeQ4K || t == kTypeQ5K;
+                });
+        if (anyInt8) {
+            const uint64_t qNeed =
+                    static_cast<uint64_t>(colsPadded / 32u) * 36ull;
+            if (streamQ81Cap_ < qNeed) {
+                if (streamQ81_) cudaFree(streamQ81_);
+                streamQ81_ = nullptr;
+                streamQ81Cap_ = 0;
+                cudaError_t qe = cudaMalloc(&streamQ81_, qNeed);
+                if (qe != cudaSuccess) {
+                    errMsg = std::string("gemvMulti: cudaMalloc(q81): ") +
+                             cudaGetErrorString(qe);
+                    return false;
+                }
+                streamQ81Cap_ = qNeed;
+            }
+            gemvLaunchQuantizeQ8F32(streamX_, streamQ81_,
+                                    static_cast<int>(cols),
+                                    static_cast<int>(colsPadded), 1,
+                                    reinterpret_cast<void *>(g_stream));
+        }
+        uint64_t outOff = 0;
+        for (uint32_t i: hitIdx) {
+            const GemvMultiDesc &it = items[i];
+            const uint64_t key = streamCacheKey(it.hostW, it.ggmlType, 0,
+                                                it.rows, cols);
+            void *wDev = streamCache_[key].dev;
+            float *outDev = static_cast<float *>(streamO_) + outOff;
+            const bool useInt8 =
+                    int8Avail && (it.ggmlType == kTypeQ8_0 ||
+                                  it.ggmlType == kTypeQ4K ||
+                                  it.ggmlType == kTypeQ5K);
+            if (useInt8) {
+                const int strideY = static_cast<int>(colsPadded / 32u);
+                if (it.ggmlType == kTypeQ8_0) {
+                    gemvLaunchQ80F32Plain(
+                            wDev, streamQ81_, outDev, static_cast<int>(cols),
+                            static_cast<int>(it.rows), strideY,
+                            static_cast<int>(it.rows), 1,
+                            reinterpret_cast<void *>(g_stream));
+                } else if (it.ggmlType == kTypeQ4K) {
+                    gemvLaunchQ4KF32Plain(
+                            wDev, streamQ81_, outDev, static_cast<int>(cols),
+                            static_cast<int>(it.rows), strideY,
+                            static_cast<int>(it.rows), 1,
+                            reinterpret_cast<void *>(g_stream));
+                } else {
+                    gemvLaunchQ5KF32Plain(
+                            wDev, streamQ81_, outDev, static_cast<int>(cols),
+                            static_cast<int>(it.rows), strideY,
+                            static_cast<int>(it.rows), 1,
+                            reinterpret_cast<void *>(g_stream));
+                }
+            } else {
+                const uint32_t bs = ggmlBlockSize(it.ggmlType);
+                const uint64_t bpr =
+                        (static_cast<uint64_t>(cols) + bs - 1) / bs;
+                launchQGemv(static_cast<int>(it.ggmlType), wDev,
+                            static_cast<const float *>(streamX_), outDev,
+                            it.rows, cols, it.rowBytes,
+                            static_cast<uint32_t>(bpr), q8k_, q8kBytes_);
+            }
+            outOff += it.rows;
+        }
+        ce = cudaMemcpyAsync(streamPinO_, streamO_, oBytes,
+                             cudaMemcpyDeviceToHost, g_stream);
+        if (ce != cudaSuccess) {
+            errMsg = std::string("gemvMulti: copy result: ") +
+                     cudaGetErrorString(ce);
+            return false;
+        }
+        ce = cudaStreamSynchronize(g_stream);
+        if (ce != cudaSuccess) {
+            errMsg = std::string("gemvMulti: sync: ") + cudaGetErrorString(ce);
+            return false;
+        }
+        outOff = 0;
+        for (uint32_t i: hitIdx) {
+            const uint64_t rows = items[i].rows;
+            std::memcpy(items[i].hostOut,
+                        streamPinO_ + outOff, rows * sizeof(float));
+            outOff += rows;
+        }
+        return true;
+    }
+
+    bool GPUModel::qwen4MoeDecode(
+            uint32_t gateType, const uint8_t *gateW, uint32_t gateRowBytes,
+            uint32_t gateRows, uint32_t upType, const uint8_t *upW,
+            uint32_t upRowBytes, uint32_t upRows, uint32_t downType,
+            const uint8_t *downW, uint32_t downRowBytes, uint32_t downRows,
+            uint32_t cols, uint32_t ff, uint32_t hidden,
+            const uint32_t *expertIds, uint32_t K, const float *expertWeights,
+            const float *hostX, float *hostOut, std::string &errMsg) {
+        if (gateType != kTypeIQ4XS || upType != kTypeIQ4XS ||
+            downType != kTypeQ4K || gateW == nullptr || upW == nullptr ||
+            downW == nullptr || expertIds == nullptr ||
+            expertWeights == nullptr || hostX == nullptr || hostOut == nullptr ||
+            K == 0 || ff == 0 || hidden == 0 || cols != hidden ||
+            (cols % 256u) != 0u || (ff % 256u) != 0u ||
+            gateRowBytes == 0 || upRowBytes == 0 || downRowBytes == 0) {
+            return false;
+        }
+        const uint32_t totalGateSlices = gateRows / ff;
+        const uint32_t totalDownSlices = downRows / hidden;
+        if (totalGateSlices == 0 || totalDownSlices == 0 ||
+            (gateRows % ff) != 0u || (upRows % ff) != 0u ||
+            (downRows % hidden) != 0u) {
+            return false;
+        }
+        for (uint32_t r = 0; r < K; ++r) {
+            if (expertIds[r] >= totalGateSlices ||
+                expertIds[r] >= totalDownSlices) {
+                return false;
+            }
+        }
+        ensureStreamCacheBudget();
+        if (g_stream == nullptr) {
+            cudaError_t ce = cudaStreamCreate(&g_stream);
+            if (ce != cudaSuccess) {
+                errMsg = std::string("qwen4MoeDecode: stream: ") +
+                         cudaGetErrorString(ce);
+                return false;
+            }
+        }
+        auto resolveFull = [&](const uint8_t *hostW, uint32_t type,
+                               uint32_t totalRows, uint32_t rowBytes,
+                               uint32_t sliceRows,
+                               uint32_t colsIn) -> StreamCacheEntry * {
+            const uint64_t fullBytes =
+                    static_cast<uint64_t>(totalRows) * rowBytes;
+            const uint64_t key =
+                    streamCacheKey(hostW, type, 0, totalRows, colsIn);
+            auto it = streamCache_.find(key);
+            if (it != streamCache_.end() && it->second.bytes >= fullBytes) {
+                it->second.lastUse = ++streamClock_;
+                return &it->second;
+            }
+            if (streamCacheBytes_ + fullBytes > streamCacheBudget_) {
+                return nullptr;
+            }
+            void *dev = nullptr;
+            if (cudaMalloc(&dev, fullBytes) != cudaSuccess) return nullptr;
+            StreamCacheEntry ent;
+            ent.dev = dev;
+            ent.bytes = fullBytes;
+            ent.lastUse = ++streamClock_;
+            const uint32_t totalSlices = totalRows / sliceRows;
+            ent.valid.assign((totalSlices + 63u) / 64u, 0ull);
+            auto ins = streamCache_.emplace(key, std::move(ent));
+            streamCacheBytes_ += fullBytes;
+            return &ins.first->second;
+        };
+        StreamCacheEntry *gEnt =
+                resolveFull(gateW, gateType, gateRows, gateRowBytes, ff, cols);
+        StreamCacheEntry *uEnt =
+                resolveFull(upW, upType, upRows, upRowBytes, ff, cols);
+        StreamCacheEntry *dEnt = resolveFull(downW, downType, downRows,
+                                             downRowBytes, hidden, ff);
+        if (gEnt == nullptr || uEnt == nullptr || dEnt == nullptr) {
+            errMsg = "qwen4MoeDecode: expert matrices do not fit the cache";
+            return false;
+        }
+        const uint64_t gSliceBytes =
+                static_cast<uint64_t>(ff) * gateRowBytes;
+        const uint64_t uSliceBytes = static_cast<uint64_t>(ff) * upRowBytes;
+        const uint64_t dSliceBytes =
+                static_cast<uint64_t>(hidden) * downRowBytes;
+        std::vector<uint8_t> missG(K, 0), missU(K, 0), missD(K, 0);
+        uint64_t missBytes = 0;
+        for (uint32_t r = 0; r < K; ++r) {
+            const uint32_t e = expertIds[r];
+            if (!(gEnt->valid[e >> 6u] & (1ull << (e & 63u)))) {
+                missG[r] = 1;
+                missBytes += gSliceBytes;
+            }
+            if (!(uEnt->valid[e >> 6u] & (1ull << (e & 63u)))) {
+                missU[r] = 1;
+                missBytes += uSliceBytes;
+            }
+            if (!(dEnt->valid[e >> 6u] & (1ull << (e & 63u)))) {
+                missD[r] = 1;
+                missBytes += dSliceBytes;
+            }
+        }
+        if (missBytes > 0) {
+            if (streamPinWCap_ < missBytes) {
+                if (streamPinW_) cudaFreeHost(streamPinW_);
+                streamPinW_ = nullptr;
+                streamPinWCap_ = 0;
+                cudaError_t ce = cudaHostAlloc(&streamPinW_, missBytes,
+                                               cudaHostAllocDefault);
+                if (ce != cudaSuccess) {
+                    errMsg = std::string("qwen4MoeDecode: cudaHostAlloc: ") +
+                             cudaGetErrorString(ce);
+                    return false;
+                }
+                streamPinWCap_ = missBytes;
+            }
+            uint8_t *pin = static_cast<uint8_t *>(streamPinW_);
+            uint64_t off = 0;
+            for (uint32_t r = 0; r < K; ++r) {
+                if (missG[r]) {
+                    const uint32_t e = expertIds[r];
+                    std::memcpy(pin + off,
+                                gateW + static_cast<uint64_t>(e) * ff *
+                                                gateRowBytes,
+                                gSliceBytes);
+                    off += gSliceBytes;
+                }
+            }
+            for (uint32_t r = 0; r < K; ++r) {
+                if (missU[r]) {
+                    const uint32_t e = expertIds[r];
+                    std::memcpy(pin + off,
+                                upW + static_cast<uint64_t>(e) * ff *
+                                                upRowBytes,
+                                uSliceBytes);
+                    off += uSliceBytes;
+                }
+            }
+            for (uint32_t r = 0; r < K; ++r) {
+                if (missD[r]) {
+                    const uint32_t e = expertIds[r];
+                    std::memcpy(pin + off,
+                                downW + static_cast<uint64_t>(e) * hidden *
+                                                downRowBytes,
+                                dSliceBytes);
+                    off += dSliceBytes;
+                }
+            }
+            off = 0;
+            for (uint32_t r = 0; r < K; ++r) {
+                if (missG[r]) {
+                    const uint32_t e = expertIds[r];
+                    uint8_t *dst = static_cast<uint8_t *>(gEnt->dev) +
+                                   static_cast<uint64_t>(e) * gSliceBytes;
+                    cudaError_t ce = cudaMemcpyAsync(
+                            dst, pin + off, gSliceBytes,
+                            cudaMemcpyHostToDevice, g_stream);
+                    if (ce != cudaSuccess) {
+                        errMsg = std::string("qwen4MoeDecode: slice gate: ") +
+                                 cudaGetErrorString(ce);
+                        return false;
+                    }
+                    gEnt->valid[e >> 6u] |= (1ull << (e & 63u));
+                    off += gSliceBytes;
+                }
+            }
+            for (uint32_t r = 0; r < K; ++r) {
+                if (missU[r]) {
+                    const uint32_t e = expertIds[r];
+                    uint8_t *dst = static_cast<uint8_t *>(uEnt->dev) +
+                                   static_cast<uint64_t>(e) * uSliceBytes;
+                    cudaError_t ce = cudaMemcpyAsync(
+                            dst, pin + off, uSliceBytes,
+                            cudaMemcpyHostToDevice, g_stream);
+                    if (ce != cudaSuccess) {
+                        errMsg = std::string("qwen4MoeDecode: slice up: ") +
+                                 cudaGetErrorString(ce);
+                        return false;
+                    }
+                    uEnt->valid[e >> 6u] |= (1ull << (e & 63u));
+                    off += uSliceBytes;
+                }
+            }
+            for (uint32_t r = 0; r < K; ++r) {
+                if (missD[r]) {
+                    const uint32_t e = expertIds[r];
+                    uint8_t *dst = static_cast<uint8_t *>(dEnt->dev) +
+                                   static_cast<uint64_t>(e) * dSliceBytes;
+                    cudaError_t ce = cudaMemcpyAsync(
+                            dst, pin + off, dSliceBytes,
+                            cudaMemcpyHostToDevice, g_stream);
+                    if (ce != cudaSuccess) {
+                        errMsg = std::string("qwen4MoeDecode: slice down: ") +
+                                 cudaGetErrorString(ce);
+                        return false;
+                    }
+                    dEnt->valid[e >> 6u] |= (1ull << (e & 63u));
+                    off += dSliceBytes;
+                }
+            }
+        }
+        auto ensureDev = [&](float *&p, uint64_t &cap,
+                             uint64_t need) -> bool {
+            if (p != nullptr && cap >= need) return true;
+            cudaStreamSynchronize(g_stream);
+            if (p) cudaFree(p);
+            p = nullptr;
+            cap = 0;
+            if (cudaMalloc(&p, need * sizeof(float)) != cudaSuccess) {
+                p = nullptr;
+                return false;
+            }
+            cap = need;
+            return true;
+        };
+        const uint64_t kff = static_cast<uint64_t>(K) * ff;
+        const uint64_t khid = static_cast<uint64_t>(K) * hidden;
+        if (!ensureDev(q4DecGate_, q4DecGateCap_, kff) ||
+            !ensureDev(q4DecUp_, q4DecUpCap_, kff) ||
+            !ensureDev(q4DecAct_, q4DecActCap_, kff) ||
+            !ensureDev(q4DecDown_, q4DecDownCap_, khid) ||
+            !ensureDev(q4DecAcc_, q4DecAccCap_, hidden)) {
+            errMsg = "qwen4MoeDecode: scratch cudaMalloc failed";
+            return false;
+        }
+        if (q4DecAccPinCap_ < hidden) {
+            if (q4DecAccPin_) cudaFreeHost(q4DecAccPin_);
+            q4DecAccPin_ = nullptr;
+            q4DecAccPinCap_ = 0;
+            cudaError_t ce = cudaHostAlloc(
+                    &q4DecAccPin_, hidden * sizeof(float),
+                    cudaHostAllocDefault);
+            if (ce != cudaSuccess) {
+                errMsg = std::string("qwen4MoeDecode: cudaHostAlloc(acc): ") +
+                         cudaGetErrorString(ce);
+                return false;
+            }
+            q4DecAccPinCap_ = hidden;
+        }
+        const uint64_t xBytes = static_cast<uint64_t>(cols) * sizeof(float);
+        if (streamPinXCap_ < xBytes) {
+            if (streamPinX_) cudaFreeHost(streamPinX_);
+            streamPinX_ = nullptr;
+            streamPinXCap_ = 0;
+            cudaError_t ce =
+                    cudaHostAlloc(&streamPinX_, xBytes, cudaHostAllocDefault);
+            if (ce != cudaSuccess) {
+                errMsg = std::string("qwen4MoeDecode: cudaHostAlloc(x): ") +
+                         cudaGetErrorString(ce);
+                return false;
+            }
+            streamPinXCap_ = xBytes;
+        }
+        std::memcpy(streamPinX_, hostX, xBytes);
+        if (streamXCap_ < xBytes) {
+            if (streamX_) cudaFree(streamX_);
+            streamX_ = nullptr;
+            streamXCap_ = 0;
+            cudaError_t ce = cudaMalloc(&streamX_, xBytes);
+            if (ce != cudaSuccess) {
+                errMsg = std::string("qwen4MoeDecode: cudaMalloc(x): ") +
+                         cudaGetErrorString(ce);
+                return false;
+            }
+            streamXCap_ = xBytes;
+        }
+        const uint64_t idxBytes = static_cast<uint64_t>(K) * sizeof(int);
+        if (streamRowIdxPinCap_ < idxBytes) {
+            if (streamRowIdxPin_) cudaFreeHost(streamRowIdxPin_);
+            streamRowIdxPin_ = nullptr;
+            streamRowIdxPinCap_ = 0;
+            cudaError_t ce = cudaHostAlloc(&streamRowIdxPin_, idxBytes,
+                                           cudaHostAllocDefault);
+            if (ce != cudaSuccess) {
+                errMsg = std::string("qwen4MoeDecode: rowIdx pin: ") +
+                         cudaGetErrorString(ce);
+                return false;
+            }
+            streamRowIdxPinCap_ = idxBytes;
+        }
+        std::memcpy(streamRowIdxPin_, expertIds, idxBytes);
+        if (streamRowIdxCap_ < idxBytes) {
+            if (streamRowIdxDev_) cudaFree(streamRowIdxDev_);
+            streamRowIdxDev_ = nullptr;
+            streamRowIdxCap_ = 0;
+            cudaError_t ce = cudaMalloc(&streamRowIdxDev_, idxBytes);
+            if (ce != cudaSuccess) {
+                errMsg = std::string("qwen4MoeDecode: rowIdx cudaMalloc: ") +
+                         cudaGetErrorString(ce);
+                return false;
+            }
+            streamRowIdxCap_ = idxBytes;
+        }
+        const uint64_t wgtBytes = static_cast<uint64_t>(K) * sizeof(float);
+        if (streamMoeWgtPinCap_ < wgtBytes) {
+            if (streamMoeWgtPin_) cudaFreeHost(streamMoeWgtPin_);
+            streamMoeWgtPin_ = nullptr;
+            streamMoeWgtPinCap_ = 0;
+            cudaError_t ce = cudaHostAlloc(&streamMoeWgtPin_, wgtBytes,
+                                           cudaHostAllocDefault);
+            if (ce != cudaSuccess) {
+                errMsg = std::string("qwen4MoeDecode: wgt pin: ") +
+                         cudaGetErrorString(ce);
+                return false;
+            }
+            streamMoeWgtPinCap_ = wgtBytes;
+        }
+        std::memcpy(streamMoeWgtPin_, expertWeights, wgtBytes);
+        if (streamMoeWgtCap_ < wgtBytes) {
+            if (streamMoeWgtDev_) cudaFree(streamMoeWgtDev_);
+            streamMoeWgtDev_ = nullptr;
+            streamMoeWgtCap_ = 0;
+            cudaError_t ce = cudaMalloc(&streamMoeWgtDev_, wgtBytes);
+            if (ce != cudaSuccess) {
+                errMsg = std::string("qwen4MoeDecode: wgt cudaMalloc: ") +
+                         cudaGetErrorString(ce);
+                return false;
+            }
+            streamMoeWgtCap_ = wgtBytes;
+        }
+        const uint32_t gateBs = ggmlBlockSize(gateType);
+        const uint64_t blocksGate =
+                (static_cast<uint64_t>(cols) + gateBs - 1) / gateBs;
+        const uint32_t ffPadded = (ff + 511u) & ~511u;
+        const uint64_t qNeedDown =
+                static_cast<uint64_t>(K) * (ffPadded / 32u) * 36ull;
+        const uint64_t qNeedUp =
+                static_cast<uint64_t>(blocksGate) * kQ8K_STRIDE;
+        const uint64_t qNeed = std::max(qNeedDown, qNeedUp);
+        if (streamQ81Cap_ < qNeed) {
+            if (streamQ81_) cudaFree(streamQ81_);
+            streamQ81_ = nullptr;
+            streamQ81Cap_ = 0;
+            cudaError_t ce = cudaMalloc(&streamQ81_, qNeed);
+            if (ce != cudaSuccess) {
+                errMsg = std::string("qwen4MoeDecode: q scratch: ") +
+                         cudaGetErrorString(ce);
+                return false;
+            }
+            streamQ81Cap_ = qNeed;
+        }
+        cudaError_t ce = cudaMemcpyAsync(streamX_, streamPinX_, xBytes,
+                                         cudaMemcpyHostToDevice, g_stream);
+        if (ce == cudaSuccess) {
+            ce = cudaMemcpyAsync(streamRowIdxDev_, streamRowIdxPin_, idxBytes,
+                                 cudaMemcpyHostToDevice, g_stream);
+        }
+        if (ce == cudaSuccess) {
+            ce = cudaMemcpyAsync(streamMoeWgtDev_, streamMoeWgtPin_, wgtBytes,
+                                 cudaMemcpyHostToDevice, g_stream);
+        }
+        if (ce != cudaSuccess) {
+            errMsg = std::string("qwen4MoeDecode: upload: ") +
+                     cudaGetErrorString(ce);
+            return false;
+        }
+        const uint32_t qStrideUp =
+                static_cast<uint32_t>(blocksGate * kQ8K_STRIDE);
+        dim3 qGrid(static_cast<uint32_t>(blocksGate), 1);
+        kQuantizeQ8K_Batch<<<qGrid, 256, 0, g_stream>>>(
+                static_cast<const float *>(streamX_),
+                static_cast<uint8_t *>(streamQ81_),
+                static_cast<uint32_t>(cols), 1u, qStrideUp);
+        dim3 rowBlock(32, 8);
+        dim3 rowGrid(static_cast<uint32_t>((kff + 31ull) / 32ull));
+        kQwen4ExpertRowsQ8K4W<kTypeIQ4XS><<<rowGrid, rowBlock, 0, g_stream>>>(
+                static_cast<const uint8_t *>(gEnt->dev),
+                static_cast<const uint8_t *>(streamQ81_), streamRowIdxDev_,
+                q4DecGate_, static_cast<uint32_t>(kff), ff,
+                static_cast<uint32_t>(blocksGate), gateRowBytes, 0u);
+        kQwen4ExpertRowsQ8K4W<kTypeIQ4XS><<<rowGrid, rowBlock, 0, g_stream>>>(
+                static_cast<const uint8_t *>(uEnt->dev),
+                static_cast<const uint8_t *>(streamQ81_), streamRowIdxDev_,
+                q4DecUp_, static_cast<uint32_t>(kff), ff,
+                static_cast<uint32_t>(blocksGate), upRowBytes, 0u);
+        const uint32_t swigluBlocks =
+                static_cast<uint32_t>((kff + 255ull) / 256ull);
+        kQwen4DecodeSwiGlu<<<swigluBlocks, 256, 0, g_stream>>>(
+                q4DecGate_, q4DecUp_, q4DecAct_,
+                static_cast<uint32_t>(kff));
+        gemvLaunchQuantizeQ8F32(
+                q4DecAct_, streamQ81_, static_cast<int>(ff),
+                static_cast<int>(ffPadded), static_cast<int>(K),
+                reinterpret_cast<void *>(g_stream));
+        gemvLaunchExpertQ4K(
+                dEnt->dev, streamQ81_, q4DecDown_, static_cast<int>(ff),
+                static_cast<int>(khid), static_cast<int>(ffPadded / 32u),
+                streamRowIdxDev_, static_cast<int>(hidden),
+                reinterpret_cast<void *>(g_stream));
+        const uint32_t accBlocks = (hidden + 255u) / 256u;
+        kQwen4DecodeWeightedSum<<<accBlocks, 256, 0, g_stream>>>(
+                q4DecDown_, streamMoeWgtDev_, q4DecAcc_, K, hidden);
+        const cudaError_t le = cudaGetLastError();
+        if (le != cudaSuccess) {
+            errMsg = std::string("qwen4MoeDecode: launch: ") +
+                     cudaGetErrorString(le);
+            return false;
+        }
+        ce = cudaMemcpyAsync(q4DecAccPin_, q4DecAcc_,
+                             hidden * sizeof(float), cudaMemcpyDeviceToHost,
+                             g_stream);
+        if (ce == cudaSuccess) ce = cudaStreamSynchronize(g_stream);
+        if (ce != cudaSuccess) {
+            errMsg = std::string("qwen4MoeDecode: download: ") +
+                     cudaGetErrorString(ce);
+            return false;
+        }
+        std::memcpy(hostOut, q4DecAccPin_, hidden * sizeof(float));
+        return true;
+    }
+
+}// namespace tinycoder::gpu
+
+#endif// USE_CUDA

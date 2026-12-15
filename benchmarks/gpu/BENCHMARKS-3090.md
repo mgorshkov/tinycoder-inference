@@ -41,28 +41,31 @@ text-gate result for the non-RDC build.
 | [GigaChat3.1-10B-A1.8B `q6_K`](https://huggingface.co/ai-sage/GigaChat3.1-10B-A1.8B-GGUF) | 8.17 GB | resident GPU path (graph off on sm_86; gate+up fused; non-RDC build) | 2 942 | 179.4 | llama.cpp CUDA | **7 128** | **250.7** |
 | [GigaChat3.1-10B-A1.8B `Q4_K_M`](https://huggingface.co/ai-sage/GigaChat3.1-10B-A1.8B-GGUF) | 6.03 GB | — | — | — | llama.cpp CUDA | — | — | — |
 | [NVIDIA-Nemotron-3.5-Bolt-E4B `Q4_K_M`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB) | 5.8 GB | resident GPU path (gemma4) | **4 940** | 113.2 | llama.cpp | 4 140 | **137.3** |
-| [Qwen4-35B-A3B `UD-IQ4_XS` (2-part split), part 1](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf) · [part 2](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf) | 29.8 GB | streamed GPU path (2-part split; device front, GDN recurrence and experts) | **399** | 9.30 | llama.cpp | 278 | **22.2** |
+| [Qwen4-35B-A3B `UD-IQ4_XS` (2-part split), part 1](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf) · [part 2](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf) | 29.8 GB | streamed GPU path (2-part split; device front, GDN recurrence and experts); decode with the whole expert set resident and a fused MoE pass | **396** | **35.6** | llama.cpp | 278 | 22.2 |
 
-Qwen4-35B-A3B (`qwen4exp`) runs through the engine's streamed GPU path: whole
-matrices are resident on the card (7 GiB budget) and the routed experts' row
-slices are staged per call; `TINYCODER_QWEN4_GPU=0` selects the CPU path. The
-row is the 2026-12-14 reporter session's figure for the tree with the front,
-the gated-delta-net recurrence and the routed experts on the device (the row
-was 78 / 8.59 before that work). This repository has not measured it on a
-3090, and the reporter's package carries the row without a per-run spread. The
-same tree is measured on the 2080 Ti:
-[BENCHMARKS-2080TI.md](BENCHMARKS-2080TI.md) (pp512 204.5, tg128 5.1, text gate
-PASS). `n/r` = not run on this card.
+Qwen4-35B-A3B (`qwen4exp`) runs through the engine's streamed GPU path:
+`TINYCODER_QWEN4_GPU=0` selects the CPU path. On a card with more than 12 GiB
+the resident cache budget is the free VRAM less a 2.5 GiB margin, and on a
+3090 that holds every dense matrix and the whole expert set (~20 GiB), so
+decode runs the routed experts as one fused pass on resident weights instead
+of staging expert slices per call. The row is a reporter figure for the tree
+with that decode path (393-396 / 35.6 against 392-398 / 8.95 on the tree
+without it, and 78 / 8.59 before the device front), with the Qwen4 and GigaChat
+text gates passing; the package carries no per-run spread and no session log.
+This repository has not measured it on a 3090. The same tree is measured on
+the 2080 Ti: [BENCHMARKS-2080TI.md](BENCHMARKS-2080TI.md) (pp512 203.5, tg128
+6.0, text gate PASS), where the expert set does not fit and the fused pass is
+not taken. `n/r` = not run on this card.
 
 ## Where TinyCoder is slower
 
 Decode: behind on Bonsai `pq2_0` 70.8 vs 75.3 (−6.0%), `ptq1_0` 70.9 vs 92.5 (−23.4%),
 EXL3 35.8 vs 52.2 (−31.4%), GigaChat 179.4 vs 250.7 (−28.4%), Nemotron 113.2 vs 137.3
-(−17.6%), Qwen4-35B-A3B 9.30 vs 22.2 (−58.1%) and Inkling 60.9 vs 62.0 (−1.8%); ahead on
-Ornith-9B (121.4 vs 118.1, +2.8%), 35B (18.2 vs 18.0, +1.1%) and the five small Qwen rows
-(+14.2% / +20.8% / +7.6% / +0.5% / +2.2%).
+(−17.6%) and Inkling 60.9 vs 62.0 (−1.8%); ahead on Qwen4-35B-A3B (35.6 vs 22.2,
++60.4%, a reporter figure), Ornith-9B (121.4 vs 118.1, +2.8%), 35B (18.2 vs 18.0,
++1.1%) and the five small Qwen rows (+14.2% / +20.8% / +7.6% / +0.5% / +2.2%).
 Prefill: ahead on 1.5B `q2_k` (+3.7%), Inkling (+18.6%), Nemotron (+19.3%) and
-Qwen4-35B-A3B (399 vs 278, +43.5%, a reporter figure); behind on
+Qwen4-35B-A3B (396 vs 278, +42.4%, a reporter figure); behind on
 1.5B `iq3_xxs` (−5.9%), Qwen3.5-4B (−12.0%), 7B `iq2_s` (−1.0%), 7B `iq3_xxs` (−12.7%),
 Ornith-9B (−1.8%), 35B (−38.6%), PrismML on Bonsai
 (−13.2% / −17.2%), exllamav3 on EXL3 (−19.7%) and llama.cpp CUDA on GigaChat (−58.7%).

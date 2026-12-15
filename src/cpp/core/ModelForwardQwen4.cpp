@@ -324,9 +324,41 @@ namespace tinycoder {
             dumpF32((std::string("mix_mix-") + tag).c_str(), mixv, H);
         };
 
+        // GPU-path diagnostics and strictness.  The CPU path is no longer a
+        // silent fallback: a device failure refuses the forward unless
+        // TINYCODER_QWEN4_GPU_FALLBACK=1.  TINYCODER_QWEN4_GPU_PROF=1 prints
+        // per-call device GEMV cost.
+        const bool gpuProf = std::getenv("TINYCODER_QWEN4_GPU_PROF") != nullptr;
+        const char *fbEnv = std::getenv("TINYCODER_QWEN4_GPU_FALLBACK");
+        // Read only by the device GEMV helpers, which exist under USE_CUDA.
+        [[maybe_unused]] const bool gpuFallback = fbEnv != nullptr && fbEnv[0] != '0';
+        double gpuMsTotal = 0.0;
+        double gpuMsStream = 0.0;
+        double gpuMsGathered = 0.0;
+        uint64_t gpuCalls = 0;
+        uint64_t gpuStreamCalls = 0;
+        uint64_t gpuGatheredCalls = 0;
+        double gpuMsMoeDecode = 0.0;
+        uint64_t gpuMoeDecodeCalls = 0;
+        // Layer-major prefill breakdown (TINYCODER_QWEN4_GPU_PROF=1): the
+        // per-token front, the router+CSR, the grouped expert GEMMs, the shared
+        // expert, and the final combine.
+        double bgMsFront = 0.0, bgMsRoute = 0.0, bgMsGemm = 0.0, bgMsShexp = 0.0,
+               bgMsCombine = 0.0;
+        // Front sub-parts: PLE block, the gated-delta-net recurrence, and the
+        // full-attention score loop -- the O(headV^2) and O(seqLen) CPU work.
+        double fPleMs = 0.0, fGdnRecMs = 0.0, fAttnLoopMs = 0.0;
+        double dHcMixWallMs = 0.0, dHcMixGpuMs = 0.0;
+        double dMoeWallMs = 0.0, dMoeGpuMs = 0.0;
+        double dHeadWallMs = 0.0, dHeadGpuMs = 0.0;
+        uint64_t bgGemmCalls = 0;
+        bool gpuFailed = false;
+
         auto hcMix = [&](const float *x, const tinycoder::Array<float> &normW,
                          const QuantizedMatrix &down, const QuantizedMatrix &up,
                          float *outMix, float *outInject) {
+            const auto profT0 = std::chrono::steady_clock::now();
+            const double profG0 = gpuMsTotal + gpuMsGathered;
             // Per-stream RMSNorm with the [n_embd, hc] gamma.
             for (uint32_t s = 0; s < hc; ++s) {
                 qw4StreamNorm(x + static_cast<size_t>(s) * H,
@@ -342,17 +374,24 @@ namespace tinycoder {
             }
             siluSIMD(lo.data(), hcLR);
             mmRows(up, lo.data(), 0, up.rows, hcGate.data());
-            for (uint32_t i = 0; i < H; ++i) {
+            ThreadPool::current().parallelForSlab(0, H, [&](uint32_t i) {
                 float acc = 0.0f;
                 for (uint32_t s = 0; s < hc; ++s) {
                     const size_t idx = static_cast<size_t>(s) * H + i;
                     acc += xn[idx] * qw4Sigmoid(hcGate[idx]);
                 }
                 outMix[i] = acc * invHc;
-            }
+            });
             if (dumpMixTag != nullptr) {
                 dumpMix(dumpMixTag, xn.data(), loInj.data(), hcGate.data(),
                         outMix);
+            }
+            if (gpuProf) {
+                dHcMixWallMs += std::chrono::duration<double, std::milli>(
+                                        std::chrono::steady_clock::now() -
+                                        profT0)
+                                        .count();
+                dHcMixGpuMs += (gpuMsTotal + gpuMsGathered) - profG0;
             }
         };
 
@@ -370,33 +409,12 @@ namespace tinycoder {
             hcCombineInto(res.data(), block, inj);
         };
 
-        // GPU-path diagnostics and strictness.  The CPU path is no longer a
-        // silent fallback: a device failure refuses the forward unless
-        // TINYCODER_QWEN4_GPU_FALLBACK=1.  TINYCODER_QWEN4_GPU_PROF=1 prints
-        // per-call device GEMV cost.
-        const bool gpuProf = std::getenv("TINYCODER_QWEN4_GPU_PROF") != nullptr;
-        const char *fbEnv = std::getenv("TINYCODER_QWEN4_GPU_FALLBACK");
-        // Read only by the device GEMV helpers, which exist under USE_CUDA.
-        [[maybe_unused]] const bool gpuFallback = fbEnv != nullptr && fbEnv[0] != '0';
-        double gpuMsTotal = 0.0;
-        double gpuMsStream = 0.0;
-        uint64_t gpuCalls = 0;
-        uint64_t gpuStreamCalls = 0;
-        // Layer-major prefill breakdown (TINYCODER_QWEN4_GPU_PROF=1): the
-        // per-token front, the router+CSR, the grouped expert GEMMs, the shared
-        // expert, and the final combine.
-        double bgMsFront = 0.0, bgMsRoute = 0.0, bgMsGemm = 0.0, bgMsShexp = 0.0,
-               bgMsCombine = 0.0;
-        // Front sub-parts: PLE block, the gated-delta-net recurrence, and the
-        // full-attention score loop -- the O(headV^2) and O(seqLen) CPU work.
-        double fPleMs = 0.0, fGdnRecMs = 0.0, fAttnLoopMs = 0.0;
-        uint64_t bgGemmCalls = 0;
-        bool gpuFailed = false;
-
         // ---- GPU path selection -------------------------------------------
         // The 30 GB checkpoint cannot be resident on an 11 GB card, so this is
-        // the streamed shape: whole matrices are cached on the device up to a
-        // byte budget (default 7 GiB) and expert row slices are streamed
+        // the streamed shape: whole matrices and MoE expert matrices are
+        // cached on the device up to a byte budget (7 GiB on small cards; on
+        // >= 24 GiB cards the free VRAM minus headroom, which holds every
+        // dense and expert matrix) and uncached expert row slices stream
         // through scratch.  Activations, routing and control stay here.
         bool useGpu = false;
 #ifdef USE_CUDA
@@ -475,6 +493,65 @@ namespace tinycoder {
         };
         auto mm = [&](const QuantizedMatrix &m, const float *x, float *out) {
             mmRows(m, x, 0, m.rows, out);
+        };
+        // Several whole matrices sharing one activation (decode qwen4exp):
+        // one upload, one activation quantize, one download and sync.
+        auto mmMulti = [&](const float *x,
+                           std::initializer_list<std::pair<const QuantizedMatrix *, float *>> mats) {
+#ifdef USE_CUDA
+            if (useGpu) {
+                std::vector<gpu::GPUModel::GemvMultiDesc> descs;
+                bool okAll = true;
+                for (const auto &p: mats) {
+                    const QuantizedMatrix &m = *p.first;
+                    if (m.empty()) {
+                        okAll = false;
+                        break;
+                    }
+                    const uint32_t bs = ggmlBlockSize(m.type);
+                    const uint32_t ts = ggmlTypeSize(m.type);
+                    if (bs == 0 || ts == 0) {
+                        okAll = false;
+                        break;
+                    }
+                    const uint64_t bpr =
+                            (static_cast<uint64_t>(m.cols) + bs - 1) / bs;
+                    gpu::GPUModel::GemvMultiDesc d;
+                    d.ggmlType = m.type;
+                    d.hostW = m.data.data();
+                    d.rowBytes = static_cast<uint32_t>(bpr * ts);
+                    d.rows = m.rows;
+                    d.cols = m.cols;
+                    d.hostOut = p.second;
+                    descs.push_back(d);
+                }
+                if (okAll && !descs.empty()) {
+                    std::string gerr;
+                    const auto t0 = std::chrono::steady_clock::now();
+                    const bool ok = qwen4GpuModel()->gemvMulti(
+                            descs.data(), static_cast<uint32_t>(descs.size()),
+                            x, gerr);
+                    if (gpuProf) {
+                        gpuMsTotal += std::chrono::duration<double, std::milli>(
+                                              std::chrono::steady_clock::now() -
+                                              t0)
+                                              .count();
+                        ++gpuCalls;
+                    }
+                    if (ok) return;
+                    static bool reportedM = false;
+                    if (!reportedM) {
+                        reportedM = true;
+                        std::fprintf(stderr, "[qwen4] gemvMulti failed: %s\n",
+                                     gerr.c_str());
+                    }
+                }
+            }
+#endif
+            for (const auto &p: mats) {
+                const QuantizedMatrix &m = *p.first;
+                if (!m.empty()) mmRows(m, x, 0, m.rows, p.second);
+            }
         };
 
         // The batched layer-major prefill that calls bmm is device-only, so the
@@ -593,15 +670,105 @@ namespace tinycoder {
         std::vector<float> moeUpAll(static_cast<size_t>(c.expertUsedCount) *
                                             c.expertFeedForwardLength,
                                     0.0f);
+        std::vector<float> moeDownAll(static_cast<size_t>(c.expertUsedCount) * H,
+                                      0.0f);
         std::vector<const uint8_t *> moeGateSlices(c.expertUsedCount, nullptr);
         std::vector<const uint8_t *> moeUpSlices(c.expertUsedCount, nullptr);
+        std::vector<const uint8_t *> moeDownSlices(c.expertUsedCount, nullptr);
+        std::vector<uint32_t> moeExpertIds(c.expertUsedCount, 0);
+        std::vector<float> moeExpertW(c.expertUsedCount, 0.0f);
+        auto qw4RowBytes = [](const QuantizedMatrix &m) -> uint32_t {
+            const uint32_t bs = ggmlBlockSize(m.type);
+            const uint32_t ts = ggmlTypeSize(m.type);
+            const uint64_t bpr =
+                    (static_cast<uint64_t>(m.cols) + bs - 1) / bs;
+            return static_cast<uint32_t>(bpr * ts);
+        };
 
         auto moeFfn = [&](const LayerWeights &lw, const float *x, float *out) {
+            const auto profT0 = std::chrono::steady_clock::now();
+            const double profG0 =
+                    gpuMsTotal + gpuMsGathered + gpuMsMoeDecode;
             const uint32_t E = c.expertCount;
             const uint32_t K = c.expertUsedCount;
             const uint32_t FF = c.expertFeedForwardLength;
 
-            mm(lw.ffnGateInpMoe, x, moeLogits.data());
+            const bool haveShexp = !lw.ffnGateShexp.empty() &&
+                                   !lw.ffnUpShexp.empty() &&
+                                   !lw.ffnDownShexp.empty();
+            float shexpGateInp = 0.0f;
+            if (haveShexp) {
+                std::vector<std::pair<const QuantizedMatrix *, float *>> ms;
+                ms.reserve(4);
+                ms.push_back({&lw.ffnGateInpMoe, moeLogits.data()});
+                if (!lw.ffnGateInpShexp.empty()) {
+                    ms.push_back({&lw.ffnGateInpShexp, &shexpGateInp});
+                }
+                ms.push_back({&lw.ffnGateShexp, moeShexpGate.data()});
+                ms.push_back({&lw.ffnUpShexp, moeShexpUp.data()});
+                bool allOk = true;
+#ifdef USE_CUDA
+                if (!useGpu) allOk = false;
+                if (useGpu) {
+                    std::vector<gpu::GPUModel::GemvMultiDesc> descs;
+                    bool okAll = true;
+                    for (const auto &p: ms) {
+                        const QuantizedMatrix &m = *p.first;
+                        if (m.empty()) {
+                            okAll = false;
+                            break;
+                        }
+                        const uint32_t bs = ggmlBlockSize(m.type);
+                        const uint32_t ts = ggmlTypeSize(m.type);
+                        if (bs == 0 || ts == 0) {
+                            okAll = false;
+                            break;
+                        }
+                        const uint64_t bpr =
+                                (static_cast<uint64_t>(m.cols) + bs - 1) / bs;
+                        gpu::GPUModel::GemvMultiDesc d;
+                        d.ggmlType = m.type;
+                        d.hostW = m.data.data();
+                        d.rowBytes = static_cast<uint32_t>(bpr * ts);
+                        d.rows = m.rows;
+                        d.cols = m.cols;
+                        d.hostOut = p.second;
+                        descs.push_back(d);
+                    }
+                    if (okAll && !descs.empty()) {
+                        std::string gerr;
+                        const auto t0 = std::chrono::steady_clock::now();
+                        const bool ok = qwen4GpuModel()->gemvMulti(
+                                descs.data(),
+                                static_cast<uint32_t>(descs.size()), x, gerr);
+                        if (gpuProf) {
+                            gpuMsTotal +=
+                                    std::chrono::duration<double,
+                                                          std::milli>(
+                                            std::chrono::steady_clock::now() -
+                                            t0)
+                                            .count();
+                            ++gpuCalls;
+                        }
+                        if (ok) {
+                            allOk = true;
+                        } else {
+                            allOk = false;
+                        }
+                    }
+                }
+#endif
+                if (!allOk) {
+                    mm(lw.ffnGateInpMoe, x, moeLogits.data());
+                    if (!lw.ffnGateInpShexp.empty()) {
+                        mm(lw.ffnGateInpShexp, x, &shexpGateInp);
+                    }
+                    mm(lw.ffnGateShexp, x, moeShexpGate.data());
+                    mm(lw.ffnUpShexp, x, moeShexpUp.data());
+                }
+            } else {
+                mm(lw.ffnGateInpMoe, x, moeLogits.data());
+            }
             float mx = -std::numeric_limits<float>::infinity();
             for (uint32_t e = 0; e < E; ++e) mx = std::max(mx, moeLogits[e]);
             double sum = 0.0;
@@ -623,80 +790,190 @@ namespace tinycoder {
                     1.0 / std::max(wsum, 6.103515625e-05));
 
             std::fill(moeAcc.begin(), moeAcc.end(), 0.0f);
-            // Declared outside USE_CUDA because the per-expert loop below reads
-            // it; a CPU-only build has no gathered path and takes the fallback.
-            bool gathered = false;
+            bool expertsFused = false;
 #ifdef USE_CUDA
-            if (useGpu && lw.ffnGateExps.type == lw.ffnUpExps.type) {
-                const uint32_t gbs = ggmlBlockSize(lw.ffnGateExps.type);
-                const uint64_t gbpr =
-                        (static_cast<uint64_t>(lw.ffnGateExps.cols) + gbs - 1) / gbs;
-                const uint32_t rowBytes =
-                        static_cast<uint32_t>(gbpr * ggmlTypeSize(lw.ffnGateExps.type));
+            if (useGpu && !lw.ffnGateExps.empty() &&
+                !lw.ffnUpExps.empty() && !lw.ffnDownExpsMoe.empty()) {
                 for (uint32_t r = 0; r < K; ++r) {
-                    const uint32_t e = moeScored[r].second;
-                    moeGateSlices[r] = lw.ffnGateExps.data.data() +
-                                       static_cast<size_t>(e) * FF * rowBytes;
-                    moeUpSlices[r] = lw.ffnUpExps.data.data() +
-                                     static_cast<size_t>(e) * FF * rowBytes;
+                    moeExpertIds[r] = moeScored[r].second;
+                    moeExpertW[r] = moeScored[r].first * invW;
                 }
-                std::string gerr;
-                gathered = qwen4GpuModel()->gemvGathered(
-                                   lw.ffnGateExps.type, moeGateSlices.data(), FF, K,
-                                   rowBytes, lw.ffnGateExps.cols, x,
-                                   moeGateAll.data(), gerr) &&
-                           qwen4GpuModel()->gemvGathered(
-                                   lw.ffnUpExps.type, moeUpSlices.data(), FF, K,
-                                   rowBytes, lw.ffnUpExps.cols, x,
-                                   moeUpAll.data(), gerr);
-                if (!gathered) {
-                    std::fprintf(stderr,
-                                 "[qwen4] gathered expert GEMV failed, per-expert "
-                                 "fallback: %s\n",
-                                 gerr.c_str());
+                std::string ferr;
+                const auto fT0 = std::chrono::steady_clock::now();
+                expertsFused = qwen4GpuModel()->qwen4MoeDecode(
+                        lw.ffnGateExps.type, lw.ffnGateExps.data.data(),
+                        qw4RowBytes(lw.ffnGateExps), lw.ffnGateExps.rows,
+                        lw.ffnUpExps.type, lw.ffnUpExps.data.data(),
+                        qw4RowBytes(lw.ffnUpExps), lw.ffnUpExps.rows,
+                        lw.ffnDownExpsMoe.type, lw.ffnDownExpsMoe.data.data(),
+                        qw4RowBytes(lw.ffnDownExpsMoe),
+                        lw.ffnDownExpsMoe.rows, H, FF, H, moeExpertIds.data(),
+                        K, moeExpertW.data(), x, moeAcc.data(), ferr);
+                if (gpuProf) {
+                    gpuMsMoeDecode +=
+                            std::chrono::duration<double, std::milli>(
+                                    std::chrono::steady_clock::now() - fT0)
+                                    .count();
+                    ++gpuMoeDecodeCalls;
+                }
+                if (!expertsFused &&
+                    ferr.find("do not fit") == std::string::npos) {
+                    static bool reportedF = false;
+                    if (!reportedF) {
+                        reportedF = true;
+                        std::fprintf(stderr,
+                                     "[qwen4] fused moe decode unavailable: %s\n",
+                                     ferr.c_str());
+                    }
                 }
             }
 #endif
-            for (uint32_t r = 0; r < K; ++r) {
-                const uint32_t e = moeScored[r].second;
-                const float rw = moeScored[r].first * invW;
+            if (!expertsFused) {
+#ifdef USE_CUDA
+                bool gathered = false;
+                if (useGpu && lw.ffnGateExps.type == lw.ffnUpExps.type) {
+                    const uint32_t gbs = ggmlBlockSize(lw.ffnGateExps.type);
+                    const uint64_t gbpr =
+                            (static_cast<uint64_t>(lw.ffnGateExps.cols) + gbs - 1) / gbs;
+                    const uint32_t rowBytes =
+                            static_cast<uint32_t>(gbpr * ggmlTypeSize(lw.ffnGateExps.type));
+                    for (uint32_t r = 0; r < K; ++r) {
+                        const uint32_t e = moeScored[r].second;
+                        moeGateSlices[r] = lw.ffnGateExps.data.data() +
+                                           static_cast<size_t>(e) * FF * rowBytes;
+                        moeUpSlices[r] = lw.ffnUpExps.data.data() +
+                                         static_cast<size_t>(e) * FF * rowBytes;
+                    }
+                    std::string gerr;
+                    const auto gT0 = std::chrono::steady_clock::now();
+                    const bool gateOk = qwen4GpuModel()->gemvGathered(
+                            lw.ffnGateExps.type, moeGateSlices.data(), FF, K,
+                            rowBytes, lw.ffnGateExps.cols, x, moeGateAll.data(),
+                            gerr, 0, lw.ffnGateExps.data.data(),
+                            lw.ffnGateExps.rows);
+                    if (gpuProf) {
+                        gpuMsGathered += std::chrono::duration<double, std::milli>(
+                                                 std::chrono::steady_clock::now() -
+                                                 gT0)
+                                                 .count();
+                        ++gpuGatheredCalls;
+                    }
+                    const auto gT1 = std::chrono::steady_clock::now();
+                    const bool upOk = gateOk &&
+                                      qwen4GpuModel()->gemvGathered(
+                                              lw.ffnUpExps.type,
+                                              moeUpSlices.data(), FF, K, rowBytes,
+                                              lw.ffnUpExps.cols, x,
+                                              moeUpAll.data(), gerr, 0,
+                                              lw.ffnUpExps.data.data(),
+                                              lw.ffnUpExps.rows);
+                    if (gpuProf && gateOk) {
+                        gpuMsGathered += std::chrono::duration<double, std::milli>(
+                                                 std::chrono::steady_clock::now() -
+                                                 gT1)
+                                                 .count();
+                        ++gpuGatheredCalls;
+                    }
+                    gathered = gateOk && upOk;
+                    if (!gathered) {
+                        std::fprintf(stderr,
+                                     "[qwen4] gathered expert GEMV failed, per-expert "
+                                     "fallback: %s\n",
+                                     gerr.c_str());
+                    }
+                }
+#endif
+                bool downGathered = false;
+#ifdef USE_CUDA
                 if (gathered) {
-                    std::memcpy(moeGate.data(),
-                                moeGateAll.data() + static_cast<size_t>(r) * FF,
-                                FF * sizeof(float));
-                    std::memcpy(moeUp.data(),
-                                moeUpAll.data() + static_cast<size_t>(r) * FF,
-                                FF * sizeof(float));
-                } else {
-                    mmRows(lw.ffnGateExps, x, e * FF, FF, moeGate.data());
-                    mmRows(lw.ffnUpExps, x, e * FF, FF, moeUp.data());
+                    const uint32_t dbs = ggmlBlockSize(lw.ffnDownExpsMoe.type);
+                    const uint64_t dbpr =
+                            (static_cast<uint64_t>(lw.ffnDownExpsMoe.cols) + dbs - 1) /
+                            dbs;
+                    const uint32_t downRowBytes = static_cast<uint32_t>(
+                            dbpr * ggmlTypeSize(lw.ffnDownExpsMoe.type));
+                    for (uint32_t r = 0; r < K; ++r) {
+                        const uint32_t e = moeScored[r].second;
+                        moeDownSlices[r] = lw.ffnDownExpsMoe.data.data() +
+                                           static_cast<size_t>(e) * H * downRowBytes;
+                        float *gRow = moeGateAll.data() + static_cast<size_t>(r) * FF;
+                        const float *uRow =
+                                moeUpAll.data() + static_cast<size_t>(r) * FF;
+                        for (uint32_t i = 0; i < FF; ++i) {
+                            const float g = gRow[i];
+                            gRow[i] = (g / (1.0f + std::exp(-g))) * uRow[i];
+                        }
+                    }
+                    std::string dgerr;
+                    const auto dT0 = std::chrono::steady_clock::now();
+                    downGathered = qwen4GpuModel()->gemvGathered(
+                            lw.ffnDownExpsMoe.type, moeDownSlices.data(), H, K,
+                            downRowBytes, lw.ffnDownExpsMoe.cols,
+                            moeGateAll.data(), moeDownAll.data(), dgerr, FF,
+                            lw.ffnDownExpsMoe.data.data(),
+                            lw.ffnDownExpsMoe.rows);
+                    if (gpuProf) {
+                        gpuMsGathered += std::chrono::duration<double, std::milli>(
+                                                 std::chrono::steady_clock::now() -
+                                                 dT0)
+                                                 .count();
+                        ++gpuGatheredCalls;
+                    }
+                    if (!downGathered) {
+                        std::fprintf(stderr,
+                                     "[qwen4] gathered expert down GEMV failed, "
+                                     "per-expert fallback: %s\n",
+                                     dgerr.c_str());
+                    }
                 }
-                for (uint32_t i = 0; i < FF; ++i) {
-                    const float g = moeGate[i];
-                    moeGate[i] = (g / (1.0f + std::exp(-g))) * moeUp[i];
+#endif
+                for (uint32_t r = 0; r < K; ++r) {
+                    const uint32_t e = moeScored[r].second;
+                    const float rw = moeScored[r].first * invW;
+                    if (downGathered) {
+                        const float *d =
+                                moeDownAll.data() + static_cast<size_t>(r) * H;
+                        for (uint32_t i = 0; i < H; ++i) moeAcc[i] += rw * d[i];
+                        continue;
+                    }
+                    if (gathered) {
+                        std::memcpy(moeGate.data(),
+                                    moeGateAll.data() + static_cast<size_t>(r) * FF,
+                                    FF * sizeof(float));
+                        std::memcpy(moeUp.data(),
+                                    moeUpAll.data() + static_cast<size_t>(r) * FF,
+                                    FF * sizeof(float));
+                    } else {
+                        mmRows(lw.ffnGateExps, x, e * FF, FF, moeGate.data());
+                        mmRows(lw.ffnUpExps, x, e * FF, FF, moeUp.data());
+                    }
+                    for (uint32_t i = 0; i < FF; ++i) {
+                        const float g = moeGate[i];
+                        moeGate[i] = (g / (1.0f + std::exp(-g))) * moeUp[i];
+                    }
+                    mmRows(lw.ffnDownExpsMoe, moeGate.data(), e * H, H,
+                           moeDown.data());
+                    for (uint32_t i = 0; i < H; ++i) moeAcc[i] += rw * moeDown[i];
                 }
-                mmRows(lw.ffnDownExpsMoe, moeGate.data(), e * H, H,
-                       moeDown.data());
-                for (uint32_t i = 0; i < H; ++i) moeAcc[i] += rw * moeDown[i];
-            }
+            }// !expertsFused
 
-            if (!lw.ffnGateShexp.empty() && !lw.ffnUpShexp.empty() &&
-                !lw.ffnDownShexp.empty()) {
-                float g = 0.0f;
-                if (!lw.ffnGateInpShexp.empty()) {
-                    mm(lw.ffnGateInpShexp, x, &g);
-                }
-                mm(lw.ffnGateShexp, x, moeShexpGate.data());
-                mm(lw.ffnUpShexp, x, moeShexpUp.data());
+            if (haveShexp) {
                 for (uint32_t i = 0; i < c.expertSharedFeedForwardLength; ++i) {
                     const float v = moeShexpGate[i];
                     moeShexpGate[i] = (v / (1.0f + std::exp(-v))) * moeShexpUp[i];
                 }
                 mm(lw.ffnDownShexp, moeShexpGate.data(), moeDown.data());
-                const float sg = 1.0f / (1.0f + std::exp(-g));
+                const float sg = 1.0f / (1.0f + std::exp(-shexpGateInp));
                 for (uint32_t i = 0; i < H; ++i) moeAcc[i] += sg * moeDown[i];
             }
             std::memcpy(out, moeAcc.data(), H * sizeof(float));
+            if (gpuProf) {
+                dMoeWallMs += std::chrono::duration<double, std::milli>(
+                                      std::chrono::steady_clock::now() - profT0)
+                                      .count();
+                dMoeGpuMs +=
+                        (gpuMsTotal + gpuMsGathered + gpuMsMoeDecode) - profG0;
+            }
         };
 
         // ---- PLE n-gram gather -------------------------------------------
@@ -845,9 +1122,10 @@ namespace tinycoder {
             pleEmbedding(static_cast<int64_t>(tc.pos), tc.tok);
             if (qw4Trace) std::fprintf(stderr, "[qw4] PLE emb ok emb0=%f\n", pleEmb[0]);
 
-            mm(w.qwen4PleKey, pleEmb.data(), pleKey.data());
+            mmMulti(pleEmb.data(),
+                    {{&w.qwen4PleKey, pleKey.data()},
+                     {&w.qwen4PleValue, pleValue.data()}});
             if (qw4Trace) std::fprintf(stderr, "[qw4] PLE key ok key0=%f\n", pleKey[0]);
-            mm(w.qwen4PleValue, pleEmb.data(), pleValue.data());
             pleBlockRest(w, tc, pleKey.data(), pleValue.data());
         };
 
@@ -963,9 +1241,10 @@ namespace tinycoder {
                 auto &convState = kvCache_.q35ConvState[layer];
                 auto &gdnState = kvCache_.q35GdnState[layer];
 
-                mm(w.qwen4AttnQKVGate, tc.mix, qkvz.data());
+                mmMulti(tc.mix,
+                        {{&w.qwen4AttnQKVGate, qkvz.data()},
+                         {&w.qwen4SsmBetaAlpha, betaAlpha.data()}});
                 const float *z = qkvz.data() + qkvDim;
-                mm(w.qwen4SsmBetaAlpha, tc.mix, betaAlpha.data());
                 for (uint32_t hv = 0; hv < nVHeads; ++hv) {
                     beta[hv] = qw4Sigmoid(betaAlpha[hv]);
                     const float a = qw4Softplus(
@@ -1090,9 +1369,10 @@ namespace tinycoder {
                 }
             } else {
                 // ---- full attention with the Q+gated projection ----
-                mm(w.attnQ, tc.mix, qg.data());
-                mm(w.attnK, tc.mix, k.data());
-                mm(w.attnV, tc.mix, v.data());
+                mmMulti(tc.mix,
+                        {{&w.attnQ, qg.data()},
+                         {&w.attnK, k.data()},
+                         {&w.attnV, v.data()}});
 
                 for (uint32_t h = 0; h < nHeads; ++h) {
                     const float *qSrc = qg.data() + static_cast<size_t>(h) * 2 * headDim;
@@ -1238,6 +1518,8 @@ namespace tinycoder {
                 }
 
                 // ---- head mixer (its own norm; there is no output_norm) ----
+                const auto headT0 = std::chrono::steady_clock::now();
+                const double headG0 = gpuMsTotal + gpuMsGathered;
                 std::vector<float> headMix(H, 0.0f);
                 hcMix(res.data(), qwen4OutputHcNorm, qwen4OutputHcDown,
                       qwen4OutputHcUp, headMix.data(), nullptr);
@@ -1259,6 +1541,13 @@ namespace tinycoder {
                     }
                 }
 
+                if (gpuProf && tokens.size() == 1) {
+                    dHeadWallMs += std::chrono::duration<double, std::milli>(
+                                           std::chrono::steady_clock::now() -
+                                           headT0)
+                                           .count();
+                    dHeadGpuMs += (gpuMsTotal + gpuMsGathered) - headG0;
+                }
                 // The PLE hash reads the predecessors from this history; appending
                 // per token keeps it aligned with kvCache_.pos + ti inside a
                 // multi-token prefill as well as across decode steps.
@@ -1284,6 +1573,34 @@ namespace tinycoder {
                                                   static_cast<double>(gpuStreamCalls)
                                         : 0.0,
                          gpuMsTotal > 0.0 ? gpuMsStream * 100.0 / gpuMsTotal : 0.0);
+        }
+        if (gpuProf && gpuGatheredCalls > 0) {
+            std::fprintf(stderr,
+                         "[qwen4] gpu gathered: %llu calls in %.1f ms "
+                         "(%.0f us/call)\n",
+                         static_cast<unsigned long long>(gpuGatheredCalls),
+                         gpuMsGathered,
+                         gpuMsGathered * 1000.0 /
+                                 static_cast<double>(gpuGatheredCalls));
+        }
+        if (gpuProf && gpuMoeDecodeCalls > 0) {
+            std::fprintf(stderr,
+                         "[qwen4] gpu moe-decode: %llu calls in %.1f ms "
+                         "(%.0f us/call)\n",
+                         static_cast<unsigned long long>(gpuMoeDecodeCalls),
+                         gpuMsMoeDecode,
+                         gpuMsMoeDecode * 1000.0 /
+                                 static_cast<double>(gpuMoeDecodeCalls));
+        }
+        if (gpuProf && tokens.size() == 1 && gpuCalls > 0) {
+            std::fprintf(stderr,
+                         "[qwen4] decode cpu: ple %.2f ms, gdn-rec %.2f ms, "
+                         "attn-loop %.2f ms, hcmix cpu %.2f (wall %.2f) ms, "
+                         "moe cpu %.2f (wall %.2f) ms, head cpu %.2f ms\n",
+                         fPleMs, fGdnRecMs, fAttnLoopMs,
+                         dHcMixWallMs - dHcMixGpuMs, dHcMixWallMs,
+                         dMoeWallMs - dMoeGpuMs, dMoeWallMs,
+                         dHeadWallMs - dHeadGpuMs);
         }
         if (gpuProf && bgGemmCalls > 0) {
             const double bgSum =
