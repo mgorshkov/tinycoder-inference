@@ -298,10 +298,15 @@ different class of mistake.
 
    | path | top-1 id | top-1 logit | top-5 order |
    |---|---|---|---|
-   | `TINYCODER_EXL3_LT=0` — old exact-order `cublasGemmEx` | 198 | `19.308743`, bit-exact run to run | 198, 1133, 271, 460, 317 |
-   | default — `cublasLt` autotuned (since 2026-11-14) | 198 | `19.3090 +-2e-3` (observed 19.308033 / 19.308840 / 19.309187 / 19.309734) | 198, 1133, 271, 460, 317 |
+   | `TINYCODER_EXL3_INT8=0 TINYCODER_EXL3_LT=0` — old exact-order `cublasGemmEx` | 198 | `19.308748` on a Release build (`19.308743` before the decode affine fold) | 198, 1133, 271, 460, 317 |
+   | `TINYCODER_EXL3_INT8=0` — fp32 GEMV, `cublasLt` autotuned (since 2026-11-14) | 198 | `19.3094 +-2e-3` (observed 19.308033 / 19.308840 / 19.309187 / 19.309734 / 19.309408) | 198, 1133, 271, 460, 317 |
+   | default — int8 DP4A GEMV (`TINYCODER_EXL3_INT8=2`, since 2026-12-15) | 198 | `19.3055 +-3e-3` (observed 19.305504 Release, 19.308319 Debug) | 198, 1133, 271, 460, 317 |
 
-   Both must print `id=198` with that exact ordering. The default path's logit may
+   All three must print `id=198` with that exact ordering. The default path quantises
+   each 128-element activation chunk to int8, so it is **not bit-identical** to the fp32
+   GEMV and its logit sits about 3e-3 below it; that is the quantisation, not the
+   accumulation-order artefact below, and its band is +-3e-3. `TINYCODER_EXL3_INT8=0`
+   restores the fp32 GEMV. The `cublasLt` path's logit may
    move inside +-2e-3 (9e-5 relative over the observed range) because
    `cublasLtMatmulAlgoGetHeuristic` can return a different near-equal candidate in
    a different process, and a different candidate sums k in a different order: it
@@ -311,9 +316,9 @@ different class of mistake.
    Do **not** try to make it bit-exact by pinning the heuristic's `(tile,stages)` —
    `tile=20/stages=0` is returned *twice* per shape with identical attributes and
    35% apart in time (2.538 vs 3.426 ms on k=17408 n=5120), so a first-match pin
-   lands on the slow duplicate. `TINYCODER_EXL3_LT=0` is the escape hatch that
-   reproduces `19.308743` exactly; use it whenever a comparison needs the
-   pre-rebaseline k order, because an exactness check there keeps GEMM-order noise
+   lands on the slow duplicate. `TINYCODER_EXL3_INT8=0 TINYCODER_EXL3_LT=0` is the escape
+   hatch that reproduces `19.308748` on a Release build; use it whenever a comparison
+   needs the pre-rebaseline k order, because an exactness check there keeps GEMM-order noise
    out of a numeric bisect. `TINYCODER_EXL3_LT_DBG=1` prints the candidate chosen
    per shape.
 

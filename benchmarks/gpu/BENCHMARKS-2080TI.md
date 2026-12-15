@@ -26,7 +26,7 @@ with the old and new path in the same binary.
 | [Ornith-1.5-9B `q4_k_m`](https://huggingface.co/bartowski/Ornith-1.5-9B-GGUF/resolve/main/Ornith-1.5-9B-Q4_K_M.gguf) | 5.9 GB | full offload | 2,587.7 tok/s | **85.80 tok/s** | llama.cpp | **2,652.0 tok/s** | 84.2 tok/s |
 | [Ornith-1.5-35B-A3B `q8_0` (native, staged FFNs)](https://huggingface.co/AtomicChat/Ornith-1.5-35B-A3B-GGUF/resolve/main/Ornith-1.5-35B-A3B-Q8_0.gguf) | 34.4 GB | **hybrid** (Q8_0 experts in RAM; per-layer CPU/GPU split) | 140.5 tok/s | **22.50 tok/s** | llama.cpp `-ncmoe 99` | 140.5 tok/s | 21.9 tok/s |
 | [Inkling-2-Mini `iq2_xxs`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/Inkling-2-Mini-UD-IQ2_XXS.gguf) | 8.5 GB | full offload | **1,201.7 tok/s** | **47.98 tok/s** | llama.cpp CUDA (`-ngl 99`, ctx 2048) | 883.6 tok/s | 44.3 tok/s |
-| [Qwen3.8-27B EXL3 `1.60bpw`](https://huggingface.co/turboderp/Qwen3.8-27B-exl3/tree/SC_1.60bpw_H3) | 8.6 GB | full offload | **727.9 tok/s** | **30.10 tok/s** | exllamav3 1.6.6 | 716.8 tok/s | 23.67 tok/s |
+| [Qwen3.8-27B EXL3 `1.60bpw`](https://huggingface.co/turboderp/Qwen3.8-27B-exl3/tree/SC_1.60bpw_H3) | 8.6 GB | full offload | **737.2 tok/s** | **37.85 tok/s** | exllamav3 1.6.6 | 716.8 tok/s | 23.67 tok/s |
 | [GigaChat3.1-10B-A1.8B `q6_K`](https://huggingface.co/ai-sage/GigaChat3.1-10B-A1.8B-GGUF) | 8.17 GB | resident GPU graph (`deepseek2`, opt-in) | **2,508.8 tok/s** | **178.91 tok/s** | llama.cpp CUDA | 2,491.0 tok/s | 174.54 tok/s |
 | [GigaChat3.1-10B-A1.8B `q4_K_M`](https://huggingface.co/ai-sage/GigaChat3.1-10B-A1.8B-GGUF) | 6.03 GB | resident GPU path (typed Q4_K/Q5_0 weights; opt-in, chunk 128) | 1,225.6 tok/s | **197.8 tok/s** | llama.cpp CUDA | **2,647.2 tok/s** | 188.1 tok/s |
 | [NVIDIA-Nemotron-3.5-Bolt-E4B `Q4_K_M`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB) | 5.8 GB | resident GPU path (gemma4) | 2,988.9 tok/s | 96.33 tok/s | llama.cpp CUDA | **5,602.18 tok/s** | **108.35 tok/s** |
@@ -109,8 +109,10 @@ the combine 0.22 s.
 The Qwen3.5-4B row and the re-measured 1.5B / 9B rows were taken on the same reference
 box (driver 595.91.07) with three alternating pairs of `llama-bench -p 512 -n 128 -t 36 -r 1
 -ngl 99` and `tinycoder_bench --n-prompts 512 --n-gen 128 --threads 36`; means over the
-three pairs, spread (max - min)/2. The 27B EXL3 TinyCoder cells were re-checked the same
-way (three serial runs: pp512 725.1 +/- 1.3, tg128 29.79 +/- 0.04) and unchanged.
+three pairs, spread (max - min)/2. The 27B EXL3 TinyCoder cells are three serial runs on the
+default path (pp512 737.2 +/- 2.2, tg128 37.85 +/- 0.05); the decode default is now the int8
+DP4A GEMV (`TINYCODER_EXL3_INT8=2`), which is not bit-identical to the fp32 GEMV that
+`TINYCODER_EXL3_INT8=0` still selects. The exllamav3 column was not re-run in that session.
 
 The Ornith-1.5-35B-A3B row describes **one configuration only**: the hybrid mode in which
 the routed expert FFNs are split per layer between the CPU (streaming the checkpoint's native
@@ -201,8 +203,10 @@ is a floor rather than a best case. These runs are interleaved with the TinyCode
 let clock drift bias the comparison -- measuring each engine in its own pass moved the baseline by
 0.6% prefill and 0.3% decode here, which is larger than the difference being claimed.
 On the interleaved protocol TinyCoder leads both columns: prefill 725.8 against 716.8 (+1.3%,
-spreads 1.2 and 1.6), and decode **29.83 against 23.67 (+26.0%**, spreads 0.06 and 0.07). The decode
-margin is the `mul1` dp4a fold in `exl3GemvV3` (see the EXL3 section of AGENTS.md): the same
+spreads 1.2 and 1.6), and decode **29.83 against 23.67 (+26.0%**, spreads 0.06 and 0.07) on the
+fp32 GEMV. The table's 37.85 is the int8 DP4A GEMV measured in a later session in which
+exllamav3 was not re-run, so it pairs with 23.67 as a reference figure, not an interleaved pair.
+That interleaved margin is the `mul1` dp4a fold in `exl3GemvV3` (see the EXL3 section of AGENTS.md): the same
 arithmetic as one `IMAD` + one `dp4a` + one `HADD2` instead of four byte extracts, three shifts and
 two adds, bit-identical. A repeat session on the same binary measured 30.77 / 23.63, so the
 between-session spread on this row is about 3%, larger than the within-session spread of 0.06.
