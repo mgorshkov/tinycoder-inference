@@ -651,7 +651,7 @@ if(ENABLE_CUDA)
             TINYCODER_CUDA_ARCHS="${TINYCODER_CUDA_ARCHS_TEXT}")
     endif()
     set_target_properties(tinycoder_core PROPERTIES
-        CUDA_SEPARABLE_COMPILATION ON
+        CUDA_SEPARABLE_COMPILATION OFF
     )
     # ---- CUDA runtime + cuBLAS from the toolkit that nvcc actually belongs to ----
     # find_library(cublas) with no hints only works when CUDA came from the

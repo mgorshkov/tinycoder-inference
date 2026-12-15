@@ -28,7 +28,7 @@ with the old and new path in the same binary.
 | [Inkling-2-Mini `iq2_xxs`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/Inkling-2-Mini-UD-IQ2_XXS.gguf) | 8.5 GB | full offload | **1,201.7 tok/s** | **47.98 tok/s** | llama.cpp CUDA (`-ngl 99`, ctx 2048) | 883.6 tok/s | 44.3 tok/s |
 | [Qwen3.8-27B EXL3 `1.60bpw`](https://huggingface.co/turboderp/Qwen3.8-27B-exl3/tree/SC_1.60bpw_H3) | 8.6 GB | full offload | **727.9 tok/s** | **30.10 tok/s** | exllamav3 1.6.6 | 716.8 tok/s | 23.67 tok/s |
 | [GigaChat3.1-10B-A1.8B `q6_K`](https://huggingface.co/ai-sage/GigaChat3.1-10B-A1.8B-GGUF) | 8.17 GB | resident GPU graph (`deepseek2`, opt-in) | **2,508.8 tok/s** | **178.91 tok/s** | llama.cpp CUDA | 2,491.0 tok/s | 174.54 tok/s |
-| [GigaChat3.1-10B-A1.8B `q4_K_M`](https://huggingface.co/ai-sage/GigaChat3.1-10B-A1.8B-GGUF) | 6.03 GB | no GPU path on any card (the resident `deepseek2` path needs Q6_K `attn_v_b` and `attn_output`; here `attn_output` is Q4_K), so the engine runs it on the CPU loop | — | — | llama.cpp CUDA | — | — |
+| [GigaChat3.1-10B-A1.8B `q4_K_M`](https://huggingface.co/ai-sage/GigaChat3.1-10B-A1.8B-GGUF) | 6.03 GB | resident GPU path (typed Q4_K/Q5_0 weights; opt-in, chunk 128) | 1,225.6 tok/s | **197.8 tok/s** | llama.cpp CUDA | **2,647.2 tok/s** | 188.1 tok/s |
 | [NVIDIA-Nemotron-3.5-Bolt-E4B `Q4_K_M`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB) | 5.8 GB | resident GPU path (gemma4) | 2,988.9 tok/s | 96.33 tok/s | llama.cpp CUDA | **5,602.18 tok/s** | **108.35 tok/s** |
 | [Qwen4-35B-A3B `UD-IQ4_XS` (2-part split), part 1](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf) · [part 2](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf) | 29.8 GB | hybrid streamed: layer-major batched prefill (device front, GDN recurrence and experts); decode with dense groups (`gemvMulti`) and a resident expert-slice cache | **203.5** | **6.0** | llama.cpp `-ncmoe 99` | 31.86 | 2.02 |
 
@@ -345,19 +345,42 @@ contributes nothing to the dot.
 The text gate passes on this checkpoint on the GPU path
 (`./scripts/text_gate.sh gigachat` with the resident env -> PASS "Paris").
 
-**GigaChat3.1-10B-A1.8B `q4_K_M` (6.03 GB) has no GPU row, on this card or any
-other.** The engine's resident `deepseek2` path accepts Q6_K for `attn_v_b` and
-`attn_output`, and this checkpoint stores `attn_output` as Q4_K; with
-`TINYCODER_DEEPSEEK2_RESIDENT=1` the resident path refuses it (`prefill needs a
-Q6_K attn_v_b(padded)`) and the forward returns no logits, which the bench
-reports as a refused run. Without that flag the engine runs the checkpoint on
-the CPU loop (`[bench] compute path: CPU`). The table therefore carries the row
-with empty measurement cells, and the measured CPU numbers are in
-[the CPU file](../cpu/BENCHMARKS-2X-XEON-E5-2686-V4.md) (pp16 14.5 / tg1 2.26
-against llama.cpp 5.40 / 1.37, taken while memory placed on NUMA node 0 ran
-about ten times slower than on node 1, which that file describes). The text gate
-passes (`./scripts/text_gate.sh gigachat` -> `gigachat q4_K_M PASS`, answers
-"Paris").
+**GigaChat3.1-10B-A1.8B `q4_K_M` (6.03 GB).** The resident `deepseek2` path
+takes it now: every projection passes its own weight type instead of Q6_K
+(this checkpoint is Q4_K for `attn_q`, `attn_output` and the gate/up experts,
+Q6_K for the down experts and the LM head), and `attn_k_b`, which it stores as
+Q5_0, is re-encoded to Q8_0 once at upload. The row is measured on this card
+under three knobs, all of which are part of the number:
+`TINYCODER_DEEPSEEK2_RESIDENT=1` (opt-in), `TINYCODER_DS2_NOGRAPH=1` (as for
+q6_K), and `TINYCODER_DS2_CHUNK=128`, without which the prefill buffers do not
+fit: the resident set is 10,436 MiB of the 10,820 MiB this card has, and at
+the default chunk the upload ends in `prefill buffer allocation failed` and
+the bench reports a refused run. Protocol as above, three runs -> TinyCoder
+pp512 1,225.6 (spread 1,225.5-1,235.5) / **tg128 197.8** (197.6-198.0) against
+llama.cpp CUDA **2,647.2** / 188.1 (two runs, 2,646.7-2,647.7 / 188.13-188.15).
+It was measured on a Release build with `CUDA_SEPARABLE_COMPILATION` off.
+
+The text gate for this row runs on the GPU path (`./scripts/text_gate.sh
+gigachat` -> `gigachat q4_K_M PASS` with the three knobs set in the script), and
+all four question tests answer on it. Two things about that path are not
+resolved and a reader of the row should know them:
+
+- The CPU loop answers the gate question with `SELECT * FROM cities WHERE
+  name = 'Paris';`, which contains the keyword without answering. Before the
+  gate carried the knobs it passed on that, so a PASS of this row without
+  `TINYCODER_DEEPSEEK2_RESIDENT=1` says nothing about the GPU path.
+- The GPU path and the CPU loop disagree on logits, and the disagreement grows
+  with the prompt. On a 5-token prompt both put the same token first (logit
+  16.82 against 21.83); on a 38-token prompt the top token differs on every
+  one of 8 positions checked, and on a 77-token prompt the top-1 is `Answer`
+  (17.62) against `"\n"` (21.89). Within each path a batched prefill and a
+  token-by-token decode agree on 7 of 8 and 8 of 8 positions, so the batched
+  prefill is not the cause; `TINYCODER_DS2_REFATTN=1` (reference attention)
+  reproduces the GPU numbers exactly, so the prefill attention kernel is not
+  the cause either. Which path is right has not been established: the llama.cpp
+  build used for the baseline has no flag that continues a raw prompt without
+  its chat template, so it could not be used as the arbiter. The throughput
+  row stands as a measurement of this path; the path's numerics are open.
 
 ---
 
