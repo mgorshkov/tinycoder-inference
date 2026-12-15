@@ -60,11 +60,12 @@ MODELS=(
   "/data/models/inkling/inkling-2-mini/Inkling-2-Mini-UD-Q3_K_XL.gguf|Paris|inkling2 q3_k_xl|"
   # GigaChat3.1-10B-A1.8B: deepseek2 (MLA + 64-expert MoE, gating func = sigmoid).
   # The MLA forward is new, so the flag is required until it is load-enabled by
-  # default.
-  "/data/models/gigachat/GigaChat3.1-10B-A1.8B-q6_K.gguf|Paris|gigachat deepseek2|"
-  # Same architecture and shape as q6_K.  Its row is in the CPU table, and its
-  # type mix (Q5_0 attn_k_b, Q4_K attn_v_b) is the one the grouped MLA paths had
-  # to be extended for.
+  # default.  Two checkpoints of it have a benchmark row: q6_K and q4_K_M.
+  "/data/models/gigachat/GigaChat3.1-10B-A1.8B-q6_K.gguf|Paris|gigachat q6_K|"
+  # q4_K_M has no GPU path: the resident deepseek2 path refuses it ("prefill
+  # needs a Q6_K attn_v_b(padded)"), and it accepts Q6_K only for attn_v_b
+  # and attn_output; attn_output on this checkpoint is Q4_K.  The engine runs
+  # it on the CPU loop, which is what this gate tests.
   "/data/models/gigachat/GigaChat3.1-10B-A1.8B-q4_K_M.gguf|Paris|gigachat q4_K_M|"
   # GLM-5.3-Flash (glm5-next, 320B-A18B, 101.8 GB IQ2_XXS). CPU-only path; the
   # gate is slow because the reference loop is scalar. It has a CPU benchmark

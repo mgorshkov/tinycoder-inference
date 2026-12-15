@@ -594,6 +594,9 @@ namespace tinycoder {
                 if (!gpuFallback) return false;
             }
 #endif
+            // CPU-only build: the device path above is compiled out.
+            (void) devX;
+            (void) gerr;
             for (uint32_t i = 0; i < mRows; ++i) {
                 m.matMulVec(xAll + static_cast<size_t>(i) * m.cols,
                             outAll + static_cast<size_t>(i) * m.rows);
@@ -643,6 +646,7 @@ namespace tinycoder {
             (void) devX;
             (void) devOut;
             (void) mRows;
+            (void) gerr;
             return false;
         };
 #endif
@@ -684,7 +688,10 @@ namespace tinycoder {
                     (static_cast<uint64_t>(m.cols) + bs - 1) / bs;
             return static_cast<uint32_t>(bpr * ts);
         };
-
+#ifndef USE_CUDA
+        // Read only by the fused MoE decode call, which exists under USE_CUDA.
+        (void) qw4RowBytes;
+#endif
         auto moeFfn = [&](const LayerWeights &lw, const float *x, float *out) {
             const auto profT0 = std::chrono::steady_clock::now();
             const double profG0 =
@@ -829,8 +836,10 @@ namespace tinycoder {
             }
 #endif
             if (!expertsFused) {
-#ifdef USE_CUDA
+                // Declared outside USE_CUDA: the CPU path reads it below to pick
+                // the per-expert fallback, where it is always false.
                 bool gathered = false;
+#ifdef USE_CUDA
                 if (useGpu && lw.ffnGateExps.type == lw.ffnUpExps.type) {
                     const uint32_t gbs = ggmlBlockSize(lw.ffnGateExps.type);
                     const uint64_t gbpr =
