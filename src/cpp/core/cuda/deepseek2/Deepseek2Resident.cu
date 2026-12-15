@@ -131,408 +131,10 @@ namespace tinycoder::deepseek2gpu {
         // using-directive is enough to call them unqualified here.
         using namespace ::tinycoder::gpu;
 
-        constexpr uint32_t kQ6K = 14;
-
-        // int8Gemm's row tile for the chunk-wide projections.  The prefill's
-        // expert groups are ~chunk*topK/nExp rows (32 at chunk 512) and measure
-        // best at the 32-row tile, while the chunk-wide GEMMs (M = 512) want more;
-        // this is the "more", overridable for A/B.
-        const char *ds2XBig() {
-            static const char *v = [] {
-                const char *e = std::getenv("TINYCODER_DS2_XBIG");
-                return (e != nullptr && std::atoi(e) > 0) ? e : "64";
-            }();
-            return v;
-        }
-        constexpr uint32_t kQ8_0 = 8;
-        constexpr uint32_t kQ4K = 12;
-        constexpr uint32_t kRopeDim = 64;
-        constexpr uint32_t kKvRow = 576;// 512 latent + 64 rope
-
-        bool typeBlock(uint32_t type, uint32_t &elems, uint32_t &bytes) {
-            switch (type) {
-                case kQ6K:
-                    elems = 256;
-                    bytes = 210;
-                    return true;
-                case kQ8_0:
-                    elems = 32;
-                    bytes = 34;
-                    return true;
-                default:
-                    return false;
-            }
-        }
-
-        struct DevLayer {
-            const void *attnQ = nullptr;         // points into attnQCat
-            const void *kvA = nullptr;           // points into attnQCat
-            const void *attnQCat = nullptr;      // [attn_q rows ; kv_a rows], same type/cols
-            const void *gateUpShexpCat = nullptr;// [shexp gate ; shexp up]
-            const void *gateUpDenseCat = nullptr;// [dense gate ; dense up]
-            const void *kB = nullptr;            // fp16, zero-padded to 256 columns
-            const void *vB = nullptr;            // fp16, 512 columns
-            // Raw quantised copies of the same two matrices: the batched prefill
-            // runs them through the grouped GEMV, which decodes Q8_0/Q6_K blocks
-            // itself (the fp16 copies above are the decode path's).
-            const void *kBq = nullptr;
-            const void *vBq = nullptr;
-            uint32_t kBqType = 0, vBqType = 0;
-            const void *vBp = nullptr;   // attn_v_b, rows padded 192 -> 256
-            const void *attnOp = nullptr;// attn_output widened to 32*256 columns
-            const void *attnO = nullptr;
-            const void *gateExps = nullptr;
-            const void *upExps = nullptr;
-            const void *gateUpExpsCat = nullptr;
-            const void *downExps = nullptr;
-            const void *gateShexp = nullptr;
-            const void *upShexp = nullptr;
-            const void *downShexp = nullptr;
-            const void *denseGate = nullptr;
-            const void *denseUp = nullptr;
-            const void *denseDown = nullptr;
-            uint32_t denseDownCols = 0;// 512-aligned width actually uploaded
-            uint32_t denseDownType = 0;// Q4_K after the d71958c requant, not Q6_K
-            const float *router = nullptr;
-            const float *normAttn = nullptr;
-            const float *normFfn = nullptr;
-            const float *normKvA = nullptr;
-            const float *expBias = nullptr;
-            float *kv = nullptr;// [maxPos][576] resident latent cache
-            bool dense = false;
-        };
-
-        struct Resident {
-            bool ready = false;
-            bool failed = false;
-            std::string err;
-
-            // geometry
-            uint32_t H = 0, nLayers = 0, NH = 0, lora = 0, nope = 0, vdim = 0;
-            uint32_t nExp = 0, topK = 0, eFF = 0, vocab = 0, maxPos = 0;
-            uint32_t denseFF = 0;
-            float scale = 0.0f, eps = 1e-6f;
-
-            cudaStream_t stream = nullptr;
-            cudaStream_t cpStream = nullptr;
-            std::vector<void *> owned;
-            std::vector<DevLayer> layers;
-
-            const float *finalNorm = nullptr;
-            const void *lmHead = nullptr;
-            uint32_t lmHeadType = 0;
-            const uint8_t *lmHeadHost = nullptr;// host copy, for the LM-head self-check
-
-            // scratch
-            float *dHidden = nullptr;
-            float *dXn = nullptr;
-            float *dQCat = nullptr;// [q (attnQDim) ; kv_a (576)]
-            float *dQ = nullptr;   // = dQCat (q lives at offset 0)
-            uint8_t *dQ8X = nullptr;
-            uint8_t *dQ8V = nullptr;
-            uint8_t *dQ8Q = nullptr;
-            uint8_t *dQ8E = nullptr;
-            uint8_t *dQ8O = nullptr;
-            uint8_t *dQ8D = nullptr;
-            float *dGu = nullptr;
-            float *dKvA = nullptr;
-            float *dQAbs = nullptr;
-            float *dQPad = nullptr;
-            float *dQVec = nullptr;
-            float *dAttn = nullptr;
-            float *dPartAcc = nullptr;
-            float *dPartL = nullptr;
-            float *dPartM = nullptr;
-            float *dVOut = nullptr;
-            float *dProj = nullptr;
-            float *dRouterLogits = nullptr;
-            int32_t *dIdx = nullptr;
-            float *dW = nullptr;
-            float *dEg = nullptr;
-            float *dEu = nullptr;
-            float *dEd = nullptr;
-            float *dSg = nullptr;
-            float *dSu = nullptr;
-            float *dSd = nullptr;
-            float *dGate = nullptr;
-            float *dUp = nullptr;
-            float *dLogits = nullptr;
-            int32_t *dHeadIdx = nullptr;
-            std::vector<int32_t> headIds;
-            float *dCosT = nullptr;
-            float *dSinT = nullptr;
-            uint32_t *dPos = nullptr;
-            float *dEmb = nullptr;
-            float *pinnedEmb = nullptr;
-
-            // graph
-            // ---- batched prefill state -------------------------------------
-            // Chunk of prompt tokens processed per pass.  256 keeps every
-            // [m][...] buffer under ~150 MB and still amortises a whole layer's
-            // weight read over 256 tokens instead of one.
-            uint32_t chunk = 512;
-            float *dX = nullptr;      // [chunk][H] residual stream
-            float *dXnP = nullptr;    // [chunk][H] normalized
-            float *dQKV = nullptr;    // [chunk][attnQDim + kvRow + pad]
-            float *dQNopeT = nullptr; // [NH][chunk][nope]
-            float *dQAbsT = nullptr;  // [NH][chunk][lora]
-            float *dQVecP = nullptr;  // [chunk][NH][lora+rope]
-            float *dAttnP = nullptr;  // [chunk][NH][lora]
-            float *dAttnT = nullptr;  // [NH][chunk][lora]
-            float *dVOutT = nullptr;  // [NH][chunk][vdim]
-            float *dVOutP = nullptr;  // [chunk][NH*vdim]
-            float *dProjP = nullptr;  // [chunk][H]
-            float *dRouterP = nullptr;// [chunk][nExp]
-            int32_t *dIdxP = nullptr; // [chunk][topK]
-            float *dWP = nullptr;     // [chunk][topK]
-            int32_t *dPairPos = nullptr, *dPairRow = nullptr;
-            int32_t *dCounts = nullptr, *dOff = nullptr, *dCur = nullptr, *dTotal = nullptr;
-            int32_t *dHeadOff = nullptr, *dHeadCnt = nullptr;
-            float *dXg = nullptr;    // [chunk*topK][H]
-            float *dGateP = nullptr; // [chunk*topK][eFF]
-            float *dUpP = nullptr;   // [chunk*topK][eFF]
-            float *dGuExpP = nullptr;// [chunk*topK][2*eFF]
-            float *dActP = nullptr;  // [chunk*topK][eFF]
-            float *dDownP = nullptr; // [chunk*topK][H]
-            float *dGuP = nullptr;   // [chunk][max(2*eFF, 2*denseFF)]
-            float *dEaP = nullptr;   // [chunk][eFF]
-            float *dSdP = nullptr;   // [chunk][H]
-            float *dDenseP = nullptr;// [chunk][denseFF]
-            uint32_t prefillW = 0;   // rows of the q+kv_a concatenation
-            bool fusedNorm = false;  // H == 1536 and the block mapping holds
-            bool graphReady = false;
-            cudaGraph_t graph = nullptr;
-            cudaGraphExec_t exec = nullptr;
-
-            void *alloc(size_t bytes) {
-                void *p = nullptr;
-                if (cudaMalloc(&p, bytes) != cudaSuccess) {
-                    cudaGetLastError();
-                    return nullptr;
-                }
-                owned.push_back(p);
-                return p;
-            }
-            // Upload one host tensor to the device once.  Returns the device
-            // pointer, or nullptr with `err` set.
-            void *up(const void *host, size_t bytes, const char *what) {
-                if (host == nullptr || bytes == 0) return nullptr;
-                void *d = alloc(bytes);
-                if (d == nullptr) {
-                    err = std::string("cudaMalloc(") + what + ", " +
-                          std::to_string(bytes) + " bytes) failed";
-                    return nullptr;
-                }
-                const cudaError_t ce = cudaMemcpyAsync(d, host, bytes,
-                                                       cudaMemcpyHostToDevice, stream);
-                if (ce != cudaSuccess) {
-                    cudaGetLastError();
-                    err = std::string("upload(") + what + "): " + cudaGetErrorString(ce);
-                    return nullptr;
-                }
-                return d;
-            }
-        };
-
-        Resident *g_res = nullptr;
-
-        // The YaRN rope table, ported from ModelForwardDeepseek2.cpp's yarnPair
-        // (rope.scaling.type = yarn, factor 64, original 4096, beta 32/1).  The
-        // blend between interpolated and extrapolated frequencies is what makes
-        // short positions match the reference too, so it is not a long-context
-        // nicety.
-        void buildRopeTable(uint32_t maxPos, float theta, float freqScale,
-                            float corrLow, float corrHigh, std::vector<float> &cosT,
-                            std::vector<float> &sinT) {
-            const uint32_t pairs = kRopeDim / 2u;
-            const float nRot = static_cast<float>(kRopeDim);
-            cosT.assign(static_cast<size_t>(maxPos) * pairs, 1.0f);
-            sinT.assign(static_cast<size_t>(maxPos) * pairs, 0.0f);
-            const char *ropeMode = std::getenv("TINYCODER_MLA_ROPE");
-            for (uint32_t p = 0; p < maxPos; ++p) {
-                for (uint32_t d = 0; d < pairs; ++d) {
-                    const float base = std::pow(theta, -2.0f * static_cast<float>(d) / nRot);
-                    const float thetaExtrap = static_cast<float>(p) * base;
-                    const float thetaInterp = freqScale * thetaExtrap;
-                    const float y = (static_cast<float>(d) - corrLow) /
-                                    std::max(0.001f, corrHigh - corrLow);
-                    const float ramp = 1.0f - std::min(1.0f, std::max(0.0f, y));
-                    float th;
-                    if (ropeMode != nullptr && std::strcmp(ropeMode, "interp") == 0) {
-                        th = thetaInterp;
-                    } else if (ropeMode != nullptr && std::strcmp(ropeMode, "plain") == 0) {
-                        th = thetaExtrap;
-                    } else {
-                        th = thetaInterp * (1.0f - ramp) + thetaExtrap * ramp;
-                    }
-                    cosT[static_cast<size_t>(p) * pairs + d] = std::cos(th);
-                    sinT[static_cast<size_t>(p) * pairs + d] = std::sin(th);
-                }
-            }
-        }
-
-        // Dequantize one 3-D per-head tensor to fp16 on the device, zero-padding
-        // its columns to `padCols` so the vectorized kernel sees whole 256-wide
-        // chunks.  Used for attn_k_b (128 -> 256) and attn_v_b (512, no padding).
-        const void *uploadHeadsF16(Resident &R, const Model::LayerWeights::Mla3d &t,
-                                   uint32_t padCols, const char *what) {
-            const uint64_t elems = static_cast<uint64_t>(t.ne0) * t.ne1 * t.ne2;
-            std::vector<float> f = GGMLDequantize::dequantize(t.type, t.data.data(), elems);
-            if (f.size() != elems) {
-                R.err = std::string("cannot dequantize ") + what;
-                return nullptr;
-            }
-            std::vector<__half> h(static_cast<size_t>(t.ne1) * padCols * t.ne2,
-                                  __float2half(0.0f));
-            for (uint32_t e = 0; e < t.ne2; ++e)
-                for (uint32_t r = 0; r < t.ne1; ++r)
-                    for (uint32_t c = 0; c < t.ne0; ++c)
-                        h[(static_cast<size_t>(e) * t.ne1 + r) * padCols + c] =
-                                __float2half(f[(static_cast<size_t>(e) * t.ne1 + r) * t.ne0 + c]);
-            return R.up(h.data(), h.size() * sizeof(__half), what);
-        }
-
-        // attn_v_b padded from 192 to 256 rows per head with zero Q6_K row blocks,
-        // so the prefill can run it as a 128-row-tile GEMM; the padded rows decode
-        // to zeros, and the paired attn_output copy below ignores them.
-        const void *uploadVBpadded(Resident &R, const Model::LayerWeights::Mla3d &t,
-                                   const char *what) {
-            const uint32_t be = 256, bb = 210, srcRows = t.ne1, dstRows = 256u;
-            if (t.type != kQ6K || t.ne0 % be != 0) {
-                R.err = std::string("prefill needs a Q6_K ") + what;
-                return nullptr;
-            }
-            const size_t rowBytes = static_cast<size_t>(t.ne0 / be) * bb;
-            const size_t srcHead = static_cast<size_t>(srcRows) * rowBytes;
-            const size_t dstHead = static_cast<size_t>(dstRows) * rowBytes;
-            std::vector<uint8_t> out(dstHead * t.ne2, 0);
-            for (uint32_t h = 0; h < t.ne2; ++h)
-                std::memcpy(out.data() + static_cast<size_t>(h) * dstHead,
-                            t.data.data() + static_cast<size_t>(h) * srcHead,
-                            static_cast<size_t>(srcRows) * rowBytes);
-            return R.up(out.data(), out.size(), what);
-        }
-
-        // attn_output widened to the padded per-head width: row (h*256 + r) is the
-        // original row (h*192 + r) for r < 192 and zero for the padding, so the
-        // wider GEMM's input columns line up with the padded attn_v_b output.
-        const void *uploadAttnOPadded(Resident &R, const QuantizedMatrix &wo,
-                                      uint32_t vdim, uint32_t padVdim,
-                                      const char *what) {
-            const uint32_t be = 256, bb = 210;
-            if (wo.type != kQ6K || wo.cols % be != 0) {
-                R.err = std::string("prefill needs a Q6_K ") + what;
-                return nullptr;
-            }
-            const uint32_t heads = wo.rows / vdim;
-            const size_t rowBytes = static_cast<size_t>(wo.cols / be) * bb;
-            const size_t srcRow = rowBytes;
-            std::vector<uint8_t> out(static_cast<size_t>(heads) * padVdim * rowBytes, 0);
-            for (uint32_t h = 0; h < heads; ++h)
-                for (uint32_t r = 0; r < vdim; ++r)
-                    std::memcpy(out.data() + (static_cast<size_t>(h) * padVdim + r) * srcRow,
-                                wo.data.data() +
-                                        (static_cast<size_t>(h) * vdim + r) * srcRow,
-                                srcRow);
-            return R.up(out.data(), out.size(), what);
-        }
-
-        // Zero-pad a 2-D K-quant matrix along its COLUMNS to `padCols` (a multiple
-        // of 256).  The dense ffn_down is 8960 wide, i.e. 17.5 x 512, and both the
-        // int8 GEMM (prefill) and the int8 GEMV (decode) require 512-aligned
-        // columns: the dense kernels carry no partial-tile clamp.  A zero weight
-        // block contributes exactly nothing to the dot, so the result is unchanged.
-        const void *uploadWideColsKQ(Resident &R, const QuantizedMatrix &qm,
-                                     uint32_t padCols, const char *what) {
-            const uint32_t be = 256;
-            const uint32_t bb = qm.type == kQ6K   ? 210u
-                                : qm.type == kQ4K ? 144u
-                                                  : 0u;
-            if (bb == 0 || qm.cols % be != 0 || padCols % be != 0 || padCols < qm.cols) {
-                R.err = std::string("column widening needs an aligned K-quant: ") + what;
-                return nullptr;
-            }
-            const size_t srcRow = static_cast<size_t>(qm.cols / be) * bb;
-            const size_t dstRow = static_cast<size_t>(padCols / be) * bb;
-            std::vector<uint8_t> out(static_cast<size_t>(qm.rows) * dstRow, 0);
-            for (uint32_t r = 0; r < qm.rows; ++r)
-                std::memcpy(out.data() + static_cast<size_t>(r) * dstRow,
-                            qm.data.data() + static_cast<size_t>(r) * srcRow, srcRow);
-            return R.up(out.data(), out.size(), what);
-        }
-
-        // Zero-pad one 3-D per-head tensor to `padCols` columns.  attn_k_b is 128
-        // wide and the int8 expert GEMV wants a 256-wide activation row; a zero
-        // block contributes exactly nothing to the dot, so the result is
-        // unchanged.  Only Q8_0 (32-weight blocks) can be padded from 128 without
-        // splitting a block, which is what this checkpoint stores.
-        const void *uploadPaddedHeads(Resident &R, const Model::LayerWeights::Mla3d &t,
-                                      uint32_t padCols, const char *what) {
-            uint32_t be = 0, bb = 0;
-            if (!typeBlock(t.type, be, bb) || t.type != kQ8_0) {
-                R.err = std::string("resident path needs a Q8_0 ") + what;
-                return nullptr;
-            }
-            if (t.ne0 % be != 0 || padCols % be != 0 || t.ne0 > padCols) {
-                R.err = std::string("cannot pad ") + what;
-                return nullptr;
-            }
-            const uint32_t srcBlocks = t.ne0 / be;
-            const uint32_t dstBlocks = padCols / be;
-            const size_t srcHead = static_cast<size_t>(t.ne1) * srcBlocks * bb;
-            const size_t dstHead = static_cast<size_t>(t.ne1) * dstBlocks * bb;
-            std::vector<uint8_t> padded(dstHead * t.ne2, 0);
-            for (uint32_t h = 0; h < t.ne2; ++h) {
-                for (uint32_t r = 0; r < t.ne1; ++r) {
-                    std::memcpy(padded.data() + static_cast<size_t>(h) * dstHead +
-                                        static_cast<size_t>(r) * dstBlocks * bb,
-                                t.data.data() + static_cast<size_t>(h) * srcHead +
-                                        static_cast<size_t>(r) * srcBlocks * bb,
-                                static_cast<size_t>(srcBlocks) * bb);
-                }
-            }
-            return R.up(padded.data(), padded.size(), what);
-        }
-
-        // One device matrix holding `a` and `b` row blocks back to back, so the
-        // pair costs one GEMV launch instead of two (and one activation read).
-        // Same type and column count is the only requirement, which holds for
-        // every gate/up pair and for attn_q + attn_kv_a in this checkpoint.
-        const void *concat2(Resident &R, const QuantizedMatrix &a, const QuantizedMatrix &b,
-                            const char *what) {
-            if (a.data.empty() || b.data.empty()) return nullptr;
-            if (a.type != b.type || a.cols != b.cols) {
-                R.err = std::string("cannot concatenate ") + what + " (type/cols differ)";
-                return nullptr;
-            }
-            std::vector<uint8_t> buf(a.data.size() + b.data.size());
-            std::memcpy(buf.data(), a.data.data(), a.data.size());
-            std::memcpy(buf.data() + a.data.size(), b.data.data(), b.data.size());
-            return R.up(buf.data(), buf.size(), what);
-        }
-
-        // q and kv_a are one GEMM in the prefill: 6144 + 576 rows are not a whole
-        // 128-row tile (int8Gemm's write-back has no partial-tile clamp), so the
-        // concatenation carries 64 zero rows to reach 6784 = 53*128.  A zero Q6_K
-        // row block has d = 0 and decodes to zeros, so those rows contribute
-        // nothing.  The decode path keeps reading the first 6720 rows.
-        const void *concatQkv(Resident &R, const QuantizedMatrix &q,
-                              const QuantizedMatrix &kv, uint32_t &rowsOut) {
-            const uint32_t be = 256, bb = 210;
-            if (q.type != kQ6K || kv.type != kQ6K || q.cols != kv.cols ||
-                (kv.cols % be) != 0) {
-                R.err = "prefill needs Q6_K attn_q/attn_kv_a with the same width";
-                return nullptr;
-            }
-            const size_t rowBytes = static_cast<size_t>(kv.cols / be) * bb;
-            const uint32_t totalRows = q.rows + kv.rows;
-            const uint32_t padded = (totalRows + 127u) & ~127u;
-            std::vector<uint8_t> buf(static_cast<size_t>(padded) * rowBytes, 0);
-            std::memcpy(buf.data(), q.data.data(), q.data.size());
-            std::memcpy(buf.data() + q.data.size(), kv.data.data(), kv.data.size());
-            rowsOut = padded;
-            return R.up(buf.data(), buf.size(), "attn_q+kv_a(padded)");
-        }
+        // Quant-type constants, the DevLayer / Resident layout and the one-shot
+        // upload helpers, moved to their own file at the 2000-line rule.  The
+        // header opens no namespace: it continues this anonymous namespace.
+#include "Deepseek2ResidentLayout.hpp"
 
         bool build(Resident &R, const Model &m) {
             const ModelConfig &cfg = m.config();
@@ -634,23 +236,32 @@ namespace tinycoder::deepseek2gpu {
                             R.up(a.data(), a.size() * sizeof(float), what));
                 };
                 d.attnQCat = concatQkv(R, w.attnQ, w.mlaKvA, R.prefillW);
+                d.attnQType = w.attnQ.type;
                 d.attnQ = d.attnQCat;
                 d.kvA = d.attnQCat != nullptr
                                 ? static_cast<const uint8_t *>(d.attnQCat) +
                                           w.attnQ.data.size()
                                 : nullptr;
                 d.attnO = mat(w.attnO, "attn_o");
+                d.attnOType = w.attnO.type;
                 d.kB = uploadHeadsF16(R, w.mlaKB, padCols, "attn_k_b");
                 d.vB = uploadHeadsF16(R, w.mlaVB, R.lora, "attn_v_b");
-                d.kBq = R.up(w.mlaKB.data.data(), w.mlaKB.data.size(), "attn_k_b(q)");
+                // Q8_0 in the Q6_K checkpoint, Q5_0 in q4_K_M; the prefill
+                // per-head GEMM runs Q8_0, so a Q5_0 copy is re-encoded once
+                // here and kBqType names the layout actually uploaded.
+                d.kBq = uploadKBqQ8(R, w.mlaKB, "attn_k_b(q)", d.kBqType);
+                if (d.kBq != nullptr && d.kBqType != kQ8_0) {
+                    R.err = "resident path needs a Q8_0 attn_k_b copy";
+                    return false;
+                }
                 d.vBq = R.up(w.mlaVB.data.data(), w.mlaVB.data.size(), "attn_v_b(q)");
-                // Q8_0 for attn_k_b and Q6_K for attn_v_b in this checkpoint; the
-                // grouped GEMV decodes the block layout its type argument names, so
-                // a wrong type reads past the tensor (it corrupts the heap, not
-                // just the numbers).
-                d.kBqType = w.mlaKB.type;
+                // The grouped GEMV decodes the block layout its type argument
+                // names, so a wrong type reads past the tensor (it corrupts the
+                // heap, not just the numbers).  The two checkpoints differ:
+                // Q6_K everywhere vs q4_K_M's mixed Q4_K/Q6_K per projection.
                 d.vBqType = w.mlaVB.type;
                 d.vBp = uploadVBpadded(R, w.mlaVB, "attn_v_b(padded)");
+                d.vBpType = w.mlaVB.type;
 
                 d.router = static_cast<const float *>(R.up(
                         w.ffnGateInp.data.data(), w.ffnGateInp.data.size(), "router"));
@@ -664,8 +275,13 @@ namespace tinycoder::deepseek2gpu {
                     d.normAttn == nullptr || d.normFfn == nullptr ||
                     d.normKvA == nullptr)
                     return false;
+                if (!int8WeightTypeOK(d.attnQType) || !int8WeightTypeOK(d.attnOType)) {
+                    R.err = "resident path: unsupported attn_q/attn_output weight type";
+                    return false;
+                }
                 if (d.dense) {
                     d.gateUpDenseCat = concat2(R, w.ffnGate, w.ffnUp, "ffn_gate+up");
+                    d.gateUpDenseType = w.ffnGate.type;
                     d.denseGate = d.gateUpDenseCat;
                     d.denseUp = d.gateUpDenseCat != nullptr
                                         ? static_cast<const uint8_t *>(d.gateUpDenseCat) +
@@ -681,9 +297,16 @@ namespace tinycoder::deepseek2gpu {
                     d.denseDownType = w.ffnDown.type;
                     if (d.gateUpDenseCat == nullptr || d.denseDown == nullptr)
                         return false;
+                    if (!int8WeightTypeOK(d.gateUpDenseType) ||
+                        !int8WeightTypeOK(d.denseDownType)) {
+                        R.err = "resident path: unsupported dense FFN weight type";
+                        return false;
+                    }
                 } else {
                     d.gateExps = mat(w.ffnGateExps, "ffn_gate_exps");
                     d.upExps = mat(w.ffnUpExps, "ffn_up_exps");
+                    d.gateExpsType = w.ffnGateExps.type;
+                    d.upExpsType = w.ffnUpExps.type;
                     if (w.ffnGateExps.data.size() == w.ffnUpExps.data.size() &&
                         R.nExp > 0 && w.ffnGateExps.data.size() % R.nExp == 0) {
                         const size_t eb = w.ffnGateExps.data.size() / R.nExp;
@@ -697,14 +320,25 @@ namespace tinycoder::deepseek2gpu {
                         d.gateUpExpsCat = R.up(cat.data(), cat.size(), "ffn_gate_up_exps");
                     }
                     d.downExps = mat(w.ffnDownExps, "ffn_down_exps");
+                    d.downExpsType = w.ffnDownExps.type;
                     d.gateUpShexpCat = concat2(R, w.ffnGateShexp, w.ffnUpShexp,
                                                "ffn_gate_shexp+up");
+                    d.gateUpShexpType = w.ffnGateShexp.type;
                     d.downShexp = mat(w.ffnDownShexp, "ffn_down_shexp");
+                    d.downShexpType = w.ffnDownShexp.type;
                     if (d.gateExps == nullptr || d.upExps == nullptr ||
                         d.gateUpExpsCat == nullptr ||
                         d.downExps == nullptr || d.gateUpShexpCat == nullptr ||
                         d.downShexp == nullptr)
                         return false;
+                    if (!int8WeightTypeOK(d.gateExpsType) ||
+                        d.gateExpsType != d.upExpsType ||
+                        !int8WeightTypeOK(d.downExpsType) ||
+                        !int8WeightTypeOK(d.gateUpShexpType) ||
+                        !int8WeightTypeOK(d.downShexpType)) {
+                        R.err = "resident path: unsupported MoE weight type";
+                        return false;
+                    }
                 }
                 d.kv = static_cast<float *>(
                         R.alloc(static_cast<size_t>(R.maxPos) * kKvRow * sizeof(float)));
@@ -965,20 +599,12 @@ namespace tinycoder::deepseek2gpu {
                 const char *e = std::getenv("TINYCODER_DS2_NODE_PAD");
                 return e != nullptr ? std::atoi(e) : 0;
             }();
-            auto gemv = [&](const void *w, const void *q8, float *out, uint32_t rows,
-                            uint32_t cols, const char *what) {
-                if (::tinycoder::gpu::int8GemvQ8(kQ6K, w, q8, out, rows, cols,
-                                                 static_cast<void *>(st)))
-                    return true;
-                std::fprintf(stderr, "[ds2gpu] int8GemvQ8 refused %s rows=%u cols=%u\n",
-                             what, rows, cols);
-                return false;
-            };
-            // The dense ffn_down is Q4_K after the d71958c requant; passing kQ6K
-            // for it makes the kernel stride 210-byte blocks over 144-byte ones and
-            // fault.  Callers that know the type use this entry point.
-            auto gemvTyped = [&](uint32_t type, const void *w, const void *q8, float *out,
-                                 uint32_t rows, uint32_t cols, const char *what) {
+            // Every projection passes its own weight type: q4_K_M mixes Q4_K and
+            // Q6_K (dense ffn_down is Q4_K after the d71958c requant), and
+            // passing kQ6K for a Q4_K matrix strides 210-byte blocks over
+            // 144-byte ones and faults.
+            auto gemv = [&](uint32_t type, const void *w, const void *q8, float *out,
+                            uint32_t rows, uint32_t cols, const char *what) {
                 if (::tinycoder::gpu::int8GemvQ8(type, w, q8, out, rows, cols,
                                                  static_cast<void *>(st)))
                     return true;
@@ -986,15 +612,15 @@ namespace tinycoder::deepseek2gpu {
                              what, type, rows, cols);
                 return false;
             };
-            auto gemvExp = [&](const void *w, const void *q8, float *out,
+            auto gemvExp = [&](uint32_t type, const void *w, const void *q8, float *out,
                                uint32_t rowsPer, uint32_t cols, uint32_t xStride) {
-                if (::tinycoder::gpu::int8GemvExpertQ8(kQ6K, w, q8, out, rowsPer, cols,
+                if (::tinycoder::gpu::int8GemvExpertQ8(type, w, q8, out, rowsPer, cols,
                                                        R.dIdx, R.topK, xStride,
                                                        static_cast<void *>(st)))
                     return true;
                 std::fprintf(stderr,
-                             "[ds2gpu] int8GemvExpertQ8 refused rowsPer=%u cols=%u stride=%u\n",
-                             rowsPer, cols, xStride);
+                             "[ds2gpu] int8GemvExpertQ8 refused type=%u rowsPer=%u cols=%u stride=%u\n",
+                             type, rowsPer, cols, xStride);
                 return false;
             };
             const uint32_t attnQDim = R.NH * (R.nope + kRopeDim);
@@ -1012,7 +638,8 @@ namespace tinycoder::deepseek2gpu {
                     }
                 }
                 if (!skipDense && !skip("q") &&
-                    !gemv(L.attnQCat, R.dQ8X, R.dQCat, attnQDim + R.lora + kRopeDim,
+                    !gemv(L.attnQType, L.attnQCat, R.dQ8X, R.dQCat,
+                          attnQDim + R.lora + kRopeDim,
                           R.H, "attn_q+kv_a")) {
                     return false;
                 }
@@ -1057,7 +684,8 @@ namespace tinycoder::deepseek2gpu {
                     ::tinycoder::gpu::int8GemvQuantize(R.dVOut, R.dQ8O, R.NH * R.vdim,
                                                        1, static_cast<void *>(st));
                     if (!skip("attno") &&
-                        !gemv(L.attnO, R.dQ8O, R.dProj, R.H, R.NH * R.vdim, "attn_o"))
+                        !gemv(L.attnOType, L.attnO, R.dQ8O, R.dProj, R.H,
+                              R.NH * R.vdim, "attn_o"))
                         return false;
                     if (layer == 0 && std::getenv("TINYCODER_DS2_STAGE") != nullptr) {
                         float h[4][8];
@@ -1093,9 +721,11 @@ namespace tinycoder::deepseek2gpu {
                 }
                 if (!L.dense) {
                     if (!skipExp) {
-                        if (!gemvExp(L.gateExps, R.dQ8X, R.dEg, R.eFF, R.H, 0))
+                        if (!gemvExp(L.gateExpsType, L.gateExps, R.dQ8X, R.dEg, R.eFF,
+                                     R.H, 0))
                             return false;
-                        if (!gemvExp(L.upExps, R.dQ8X, R.dEu, R.eFF, R.H, 0))
+                        if (!gemvExp(L.upExpsType, L.upExps, R.dQ8X, R.dEu, R.eFF,
+                                     R.H, 0))
                             return false;
                         if (R.fusedNorm) {
                             const uint32_t total = R.topK * R.eFF;
@@ -1109,13 +739,15 @@ namespace tinycoder::deepseek2gpu {
                                                                R.topK,
                                                                static_cast<void *>(st));
                         }
-                        if (!gemvExp(L.downExps, R.dQ8E, R.dEd, R.H, R.eFF, R.eFF))
+                        if (!gemvExp(L.downExpsType, L.downExps, R.dQ8E, R.dEd, R.H,
+                                     R.eFF, R.eFF))
                             return false;
                     }
                     if (!skipDense && !skip("shexp")) {
                         // [gate ; up] concatenated: one launch, one activation
                         // read, silu over the first eFF rows of the pair.
-                        if (!gemv(L.gateUpShexpCat, R.dQ8X, R.dGu, 2u * R.eFF, R.H,
+                        if (!gemv(L.gateUpShexpType, L.gateUpShexpCat, R.dQ8X, R.dGu,
+                                  2u * R.eFF, R.H,
                                   "shexp gate+up"))
                             return false;
                         if (R.fusedNorm) {
@@ -1128,13 +760,15 @@ namespace tinycoder::deepseek2gpu {
                             ::tinycoder::gpu::int8GemvQuantize(R.dGu, R.dQ8E, R.eFF, 1,
                                                                static_cast<void *>(st));
                         }
-                        if (!gemv(L.downShexp, R.dQ8E, R.dSd, R.H, R.eFF, "shexp down"))
+                        if (!gemv(L.downShexpType, L.downShexp, R.dQ8E, R.dSd, R.H,
+                                  R.eFF, "shexp down"))
                             return false;
                     }
                     kDs2FfnFinish<<<(R.H + 255u) / 256u, 256, 0, st>>>(
                             R.dHidden, R.dEd, R.dW, R.topK, R.dSd, R.H);
                 } else {
-                    if (!gemv(L.gateUpDenseCat, R.dQ8X, R.dGu, 2u * R.denseFF, R.H,
+                    if (!gemv(L.gateUpDenseType, L.gateUpDenseCat, R.dQ8X, R.dGu,
+                              2u * R.denseFF, R.H,
                               "dense gate+up"))
                         return false;
                     if (R.fusedNorm) {
@@ -1147,8 +781,8 @@ namespace tinycoder::deepseek2gpu {
                         ::tinycoder::gpu::int8GemvQuantize(R.dGu, R.dQ8D, R.denseFF, 1,
                                                            static_cast<void *>(st));
                     }
-                    if (!gemvTyped(L.denseDownType, L.denseDown, R.dQ8D, R.dSd, R.H,
-                                   L.denseDownCols, "ffn_down"))
+                    if (!gemv(L.denseDownType, L.denseDown, R.dQ8D, R.dSd, R.H,
+                              L.denseDownCols, "ffn_down"))
                         return false;
                     kAddResidual<<<(R.H + 255u) / 256u, 256, 0, st>>>(R.dHidden, R.dSd, R.H);
                 }
@@ -1189,7 +823,8 @@ namespace tinycoder::deepseek2gpu {
                                                        static_cast<void *>(st));
                 }
             }
-            if (!skipLm && !gemv(R.lmHead, R.dQ8X, R.dLogits, R.vocab, R.H, "lm_head"))
+            if (!skipLm &&
+                !gemv(R.lmHeadType, R.lmHead, R.dQ8X, R.dLogits, R.vocab, R.H, "lm_head"))
                 return false;
             // TINYCODER_DS2_LMCHECK=1: recompute the head on the host for the top
             // few rows and compare with what the device produced.  Isolates the
@@ -1383,8 +1018,9 @@ namespace tinycoder::deepseek2gpu {
                 kRMSNormRow<<<1, 256, 256 * sizeof(float), st>>>(
                         R.dX + static_cast<size_t>(lastChunkM - 1) * R.H, R.dXn,
                         R.finalNorm, R.H, 1, R.eps);
-                if (!::tinycoder::gpu::int8Gemv(kQ6K, R.lmHead, R.dXn, R.dLogits, 1,
-                                                R.vocab, R.H, static_cast<void *>(st))) {
+                if (!::tinycoder::gpu::int8Gemv(R.lmHeadType, R.lmHead, R.dXn, R.dLogits,
+                                                1, R.vocab, R.H,
+                                                static_cast<void *>(st))) {
                     if (outErr != nullptr) *outErr = "lm head refused";
                     return -1;
                 }
@@ -1410,20 +1046,11 @@ namespace tinycoder::deepseek2gpu {
             const uint32_t headStride = R.nope + kRopeDim;
             const uint32_t pairs = m * R.topK;
             const uint32_t blocksPerRow = H / 256u;
-            auto gemm = [&](const void *w, const float *x, float *out, uint32_t rows,
-                            uint32_t cols, const char *what) {
-                if (::tinycoder::gpu::int8Gemm(kQ6K, w, x, out, m, rows, cols,
-                                               cols / 256u, static_cast<void *>(st)))
-                    return true;
-                std::fprintf(stderr,
-                             "[ds2pre] int8Gemm refused %s rows=%u cols=%u m=%u\n", what,
-                             rows, cols, m);
-                return false;
-            };
-            // Typed entry point: the dense ffn_down is Q4_K after the d71958c
-            // requant, and it is column-widened, so its width differs from denseFF.
-            auto gemmTyped = [&](uint32_t type, const void *w, const float *x, float *out,
-                                 uint32_t rows, uint32_t cols, const char *what) {
+            // Every projection passes its own weight type (q4_K_M mixes Q4_K and
+            // Q6_K; the dense ffn_down is also column-widened, so its `cols` is
+            // L.denseDownCols rather than denseFF).
+            auto gemm = [&](uint32_t type, const void *w, const float *x, float *out,
+                            uint32_t rows, uint32_t cols, const char *what) {
                 if (::tinycoder::gpu::int8Gemm(type, w, x, out, m, rows, cols,
                                                cols / 256u, static_cast<void *>(st)))
                     return true;
@@ -1481,8 +1108,9 @@ namespace tinycoder::deepseek2gpu {
                 kRMSNormRow<<<m, 256, 256 * sizeof(float), st>>>(R.dX, R.dXnP, L.normAttn,
                                                                  H, m, R.eps);
                 // q (6144) and kv_a (576) in one GEMM, plus 64 zero rows.
-                if (!psk("pq") && !gemm(L.attnQCat, R.dXnP, R.dQKV, R.prefillW, H,
-                                        "attn_q+kv_a"))
+                if (!psk("pq") &&
+                    !gemm(L.attnQType, L.attnQCat, R.dXnP, R.dQKV, R.prefillW, H,
+                          "attn_q+kv_a"))
                     return false;
                 kDs2eKvRows<<<m, 256, 256 * sizeof(float), st>>>(
                         R.dQKV + R.NH * headStride, R.prefillW, L.normKvA, L.kv, kKvRow,
@@ -1509,7 +1137,8 @@ namespace tinycoder::deepseek2gpu {
                     const size_t kbHead = static_cast<size_t>(lora) * (R.nope / 32u) * 34u;
                     for (uint32_t h = 0; h < NH && !psk("pkb"); ++h) {
                         if (!::tinycoder::gpu::int8Gemm(
-                                    kQ8_0, static_cast<const uint8_t *>(L.kBq) + h * kbHead,
+                                    L.kBqType,
+                                    static_cast<const uint8_t *>(L.kBq) + h * kbHead,
                                     R.dQNopeT + static_cast<size_t>(h) * m * R.nope,
                                     R.dQAbsT + static_cast<size_t>(h) * m * lora, m, lora,
                                     R.nope, R.nope / 32u, static_cast<void *>(st))) {
@@ -1537,11 +1166,12 @@ namespace tinycoder::deepseek2gpu {
                     if (!psk("pvb")) {
                         // The attention writes head-major already ([h][m][lora]),
                         // which is the layout this per-head GEMM wants.
-                        const size_t vbHead = static_cast<size_t>(256) * (lora / 256u) *
-                                              210u;
+                        const uint32_t vbb = kQuantBlockBytes(L.vBpType);
+                        const size_t vbHead = static_cast<size_t>(256) *
+                                              (lora / 256u) * vbb;
                         for (uint32_t h = 0; h < NH; ++h) {
                             if (!::tinycoder::gpu::int8Gemm(
-                                        kQ6K,
+                                        L.vBpType,
                                         static_cast<const uint8_t *>(L.vBp) + h * vbHead,
                                         R.dAttnP + static_cast<size_t>(h) * m * lora,
                                         R.dVOutT + static_cast<size_t>(h) * m * 256u, m,
@@ -1560,7 +1190,8 @@ namespace tinycoder::deepseek2gpu {
                                                        256u);
                 if (!ck("fromheads")) return false;
                 if (!psk("pattno") &&
-                    !gemm(L.attnO, R.dVOutP, R.dProjP, H, NH * vdim, "attn_output"))
+                    !gemm(L.attnOType, L.attnO, R.dVOutP, R.dProjP, H, NH * vdim,
+                          "attn_output"))
                     return false;
                 if (layer == 0 && std::getenv("TINYCODER_DS2_STAGE") != nullptr) {
                     float h[4][8];
@@ -1625,10 +1256,12 @@ namespace tinycoder::deepseek2gpu {
                         // chunk 512), so the 32-row tile is the one that wastes
                         // nothing; the chunk-wide GEMMs keep the 64-row tile.
                         setenv("TINYCODER_INT8_GEMM_X", "32", 1);
-                        const size_t expertBytes = static_cast<size_t>(R.eFF) *
-                                                   (H / 256u) * 210u;
-                        const size_t expertBytesDown = static_cast<size_t>(H) *
-                                                       (R.eFF / 256u) * 210u;
+                        const size_t expertBytes =
+                                static_cast<size_t>(R.eFF) * (H / 256u) *
+                                kQuantBlockBytes(L.gateExpsType);
+                        const size_t expertBytesDown =
+                                static_cast<size_t>(H) * (R.eFF / 256u) *
+                                kQuantBlockBytes(L.downExpsType);
                         uint32_t done = 0;
                         for (uint32_t e = 0; e < R.nExp; ++e) {
                             const uint32_t c = static_cast<uint32_t>(cnt[e]);
@@ -1639,7 +1272,8 @@ namespace tinycoder::deepseek2gpu {
                                                  e * 2u * expertBytes;
                             const uint8_t *wd = static_cast<const uint8_t *>(L.downExps) +
                                                 e * expertBytesDown;
-                            if (!::tinycoder::gpu::int8Gemm(kQ6K, wgu, R.dXg + o * H,
+                            if (!::tinycoder::gpu::int8Gemm(L.gateExpsType, wgu,
+                                                            R.dXg + o * H,
                                                             R.dGuExpP + o * 2u * R.eFF,
                                                             cq, 2u * R.eFF, H, H / 256u,
                                                             static_cast<void *>(st))) {
@@ -1658,8 +1292,9 @@ namespace tinycoder::deepseek2gpu {
                     }
                     if (!psk("pmoe")) {
                         // Down projection: same grouping, counts already on the host.
-                        const size_t expertBytesDown = static_cast<size_t>(H) *
-                                                       (R.eFF / 256u) * 210u;
+                        const size_t expertBytesDown =
+                                static_cast<size_t>(H) * (R.eFF / 256u) *
+                                kQuantBlockBytes(L.downExpsType);
                         for (uint32_t e = 0; e < R.nExp; ++e) {
                             const uint32_t c = static_cast<uint32_t>(cnt[e]);
                             if (c == 0) continue;
@@ -1667,7 +1302,8 @@ namespace tinycoder::deepseek2gpu {
                             const size_t o = static_cast<size_t>(off[e]);
                             const uint8_t *wd = static_cast<const uint8_t *>(L.downExps) +
                                                 e * expertBytesDown;
-                            if (!::tinycoder::gpu::int8Gemm(kQ6K, wd, R.dActP + o * R.eFF,
+                            if (!::tinycoder::gpu::int8Gemm(L.downExpsType, wd,
+                                                            R.dActP + o * R.eFF,
                                                             R.dDownP + o * H, cq, H, R.eFF,
                                                             R.eFF / 256u,
                                                             static_cast<void *>(st))) {
@@ -1681,8 +1317,8 @@ namespace tinycoder::deepseek2gpu {
                     // shared expert, batched over the chunk
                     setenv("TINYCODER_INT8_GEMM_X", ds2XBig(), 1);
                     if (!psk("pshexp") &&
-                        !gemm(L.gateUpShexpCat, R.dXnP, R.dGuP, 2u * R.eFF, H,
-                              "ffn_gate_shexp+up"))
+                        !gemm(L.gateUpShexpType, L.gateUpShexpCat, R.dXnP, R.dGuP,
+                              2u * R.eFF, H, "ffn_gate_shexp+up"))
                         return false;
                     {
                         const dim3 gs((R.eFF + 255u) / 256u, m);
@@ -1691,7 +1327,8 @@ namespace tinycoder::deepseek2gpu {
                                                            2u * R.eFF);
                     }
                     if (!psk("pshexp") &&
-                        !gemm(L.downShexp, R.dEaP, R.dSdP, H, R.eFF, "ffn_down_shexp"))
+                        !gemm(L.downShexpType, L.downShexp, R.dEaP, R.dSdP, H, R.eFF,
+                              "ffn_down_shexp"))
                         return false;
                     {
                         const dim3 gf((H + 255u) / 256u, m);
@@ -1729,8 +1366,8 @@ namespace tinycoder::deepseek2gpu {
                     }
                 } else {
                     if (!psk("pdense") &&
-                        !gemm(L.gateUpDenseCat, R.dXnP, R.dGuP, 2u * R.denseFF, H,
-                              "ffn_gate+up"))
+                        !gemm(L.gateUpDenseType, L.gateUpDenseCat, R.dXnP, R.dGuP,
+                              2u * R.denseFF, H, "ffn_gate+up"))
                         return false;
                     {
                         const dim3 gs((R.denseFF + 255u) / 256u, m);
@@ -1739,8 +1376,8 @@ namespace tinycoder::deepseek2gpu {
                                                            R.denseFF,
                                                            2u * R.denseFF);
                     }
-                    if (!gemmTyped(L.denseDownType, L.denseDown, R.dDenseP, R.dSdP, H,
-                                   L.denseDownCols, "ffn_down"))
+                    if (!gemm(L.denseDownType, L.denseDown, R.dDenseP, R.dSdP, H,
+                              L.denseDownCols, "ffn_down"))
                         return false;
                     kAddResidual<<<(m * H + 255u) / 256u, 256, 0, st>>>(R.dX, R.dSdP, m * H);
                 }

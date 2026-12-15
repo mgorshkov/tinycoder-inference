@@ -62,11 +62,12 @@ MODELS=(
   # The MLA forward is new, so the flag is required until it is load-enabled by
   # default.  Two checkpoints of it have a benchmark row: q6_K and q4_K_M.
   "/data/models/gigachat/GigaChat3.1-10B-A1.8B-q6_K.gguf|Paris|gigachat q6_K|"
-  # q4_K_M has no GPU path: the resident deepseek2 path refuses it ("prefill
-  # needs a Q6_K attn_v_b(padded)"), and it accepts Q6_K only for attn_v_b
-  # and attn_output; attn_output on this checkpoint is Q4_K.  The engine runs
-  # it on the CPU loop, which is what this gate tests.
-  "/data/models/gigachat/GigaChat3.1-10B-A1.8B-q4_K_M.gguf|Paris|gigachat q4_K_M|"
+  # q4_K_M runs the resident deepseek2 GPU path (typed Q4_K/Q5_0 weights).  The
+  # flag is required, and the env is what makes this gate exercise the GPU path:
+  # without it the CPU loop answers "SELECT * FROM cities WHERE name = 'Paris'",
+  # which contains the keyword without answering the question.  The chunk size
+  # keeps the prefill buffers inside 11 GB (the default chunk is refused there).
+  "/data/models/gigachat/GigaChat3.1-10B-A1.8B-q4_K_M.gguf|Paris|gigachat q4_K_M|TINYCODER_DEEPSEEK2_RESIDENT=1 TINYCODER_DS2_NOGRAPH=1 TINYCODER_DS2_CHUNK=128"
   # GLM-5.3-Flash (glm5-next, 320B-A18B, 101.8 GB IQ2_XXS). CPU-only path; the
   # gate is slow because the reference loop is scalar. It has a CPU benchmark
   # diagnostic and must pass here before its row leaves n/r.

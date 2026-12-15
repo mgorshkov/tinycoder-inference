@@ -39,7 +39,7 @@ text-gate result for the non-RDC build.
 | [Inkling-2-Mini `iq2_xxs`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/Inkling-2-Mini-UD-IQ2_XXS.gguf) | 8.5 GB | full offload | **1 669** | 60.9 | llama.cpp, Unsloth branch | 1 407 | **62.0** |
 | [Qwen3.8-27B EXL3 `1.60bpw`](https://huggingface.co/turboderp/Qwen3.8-27B-exl3/tree/SC_1.60bpw_H3) | 9.0 GB | full offload | 840 | 35.8 | exllamav3 1.6.6 | **1 046** | **52.2** |
 | [GigaChat3.1-10B-A1.8B `q6_K`](https://huggingface.co/ai-sage/GigaChat3.1-10B-A1.8B-GGUF) | 8.17 GB | resident GPU path (graph off on sm_86; gate+up fused; non-RDC build) | 2 942 | 179.4 | llama.cpp CUDA | **7 128** | **250.7** |
-| [GigaChat3.1-10B-A1.8B `q4_K_M`](https://huggingface.co/ai-sage/GigaChat3.1-10B-A1.8B-GGUF) | 6.03 GB | no GPU path on any card (the resident `deepseek2` path needs Q6_K `attn_v_b` and `attn_output`; here `attn_output` is Q4_K), so the engine runs it on the CPU loop | — | — | llama.cpp CUDA | — | — |
+| [GigaChat3.1-10B-A1.8B `q4_K_M`](https://huggingface.co/ai-sage/GigaChat3.1-10B-A1.8B-GGUF) | 6.03 GB | resident GPU path (typed Q4_K/Q5_0 weights) | 2 734 | 199.6 | llama.cpp CUDA | 7 973 | 266.2 |
 | [NVIDIA-Nemotron-3.5-Bolt-E4B `Q4_K_M`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB) | 5.8 GB | resident GPU path (gemma4) | **4 940** | 113.2 | llama.cpp | 4 140 | **137.3** |
 | [Qwen4-35B-A3B `UD-IQ4_XS` (2-part split), part 1](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf) · [part 2](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf) | 29.8 GB | streamed GPU path (2-part split; device front, GDN recurrence and experts); decode with the whole expert set resident and a fused MoE pass | **396** | **35.6** | llama.cpp | 278 | 22.2 |
 
@@ -142,6 +142,18 @@ not in this repository; §4 still governs a published row.
 
 ### GigaChat and Nemotron: the two rows with a caveat
 
+- **GigaChat3.1-10B-A1.8B `q4_K_M`** — `2 734 / 199.6` against `7 973 / 266.2` is the
+  2026-12-15 reporter session (messages 930, 934 and 941), measured on the RDC-on
+  build of `61be530` with the reporter's `Deepseek2Resident.cu` patch, which is the
+  one applied here: every projection passes its own weight type (the checkpoint is
+  Q4_K for `attn_q`, `attn_output` and the gate/up experts) and the Q5_0 `attn_k_b`
+  is re-encoded to Q8_0 at upload. The reporter reports its gate PASS on both the
+  GPU and the CPU path; the package carries the row and the gate result only, with
+  no per-run spread and no session log. It was not measured on the 2080 Ti at this
+  throughput: there the row is `1,225.6 / 197.8`, and on that card the GPU path's
+  logits disagree with the CPU loop's on prompts of 38 tokens and more, which
+  `benchmarks/gpu/BENCHMARKS-2080TI.md` describes. The numbers of this row are the
+  reporter's and have not been reproduced on a second card.
 - **GigaChat3.1-10B-A1.8B** — the row is the 2026-12-14 reporter session (`2 942 / 179.4`
   against `7 128 / 250.7`): non-RDC build, driver 595, 1590 MHz / 300 W over three pairs.
   The llama.cpp prefill baseline is unstable on this card: it has read 6 228–7 606 across
