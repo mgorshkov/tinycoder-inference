@@ -173,9 +173,6 @@ namespace tinycoder::gpu {
             return e != nullptr && e[0] != '0';
         }();
         if (exl3Fused && exl3Raw && (k & 127u) == 0 && (n & 127u) == 0) {
-            // The fused-MMA route has its own activation handling; a fused
-            // silu request must fall back rather than be silently ignored.
-            if (siluMul != nullptr) return false;
             const float *su = nullptr, *sv = nullptr;
             exl3gpu::linearSides(m.q, su, sv);
             const size_t xb = static_cast<size_t>(seqLen) * k * sizeof(__half);
@@ -187,7 +184,7 @@ namespace tinycoder::gpu {
                 cublasX16Bytes_ = xb;
             }
             kExl3FwhtToF16<4><<<dim3(((k >> 7) + 3u) / 4u, seqLen), 128, 0, g_stream>>>(
-                    x, reinterpret_cast<__half *>(cublasX16_), su, k);
+                    x, reinterpret_cast<__half *>(cublasX16_), su, k, siluMul);
             if (!exl3gpu::gemmFusedRawLaunch(m.q, cublasX16_, y, seqLen, g_stream, errMsg))
                 return false;
             kExl3FwhtF32<4><<<dim3(((n >> 7) + 3u) / 4u, seqLen), 128, 0, g_stream>>>(

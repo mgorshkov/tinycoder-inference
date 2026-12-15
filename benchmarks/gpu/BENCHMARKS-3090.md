@@ -37,7 +37,7 @@ text-gate result for the non-RDC build.
 | [Ornith-1.5-9B `q4_k_m`](https://huggingface.co/bartowski/Ornith-1.5-9B-GGUF/resolve/main/Ornith-1.5-9B-Q4_K_M.gguf) | 5.9 GB | full offload | 3 978 | **121.4** | llama.cpp | **4 050** | 118.1 |
 | [Ornith-1.5-35B-A3B `q8_0`](https://huggingface.co/AtomicChat/Ornith-1.5-35B-A3B-GGUF/resolve/main/Ornith-1.5-35B-A3B-Q8_0.gguf) | 36.9 GB | **CPU experts + staged slice** | 135 | **18.2** | llama.cpp `-ncmoe 99` | **220** | 18.0 |
 | [Inkling-2-Mini `iq2_xxs`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/Inkling-2-Mini-UD-IQ2_XXS.gguf) | 8.5 GB | full offload | **1 669** | 60.9 | llama.cpp, Unsloth branch | 1 407 | **62.0** |
-| [Qwen3.8-27B EXL3 `1.60bpw`](https://huggingface.co/turboderp/Qwen3.8-27B-exl3/tree/SC_1.60bpw_H3) | 9.0 GB | full offload | 840 | 35.8 | exllamav3 1.6.6 | **1 046** | **52.2** |
+| [Qwen3.8-27B EXL3 `1.60bpw`](https://huggingface.co/turboderp/Qwen3.8-27B-exl3/tree/SC_1.60bpw_H3) | 9.0 GB | full offload | 868 | 42.7 | exllamav3 1.6.6 | **1 057** | **52.0** |
 | [GigaChat3.1-10B-A1.8B `q6_K`](https://huggingface.co/ai-sage/GigaChat3.1-10B-A1.8B-GGUF) | 8.17 GB | resident GPU path (graph off on sm_86; gate+up fused; non-RDC build) | 2 942 | 179.4 | llama.cpp CUDA | **7 128** | **250.7** |
 | [GigaChat3.1-10B-A1.8B `q4_K_M`](https://huggingface.co/ai-sage/GigaChat3.1-10B-A1.8B-GGUF) | 6.03 GB | resident GPU path (typed Q4_K/Q5_0 weights) | 2 734 | 199.6 | llama.cpp CUDA | 7 973 | 266.2 |
 | [NVIDIA-Nemotron-3.5-Bolt-E4B `Q4_K_M`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB) | 5.8 GB | resident GPU path (gemma4) | **4 940** | 113.2 | llama.cpp | 4 140 | **137.3** |
@@ -60,7 +60,7 @@ not taken. `n/r` = not run on this card.
 ## Where TinyCoder is slower
 
 Decode: behind on Bonsai `pq2_0` 70.8 vs 75.3 (−6.0%), `ptq1_0` 70.9 vs 92.5 (−23.4%),
-EXL3 35.8 vs 52.2 (−31.4%), GigaChat 179.4 vs 250.7 (−28.4%), Nemotron 113.2 vs 137.3
+EXL3 42.7 vs 52.0 (−17.9%), GigaChat 179.4 vs 250.7 (−28.4%), Nemotron 113.2 vs 137.3
 (−17.6%) and Inkling 60.9 vs 62.0 (−1.8%); ahead on Qwen4-35B-A3B (35.6 vs 22.2,
 +60.4%, a reporter figure), Ornith-9B (121.4 vs 118.1, +2.8%), 35B (18.2 vs 18.0,
 +1.1%) and the five small Qwen rows (+14.2% / +20.8% / +7.6% / +0.5% / +2.2%).
@@ -68,7 +68,7 @@ Prefill: ahead on 1.5B `q2_k` (+3.7%), Inkling (+18.6%), Nemotron (+19.3%) and
 Qwen4-35B-A3B (396 vs 278, +42.4%, a reporter figure); behind on
 1.5B `iq3_xxs` (−5.9%), Qwen3.5-4B (−12.0%), 7B `iq2_s` (−1.0%), 7B `iq3_xxs` (−12.7%),
 Ornith-9B (−1.8%), 35B (−38.6%), PrismML on Bonsai
-(−13.2% / −17.2%), exllamav3 on EXL3 (−19.7%) and llama.cpp CUDA on GigaChat (−58.7%).
+(−13.2% / −17.2%), exllamav3 on EXL3 (−17.9%) and llama.cpp CUDA on GigaChat (−58.7%).
 The 35B row is not like-for-like: TinyCoder stages a per-layer expert slice to the
 GPU while the llama.cpp baseline keeps the experts on the CPU.
 
