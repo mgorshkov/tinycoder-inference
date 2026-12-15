@@ -32,7 +32,7 @@ not a result.
 | [Inkling-2-Mini `iq2_xxs`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/Inkling-2-Mini-UD-IQ2_XXS.gguf) | 8.5 GB | full offload (`TINYCODER_INKLING_GPU=1`) | — | — | llama.cpp, Unsloth branch | — | — | — | — |
 | [Qwen3.8-27B EXL3 `1.60bpw`](https://huggingface.co/turboderp/Qwen3.8-27B-exl3/tree/SC_1.60bpw_H3) | 9.0 GB | full offload | — | — | exllamav3 1.6.6 | — | — | — | — |
 | [GigaChat3.1-10B-A1.8B `q6_K`](https://huggingface.co/ai-sage/GigaChat3.1-10B-A1.8B-GGUF) | 8.17 GB | full offload | — | — | llama.cpp CUDA | — | — | — | — |
-| [GigaChat3.1-10B-A1.8B `Q4_K_M`](https://huggingface.co/ai-sage/GigaChat3.1-10B-A1.8B-GGUF) | 6.03 GB | full offload | — | — | llama.cpp CUDA | — | — | — | — |
+| [GigaChat3.1-10B-A1.8B `q4_K_M`](https://huggingface.co/ai-sage/GigaChat3.1-10B-A1.8B-GGUF) | 6.03 GB | no GPU path on any card (the resident `deepseek2` path needs Q6_K `attn_v_b` and `attn_output`; here `attn_output` is Q4_K), so the engine runs it on the CPU loop | — | — | llama.cpp CUDA | — | — | — | — |
 | [NVIDIA-Nemotron-3.5-Bolt-E4B `Q4_K_M`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB) | 5.8 GB | resident GPU path (gemma4, `TINYCODER_GEMMA4_GPU=1`) | — | — | llama.cpp | — | — | — | — |
 | [Qwen4-35B-A3B `UD-IQ4_XS` (2-part split), part 1](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf) · [part 2](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf) | 29.8 GB | streamed GPU path (measured on the 2080 Ti) | n/r | n/r | n/r | n/r | n/r | — | — |
 
@@ -59,6 +59,10 @@ Two rows need a note on this card:
   this file (8.17 GB), so it is a full-offload row, and its MLA forward is the newest code path
   in the table. If its text gate fails on this card, the row stays empty: a fast number from a
   path that cannot answer is the most expensive kind.
+- **The same model's `q4_K_M` checkpoint (6.03 GB) has no GPU path in the engine**: its
+  `attn_output` is Q4_K and the resident `deepseek2` path accepts Q6_K only, so the engine
+  runs it on the CPU loop. That row's TinyCoder cells stay empty on every card until the
+  path accepts the checkpoint; a session should not spend time trying to fill them.
 - **NVIDIA-Nemotron-3.5-Bolt-E4B (`gemma4`)** is measured on the resident GPU path
   (`TINYCODER_GEMMA4_GPU=1`). Two of its properties matter to a comparison: its per-block
   SWA/full attention pattern makes context length part of the number (the 2080 Ti row's
