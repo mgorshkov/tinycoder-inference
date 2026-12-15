@@ -30,7 +30,7 @@ with the old and new path in the same binary.
 | [GigaChat3.1-10B-A1.8B `q6_K`](https://huggingface.co/ai-sage/GigaChat3.1-10B-A1.8B-GGUF) | 8.17 GB | resident GPU graph (`deepseek2`, opt-in) | **2,508.8 tok/s** | **178.91 tok/s** | llama.cpp CUDA | 2,491.0 tok/s | 174.54 tok/s |
 | [GigaChat3.1-10B-A1.8B `Q4_K_M`](https://huggingface.co/ai-sage/GigaChat3.1-10B-A1.8B-GGUF) | 6.03 GB | — | — | — | llama.cpp CUDA | — | — | — |
 | [NVIDIA-Nemotron-3.5-Bolt-E4B `Q4_K_M`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB) | 5.8 GB | resident GPU path (gemma4) | 2,988.9 tok/s | 96.33 tok/s | llama.cpp CUDA | **5,602.18 tok/s** | **108.35 tok/s** |
-| [Qwen4-35B-A3B `UD-IQ4_XS` (2-part split), part 1](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf) · [part 2](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf) | 29.8 GB | hybrid streamed: layer-major batched prefill (device front, GDN recurrence and experts) | **204.5** | **5.1** | llama.cpp `-ncmoe 99` | 32.56 | 2.05 |
+| [Qwen4-35B-A3B `UD-IQ4_XS` (2-part split), part 1](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf) · [part 2](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf) | 29.8 GB | hybrid streamed: layer-major batched prefill (device front, GDN recurrence and experts); decode with dense groups (`gemvMulti`) and a resident expert-slice cache | **203.5** | **6.0** | llama.cpp `-ncmoe 99` | 31.86 | 2.02 |
 
 Qwen4-35B-A3B (`qwen4exp`) row method. The engine's GPU path for it is
 **host-orchestrated, not a device graph**: every GEMV runs on the card through
@@ -39,12 +39,31 @@ the routed experts' row slices are staged through pinned memory per call, so a
 30 GB checkpoint runs on an 11 GB card. `TINYCODER_QWEN4_GPU=0` takes the CPU
 path (its pp16 0.70 / tg1 0.68 row is in
 [benchmarks/cpu/BENCHMARKS-2X-XEON-E5-2686-V4.md](../cpu/BENCHMARKS-2X-XEON-E5-2686-V4.md)).
-The row is the mean of three runs interleaved with its baseline
-(`scripts/qwen4_bench_ab.sh`, which runs the text gate first): pp512 205.0 /
-201.9 / 206.5, tg128 5.15 / 5.02 / 5.17; text gate PASS (answers "Paris") on
-this path. Decode is
-token-at-a-time: the top-k experts are gathered into one staged upload per
-matrix type (`gemvGathered`). Prefill is **layer-major batched**
+The TinyCoder column is the mean of three runs interleaved with the tree
+without the decode change (`scripts/qwen4_bench_ab.sh`, which runs the text
+gate first), each arm one process at a time: after pp512 202.1 / 205.9 /
+202.5 and tg128 5.97 / 6.10 / 5.99, before it pp512 205.7 / 206.4 / 199.4 and
+tg128 5.19 / 5.18 / 5.03, i.e. decode 5.13 -> 6.02 (+17%) with prefill
+unchanged (203.8 against 203.5); text gate PASS (answers "Paris") on this
+path. Two earlier pairs-only runs read the same arms at pp512 200.3-207.4 and
+tg128 5.02-5.17 before, 5.97-6.11 after. The baseline is
+`llama-bench -p 512 -n 128 -t 36 -ngl 99 -ncmoe 99 -r 1` interleaved with
+them in the same session: pp512 26.22 / 33.05 / 36.30 and tg128 1.72 / 2.33 /
+2.01, replacing the earlier session's `32.56 / 2.05`. A run made while 14 GB
+of build output sat in `/tmp` read about half these rates on all three
+engines (TinyCoder pp512 100, llama.cpp 25); it is not used, and the cause
+was not isolated. Decode is
+token-at-a-time. The dense projections that share one activation (the
+attention q/k/v, the PLE key and value, the GDN qkv with beta/alpha, and the
+router with the shared-expert gate and up) run as one group with one upload
+and one download (`gemvMulti`). The top-k experts are gathered per matrix type
+(`gemvGathered`), and on this card the routed experts' row slices are cached
+resident per slice, filled on first use; the whole expert set is ~2.4 GB per
+layer, so the fused decode MoE pass, which needs every expert matrix resident
+as a whole, declines on an 11 GB card (`~7 GiB` cache budget) and the gathered
+path runs. On a card that holds the whole expert set the same tree reports
+tg128 35.6 on an RTX 3090
+([BENCHMARKS-3090.md](BENCHMARKS-3090.md)). Prefill is **layer-major batched**
 (`TINYCODER_QWEN4_BATCH`, default on for N>1): the prompt's tokens are processed
 a layer at a time. Each dense front projection (the hyper-connection mixers,
 the GDN qkv/gate and beta/alpha, the attention q/k/v and output, `ssm_out`,
@@ -71,15 +90,14 @@ order (198, 271, 1133, 460, 653), with the top-1 logit at 21.20 against
 2048-token call against two 1024-token calls differ by 1.56 in the
 last-token logits (1.74 with `TINYCODER_QWEN4_GEMM_GEMV=1`, which runs the
 batched calls as per-token GEMVs), because top-8 expert routing amplifies
-that small batch-size difference layer by layer. The baseline is
-`llama-bench -p 512 -n 128 -t 36 -ngl 99 -ncmoe 99 -r 1` on the same card,
-one run interleaved with each TinyCoder run; it reports backend CPU because
-the checkpoint does not fit 11 GB, so its experts run on the CPU (llama.cpp
-`7bc93942`). Its three runs gave pp512 34.80 / 29.07 / 33.82 and tg128 1.79 /
-2.13 / 2.23: the decode figure is half the 4.27 this row carried from an
-earlier session, and this session does not say why. Physics: decode is 5.1
-tok/s against ~2.6 GB of weights touched per token, ~13 GB/s, i.e. this row
-is PCIe-bound (the expert slices). Prefill's remaining cost on a warm
+that small batch-size difference layer by layer. The baseline is the command above; it reports backend CPU
+because the checkpoint does not fit 11 GB, so its experts run on the CPU (llama.cpp `7bc93942`). An earlier
+session measured the same command at pp512 34.80 / 29.07 / 33.82 and tg128
+1.79 / 2.13 / 2.23, i.e. the same prefill and a decode figure inside the
+present session's 1.72-2.33. Physics: before the decode change 5.1
+tok/s against ~2.6 GB of weights touched per token was ~13 GB/s, i.e.
+PCIe-bound (the expert slices). At 6.0 tok/s the same bytes would be ~16 GB/s;
+how much of that the cached slices now save has not been profiled. Prefill's remaining cost on a warm
 512-token pass (`TINYCODER_QWEN4_GPU_PROF=1`, 2.42 s): the expert GEMMs 1.48
 s (14,544 calls at ~102 us each, down from 6.09 s at ~415 us), the front 0.72
 s, of which the attention loop is 0.29 s, and routing, the shared expert and

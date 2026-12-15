@@ -152,8 +152,8 @@ not been run.
 GPU: a **streamed** path runs every GEMV on the card while the control flow
 stays on the host -- whole matrices are cached resident (7 GiB budget) and the
 routed experts' row slices are staged per call, which is what lets a 30 GB
-checkpoint use an 11 GB card. On the 2080 Ti it measures **pp512 204.5 / tg128
-5.1**, ahead of llama.cpp's CPU `-ncmoe 99` 32.56 / 2.05 in the same session;
+checkpoint use an 11 GB card. On the 2080 Ti it measures **pp512 203.5 / tg128
+6.0**, ahead of llama.cpp's CPU `-ncmoe 99` 31.86 / 2.02 in the same session;
 `TINYCODER_QWEN4_GPU=0` takes the CPU path. Device GEMV parity on this
 checkpoint's matrices passes for every quant type the block uses
 (`build/qwen4_gpu_gemv_parity`). There is still no device *graph*: the row is

@@ -451,6 +451,40 @@ namespace tinycoder::gpu {
                         uint32_t rowStart, uint32_t rows, uint32_t cols,
                         const float *hostX, float *hostOut, std::string &errMsg);
 
+        /// @brief One activation against several whole matrices sharing it
+        /// (decode qwen4exp: QKV, qkv_gate+beta/alpha, router+shared-expert
+        /// gate/up).  All resident matrices are resolved from the stream cache,
+        /// the activation is uploaded and quantized once, and the whole group
+        /// returns through one download + sync.  A non-resident matrix falls
+        /// back to gemvStream for that entry.
+        struct GemvMultiDesc {
+            uint32_t ggmlType = 0;
+            const uint8_t *hostW = nullptr;
+            uint32_t rowBytes = 0;
+            uint32_t rows = 0;
+            uint32_t cols = 0;
+            float *hostOut = nullptr;
+        };
+        bool gemvMulti(const GemvMultiDesc *items, uint32_t count,
+                       const float *hostX, std::string &errMsg);
+
+        /// @brief Fused qwen4exp decode MoE expert pass on device: gate+up
+        /// expert GEMVs (IQ4_XS, Q8_K), SwiGLU, down expert GEMV (Q4_K, Q8_1)
+        /// and the weighted expert sum, all on resident full-matrix expert
+        /// buffers, returning hostOut[hidden].  Returns false when the type
+        /// combination or cache budget is not covered so the caller can fall
+        /// back to the per-matrix gathered path.
+        bool qwen4MoeDecode(uint32_t gateType, const uint8_t *gateW,
+                            uint32_t gateRowBytes, uint32_t gateRows,
+                            uint32_t upType, const uint8_t *upW,
+                            uint32_t upRowBytes, uint32_t upRows,
+                            uint32_t downType, const uint8_t *downW,
+                            uint32_t downRowBytes, uint32_t downRows,
+                            uint32_t cols, uint32_t ff, uint32_t hidden,
+                            const uint32_t *expertIds, uint32_t K,
+                            const float *expertWeights, const float *hostX,
+                            float *hostOut, std::string &errMsg);
+
         /// @brief Gather N equal row slices into one staged buffer, run ONE
         /// GEMV over all of them, and copy the result back.
         ///
@@ -471,7 +505,10 @@ namespace tinycoder::gpu {
         bool gemvGathered(uint32_t ggmlType, const uint8_t *const *slices,
                           uint32_t sliceRows, uint32_t nSlices, uint32_t rowBytes,
                           uint32_t cols, const float *hostX, float *hostOut,
-                          std::string &errMsg);
+                          std::string &errMsg,
+                          uint32_t xSliceStrideFloats = 0,
+                          const uint8_t *matrixBase = nullptr,
+                          uint32_t matrixRows = 0);
 
         /// @brief Batched grouped GEMM: out[m][rows] = X[m][cols] @ W[rows][cols]^T
         /// with the weight slice staged/cached on the device.  One expert
@@ -1251,11 +1288,23 @@ namespace tinycoder::gpu {
             void *dev = nullptr;
             uint64_t bytes = 0;
             uint64_t lastUse = 0;
+            // Uploaded-slice bitset for a whole-matrix resident expert buffer
+            // (empty for ordinary whole-matrix entries).
+            std::vector<uint64_t> valid;
         };
         std::unordered_map<uint64_t, StreamCacheEntry> streamCache_;
         uint64_t streamCacheBytes_ = 0;
         uint64_t streamCacheBudget_ = 0;
         uint64_t streamClock_ = 0;
+        // Resident-weight cache helpers: one key scheme for whole matrices and
+        // their row slices (so the decode path can cache MoE expert slices in
+        // the same map as the prefill dense matrices), and a budget default
+        // derived from the card's free VRAM (7 GiB cap on small cards, the
+        // free VRAM minus headroom on >= 24 GiB cards).
+        static uint64_t streamCacheKey(const uint8_t *hostW, uint32_t ggmlType,
+                                       uint32_t rowStart, uint32_t rows,
+                                       uint32_t cols);
+        void ensureStreamCacheBudget();
         void *streamW_ = nullptr;
         uint64_t streamWCap_ = 0;
         void *streamX_ = nullptr;
@@ -1271,6 +1320,32 @@ namespace tinycoder::gpu {
         uint64_t streamPinXCap_ = 0;
         float *streamPinO_ = nullptr;
         uint64_t streamPinOCap_ = 0;
+        // Expert-indexed gathered GEMV scratch: device expert-id table and
+        // Q8_1 activation buffer (the full-matrix fast path of gemvGathered).
+        int *streamRowIdxDev_ = nullptr;
+        uint64_t streamRowIdxCap_ = 0;
+        int *streamRowIdxPin_ = nullptr;
+        uint64_t streamRowIdxPinCap_ = 0;
+        void *streamQ81_ = nullptr;
+        uint64_t streamQ81Cap_ = 0;
+        // Fused qwen4exp decode MoE scratch (gate/up/act/down/acc buffers and
+        // expert-weight staging).
+        float *streamMoeWgtDev_ = nullptr;
+        uint64_t streamMoeWgtCap_ = 0;
+        float *streamMoeWgtPin_ = nullptr;
+        uint64_t streamMoeWgtPinCap_ = 0;
+        float *q4DecGate_ = nullptr;
+        uint64_t q4DecGateCap_ = 0;
+        float *q4DecUp_ = nullptr;
+        uint64_t q4DecUpCap_ = 0;
+        float *q4DecAct_ = nullptr;
+        uint64_t q4DecActCap_ = 0;
+        float *q4DecDown_ = nullptr;
+        uint64_t q4DecDownCap_ = 0;
+        float *q4DecAcc_ = nullptr;
+        uint64_t q4DecAccCap_ = 0;
+        float *q4DecAccPin_ = nullptr;
+        uint64_t q4DecAccPinCap_ = 0;
         // Batched grouped-GEMM (qwen4exp layer-major prefill MoE) Q8_K scratch.
         uint8_t *q8kBatch_ = nullptr;
         uint64_t q8kBatchBytes_ = 0;

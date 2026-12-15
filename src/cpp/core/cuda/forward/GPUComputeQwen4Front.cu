@@ -719,23 +719,15 @@ namespace tinycoder::gpu {
                 return false;
             }
             const uint64_t wBytes = static_cast<uint64_t>(rows) * rowBytes;
-            const uint64_t key = reinterpret_cast<uint64_t>(hostW) ^
-                                 (static_cast<uint64_t>(type) << 56) ^
-                                 (static_cast<uint64_t>(rows) << 24) ^
-                                 static_cast<uint64_t>(cols);
+            const uint64_t key =
+                    streamCacheKey(hostW, type, 0u, rows, cols);
             auto it = streamCache_.find(key);
             if (it != streamCache_.end() && it->second.bytes >= wBytes) {
                 *wDevOut = it->second.dev;
                 it->second.lastUse = ++streamClock_;
                 return true;
             }
-            if (streamCacheBudget_ == 0) {
-                const char *be = std::getenv("TINYCODER_QWEN4_GPU_CACHE_MB");
-                streamCacheBudget_ =
-                        (be != nullptr ? static_cast<uint64_t>(std::atoll(be))
-                                       : 7168ull) *
-                        1024ull * 1024ull;
-            }
+            ensureStreamCacheBudget();
             if (streamCacheBytes_ + wBytes <= streamCacheBudget_) {
                 void *dev = nullptr;
                 cudaError_t ce = cudaMalloc(&dev, wBytes);
@@ -743,7 +735,7 @@ namespace tinycoder::gpu {
                     ce = cudaMemcpyAsync(dev, hostW, wBytes,
                                          cudaMemcpyHostToDevice, g_stream);
                     if (ce == cudaSuccess) {
-                        streamCache_[key] = {dev, wBytes, ++streamClock_};
+                        streamCache_[key] = {dev, wBytes, ++streamClock_, {}};
                         streamCacheBytes_ += wBytes;
                         *wDevOut = dev;
                         return true;
