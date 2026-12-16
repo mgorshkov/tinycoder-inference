@@ -672,118 +672,350 @@ __device__ __forceinline__ uint32_t prismQ8Pq2Col(uint32_t p) {
            (b >> 2);
 }
 
-__global__ void kPrismFoldToQ8(const float *__restrict__ v,
-                               int8_t *__restrict__ qs,
-                               float *__restrict__ xd, uint32_t n,
-                               const float *__restrict__ signs,
-                               uint32_t gdnHeadV, uint32_t gdnNk,
-                               uint32_t gdnRep,
-                               const float *__restrict__ mul,
-                               int8_t *__restrict__ qsT) {
-    __shared__ float tile[kPrismBlock];
+__device__ __forceinline__ void prismFwhtReg1024(float (&reg)[2],
+                                                 float *__restrict__ s,
+                                                 uint32_t tid) {
+    const uint32_t lane = tid & 31u;
+#pragma unroll
+    for (uint32_t h = 1u; h < 32u; h <<= 1u) {
+#pragma unroll
+        for (uint32_t j = 0; j < 2u; ++j) {
+            const float v = reg[j];
+            const float v2 = __shfl_xor_sync(0xffffffffu, v, h, 32);
+            reg[j] = (lane & h) == 0u ? v + v2 : v2 - v;
+        }
+    }
+    // Ping-pong two shared buffers: one barrier per cross-warp stage instead
+    // of two (the next stage writes the other buffer while threads may still
+    // read the current one).
+    uint32_t bi = 0u;
+#pragma unroll
+    for (uint32_t h = 32u; h < 512u; h <<= 1u) {
+        float *b = s + (bi ? 1024u : 0u);
+        bi ^= 1u;
+        b[tid] = reg[0];
+        b[512u + tid] = reg[1];
+        __syncthreads();
+#pragma unroll
+        for (uint32_t j = 0; j < 2u; ++j) {
+            const float v = reg[j];
+            const float v2 = b[j * 512u + (tid ^ h)];
+            reg[j] = (tid & h) == 0u ? v + v2 : v2 - v;
+        }
+    }
+    const float a = reg[0], b = reg[1];
+    reg[0] = a + b;
+    reg[1] = a - b;
+}
+
+__global__ void __launch_bounds__(512) kPrismFoldToQ8(
+        const float *__restrict__ v, int8_t *__restrict__ qs,
+        float *__restrict__ xd, uint32_t n,
+        const float *__restrict__ signs, uint32_t gdnHeadV,
+        uint32_t gdnNk, uint32_t gdnRep, const float *__restrict__ mul,
+        int8_t *__restrict__ qsT) {
+    __shared__ float s[2048];
     const uint32_t base = blockIdx.x * kPrismBlock;
     const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
     const uint32_t have = (base < n) ? ((n - base < kPrismBlock)
                                                 ? (n - base)
                                                 : kPrismBlock)
                                      : 0u;
     if (have == 0u) return;
     const bool perm = (gdnRep > 1u && gdnHeadV > 0u && gdnNk > 0u);
-    for (uint32_t i = tid; i < kPrismBlock; i += blockDim.x) {
+    float reg[2];
+#pragma unroll
+    for (uint32_t i = 0; i < 2u; ++i) {
+        const uint32_t local = i * 512u + tid;
+        const uint32_t g = base + local;
         float val = 0.0f;
-        if (i < have) {
-            const uint32_t g = base + i;
+        if (local < have) {
             const uint32_t si =
                     perm ? prismGdnSrcIndex(g, gdnHeadV, gdnNk, gdnRep) : g;
             val = v[si];
-            // Optional silu(x)*mul fused into the fold: ffn_down would
-            // otherwise launch kSiluMul over 17408 elements and then
-            // read them back here.  Same expression order as kSiluMul
-            // (`x / (1 + exp(-x)) * b`), so the elementwise result is
-            // unchanged.
             if (mul != nullptr) {
                 val = (val / (1.0f + __expf(-val))) * mul[si];
             }
             if (signs != nullptr) val *= signs[g];
         }
-        tile[i] = val;
+        reg[i] = val;
+    }
+    prismFwhtReg1024(reg, s, tid);
+    const float norm = rsqrtf(1024.0f);
+    const uint32_t nChunks = (n + 31u) / 32u;
+    const uint32_t nblk = (n + 127u) / 128u;
+    int32_t *xsum = reinterpret_cast<int32_t *>(xd + nChunks);
+#pragma unroll
+    for (uint32_t i = 0; i < 2u; ++i) {
+        const float xi = reg[i] * norm;
+        float amax = fabsf(xi);
+#pragma unroll
+        for (uint32_t off = 16u; off > 0u; off >>= 1u)
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+        const float d = amax * (1.0f / 127.0f);
+        const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        int q = __float2int_rn(xi * inv);
+        q = q < -127 ? -127 : (q > 127 ? 127 : q);
+        int isum = q;
+#pragma unroll
+        for (uint32_t off = 16u; off > 0u; off >>= 1u)
+            isum += __shfl_xor_sync(0xffffffffu, isum, off);
+        const uint32_t chunk = base / 32u + i * 16u + (tid >> 5u);
+        const bool ptDs = (qs == nullptr && qsT != nullptr);
+        if (ptDs && lane == 0u && chunk < nChunks && qsT != nullptr) {
+            const uint32_t blk = chunk >> 2u;
+            const uint32_t sub = chunk & 3u;
+            const half2 ds = make_half2(__float2half(d),
+                                        __short_as_half(static_cast<short>(isum)));
+            *reinterpret_cast<half2 *>(
+                    qsT + (static_cast<uint64_t>(8u) * nblk + blk) * 16u +
+                    sub * 4u) = ds;
+        } else if (!ptDs && lane == 0u && chunk < nChunks) {
+            xd[chunk] = d;
+            xsum[chunk] = isum;
+        }
+        const uint32_t g = base + i * 512u + tid;
+        if (g < n) {
+            const int8_t q8 = static_cast<int8_t>(q);
+            if (qs != nullptr) qs[prismQ8Pq2Col(g)] = q8;
+            if (qsT != nullptr) {
+                const uint32_t blk = g >> 7;
+                const uint32_t plane = (g >> 4) & 7u;
+                qsT[static_cast<uint64_t>(plane) * nblk * 16u +
+                    static_cast<uint64_t>(blk) * 16u + (g & 15u)] = q8;
+            }
+        }
+    }
+}
+
+// Fused Prism H S P fold + Q8_1 D4 quantization for PREFILL: one block per
+// (1024-wide tile, token row), in-register FWHT (NT=256, NE=4), then the
+// same per-32-column amax/scale/round as quantizeQ8Blocks<Q8_1_LAYOUT_D4>,
+// written straight into the block_q8_1_int8 layout the int8 tensor-core GEMM
+// consumes.  Removes the fp32 pq2Xf_ write + re-read and lets paired
+// projections (gate/up, q/k/v, qkv/gate) share one quantized activation.
+// Optional mul fuses silu(x)*mul into the input, matching kSiluMul exactly.
+// Fused gated RMSNorm (per value head, × silu(z)) + H S P fold + q8
+// quantise for the Bonsai ssm_out decode projection: replaces the separate
+// kQ35GatedRmsNormHeads launch (0.10 ms/token) and writes the SAME folded
+// q8 activation the two-step path produced (same reduction order, same
+// expression order).  headV must be 128 (Bonsai); grid = ceil(n/1024).
+__global__ void __launch_bounds__(512) kPrismFoldGatedNormToQ8(
+        const float *__restrict__ rawIn, const float *__restrict__ zIn,
+        const float *__restrict__ ssmNorm, uint32_t n,
+        const float *__restrict__ signs, uint32_t gdnHeadV, uint32_t gdnNk,
+        uint32_t gdnRep, int8_t *__restrict__ qs, float *__restrict__ xd,
+        int8_t *__restrict__ qsT) {
+    __shared__ float s[2048];
+    __shared__ float sRed[32];
+    const uint32_t base = blockIdx.x * kPrismBlock;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t have = (base < n) ? ((n - base < kPrismBlock)
+                                                ? (n - base)
+                                                : kPrismBlock)
+                                     : 0u;
+    if (have == 0u) return;
+    float reg[2], silv[2];
+    const uint32_t warp = tid >> 5u;
+    const uint32_t headInReg = tid >> 7u;
+    const uint32_t warpInHead = warp & 3u;
+#pragma unroll
+    for (uint32_t i = 0; i < 2u; ++i) {
+        const uint32_t local = i * 512u + tid;
+        const uint32_t g = base + local;
+        float raw = 0.0f, sil = 0.0f;
+        if (local < have) {
+            const uint32_t si =
+                    prismGdnSrcIndex(g, gdnHeadV, gdnNk, gdnRep);
+            raw = rawIn[si];
+            const float zv = zIn[si];
+            sil = zv * (1.0f / (1.0f + __expf(-zv)));
+        }
+        reg[i] = raw;
+        silv[i] = sil;
+        float w = raw * raw;
+#pragma unroll
+        for (uint32_t off = 16u; off > 0u; off >>= 1u)
+            w += __shfl_down_sync(0xffffffffu, w, off);
+        if (lane == 0u) {
+            const uint32_t head = i * 4u + headInReg;
+            sRed[head * 4u + warpInHead] = w;
+        }
     }
     __syncthreads();
-    prismFwhtShared(tile, kPrismBlock, tid, blockDim.x);
-    // Thread t writes the 4 q8 bytes at positions 4t..4t+3 of the tile,
-    // i.e. columns {j, j+4, j+8, j+12} of a 16-column group (the q8
-    // permutation above), so the store is one 32-bit word.  Threads past
-    // kPrismBlock/4 only helped the load/FWHT phase above; without this
-    // guard their `xd` store would land in the next tile's chunk range.
-    if (tid * 4u >= kPrismBlock) return;
-    const uint32_t e = tid * 4u;
-    float vv[4];
 #pragma unroll
-    for (uint32_t j = 0; j < 4u; ++j) {
-        const uint32_t col = prismQ8Pq2Col(e + j);
-        vv[j] = (col < have) ? tile[col] : 0.0f;
+    for (uint32_t i = 0; i < 2u; ++i) {
+        const uint32_t local = i * 512u + tid;
+        const uint32_t g = base + local;
+        if (local < have) {
+            const uint32_t head = i * 4u + headInReg;
+            const float sum =
+                    ((sRed[head * 4u + 0u] + sRed[head * 4u + 1u]) +
+                     sRed[head * 4u + 2u]) +
+                    sRed[head * 4u + 3u];
+            const float rms =
+                    rsqrtf(sum / static_cast<float>(gdnHeadV) + 1e-6f);
+            const uint32_t d = local & 127u;
+            float nv = ((reg[i] * rms) * ssmNorm[d]) * silv[i];
+            if (signs != nullptr) nv *= signs[g];
+            reg[i] = nv;
+        } else {
+            reg[i] = 0.0f;
+        }
     }
-    float amax = fmaxf(fmaxf(fabsf(vv[0]), fabsf(vv[1])),
-                       fmaxf(fabsf(vv[2]), fabsf(vv[3])));
-    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
-    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
-    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
-    const float d = amax * (1.0f / 127.0f);
-    const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-    int q[4];
-    int isum = 0;
+    prismFwhtReg1024(reg, s, tid);
+    const float norm = rsqrtf(1024.0f);
+    const uint32_t nChunks = (n + 31u) / 32u;
+    const uint32_t nblk = (n + 127u) / 128u;
+    int32_t *xsum = reinterpret_cast<int32_t *>(xd + nChunks);
 #pragma unroll
-    for (uint32_t j = 0; j < 4u; ++j) {
-        q[j] = __float2int_rn(vv[j] * inv);
-        q[j] = max(-127, min(127, q[j]));
-        isum += q[j];
-    }
-    isum += __shfl_xor_sync(0xffffffffu, isum, 1);
-    isum += __shfl_xor_sync(0xffffffffu, isum, 2);
-    isum += __shfl_xor_sync(0xffffffffu, isum, 4);
-    const uint32_t packed =
-            (static_cast<uint32_t>(static_cast<uint8_t>(
-                     static_cast<int8_t>(q[0]))) |
-             (static_cast<uint32_t>(static_cast<uint8_t>(
-                      static_cast<int8_t>(q[1])))
-              << 8) |
-             (static_cast<uint32_t>(static_cast<uint8_t>(
-                      static_cast<int8_t>(q[2])))
-              << 16) |
-             (static_cast<uint32_t>(static_cast<uint8_t>(
-                      static_cast<int8_t>(q[3])))
-              << 24));
-    if (e + 3u < have) {
-        *reinterpret_cast<uint32_t *>(qs + base + e) = packed;
-    } else {
+    for (uint32_t i = 0; i < 2u; ++i) {
+        const float xi = reg[i] * norm;
+        float amax = fabsf(xi);
 #pragma unroll
-        for (uint32_t j = 0; j < 4u; ++j) {
-            if (prismQ8Pq2Col(e + j) < have) {
-                qs[base + e + j] = static_cast<int8_t>(q[j]);
+        for (uint32_t off = 16u; off > 0u; off >>= 1u)
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+        const float d = amax * (1.0f / 127.0f);
+        const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        int q = __float2int_rn(xi * inv);
+        q = q < -127 ? -127 : (q > 127 ? 127 : q);
+        int isum = q;
+#pragma unroll
+        for (uint32_t off = 16u; off > 0u; off >>= 1u)
+            isum += __shfl_xor_sync(0xffffffffu, isum, off);
+        const uint32_t chunk = base / 32u + i * 16u + warp;
+        const bool ptDs = (qs == nullptr && qsT != nullptr);
+        if (ptDs && lane == 0u && chunk < nChunks && qsT != nullptr) {
+            const uint32_t blk = chunk >> 2u;
+            const uint32_t sub = chunk & 3u;
+            const half2 ds = make_half2(__float2half(d),
+                                        __short_as_half(static_cast<short>(isum)));
+            *reinterpret_cast<half2 *>(
+                    qsT + (static_cast<uint64_t>(8u) * nblk + blk) * 16u +
+                    sub * 4u) = ds;
+        } else if (!ptDs && lane == 0u && chunk < nChunks) {
+            xd[chunk] = d;
+            xsum[chunk] = isum;
+        }
+        const uint32_t g = base + i * 512u + tid;
+        if (g < n) {
+            const int8_t q8 = static_cast<int8_t>(q);
+            if (qs != nullptr) qs[prismQ8Pq2Col(g)] = q8;
+            if (qsT != nullptr) {
+                const uint32_t blk = g >> 7;
+                const uint32_t plane = (g >> 4) & 7u;
+                qsT[static_cast<uint64_t>(plane) * nblk * 16u +
+                    static_cast<uint64_t>(blk) * 16u + (g & 15u)] = q8;
             }
         }
     }
-    if (qsT != nullptr) {
+}
+
+__device__ __forceinline__ void prismFwhtReg1024N256(float (&reg)[4],
+                                                     float *__restrict__ s,
+                                                     uint32_t tid) {
+    const uint32_t lane = tid & 31u;
+#pragma unroll
+    for (uint32_t h = 1u; h < 32u; h <<= 1u) {
 #pragma unroll
         for (uint32_t j = 0; j < 4u; ++j) {
-            const uint32_t col = base + prismQ8Pq2Col(e + j);
-            if (col < n) {
-                const uint32_t blk = col >> 7;
-                qsT[static_cast<uint64_t>(blk >> 5) * 4096u +
-                    static_cast<uint64_t>((col >> 4) & 7u) * 512u +
-                    static_cast<uint64_t>(blk & 31u) * 16u + (col & 15u)] =
-                        static_cast<int8_t>(q[j]);
-            }
+            const float v = reg[j];
+            const float v2 = __shfl_xor_sync(0xffffffffu, v, h, 32);
+            reg[j] = (lane & h) == 0u ? v + v2 : v2 - v;
         }
     }
-    // Global chunk index: the GEMV reads xd[c] for chunk c of the
-    // WHOLE activation, so the tile's base has to be added here (a
-    // tile-local index made every tile clobber the first 32 entries
-    // and left the rest reading uninitialised device memory).
-    const uint32_t blk = base / 32u + e / 32u;
-    if ((tid & 7u) == 0u) {
-        xd[blk] = d;
-        reinterpret_cast<int32_t *>(xd + (n + 31u) / 32u)[blk] = isum;
+    uint32_t bi = 0u;
+#pragma unroll
+    for (uint32_t h = 32u; h < 256u; h <<= 1u) {
+        float *b = s + (bi ? 1024u : 0u);
+        bi ^= 1u;
+#pragma unroll
+        for (uint32_t j = 0; j < 4u; ++j) b[j * 256u + tid] = reg[j];
+        __syncthreads();
+#pragma unroll
+        for (uint32_t j = 0; j < 4u; ++j) {
+            const float v = reg[j];
+            const float v2 = b[j * 256u + (tid ^ h)];
+            reg[j] = (tid & h) == 0u ? v + v2 : v2 - v;
+        }
+    }
+#pragma unroll
+    for (uint32_t j = 0; j < 4u; j += 2u) {
+        const float x = reg[j], y = reg[j + 1u];
+        reg[j] = x + y;
+        reg[j + 1u] = x - y;
+    }
+    const float a0 = reg[0], b0 = reg[2];
+    const float a1 = reg[1], b1 = reg[3];
+    // stage h=512 (step 2): reg[0]<->reg[2], reg[1]<->reg[3]
+    reg[0] = a0 + b0;
+    reg[2] = a0 - b0;
+    reg[1] = a1 + b1;
+    reg[3] = a1 - b1;
+}
+
+__global__ void __launch_bounds__(256) kPrismFoldQuantQ8D4(
+        const float *__restrict__ v, uint8_t *__restrict__ yq, uint32_t n,
+        uint32_t rowBytesY, const float *__restrict__ signs,
+        uint32_t gdnHeadV, uint32_t gdnNk, uint32_t gdnRep,
+        const float *__restrict__ mul, uint32_t mulStride) {
+    __shared__ float s[2048];
+    const uint32_t base = blockIdx.x * kPrismBlock;
+    const uint32_t row = blockIdx.y;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5u;
+    const uint32_t have = (base < n) ? ((n - base < kPrismBlock)
+                                                ? (n - base)
+                                                : kPrismBlock)
+                                     : 0u;
+    const bool perm = (gdnRep > 1u && gdnHeadV > 0u && gdnNk > 0u);
+    float reg[4];
+    const float *vRow = v + static_cast<size_t>(row) * n;
+    const float *mRow =
+            mul != nullptr ? mul + static_cast<size_t>(row) * mulStride : nullptr;
+#pragma unroll
+    for (uint32_t i = 0; i < 4u; ++i) {
+        const uint32_t local = i * 256u + tid;
+        const uint32_t g = base + local;
+        float val = 0.0f;
+        if (local < have) {
+            const uint32_t si =
+                    perm ? prismGdnSrcIndex(g, gdnHeadV, gdnNk, gdnRep) : g;
+            val = vRow[si];
+            if (mRow != nullptr) {
+                val = (val / (1.0f + __expf(-val))) * mRow[si];
+            }
+            if (signs != nullptr) val *= signs[g];
+        }
+        reg[i] = val;
+    }
+    prismFwhtReg1024N256(reg, s, tid);
+    const float norm = rsqrtf(1024.0f);
+    const uint32_t nChunks = (n + 31u) / 32u;
+    const uint32_t seqLen = gridDim.y;
+#pragma unroll
+    for (uint32_t i = 0; i < 4u; ++i) {
+        const float xi = reg[i] * norm;
+        float amax = fabsf(xi);
+#pragma unroll
+        for (uint32_t off = 16u; off > 0u; off >>= 1u)
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+        const float d_inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+        const float d = amax > 0.0f ? 1.0f / d_inv : 0.0f;
+        const int8_t q8 = static_cast<int8_t>(roundf(xi * d_inv));
+        const uint32_t chunk = base / 32u + i * 8u + warp;
+        if (chunk < nChunks) {
+            const uint32_t qsBlock = chunk >> 2u;
+            const uint32_t sub = chunk & 3u;
+            // block_q8_1_int8 rows are transposed: [kBlock][token][36 ints].
+            uint8_t *blk = yq +
+                           (static_cast<size_t>(qsBlock) * seqLen + row) * 144u;
+            reinterpret_cast<int8_t *>(blk + 16u)[sub * 32u + lane] = q8;
+            if (lane == 0u) reinterpret_cast<float *>(blk)[sub] = d;
+        }
     }
 }
 

@@ -873,20 +873,52 @@ static __device__ __forceinline__ void load_tiles_ptq1_0(
     constexpr int warp_size = tc_warp_size();
     int *x_qs = (int *) x_tile;
     float *x_df = (float *) (x_tile + 2 * INT8_TILE_NE_K);
-    constexpr int threads_per_row = 32;
+
+    // One warp decodes TWO rows per k-step (256 weights = two 128-weight
+    // blocks).  Each row's 16 threads split the two blocks: 8 threads per
+    // block, each thread reads one 32-bit word and runs the SWAR base-3 trit
+    // loop, writing five int8 ints to the shared tile.  This is the reference
+    // fork's loader: the old form gave all 32 threads of a row one int each
+    // via ptq1Decode4 (10 ops per int) and measured 1.73 ms per GEMM against
+    // 0.60 ms for PQ2_0 (692 ms / prefill vs 242 ms).
+    constexpr int blocks_per_iter = INT8_ITER_K / 128;
+    constexpr int threads_per_block = 8;
+    constexpr int threads_per_row = blocks_per_iter * threads_per_block;
     constexpr int nrows = warp_size / threads_per_row;
-    const int txi = warp_size > threads_per_row ? threadIdx.x % threads_per_row : threadIdx.x;
+    const int txi = threadIdx.x % threads_per_row;
+    const int kbx = txi / threads_per_block;
+    const int lane = txi % threads_per_block;
 #pragma unroll
     for (int i0 = 0; i0 < tile_y; i0 += nrows * nwarps) {
-        int i = i0 + (nrows == 1 ? threadIdx.y : threadIdx.y * nrows + threadIdx.x / threads_per_row);
+        int i = i0 + threadIdx.y * nrows + threadIdx.x / threads_per_row;
         if (need_check) i = min(i, i_max);
-        const uint8_t *blk = (const uint8_t *) x + (size_t) (kbx0 + i * stride) * 28u;
+        const uint8_t *blk = (const uint8_t *) x +
+                             (size_t) (kbx0 + i * stride + kbx) * 28u;
+        const uint32_t *w = reinterpret_cast<const uint32_t *>(blk);
+        int *row = x_qs + i * INT8_MMA_TILE_X_K_Q8_0 + kbx * 32;
+        const uint32_t packed = w[lane < 7 ? lane : 6];
+        uint32_t v_lo = __byte_perm(packed, 0, 0x4140);
+        uint32_t v_hi = __byte_perm(packed, 0, 0x4342);
+        const bool full_lane = lane < 6;
+        v_hi = full_lane ? v_hi : v_lo;
+        const int dst_base = lane < 4 ? lane : 16 + lane;
+        const int dst_stride = lane < 4 ? 4 : 2;
+        int q[5];
 #pragma unroll
-        for (int half = 0; half < 2; ++half) {
-            x_qs[i * INT8_MMA_TILE_X_K_Q8_0 + half * INT8_TILE_NE_K + txi] =
-                    (int) ptq1Decode4(blk + half * 28u, txi);
+        for (int t = 0; t < 5; ++t) {
+            const uint32_t w_lo = v_lo * 3u;
+            const uint32_t w_hi = v_hi * 3u;
+            v_lo = w_lo & 0x00FF00FFu;
+            v_hi = w_hi & 0x00FF00FFu;
+            q[t] = __vsub4(__byte_perm(w_lo, w_hi, 0x7531), 0x01010101u);
+            if (full_lane) row[dst_base + t * dst_stride] = q[t];
+        }
+        if (lane == 6) {
+            row[30] = __byte_perm(q[0], q[1], 0x5410);
+            row[31] = __byte_perm(q[2], q[3], 0x5410);
         }
     }
+
     constexpr int blocks_per_tile_x_row = 2 * INT8_TILE_NE_K / QI8_0;
     constexpr int rows_per_warp = warp_size / blocks_per_tile_x_row;
     const int kbxd = threadIdx.x % blocks_per_tile_x_row;

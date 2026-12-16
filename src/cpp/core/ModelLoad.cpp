@@ -149,7 +149,7 @@ namespace tinycoder {
         bool ptq1NativeEnabled() {
             static const bool on = [] {
                 const char *e = std::getenv("TINYCODER_PT_NATIVE");
-                return e != nullptr && e[0] == '1';
+                return e == nullptr || e[0] != '0';
             }();
             return on;
         }

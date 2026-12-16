@@ -53,6 +53,12 @@ __global__ void kAddBias(float *dst, const float *bias, uint32_t rows,
     }
 }
 
+__global__ void kF32ToBf16Trunc(const float *__restrict__ src,
+                                uint16_t *__restrict__ dst, uint32_t n) {
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = static_cast<uint16_t>(__float_as_uint(src[i]) >> 16);
+}
+
 __global__ void kSiluMul(float *a, const float *b, uint32_t n) {
     uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
@@ -112,19 +118,82 @@ __global__ void kRMSNormRow(const float *x, float *y, const float *w,
     float *op = y + static_cast<size_t>(row) * n;
     extern __shared__ float ssum[];
     float acc = 0.0f;
-    for (uint32_t i = threadIdx.x; i < n; i += blockDim.x) {
-        float v = rp[i];
-        acc = fmaf(v, v, acc);
+    const bool vec4 = ((n & 3u) == 0u);
+    const uint32_t n4 = n >> 2u;
+    const float4 *x4 = reinterpret_cast<const float4 *>(rp);
+    const float4 *w4 = reinterpret_cast<const float4 *>(w);
+    float4 *o4 = reinterpret_cast<float4 *>(op);
+    float4 rv0, rv1, rw0, rw1;
+    const bool fast4 = vec4 && n4 <= 2u * blockDim.x;
+    const bool has0 = fast4 && threadIdx.x < n4;
+    const bool has1 = fast4 && threadIdx.x + blockDim.x < n4;
+    if (fast4) {
+        if (has0) {
+            rv0 = x4[threadIdx.x];
+            rw0 = w4[threadIdx.x];
+            acc = fmaf(rv0.x, rv0.x, acc);
+            acc = fmaf(rv0.y, rv0.y, acc);
+            acc = fmaf(rv0.z, rv0.z, acc);
+            acc = fmaf(rv0.w, rv0.w, acc);
+        }
+        if (has1) {
+            rv1 = x4[threadIdx.x + blockDim.x];
+            rw1 = w4[threadIdx.x + blockDim.x];
+            acc = fmaf(rv1.x, rv1.x, acc);
+            acc = fmaf(rv1.y, rv1.y, acc);
+            acc = fmaf(rv1.z, rv1.z, acc);
+            acc = fmaf(rv1.w, rv1.w, acc);
+        }
+    } else if (vec4) {
+        for (uint32_t i = threadIdx.x; i < n4; i += blockDim.x) {
+            const float4 v = x4[i];
+            acc = fmaf(v.x, v.x, acc);
+            acc = fmaf(v.y, v.y, acc);
+            acc = fmaf(v.z, v.z, acc);
+            acc = fmaf(v.w, v.w, acc);
+        }
+    } else {
+        for (uint32_t i = threadIdx.x; i < n; i += blockDim.x) {
+            float v = rp[i];
+            acc = fmaf(v, v, acc);
+        }
     }
-    ssum[threadIdx.x] = acc;
+#pragma unroll
+    for (uint32_t off = 16u; off > 0u; off >>= 1u)
+        acc += __shfl_down_sync(0xffffffffu, acc, off);
+    const uint32_t nw = (blockDim.x + 31u) >> 5u;
+    if ((threadIdx.x & 31u) == 0u) ssum[threadIdx.x >> 5u] = acc;
     __syncthreads();
-    for (uint32_t s = blockDim.x / 2; s > 0; s >>= 1) {
-        if (threadIdx.x < s) ssum[threadIdx.x] += ssum[threadIdx.x + s];
-        __syncthreads();
+    if (threadIdx.x < 32u) {
+        float v = threadIdx.x < nw ? ssum[threadIdx.x] : 0.0f;
+#pragma unroll
+        for (uint32_t off = 16u; off > 0u; off >>= 1u)
+            v += __shfl_down_sync(0xffffffffu, v, off);
+        if (threadIdx.x == 0u) ssum[0] = v;
     }
+    __syncthreads();
     float rms = rsqrtf(ssum[0] / static_cast<float>(n) + eps);
-    for (uint32_t i = threadIdx.x; i < n; i += blockDim.x) {
-        op[i] = rp[i] * rms * w[i];
+    if (fast4) {
+        if (has0)
+            o4[threadIdx.x] = make_float4(rv0.x * rms * rw0.x,
+                                          rv0.y * rms * rw0.y,
+                                          rv0.z * rms * rw0.z,
+                                          rv0.w * rms * rw0.w);
+        if (has1)
+            o4[threadIdx.x + blockDim.x] =
+                    make_float4(rv1.x * rms * rw1.x, rv1.y * rms * rw1.y,
+                                rv1.z * rms * rw1.z, rv1.w * rms * rw1.w);
+    } else if (vec4) {
+        for (uint32_t i = threadIdx.x; i < n4; i += blockDim.x) {
+            const float4 v = x4[i];
+            const float4 wv = w4[i];
+            o4[i] = make_float4(v.x * rms * wv.x, v.y * rms * wv.y,
+                                v.z * rms * wv.z, v.w * rms * wv.w);
+        }
+    } else {
+        for (uint32_t i = threadIdx.x; i < n; i += blockDim.x) {
+            op[i] = rp[i] * rms * w[i];
+        }
     }
 }
 
@@ -150,20 +219,97 @@ __global__ void kAddResidualRmsNorm(float *x, const float *add,
     float *op = y + static_cast<size_t>(row) * n;
     extern __shared__ float ssum[];
     float acc = 0.0f;
-    for (uint32_t i = threadIdx.x; i < n; i += blockDim.x) {
-        const float v = xp[i] + ap[i];
-        xp[i] = v;
-        acc = fmaf(v, v, acc);
+    const bool vec4 = ((n & 3u) == 0u);
+    const uint32_t n4 = n >> 2u;
+    float4 *x4 = reinterpret_cast<float4 *>(xp);
+    const float4 *a4 = reinterpret_cast<const float4 *>(ap);
+    const float4 *w4 = reinterpret_cast<const float4 *>(w);
+    float4 *o4 = reinterpret_cast<float4 *>(op);
+    float4 v0, v1, w0, w1;
+    const bool fast4 = vec4 && n4 <= 2u * blockDim.x;
+    const bool has0 = fast4 && threadIdx.x < n4;
+    const bool has1 = fast4 && threadIdx.x + blockDim.x < n4;
+    if (fast4) {
+        if (has0) {
+            const float4 xv = x4[threadIdx.x];
+            const float4 av = a4[threadIdx.x];
+            v0 = make_float4(xv.x + av.x, xv.y + av.y, xv.z + av.z,
+                             xv.w + av.w);
+            x4[threadIdx.x] = v0;
+            w0 = w4[threadIdx.x];
+            acc = fmaf(v0.x, v0.x, acc);
+            acc = fmaf(v0.y, v0.y, acc);
+            acc = fmaf(v0.z, v0.z, acc);
+            acc = fmaf(v0.w, v0.w, acc);
+        }
+        if (has1) {
+            const uint32_t i1 = threadIdx.x + blockDim.x;
+            const float4 xv = x4[i1];
+            const float4 av = a4[i1];
+            v1 = make_float4(xv.x + av.x, xv.y + av.y, xv.z + av.z,
+                             xv.w + av.w);
+            x4[i1] = v1;
+            w1 = w4[i1];
+            acc = fmaf(v1.x, v1.x, acc);
+            acc = fmaf(v1.y, v1.y, acc);
+            acc = fmaf(v1.z, v1.z, acc);
+            acc = fmaf(v1.w, v1.w, acc);
+        }
+    } else if (vec4) {
+        for (uint32_t i = threadIdx.x; i < n4; i += blockDim.x) {
+            const float4 xv = x4[i];
+            const float4 av = a4[i];
+            const float4 v = make_float4(xv.x + av.x, xv.y + av.y,
+                                         xv.z + av.z, xv.w + av.w);
+            x4[i] = v;
+            acc = fmaf(v.x, v.x, acc);
+            acc = fmaf(v.y, v.y, acc);
+            acc = fmaf(v.z, v.z, acc);
+            acc = fmaf(v.w, v.w, acc);
+        }
+    } else {
+        for (uint32_t i = threadIdx.x; i < n; i += blockDim.x) {
+            const float v = xp[i] + ap[i];
+            xp[i] = v;
+            acc = fmaf(v, v, acc);
+        }
     }
-    ssum[threadIdx.x] = acc;
+#pragma unroll
+    for (uint32_t off = 16u; off > 0u; off >>= 1u)
+        acc += __shfl_down_sync(0xffffffffu, acc, off);
+    const uint32_t nw = (blockDim.x + 31u) >> 5u;
+    if ((threadIdx.x & 31u) == 0u) ssum[threadIdx.x >> 5u] = acc;
     __syncthreads();
-    for (uint32_t s = blockDim.x / 2; s > 0; s >>= 1) {
-        if (threadIdx.x < s) ssum[threadIdx.x] += ssum[threadIdx.x + s];
-        __syncthreads();
+    if (threadIdx.x < 32u) {
+        float v = threadIdx.x < nw ? ssum[threadIdx.x] : 0.0f;
+#pragma unroll
+        for (uint32_t off = 16u; off > 0u; off >>= 1u)
+            v += __shfl_down_sync(0xffffffffu, v, off);
+        if (threadIdx.x == 0u) ssum[0] = v;
     }
+    __syncthreads();
     const float rms = rsqrtf(ssum[0] / static_cast<float>(n) + eps);
-    for (uint32_t i = threadIdx.x; i < n; i += blockDim.x) {
-        op[i] = xp[i] * rms * w[i];
+    if (fast4) {
+        if (has0)
+            o4[threadIdx.x] = make_float4(v0.x * rms * w0.x,
+                                          v0.y * rms * w0.y,
+                                          v0.z * rms * w0.z,
+                                          v0.w * rms * w0.w);
+        if (has1)
+            o4[threadIdx.x + blockDim.x] =
+                    make_float4(v1.x * rms * w1.x, v1.y * rms * w1.y,
+                                v1.z * rms * w1.z, v1.w * rms * w1.w);
+    } else if (vec4) {
+        for (uint32_t i = threadIdx.x; i < n4; i += blockDim.x) {
+            const float4 v = x4[i];
+            const float4 wv = w4[i];
+            o4[i] = make_float4(v.x * rms * wv.x, v.y * rms * wv.y,
+                                v.z * rms * wv.z, v.w * rms * wv.w);
+        }
+    } else {
+        for (uint32_t i = threadIdx.x; i < n; i += blockDim.x) {
+            op[i] = xp[i] * rms * w[i];
+        }
     }
 }
 

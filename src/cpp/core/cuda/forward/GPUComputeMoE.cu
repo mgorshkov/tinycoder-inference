@@ -1909,15 +1909,11 @@ namespace tinycoder::gpu {
         // thread.  512 halves both while the q8 store phase still needs only
         // the first 256 (guarded in the kernel).  TINYCODER_PQ2_FOLD_T pins a
         // size for A/B.
-        static const uint32_t foldThreads = [] {
-            const char *e = std::getenv("TINYCODER_PQ2_FOLD_T");
-            const int v = e ? std::atoi(e) : 512;
-            return (v == 256 || v == 512) ? static_cast<uint32_t>(v)
-                                          : static_cast<uint32_t>(512);
-        }();
-        kPrismFoldToQ8<<<grid, foldThreads, 0, g_stream>>>(
-                x, prismXq_, prismXd_, cols, signs, perm ? prismHeadV_ : 0u,
-                perm ? prismNk_ : 0u, perm ? prismRep_ : 0u, mul, prismXqT_);
+        kPrismFoldToQ8<<<grid, 512u, 0, g_stream>>>(
+                x, prismNativePTQ1_ ? nullptr : prismXq_, prismXd_, cols, signs,
+                perm ? prismHeadV_ : 0u, perm ? prismNk_ : 0u,
+                perm ? prismRep_ : 0u, mul,
+                prismNativePTQ1_ ? prismXqT_ : nullptr);
     }
 
     namespace {
@@ -1947,152 +1943,68 @@ namespace tinycoder::gpu {
     // int8 tensor-core GEMM (mma.s8.m8n8k16, stream-k).  This exists to measure
     // the IMMA rate on the real shapes; it keeps the fp16-twin path intact as
     // the fallback and as the numeric reference.
+    bool GPUModel::ensurePQ2Yq(uint32_t cols, uint32_t seqLen) {
+        const uint32_t yRowBytes = (cols / 128u) * 144u;
+        const uint32_t paddedSeq = (seqLen + 127u) & ~127u;
+        const uint64_t bytes = static_cast<uint64_t>(paddedSeq) * yRowBytes;
+        if (pq2Yq_ == nullptr || pq2YqBytes_ < bytes) {
+            if (pq2Yq_) cudaFree(pq2Yq_);
+            pq2Yq_ = nullptr;
+            pq2YqBytes_ = 0;
+            if (cudaMalloc(&pq2Yq_, static_cast<size_t>(bytes)) != cudaSuccess) {
+                return false;
+            }
+            pq2YqBytes_ = bytes;
+        }
+        return true;
+    }
+
     bool GPUModel::gemmPQ2Int8(const DeviceMatrix &m, const float *x, float *y,
                                uint32_t seqLen, bool gdnPerm,
-                               std::string &errMsg, bool preFolded) {
+                               std::string &errMsg, bool preFolded,
+                               const float *siluMul) {
         if (m.q == nullptr || m.rows == 0 || m.cols == 0 || seqLen < 8) {
             return false;
         }
         if (geom_.prismFold == 0 || prismBlock_ == 0) return false;
-        if ((m.cols % 512u) != 0u || (m.cols % 128u) != 0u) return false;
+        if ((m.cols % 128u) != 0u) return false;
+        if (m.type != kTypePQ2_0 && m.type != kTypePTQ1_0) return false;
         if (!int8GemmAvailable()) return false;
-        const uint64_t wBytes = (m.type == kTypePTQ1_0)
-                                        ? static_cast<uint64_t>(m.rows) *
-                                                  m.blocksPerRow * 34u
-                                        : static_cast<uint64_t>(m.rows) * m.rowBytes;
-        if (pq2Wq8_ == nullptr || pq2Wq8Bytes_ < wBytes) {
-            if (pq2Wq8_) cudaFree(pq2Wq8_);
-            pq2Wq8_ = nullptr;
-            pq2Wq8Bytes_ = 0;
-            if (cudaMalloc(&pq2Wq8_, static_cast<size_t>(wBytes)) != cudaSuccess) {
-                return false;
-            }
-            pq2Wq8Bytes_ = wBytes;
+        if (!ensurePQ2Yq(m.cols, seqLen)) {
+            errMsg = "cannot allocate the PQ2 Q8_1 activation scratch";
+            return false;
         }
-        const uint64_t xBytes =
-                static_cast<uint64_t>(seqLen) * m.cols * sizeof(float);
-        if (pq2Xf_ == nullptr || pq2XfBytes_ < xBytes) {
-            if (pq2Xf_) cudaFree(pq2Xf_);
-            pq2Xf_ = nullptr;
-            pq2XfBytes_ = 0;
-            if (cudaMalloc(&pq2Xf_, static_cast<size_t>(xBytes)) != cudaSuccess) {
-                return false;
-            }
-            pq2XfBytes_ = xBytes;
-        }
-        static const bool i8T0On = std::getenv("TINYCODER_PQ2_PROF") != nullptr;
-        cudaEvent_t i8Start = nullptr;
-        if (i8T0On) {
-            cudaEventCreate(&i8Start);
-            cudaEventRecord(i8Start, g_stream);
-        }
-        // fold the whole activation batch to fp32 (int8Gemm quantises it itself)
+        const uint32_t yRowBytes = (m.cols / 128u) * 144u;
+        const uint32_t paddedSeq = (seqLen + 127u) & ~127u;
         const float *signs = prismSignsFor(m.cols);
         const bool perm = gdnPerm && prismGdnVGrouped_ && prismRep_ > 1u &&
                           prismHeadV_ > 0u && prismNk_ > 0u;
-        // gate/up and Q/K/V share one activation, so the caller folds it once
-        // (pq2PreFold) and both projections reuse pq2Xf_.  The flag is explicit
-        // because prefill reuses addresses across layers with different data:
-        // caching on the pointer would produce wrong logits, not a crash.
         if (!preFolded) {
             const uint32_t foldGrid = (m.cols + prismBlock_ - 1u) / prismBlock_;
-            kPrismFoldB<<<dim3(foldGrid, seqLen), 256, 0, g_stream>>>(
-                    x, pq2Xf_, m.cols, signs, perm ? prismHeadV_ : 0u,
-                    perm ? prismNk_ : 0u, perm ? prismRep_ : 0u, m.cols);
-        }
-        // Native PQ2_0: int8Gemm decodes the packed 2-bit weights inside its
-        // tile loader, so no int8/fp16 twin is materialised at all.  The k unit
-        // for this type is one 34-byte block (128 weights), i.e. m.blocksPerRow.
-        static const bool nativePq2 = [] {
-            const char *e = std::getenv("TINYCODER_PQ2_NATIVE");
-            return e == nullptr || e[0] != '0';
-        }();
-        const uint32_t kWarps = 8u;
-        if (!nativePq2 && m.type == kTypePQ2_0) {
-            kDequantPQ2_0ToQ8_0<<<m.rows, kWarps * 32u, 0, g_stream>>>(
-                    static_cast<const uint8_t *>(m.q),
-                    static_cast<uint8_t *>(pq2Wq8_), m.rows, m.cols,
-                    m.rowBytes, m.blocksPerRow);
-        }
-        cudaError_t le = cudaGetLastError();
-        if (le != cudaSuccess) {
-            errMsg = std::string("PQ2_0 int8 twin launch: ") +
-                     cudaGetErrorString(le);
-            cudaGetLastError();
-            return false;
-        }
-        // P1 measurement: split expand (fold + twin) from the int8 GEMM, same
-        // event discipline as the fp16 path's TINYCODER_PQ2_PROF block.
-        static const bool i8Prof = std::getenv("TINYCODER_PQ2_PROF") != nullptr;
-        static double i8T[2] = {0.0, 0.0};
-        static uint64_t i8N = 0, i8Flops = 0;
-        cudaEvent_t i8Ev[3];
-        if (i8Prof) {
-            for (auto &e: i8Ev) cudaEventCreate(&e);
-            i8Ev[0] = i8Start;
-            cudaEventRecord(i8Ev[1], g_stream);
-        }
-        // Native PTQ1_0 prefill: int8Gemm has its own 28-byte tile loader
-        // (int8GemmStreamKPTQ10Tile{32,64,128}), so the matrix can be fed
-        // straight in and the per-call transcode into pq2Wq8_ disappears --
-        // that transcode re-reads every weight (28 B) and re-writes it as 34 B
-        // on every layer of every prompt.
-        // DEFAULT OFF by measurement: the direct route avoids that transcode but
-        // its tile loader (load_tiles_ptq1_0) costs ~1.77x the PQ2_0 loader on
-        // identical work, so pp512 measured 498.8 / 496.5 against 728.4 / 726.4
-        // for transcode + PQ2_0.  The transcode stays the cheaper of the two
-        // until that loader is fixed; TINYCODER_PT_PREFILL=1 selects the direct
-        // path (correct: logits match the transcode route bit-for-bit, because
-        // ternary -> PQ2_0 is lossless).
-        static const bool ptq1PrefillNative = [] {
-            const char *e = std::getenv("TINYCODER_PT_PREFILL");
-            return e != nullptr && e[0] != '\0' && e[0] != '0';
-        }();
-        const bool ptq1NativeGemm = m.type == kTypePTQ1_0 && ptq1PrefillNative;
-        if (m.type == kTypePTQ1_0 && !ptq1NativeGemm) {
-            const uint32_t nb = m.rows * m.blocksPerRow;
-            kPTQ1_0ToPQ2<<<(nb + 3u) / 4u, 128, 0, g_stream>>>(
-                    static_cast<const uint8_t *>(m.q),
-                    static_cast<uint8_t *>(pq2Wq8_), nb);
-        }
-        const bool ok = ptq1NativeGemm
-                                ? int8Gemm(static_cast<int>(kTypePTQ1_0), m.q,
-                                           pq2Xf_, y, seqLen, m.rows, m.cols,
-                                           m.blocksPerRow, g_stream)
-                        : m.type == kTypePTQ1_0
-                                ? int8Gemm(static_cast<int>(kTypePQ2_0),
-                                           pq2Wq8_, pq2Xf_, y, seqLen,
-                                           m.rows, m.cols, m.blocksPerRow,
-                                           g_stream)
-                        : nativePq2
-                                ? int8Gemm(static_cast<int>(m.type), m.q, pq2Xf_,
-                                           y, seqLen, m.rows, m.cols,
-                                           m.blocksPerRow, g_stream)
-                                : int8Gemm(static_cast<int>(kTypeQ8_0), pq2Wq8_,
-                                           pq2Xf_, y, seqLen, m.rows, m.cols,
-                                           m.cols / 32u, g_stream);
-        if (i8Prof) {
-            cudaEventRecord(i8Ev[2], g_stream);
-            cudaEventSynchronize(i8Ev[2]);
-            float a = 0.0f, b2 = 0.0f;
-            cudaEventElapsedTime(&a, i8Ev[0], i8Ev[1]);
-            cudaEventElapsedTime(&b2, i8Ev[1], i8Ev[2]);
-            i8T[0] += a;
-            i8T[1] += b2;
-            i8Flops += 2ull * m.rows * m.cols * seqLen;
-            for (auto &e: i8Ev) cudaEventDestroy(e);
-            if (++i8N % 64u == 0u) {
-                std::fprintf(stderr,
-                             "[pq2int8] %llu proj | expand %.1f ms | gemm "
-                             "%.1f ms (%.1f TFLOPS)\n",
-                             (unsigned long long) i8N, i8T[0], i8T[1],
-                             static_cast<double>(i8Flops) / (i8T[1] * 1e9));
-                i8T[0] = i8T[1] = 0.0;
-                i8Flops = 0;
+            kPrismFoldQuantQ8D4<<<dim3(foldGrid, seqLen), 256, 0, g_stream>>>(
+                    x, static_cast<uint8_t *>(pq2Yq_), m.cols, yRowBytes, signs,
+                    perm ? prismHeadV_ : 0u, perm ? prismNk_ : 0u,
+                    perm ? prismRep_ : 0u, siluMul, m.cols);
+            cudaError_t fe = cudaGetLastError();
+            if (fe != cudaSuccess) {
+                errMsg = std::string("PQ2 fold+quantize launch: ") +
+                         cudaGetErrorString(fe);
+                cudaGetLastError();
+                return false;
+            }
+            if (paddedSeq > seqLen) {
+                cudaMemsetAsync(
+                        static_cast<uint8_t *>(pq2Yq_) +
+                                static_cast<size_t>(seqLen) * yRowBytes,
+                        0, static_cast<size_t>(paddedSeq - seqLen) * yRowBytes,
+                        g_stream);
             }
         }
+        const bool ok = int8GemmQ8(static_cast<int>(m.type), m.q, pq2Yq_, y,
+                                   seqLen, m.rows, m.cols, m.blocksPerRow,
+                                   g_stream);
         if (!ok) {
-            errMsg = "int8Gemm declined the PQ2_0 Q8_0 twin";
+            errMsg = "int8GemmQ8 declined the PQ2/PTQ1 prefill GEMM";
             return false;
         }
         return true;
@@ -2764,45 +2676,36 @@ namespace tinycoder::gpu {
                 return false;
             if ((nCols % 128u) != 0u || m.blocksPerRow * 128u != m.cols)
                 return false;
-            // Native PTQ1_0 decode folds and quantizes inside its own kernel
-            // (and reuses that fold across q/k/v and gate/up), so the shared
-            // PQ2 pre-fold here would be pure duplicate work -- it was 128
-            // kPrismFoldToQ8 launches per token.
-            if (m.type == kTypePTQ1_0 && ptq1GenericEnabled()) return false;
             if (seqLen == 1) {
                 if (!pq2Q8Enabled() || prismXq_ == nullptr || prismXd_ == nullptr)
                     return false;
                 prismFoldToQ8(x, nCols, false);
                 return true;
             }
-            // Prefill: fold the whole batch to fp32 into pq2Xf_, the buffer
-            // gemmPQ2Int8's own fold would fill, so both projections of a pair
-            // (gate/up, Q/K/V) can skip it.
-            if (m.cols % 512u != 0u || !int8GemmAvailable()) return false;
-            const uint64_t xBytes =
-                    static_cast<uint64_t>(seqLen) * m.cols * sizeof(float);
-            if (pq2Xf_ == nullptr || pq2XfBytes_ < xBytes) {
-                if (pq2Xf_) cudaFree(pq2Xf_);
-                pq2Xf_ = nullptr;
-                pq2XfBytes_ = 0;
-                if (cudaMalloc(&pq2Xf_, static_cast<size_t>(xBytes)) !=
-                    cudaSuccess) {
-                    return false;
-                }
-                pq2XfBytes_ = xBytes;
-            }
+            // Prefill: fused fold + Q8_1 D4 quantize into pq2Yq_, shared by
+            // both projections of a pair (gate/up, Q/K/V, qkv/gate).
+            if ((m.cols % 128u) != 0u || !int8GemmAvailable()) return false;
+            if (!ensurePQ2Yq(m.cols, seqLen)) return false;
+            const uint32_t yRowBytes = (m.cols / 128u) * 144u;
+            const uint32_t paddedSeq = (seqLen + 127u) & ~127u;
             const float *pSigns = prismSignsFor(m.cols);
-            // `gdnPerm` MUST be part of this predicate: gemmPQ2Int8 applies the
-            // GDN value-head permutation only when its own gdnPerm argument is
-            // set, so omitting it here folds with the permutation at call sites
-            // that must not have it (that bug failed the ptq1_0 text gate).
             const bool pPerm = gdnPerm && prismGdnVGrouped_ && prismRep_ > 1u &&
                                prismHeadV_ > 0u && prismNk_ > 0u;
             const uint32_t pGrid = (m.cols + prismBlock_ - 1u) / prismBlock_;
-            kPrismFoldB<<<dim3(pGrid, seqLen), 256, 0, g_stream>>>(
-                    x, pq2Xf_, m.cols, pSigns, pPerm ? prismHeadV_ : 0u,
-                    pPerm ? prismNk_ : 0u, pPerm ? prismRep_ : 0u, m.cols);
-            return cudaGetLastError() == cudaSuccess;
+            kPrismFoldQuantQ8D4<<<dim3(pGrid, seqLen), 256, 0, g_stream>>>(
+                    x, static_cast<uint8_t *>(pq2Yq_), m.cols, yRowBytes,
+                    pSigns, pPerm ? prismHeadV_ : 0u,
+                    pPerm ? prismNk_ : 0u, pPerm ? prismRep_ : 0u, nullptr,
+                    m.cols);
+            if (cudaGetLastError() != cudaSuccess) return false;
+            if (paddedSeq > seqLen) {
+                cudaMemsetAsync(
+                        static_cast<uint8_t *>(pq2Yq_) +
+                                static_cast<size_t>(seqLen) * yRowBytes,
+                        0, static_cast<size_t>(paddedSeq - seqLen) * yRowBytes,
+                        g_stream);
+            }
+            return true;
         };
         auto pq2Q8Applies = [&](const DeviceMatrix &m, uint32_t nCols) -> bool {
             return geom_.prismFold != 0 &&
@@ -3135,7 +3038,7 @@ namespace tinycoder::gpu {
             // handled here: returning without setting siluDone leaves *siluDone
             // == false so the caller runs kSiluMul and calls again, exactly as for
             // the other batch paths that cannot fuse it.
-            if (seqLen > 1 && folded && siluMul == nullptr && !pq2BatchDisabled()) {
+            if (seqLen > 1 && folded && !pq2BatchDisabled()) {
                 // PQ2_0 prefill: the packed 2-bit weights are decoded inside
                 // the int8 tensor-core GEMM's tile loader (load_tiles_pq2_0),
                 // so no fp16/int8 twin is materialised.  Measured pp512 869.5
@@ -3151,7 +3054,9 @@ namespace tinycoder::gpu {
                 std::string pq2Err;
                 if (pq2Int8On) {
                     if (gemmPQ2Int8(m, x, y, seqLen, gdnPerm, pq2Err,
-                                    preFolded)) {
+                                    preFolded, siluMul)) {
+                        if (siluDone != nullptr && siluMul != nullptr)
+                            *siluDone = true;
                         return true;
                     }
                     static bool warnedInt8 = false;
@@ -3163,6 +3068,10 @@ namespace tinycoder::gpu {
                                      nRows, nCols, seqLen, pq2Err.c_str());
                     }
                 }
+                // A requested silu fusion must not flow into the fp16/cublas
+                // fallback with the pre-silu activation; report not-done so
+                // the caller runs kSiluMul and calls again.
+                if (siluMul != nullptr) return true;
                 // The fp16-twin expansion hardcodes 34-byte PQ2_0 blocks; the
                 // native PTQ1_0 path has no twin, so a short batch (seq < 8,
                 // where int8Gemm declines) falls through to the per-token GEMV.
@@ -3189,7 +3098,8 @@ namespace tinycoder::gpu {
             // weight bytes.  TINYCODER_PQ2_Q8=0 restores fp32-activation decode
             // for every projection (A/B oracle).
             const bool pq2Q8 = folded && pq2Q8Enabled() &&
-                               (m.type != kTypePTQ1_0 || ptq1Q8Enabled()) &&
+                               (m.type != kTypePTQ1_0 || prismNativePTQ1_ ||
+                                ptq1Q8Enabled()) &&
                                prismXq_ != nullptr && prismXd_ != nullptr &&
                                (nCols % 128u) == 0u &&
                                m.blocksPerRow * 128u == m.cols;
@@ -3221,6 +3131,12 @@ namespace tinycoder::gpu {
                                 static_cast<const uint8_t *>(m.q),
                                 y + static_cast<size_t>(st) * nRows, nRows,
                                 m.rowBytes, m.blocksPerRow);
+                    } else if (m.type == kTypePTQ1_0 && prismNativePTQ1_) {
+                        launchQGemvPTQ1_0Pt(static_cast<const uint8_t *>(m.q),
+                                            prismXqT_, prismXd_,
+                                            y + static_cast<size_t>(st) * nRows,
+                                            nRows, nCols, m.rowBytes,
+                                            m.blocksPerRow);
                     } else if (m.type == kTypePTQ1_0) {
                         launchQGemvPTQ1_0Q8(static_cast<const uint8_t *>(m.q),
                                             prismXqT_, prismXd_,
@@ -3465,13 +3381,17 @@ namespace tinycoder::gpu {
 
         const uint32_t nRealLayers =
                 geom_.numLayers - geom_.nextnPredictLayers;
+        bool preNormDone = false;
         for (uint32_t L = 0; L < nGpu && L < nRealLayers; ++L) {
             ++foldEpoch_;
             const DeviceLayer &w = layers_[L];
+            bool sigmoidFused = false;
 
             // ---- Attention / recurrent block ----
-            kRMSNormRow<<<seqLen, 1024, 1024 * sizeof(float), g_stream>>>(
-                    s.hidden, s.norm, w.rmsNormAttn, H, seqLen, 1e-6f);
+            if (!preNormDone) {
+                kRMSNormRow<<<seqLen, 1024, 1024 * sizeof(float), g_stream>>>(
+                        s.hidden, s.norm, w.rmsNormAttn, H, seqLen, 1e-6f);
+            }
 
             static bool tprof = std::getenv("TINYCODER_TRUNK_PROF") != nullptr;
             static cudaEvent_t tev0 = nullptr, tev1 = nullptr;
@@ -3523,12 +3443,31 @@ namespace tinycoder::gpu {
                     // (latency-bound with only 80 blocks x 256 threads).  The
                     // kernel body is unchanged; only the per-thread trip count and
                     // the cross-warp reduction width change.
-                    kQ35F32GemvDualBeta<<<2u * nVHeads, 1024, 0, g_stream>>>(
-                            s.norm,
-                            reinterpret_cast<const float *>(w.ssmAlphaQ.q),
-                            reinterpret_cast<const float *>(w.ssmBetaQ.q),
-                            s.q35GateV, s.q35Beta, w.ssmDtBiasFull,
-                            w.ssmABroadcast, nVHeads, H);
+                    static const uint32_t gdnbBlock = [] {
+                        const char *e = std::getenv("TINYCODER_GDNB_BLOCK");
+                        const int v = e ? std::atoi(e) : 512;
+                        return (v == 128 || v == 256 || v == 512 || v == 1024)
+                                       ? static_cast<uint32_t>(v)
+                                       : 512u;
+                    }();
+                    if (w.ssmAlphaQ.qBf16 != nullptr &&
+                        w.ssmBetaQ.qBf16 != nullptr) {
+                        kQ35Bf16GemvDualBeta<<<2u * nVHeads, gdnbBlock, 0,
+                                               g_stream>>>(
+                                s.norm,
+                                static_cast<const uint16_t *>(w.ssmAlphaQ.qBf16),
+                                static_cast<const uint16_t *>(w.ssmBetaQ.qBf16),
+                                s.q35GateV, s.q35Beta, w.ssmDtBiasFull,
+                                w.ssmABroadcast, nVHeads, H);
+                    } else {
+                        kQ35F32GemvDualBeta<<<2u * nVHeads, gdnbBlock, 0,
+                                              g_stream>>>(
+                                s.norm,
+                                reinterpret_cast<const float *>(w.ssmAlphaQ.q),
+                                reinterpret_cast<const float *>(w.ssmBetaQ.q),
+                                s.q35GateV, s.q35Beta, w.ssmDtBiasFull,
+                                w.ssmABroadcast, nVHeads, H);
+                    }
                 } else if (!gemv(w.ssmBetaQ, s.norm, s.q35Beta, nVHeads, H,
                                  "ssmBetaQ") ||
                            !gemv(w.ssmAlphaQ, s.norm, s.q35GateV, nVHeads, H,
@@ -3738,8 +3677,30 @@ namespace tinycoder::gpu {
                 }
                 // Gated RMSNorm (per value-head) × silu(z) over the batch.
                 q35Mark(9 + 4 * L);// after the scan / attention, before the gated norm
-                kQ35GatedRmsNormHeads<<<dim3(seqLen, nVHeads), 128, 0, g_stream>>>(
-                        s.q35z, s.gdnOut, w.ssmNorm, headV, nVHeads, seqLen);
+                bool ssmFoldFused = false;
+                if (seqLen == 1 && geom_.prismFold != 0 &&
+                    (w.ssmOut.type == kTypePQ2_0 ||
+                     w.ssmOut.type == kTypePTQ1_0) &&
+                    pq2Q8Applies(w.ssmOut, valueDim) && headV == 128u &&
+                    valueDim == nVHeads * headV &&
+                    (valueDim % 1024u) == 0u && prismGdnVGrouped_ &&
+                    prismRep_ > 1u && prismHeadV_ == headV &&
+                    prismNk_ > 0u && prismXd_ != nullptr) {
+                    const uint32_t fg =
+                            (valueDim + prismBlock_ - 1u) / prismBlock_;
+                    kPrismFoldGatedNormToQ8<<<fg, 512u, 0, g_stream>>>(
+                            s.gdnOut, s.q35z, w.ssmNorm, valueDim,
+                            prismSignsFor(valueDim), headV, prismNk_,
+                            prismRep_,
+                            prismNativePTQ1_ ? nullptr : prismXq_, prismXd_,
+                            prismNativePTQ1_ ? prismXqT_ : nullptr);
+                    ssmFoldFused = true;
+                } else {
+                    kQ35GatedRmsNormHeads<<<dim3(seqLen, nVHeads), 128, 0,
+                                            g_stream>>>(
+                            s.q35z, s.gdnOut, w.ssmNorm, headV, nVHeads,
+                            seqLen);
+                }
                 if (tprof) {
                     cudaEventRecord(tev1, g_stream);
                     cudaEventSynchronize(tev1);
@@ -3863,7 +3824,7 @@ namespace tinycoder::gpu {
                     }
                 }
                 if (!gemv(w.ssmOut, s.gdnOut, s.attnProj, H, valueDim,
-                          "ssmOut")) {
+                          "ssmOut", nullptr, nullptr, ssmFoldFused)) {
                     return false;
                 }
             } else {
@@ -3885,10 +3846,6 @@ namespace tinycoder::gpu {
                                 128 * sizeof(float), g_stream>>>(
                         s.q35QGate, s.q, w.attnQNorm, hd, nDims, nHeads, seqLen,
                         pos, dpos, mropeCos_, mropeSin_);
-                kQ35KNormRoPE<<<dim3(seqLen, nKV), 128, 128 * sizeof(float),
-                                g_stream>>>(s.k, w.attnKNorm, hd, nDims, nKV,
-                                            seqLen, pos, dpos, mropeCos_,
-                                            mropeSin_);
                 // Store K/V into the layer's KV cache.
                 // Only FULL-ATTENTION layers reach here (the recurrent branch
                 // above is the alternative), and the cache is slotted by
@@ -3906,6 +3863,18 @@ namespace tinycoder::gpu {
                 }
                 const bool kv8Decode = kv8_ && seqLen == 1 &&
                                        !graphCaptureActive_ && kvK8_ != nullptr;
+                const bool kvFused = !kvStoreI8_ && !kv8Decode;
+                if (kvFused) {
+                    kQ35KNormRoPECache<<<dim3(seqLen, nKV), 128,
+                                         128 * sizeof(float), g_stream>>>(
+                            s.k, s.v, w.attnKNorm, kvK, kvV, hd, nDims, nKV,
+                            seqLen, pos, dpos, mropeCos_, mropeSin_);
+                } else {
+                    kQ35KNormRoPE<<<dim3(seqLen, nKV), 128,
+                                    128 * sizeof(float), g_stream>>>(
+                            s.k, w.attnKNorm, hd, nDims, nKV, seqLen, pos,
+                            dpos, mropeCos_, mropeSin_);
+                }
                 const float invSqrtA = 1.0f / std::sqrt(static_cast<float>(hd));
                 if (kv8Decode) {
                     int8_t *k8 = static_cast<int8_t *>(kvK8_) +
@@ -3958,11 +3927,30 @@ namespace tinycoder::gpu {
                                 attnPartialM_, attnPartialL_, nHeads, nKV,
                                 static_cast<uint32_t>(pos), chunks8,
                                 attnChunk_, hd, invSqrtA);
-                        kAttnCombinePartial<256>
-                                <<<dim3(1, nHeads), 32, 0, g_stream>>>(
-                                        attnPartialAcc_, attnPartialM_,
-                                        attnPartialL_, s.attnOut, 1, nHeads,
-                                        chunks8);
+                        static const int combineNw = [] {
+                            const char *e = std::getenv("TINYCODER_ATTN_COMBINE_NW");
+                            const int v = e ? std::atoi(e) : 8;
+                            return (v == 4 || v == 8 || v == 16) ? v : 8;
+                        }();
+                        if (combineNw == 16)
+                            kAttnCombinePartialGateW4<256, 16>
+                                    <<<dim3(1, nHeads), 512, 0, g_stream>>>(
+                                            attnPartialAcc_, attnPartialM_,
+                                            attnPartialL_, s.q35QGate,
+                                            s.attnOut, 1, nHeads, chunks8);
+                        else if (combineNw == 8)
+                            kAttnCombinePartialGateW4<256, 8>
+                                    <<<dim3(1, nHeads), 256, 0, g_stream>>>(
+                                            attnPartialAcc_, attnPartialM_,
+                                            attnPartialL_, s.q35QGate,
+                                            s.attnOut, 1, nHeads, chunks8);
+                        else
+                            kAttnCombinePartialGateW4<256, 4>
+                                    <<<dim3(1, nHeads), 128, 0, g_stream>>>(
+                                            attnPartialAcc_, attnPartialM_,
+                                            attnPartialL_, s.q35QGate,
+                                            s.attnOut, 1, nHeads, chunks8);
+                        sigmoidFused = true;
                     } else {
                         dim3 blk8(32, 4);
                         kQ35WarpAttention8<<<dim3((nHeads + 3) / 4), blk8, 0,
@@ -4011,8 +3999,11 @@ namespace tinycoder::gpu {
                                         nHeads, nKV, pos, dpos, invSqrtA);
                     }
                 } else {
-                    kQ35StoreKV<<<seqLen, 256, 0, g_stream>>>(
-                            s.k, s.v, kvK, kvV, seqLen, nKV, hd, pos, dpos);
+                    if (!kvFused) {
+                        kQ35StoreKV<<<seqLen, 256, 0, g_stream>>>(
+                                s.k, s.v, kvK, kvV, seqLen, nKV, hd, pos,
+                                dpos);
+                    }
                     // No int8-pool bookkeeping is needed here: a prefill only
                     // adds f32 rows, and the next decode's rebuild converts
                     // exactly the rows the pool is missing (kv8Rows_[slot]).
@@ -4050,29 +4041,59 @@ namespace tinycoder::gpu {
                                             nKV, pos, attnChunks_, attnChunk_,
                                             invSqrtA);
                         }
-                        kAttnCombinePartial<256>
-                                <<<dim3(1, nHeads), 32, 0, g_stream>>>(
-                                        attnPartialAcc_, attnPartialM_,
-                                        attnPartialL_, s.attnOut, 1, nHeads,
-                                        attnChunks_);
+                        static const int combineNw2 = [] {
+                            const char *e = std::getenv("TINYCODER_ATTN_COMBINE_NW");
+                            const int v = e ? std::atoi(e) : 8;
+                            return (v == 4 || v == 8 || v == 16) ? v : 8;
+                        }();
+                        if (combineNw2 == 16)
+                            kAttnCombinePartialGateW4<256, 16>
+                                    <<<dim3(1, nHeads), 512, 0, g_stream>>>(
+                                            attnPartialAcc_, attnPartialM_,
+                                            attnPartialL_, s.q35QGate,
+                                            s.attnOut, 1, nHeads, attnChunks_);
+                        else if (combineNw2 == 8)
+                            kAttnCombinePartialGateW4<256, 8>
+                                    <<<dim3(1, nHeads), 256, 0, g_stream>>>(
+                                            attnPartialAcc_, attnPartialM_,
+                                            attnPartialL_, s.q35QGate,
+                                            s.attnOut, 1, nHeads, attnChunks_);
+                        else
+                            kAttnCombinePartialGateW4<256, 4>
+                                    <<<dim3(1, nHeads), 128, 0, g_stream>>>(
+                                            attnPartialAcc_, attnPartialM_,
+                                            attnPartialL_, s.q35QGate,
+                                            s.attnOut, 1, nHeads, attnChunks_);
+                        sigmoidFused = true;
                     } else {
                         // TINYCODER_ATTN_MMA=1: block owns all heads of one
                         // token; the K/V row is staged once in shared memory
                         // and read by every head warp (8x less global K/V
                         // traffic).  Same per-head math, so the result is
                         // bit-identical to kQ35WarpAttention.
-                        static const bool attnShared = [] {
-                            const char *e = std::getenv("TINYCODER_ATTN_MMA");
-                            return e != nullptr && e[0] != '0';
-                        }();
-                        if (attnShared && seqLen > 1) {
-                            constexpr uint32_t kW = 8;
-                            kQ35PrefillAttnSharedKV<256, kW>
-                                    <<<dim3(seqLen, (nHeads + kW - 1) / kW),
-                                       dim3(32, kW), 2 * 256 * sizeof(float),
-                                       g_stream>>>(s.q, kvK, kvV, s.attnOut,
-                                                   seqLen, nHeads, nKV, pos,
-                                                   nullptr, invSqrtA);
+                        // Grouped shared-KV prefill attention: one block per
+                        // (token, KV head) stages the KV row once for its
+                        // query-head group (bit-identical per-head math, 6x
+                        // less L2 traffic on Bonsai 24/4 heads).
+                        const uint32_t headGroup = nKV > 0 ? nHeads / nKV : 0u;
+                        if (seqLen > 1 && nKV > 0 && headGroup >= 1u &&
+                            headGroup <= 16u && nHeads % nKV == 0u) {
+                            static const uint32_t tqEnv = [] {
+                                const char *e = std::getenv("TINYCODER_ATTN_TQ");
+                                const long v = e ? std::strtol(e, nullptr, 10) : 4;
+                                return (v >= 1 && v <= 4) ? static_cast<uint32_t>(v)
+                                                          : 4u;
+                            }();
+                            uint32_t tq = tqEnv;
+                            if (tq * headGroup > 32u) tq = 32u / headGroup;
+                            if (tq == 0u) tq = 1u;
+                            kQ35PrefillAttnSharedKVGroupMQ<256>
+                                    <<<dim3((seqLen + tq - 1u) / tq, nKV),
+                                       dim3(32, headGroup * tq), 0, g_stream>>>(
+                                            s.q, kvK, kvV, s.q35QGate,
+                                            s.attnOut, seqLen, nHeads, nKV,
+                                            pos, nullptr, invSqrtA, tq);
+                            sigmoidFused = true;
                         } else {
                             kQ35WarpAttention<256><<<dim3(seqLen, (nHeads + 3) / 4),
                                                      blk, 0, g_stream>>>(
@@ -4084,8 +4105,10 @@ namespace tinycoder::gpu {
                 // attnOut *= sigmoid(gate) (gate = second headDim of the fused
                 // Q+gate projection).
                 q35Mark(9 + 4 * L);
-                kQ35SigmoidGate<<<seqLen, 256, 0, g_stream>>>(
-                        s.attnOut, s.q35QGate, seqLen, nHeads, hd);
+                if (!sigmoidFused) {
+                    kQ35SigmoidGate<<<seqLen, 256, 0, g_stream>>>(
+                            s.attnOut, s.q35QGate, seqLen, nHeads, hd);
+                }
                 if (!gemv(w.attnO, s.attnOut, s.attnProj, H, qLen, "attnO")) {
                     return false;
                 }
@@ -4122,7 +4145,22 @@ namespace tinycoder::gpu {
                         w.ffnGate.rows, w.ffnGate.cols,
                         reinterpret_cast<void *>(g_stream));
             }
-            if (!fusedGU) {
+            bool fusedGuPt = false;
+            if (!fusedGU && seqLen == 1 && prismNativePTQ1_ &&
+                w.ffnGate.type == kTypePTQ1_0 &&
+                w.ffnUp.type == kTypePTQ1_0 &&
+                w.ffnGate.rows == w.ffnUp.rows &&
+                w.ffnGate.cols == H && w.ffnUp.cols == H &&
+                w.ffnGate.blocksPerRow * 128u == H &&
+                w.ffnGate.q != nullptr && w.ffnUp.q != nullptr) {
+                prismFoldToQ8(s.norm, H, false, nullptr);
+                fusedGuPt = launchQGemvPTQ1_0PtDual(
+                        static_cast<const uint8_t *>(w.ffnGate.q),
+                        static_cast<const uint8_t *>(w.ffnUp.q), prismXqT_,
+                        prismXd_, s.gate, s.up, I, H, w.ffnGate.rowBytes,
+                        w.ffnGate.blocksPerRow);
+            }
+            if (!fusedGU && !fusedGuPt) {
                 const bool pfGu = pq2PreFold(w.ffnGate, s.norm, H);
                 if (!gemv(w.ffnGate, s.norm, s.gate, I, H, "ffnGate", nullptr,
                           nullptr, pfGu) ||
@@ -4138,7 +4176,11 @@ namespace tinycoder::gpu {
             // 12.6 ms per 512-token prefill.  Every other route keeps the
             // standalone kernel and the original call order.
             const bool wantFusedSilu =
-                    (seqLen > 1 && w.ffnDown.type == kTypeEXL3);
+                    (seqLen > 1 && w.ffnDown.type == kTypeEXL3) ||
+                    (seqLen > 1 && geom_.prismFold != 0 &&
+                     (w.ffnDown.type == kTypePQ2_0 ||
+                      w.ffnDown.type == kTypePTQ1_0) &&
+                     !pq2BatchDisabled());
             // Decode: the q8 fold of ffn_down absorbs silu(gate)*up (same
             // expression), which removes one launch and one 17408-element pass
             // per layer.  The predicate is the same one the GEMV uses, so the
@@ -4179,8 +4221,17 @@ namespace tinycoder::gpu {
                     }
                 }
             }
-            kAddResidual<<<(seqLen * H + 255) / 256, 256, 0, g_stream>>>(
-                    s.hidden, s.ffnOut, seqLen * H);
+            if (L + 1 < nGpu && L + 1 < nRealLayers) {
+                kAddResidualRmsNorm<<<seqLen, 1024, 1024 * sizeof(float),
+                                      g_stream>>>(
+                        s.hidden, s.ffnOut, s.norm,
+                        layers_[L + 1].rmsNormAttn, H, seqLen, 1e-6f);
+                preNormDone = true;
+            } else {
+                kAddResidual<<<(seqLen * H + 255) / 256, 256, 0, g_stream>>>(
+                        s.hidden, s.ffnOut, seqLen * H);
+                preNormDone = false;
+            }
             q35Mark(11 + 4 * L);
             // TINYCODER_DUMP_LAYERS=1: dump the GPU post-FFN hidden (last
             // token) per offloaded layer, mirroring the CPU's [cpuL n] dump in
@@ -4348,18 +4399,31 @@ namespace tinycoder::gpu {
             }();
             const float *lmSigns = lmFolded ? prismSignsFor(H) : nullptr;
             const bool lmFusable = lmFolded && lmFuse && lmSigns != nullptr;
-            if (lmFolded && !lmFusable) lh = prismFoldForward(lh, H, false);
-            // The fp32 oracle is the fallback.  A validated native 28 B kernel
-            // exists in this tree now (the GEN SOA path, gated by
-            // TINYCODER_PT_LMH_GEN here): the older q8 LM-head attempt that
-            // collapsed the logits (17.12 -> 1.26) was a different, broken
-            // variant, not this one.
+            bool lmDone = false;
+            if (lmFolded && prismXq_ != nullptr && prismXd_ != nullptr &&
+                (lmType == kTypePQ2_0 ||
+                 (lmType == kTypePTQ1_0 && prismNativePTQ1_))) {
+                prismFoldToQ8(lh, H, false, nullptr);
+                if (lmType == kTypePTQ1_0) {
+                    lmDone = launchQGemvPTQ1_0Pt(
+                            static_cast<const uint8_t *>(lmQ), prismXqT_,
+                            prismXd_, s.logits, geom_.vocabSize, H, lmRowBytes,
+                            lmBlocks);
+                } else {
+                    launchQGemvPQ2_0Q8(
+                            static_cast<const uint8_t *>(lmQ), prismXq_,
+                            prismXd_, s.logits, geom_.vocabSize, H, lmRowBytes,
+                            lmBlocks);
+                    lmDone = true;
+                }
+            }
+            if (lmFolded && !lmDone && !lmFusable)
+                lh = prismFoldForward(lh, H, false);
             static const bool lmGen = [] {
                 const char *e = std::getenv("TINYCODER_PT_LMH_GEN");
                 return e != nullptr && e[0] == '1';
             }();
-            bool lmDone = false;
-            if (lmGen && lmType == kTypePTQ1_0) {
+            if (!lmDone && lmGen && lmType == kTypePTQ1_0) {
                 static int32_t *lmWords = nullptr;
                 static size_t lmWordBytes = 0;
                 const uint32_t groups = (lmBlocks + 31u) / 32u;

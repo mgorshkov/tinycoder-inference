@@ -431,6 +431,10 @@ namespace tinycoder::gpu {
                     cudaFree(m.f16Twin);
                     m.f16Twin = nullptr;
                     m.f16TwinBytes = 0;
+                    if (m.qBf16) {
+                        cudaFree(m.qBf16);
+                        m.qBf16 = nullptr;
+                    }
                 };
                 auto freeF32 = [](float *&p) {
                     cudaFree(p);

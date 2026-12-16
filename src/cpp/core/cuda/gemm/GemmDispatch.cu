@@ -994,6 +994,97 @@ namespace tinycoder::gpu {
                type == kTypePQ2_0_ || type == kTypePTQ1_0_;
     }
 
+    static bool int8GemmLaunch(int type, const void *w, const int *yq,
+                               float *out, uint32_t seqLen, uint32_t rows,
+                               uint32_t cols, uint32_t blocksPerRow,
+                               void *stream) {
+        const Int8Ctx &c = ctx();
+        cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+        int tileX = 128;
+        if (seqLen < 64 || gemmSmemBytes(128, type) > static_cast<size_t>(c.smpbo))
+            tileX = 64;
+        if (const char *mx = std::getenv("TINYCODER_INT8_GEMM_X")) {
+            const int v = std::atoi(mx);
+            if (v == 32 || v == 64 || v == 128) tileX = v;
+        }
+        if (seqLen < 32 || gemmSmemBytes(64, type) > static_cast<size_t>(c.smpbo))
+            tileX = 32;
+        if (!setSmemAttr(tileX, type)) {
+            noteInt8Fallback("cannot raise the dynamic-smem limit", type, rows, cols, seqLen);
+            return false;
+        }
+
+        const int ntx = (static_cast<int>(seqLen) + tileX - 1) / tileX;
+        const int nty = (static_cast<int>(rows) + 127) / 128;
+        const int ntiles = ntx * nty;
+        // Stream-k splits the tile space across `nblocks`.  The baseline uses one
+        // block per SM; that is 8 warps/SM and can leave the memory system
+        // under-driven for the 128-row tiles.  Tunable via
+        // TINYCODER_INT8_GEMM_BLOCKS (1 = baseline behaviour).
+        // Q8_0 wants one block per tile: stream-k splitting costs it the fixup
+        // round-trip and measured 2,497 -> 2,828 pp512 (9B q8_0) when the block
+        // count reaches ntiles.  The K-quant and IQ kernels are unaffected or
+        // regress (iq3_xxs 2,745 -> 2,552), so this stays Q8_0-only.
+        // PQ2_0 wants ONE block per SM: with the cheap byte_perm decode the
+        // stream-k k-split only adds the fixup round-trip.  Measured pp512:
+        // B=1 823.4, B=2 787.7, B=4 770.6, B=8 756.6, B=16 707.1, B=32 631.4.
+        // (Q8_0 separately wants 8; the two types disagree.)
+        int blocksPerSm = type == kTypeQ8_0_ ? 8 : 1;
+        if (const char *bm = std::getenv("TINYCODER_INT8_GEMM_BLOCKS")) {
+            const int v = std::atoi(bm);
+            // Raised from 4: with blocksPerSm >= ceil(ntiles/nSM) the block count
+            // reaches ntiles, so no tile is split and the stream-k fixup traffic
+            // disappears (each block owns whole tiles).
+            if (v >= 1 && v <= 64) blocksPerSm = v;
+        }
+        const int nmax = c.nsm * blocksPerSm;
+        // Stream-k may legitimately ask for MORE blocks than there are tiles:
+        // the continuous k-block partition then splits a tile's k range across
+        // blocks and `int8GemmFixup*` folds the partial sums.  Clamping to
+        // `ntiles` instead leaves thin output matrices on a fraction of the
+        // card: the 7B GQA k/v projections are 512 rows x 512 tokens = 4x4 =
+        // 16 tiles, i.e. 16 of 68 SMs, measured at 12.95 TFLOPS against 55.1
+        // for a shape that fills the grid.  `TINYCODER_INT8_GEMM_FILL=0`
+        // restores the old clamp.
+        // Q8_0 underfilled shapes (Ornith dense/experts: e.g. 512 rows x 512
+        // tokens = 16 tiles on 82 SMs) measured 2,828 vs 2,497 pp512 when the
+        // block count clamps to ntiles: filling the grid k-splits each tile
+        // across hundreds of blocks and pays the fixup round-trip for a tiny
+        // GEMM.  Keep the old fill-grid default for the other quant types
+        // (where it was measured) and clamp Q8_0 to ntiles unless the env
+        // explicitly overrides.
+        static const int fillGridEnv = [] {
+            const char *e = std::getenv("TINYCODER_INT8_GEMM_FILL");
+            if (e == nullptr) return -1;
+            return e[0] != '0' ? 1 : 0;
+        }();
+        const bool fillGrid = fillGridEnv >= 0
+                                      ? (fillGridEnv != 0)
+                                      : (type != kTypeQ8_0_);
+        const bool underfilled = ntiles < nmax;
+        int nblocks = !underfilled ? nmax : (fillGrid ? nmax : ntiles);
+        static const int tpEnv = [] {
+            const char *e = std::getenv("TINYCODER_INT8_GEMM_TP");
+            if (e == nullptr) return -1;
+            return (e[0] == '0') ? 0 : 1;
+        }();
+        const bool tpDefault =
+                (type == kTypePQ2_0_ || type == kTypePTQ1_0_);
+        const bool tpOn = tpEnv >= 0 ? (tpEnv != 0) : tpDefault;
+        if (tpOn && ntiles >= nmax) nblocks = ntiles;
+        const size_t fixBytes =
+                static_cast<size_t>(nblocks) * tileX * 128u * sizeof(float);
+        if (!ensure(g_fixup, g_fixupBytes, fixBytes)) return false;
+
+        if (!launchSk(tileX, type, w, yq, out,
+                      static_cast<int>(cols), static_cast<int>(rows),
+                      static_cast<int>(seqLen), static_cast<int>(blocksPerRow),
+                      static_cast<float *>(g_fixup), nblocks, ntiles, s)) {
+            return false;
+        }
+        return true;
+    }
+
     bool int8Gemm(int type, const void *w, const float *x, float *out,
                   uint32_t seqLen, uint32_t rows, uint32_t cols,
                   uint32_t blocksPerRow, void *stream) {
@@ -1113,80 +1204,22 @@ namespace tinycoder::gpu {
             }
         }
 
-        int tileX = 128;
-        if (seqLen < 64 || gemmSmemBytes(128, type) > static_cast<size_t>(c.smpbo))
-            tileX = 64;
-        if (const char *mx = std::getenv("TINYCODER_INT8_GEMM_X")) {
-            const int v = std::atoi(mx);
-            if (v == 32 || v == 64 || v == 128) tileX = v;
-        }
-        if (seqLen < 32 || gemmSmemBytes(64, type) > static_cast<size_t>(c.smpbo))
-            tileX = 32;
-        if (!setSmemAttr(tileX, type)) {
-            noteInt8Fallback("cannot raise the dynamic-smem limit", type, rows, cols, seqLen);
-            return false;
-        }
+        return int8GemmLaunch(type, w, static_cast<const int *>(g_yq), out,
+                              seqLen, rows, cols, blocksPerRow, stream);
+    }
 
-        const int ntx = (static_cast<int>(seqLen) + tileX - 1) / tileX;
-        const int nty = (static_cast<int>(rows) + 127) / 128;
-        const int ntiles = ntx * nty;
-        // Stream-k splits the tile space across `nblocks`.  The baseline uses one
-        // block per SM; that is 8 warps/SM and can leave the memory system
-        // under-driven for the 128-row tiles.  Tunable via
-        // TINYCODER_INT8_GEMM_BLOCKS (1 = baseline behaviour).
-        // Q8_0 wants one block per tile: stream-k splitting costs it the fixup
-        // round-trip and measured 2,497 -> 2,828 pp512 (9B q8_0) when the block
-        // count reaches ntiles.  The K-quant and IQ kernels are unaffected or
-        // regress (iq3_xxs 2,745 -> 2,552), so this stays Q8_0-only.
-        // PQ2_0 wants ONE block per SM: with the cheap byte_perm decode the
-        // stream-k k-split only adds the fixup round-trip.  Measured pp512:
-        // B=1 823.4, B=2 787.7, B=4 770.6, B=8 756.6, B=16 707.1, B=32 631.4.
-        // (Q8_0 separately wants 8; the two types disagree.)
-        int blocksPerSm = type == kTypeQ8_0_ ? 8 : 1;
-        if (const char *bm = std::getenv("TINYCODER_INT8_GEMM_BLOCKS")) {
-            const int v = std::atoi(bm);
-            // Raised from 4: with blocksPerSm >= ceil(ntiles/nSM) the block count
-            // reaches ntiles, so no tile is split and the stream-k fixup traffic
-            // disappears (each block owns whole tiles).
-            if (v >= 1 && v <= 64) blocksPerSm = v;
-        }
-        const int nmax = c.nsm * blocksPerSm;
-        // Stream-k may legitimately ask for MORE blocks than there are tiles:
-        // the continuous k-block partition then splits a tile's k range across
-        // blocks and `int8GemmFixup*` folds the partial sums.  Clamping to
-        // `ntiles` instead leaves thin output matrices on a fraction of the
-        // card: the 7B GQA k/v projections are 512 rows x 512 tokens = 4x4 =
-        // 16 tiles, i.e. 16 of 68 SMs, measured at 12.95 TFLOPS against 55.1
-        // for a shape that fills the grid.  `TINYCODER_INT8_GEMM_FILL=0`
-        // restores the old clamp.
-        // Q8_0 underfilled shapes (Ornith dense/experts: e.g. 512 rows x 512
-        // tokens = 16 tiles on 82 SMs) measured 2,828 vs 2,497 pp512 when the
-        // block count clamps to ntiles: filling the grid k-splits each tile
-        // across hundreds of blocks and pays the fixup round-trip for a tiny
-        // GEMM.  Keep the old fill-grid default for the other quant types
-        // (where it was measured) and clamp Q8_0 to ntiles unless the env
-        // explicitly overrides.
-        static const int fillGridEnv = [] {
-            const char *e = std::getenv("TINYCODER_INT8_GEMM_FILL");
-            if (e == nullptr) return -1;
-            return e[0] != '0' ? 1 : 0;
-        }();
-        const bool fillGrid = fillGridEnv >= 0
-                                      ? (fillGridEnv != 0)
-                                      : (type != kTypeQ8_0_);
-        const bool underfilled = ntiles < nmax;
-        const int nblocks = !underfilled ? nmax : (fillGrid ? nmax : ntiles);
-        const size_t fixBytes =
-                static_cast<size_t>(nblocks) * tileX * 128u * sizeof(float);
-        if (!ensure(g_fixup, g_fixupBytes, fixBytes)) return false;
-
-        if (!launchSk(tileX, type, w, static_cast<const int *>(g_yq), out,
-                      static_cast<int>(cols), static_cast<int>(rows),
-                      static_cast<int>(seqLen), static_cast<int>(blocksPerRow),
-                      static_cast<float *>(g_fixup), nblocks, ntiles, s)) {
+    bool int8GemmQ8(int type, const void *w, const void *yq, float *out,
+                    uint32_t seqLen, uint32_t rows, uint32_t cols,
+                    uint32_t blocksPerRow, void *stream) {
+        if (!int8GemmAvailable()) return false;
+        if (type != kTypeIQ4XS_ && !int8GemmTypeUsable(type)) return false;
+        if (type == kTypeQ8_0_ && !g_q8GemmEnabled) return false;
+        if (type == kTypeQ6K_ && !q6kInt8Enabled()) return false;
+        if (seqLen < 8 || rows == 0 || cols == 0 || yq == nullptr)
             return false;
-        }
-        return true;
+        if ((rows & 127u) != 0u || (cols & 127u) != 0u) return false;
+        return int8GemmLaunch(type, w, static_cast<const int *>(yq), out,
+                              seqLen, rows, cols, blocksPerRow, stream);
     }
 
     namespace {

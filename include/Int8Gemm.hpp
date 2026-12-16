@@ -64,6 +64,12 @@ namespace tinycoder::gpu {
                   uint32_t seqLen, uint32_t rows, uint32_t cols,
                   uint32_t blocksPerRow, void *stream);
 
+    /// @brief int8Gemm with the Q8_1 D4 activation already quantized into
+    ///        `yq` (paddedSeq rows, `(cols/128)*144` bytes each, tail zeroed).
+    bool int8GemmQ8(int type, const void *w, const void *yq, float *out,
+                    uint32_t seqLen, uint32_t rows, uint32_t cols,
+                    uint32_t blocksPerRow, void *stream);
+
     /// @brief True when the int8 MMA path is MEASURED faster than the
     ///        cuBLAS-fp16-twin path for this exact (type, rows, cols).
     ///

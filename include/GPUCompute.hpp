@@ -59,6 +59,9 @@ namespace tinycoder::gpu {
         // the per-layer streaming dequant kernel is skipped entirely.
         void *f16Twin = nullptr;
         uint64_t f16TwinBytes = 0;
+        /// Optional packed BF16 copy of an F32 matrix (Bonsai ssm_alpha/beta:
+        /// the GGUF source is BF16, so this is exact and halves decode traffic).
+        void *qBf16 = nullptr;
         // ---- Native EXL3 trellis linear (type == GGML_TYPE_EXL3) ----
         // `q` then points at the packed trellis (not GGML blocks); the metadata
         // below is the host descriptor consumed by the adapter's upload.  The
@@ -1531,6 +1534,8 @@ namespace tinycoder::gpu {
         // the embedding kernel restores the latent token-embedding rows.
         uint32_t prismBlock_ = 1024;
         bool prismGdnVGrouped_ = false;
+        /// Native 28-byte PTQ1_0 weights on device (no load-time transcode).
+        bool prismNativePTQ1_ = false;
         uint32_t prismHeadV_ = 0;   // dInner / nVHeads
         uint32_t prismNk_ = 0;      // nKHeads
         uint32_t prismRep_ = 0;     // nVHeads / nKHeads
@@ -1806,6 +1811,10 @@ namespace tinycoder::gpu {
         uint64_t pq2Wq8Bytes_ = 0;
         float *pq2Xf_ = nullptr;
         uint64_t pq2XfBytes_ = 0;
+        /// Fused fold + Q8_1 D4 prefill activation scratch (paddedSeq rows).
+        void *pq2Yq_ = nullptr;
+        uint64_t pq2YqBytes_ = 0;
+        bool ensurePQ2Yq(uint32_t cols, uint32_t seqLen);
         /// @brief Batched PQ2_0 prefill through the int8 tensor-core engine.
         /// Returns false (leaving `y` untouched) when the shape or a scratch
         /// allocation is unavailable, so the caller falls back to the fp16-twin
@@ -1814,7 +1823,8 @@ namespace tinycoder::gpu {
         ///        the fp32 scratch (pq2PreFold), so the fold is not repeated.
         bool gemmPQ2Int8(const DeviceMatrix &m, const float *x, float *y,
                          uint32_t seqLen, bool gdnPerm, std::string &errMsg,
-                         bool preFolded = false);
+                         bool preFolded = false,
+                         const float *siluMul = nullptr);
 
         /// @brief F32 prefill GEMM via cuBLAS (ssm alpha/beta projections).
         bool gemmF32Cublas(const DeviceMatrix &m, const float *x, float *y,

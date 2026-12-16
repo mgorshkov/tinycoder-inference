@@ -332,7 +332,9 @@ namespace tinycoder::gpu {
             // practice (>= 24 x 512 warps).
             const uint32_t minChunk =
                     ((geom_.maxSeqLen + 511u) / 512u + 31u) / 32u * 32u;
-            if (minChunk > attnChunk_) attnChunk_ = minChunk;
+            if (std::getenv("TINYCODER_ATTN_SPLIT_CHUNK") == nullptr &&
+                minChunk > attnChunk_)
+                attnChunk_ = minChunk;
             attnChunks_ = (geom_.maxSeqLen + attnChunk_ - 1) / attnChunk_;
             if (attnChunks_ == 0) attnChunks_ = 1;
             if (attnChunks_ > 512u) {
@@ -574,6 +576,14 @@ namespace tinycoder::gpu {
         }
         geom_.prismFold = prism.enabled ? 1u : 0u;
         geom_.prismBlock = prismBlock_;
+        prismNativePTQ1_ = false;
+        for (const auto &dl: layers) {
+            if (dl.ffnGate.type == GGML_TYPE_PTQ1_0 ||
+                dl.ffnDown.type == GGML_TYPE_PTQ1_0) {
+                prismNativePTQ1_ = true;
+                break;
+            }
+        }
 
         auto alloc = [&](void **p, size_t bytes, const char *what) -> bool {
             cudaError_t e = cudaMalloc(p, bytes);
@@ -693,6 +703,31 @@ namespace tinycoder::gpu {
             if (!uploadBytes(dst.q, src.q, qBytes, name)) {
                 failCleanup(name);
                 return false;
+            }
+            if (src.type == GGML_TYPE_F32 &&
+                (std::strcmp(name, "ssmAlphaQ") == 0 ||
+                 std::strcmp(name, "ssmBetaQ") == 0)) {
+                const uint64_t elems =
+                        static_cast<uint64_t>(src.rows) * src.cols;
+                if (elems > 0 && elems <= 0x7FFFFFFFull) {
+                    if (!alloc(&dst.qBf16, elems * sizeof(uint16_t), name)) {
+                        failCleanup(name);
+                        return false;
+                    }
+                    kF32ToBf16Trunc<<<(static_cast<uint32_t>(elems) + 255u) / 256u,
+                                      256, 0, g_stream>>>(
+                            reinterpret_cast<const float *>(dst.q),
+                            reinterpret_cast<uint16_t *>(dst.qBf16),
+                            static_cast<uint32_t>(elems));
+                    const cudaError_t bfe = cudaGetLastError();
+                    if (bfe != cudaSuccess) {
+                        cudaGetLastError();
+                        errMsg = std::string("BF16 SSM copy launch: ") +
+                                 cudaGetErrorString(bfe);
+                        failCleanup(name);
+                        return false;
+                    }
+                }
             }
             // NOTE: the persistent fp16 prefill twin is deliberately NOT
             // allocated here.  Doing it inline starved the quantized weights
@@ -1027,9 +1062,11 @@ namespace tinycoder::gpu {
                     return false;
                 // One 4 KiB group per 32 blocks of 128 columns; the last group
                 // is padded up to the full 4 KiB.
+                // Plane-major PT layout for native PTQ1_0 decode: 8 planes
+                // of 16 bytes plus the half2 (d, isum) scale plane = 144 B
+                // per 128-weight block.
                 const uint64_t xqTBytes =
-                        ((static_cast<uint64_t>(widest) / 128u + 31u) / 32u) *
-                        4096u;
+                        ((static_cast<uint64_t>(widest) + 127u) / 128u) * 144u;
                 if (!allocRaw(reinterpret_cast<void **>(&prismXqT_), xqTBytes,
                               "prismXqT"))
                     return false;
@@ -1469,8 +1506,17 @@ namespace tinycoder::gpu {
                     const char *e = std::getenv("TINYCODER_TWINS_ALL");
                     return e != nullptr && e[0] == '1';
                 }();
+                // Prism ternary (Bonsai): every folded projection goes
+                // through gemmPQ2Int8 (or the fp16-expand scratch, which does
+                // not use f16Twin), so its twin is dead at any size.  On the
+                // 27B models the 206 attention-side twins were 12.6 GiB of
+                // VRAM never read by any prefill kernel.
+                const bool prismTernary =
+                        m.type == GGML_TYPE_PQ2_0 || m.type == GGML_TYPE_PTQ1_0;
                 if (!twinsAll && int8GemmTwinSkipArch() &&
-                    (static_cast<int64_t>(m.rows) >= gate || static_cast<int64_t>(m.cols) >= gate) &&
+                    (prismTernary ||
+                     static_cast<int64_t>(m.rows) >= gate ||
+                     static_cast<int64_t>(m.cols) >= gate) &&
                     int8GemmTypeUsable(m.type) &&
                     int8GemmPreferred(static_cast<uint32_t>(m.type),
                                       static_cast<uint32_t>(m.rows),
