@@ -25,6 +25,7 @@
 #include "ThreadPool.hpp"
 
 #include <cassert>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -59,6 +60,47 @@ namespace tinycoder {
 
     void ThreadPool::bindCurrent(ThreadPool *pool) {
         tlsCurrent = pool;
+    }
+
+    uint32_t ThreadPool::activeThreads() const {
+        const uint32_t n = activeThreads_.load(std::memory_order_relaxed);
+        return n == 0 ? static_cast<uint32_t>(numThreads_) : n;
+    }
+
+    uint32_t ThreadPool::activeWorkers() const {
+        return activeThreads() - 1;
+    }
+
+    uint32_t ThreadPool::decodeThreadCount(size_t poolThreads) {
+        const char *env = std::getenv("TINYCODER_DECODE_THREADS");
+        if (env != nullptr && env[0] != '\0') {
+            const long v = std::strtol(env, nullptr, 10);
+            return v > 0 ? static_cast<uint32_t>(v) : 0u;
+        }
+        // Measured on the reference 2x Xeon E5-2686 v4 (36 physical cores, 36
+        // pool threads) after the per-query-head attention split.
+        //
+        // Nemotron 3.5 Bolt (gemma4), interleaved pairs of the uncapped build
+        // against one capped to 28, tok/s tg128 / tg1:
+        //   before  10.00 / 13.10, 9.44 / 13.34, 9.83 / 13.53
+        //   after   10.42 / 14.82, 10.45 / 14.94, 10.59 / 15.12
+        // Every pair is faster and the ranges do not overlap.
+        //
+        // GigaChat 3.1 (deepseek2) is NOT improved by the same cap and does
+        // not apply it. A single-sample thread sweep suggested 28 threads
+        // there too (21.21 at 36 against 22.34 at 28 tok/s), but the sweep's
+        // spread is smaller than the run-to-run spread of the uncapped build:
+        // in three interleaved pairs its tg128 was 19.90 / 23.81 / 23.96, and
+        // the capped build 20.99 / 20.92 / 21.00, a loss of 12% in two pairs.
+        //
+        // Prefill keeps every thread (pp512 is compute-bound). Only an
+        // architecture whose forward opts in gets the cap. Nothing was
+        // measured below a 17-thread pool, so those keep every thread.
+        if (poolThreads <= 16) {
+            return 0;
+        }
+        return detail::clampThreads(static_cast<uint32_t>(poolThreads * 7u / 9u),
+                                    16u, static_cast<uint32_t>(poolThreads));
     }
 
     ThreadPool *ThreadPool::boundCurrent() {
@@ -404,9 +446,24 @@ namespace tinycoder {
             // on the condition variable to avoid burning CPU while idle (e.g.
             // between tokens). The predicate is re-checked inside cv_.wait, so
             // no wakeup is ever lost.
+            // A worker outside the current cap takes no part in any dispatch.
+            // It must not spin (that competes with the participants for the
+            // core) and must not wait on cv_, which every dispatch notifies.
+            // It sleeps briefly and re-checks the cap, so it rejoins within
+            // one sleep interval after the cap is lifted.
+            const uint32_t cap = activeThreads_.load(std::memory_order_relaxed);
+            if (cap != 0 && workerIndex + 1 >= cap) {
+                if (stop_.load(std::memory_order_acquire)) {
+                    return;
+                }
+                std::this_thread::sleep_for(std::chrono::microseconds(100));
+                continue;
+            }
+
             bool haveWork = spinWait([&]() {
                 return stop_.load(std::memory_order_acquire) ||
-                       taskId_.load(std::memory_order_acquire) != myGen;
+                       taskId_.load(std::memory_order_acquire) != myGen ||
+                       activeThreads_.load(std::memory_order_relaxed) != cap;
             });
             if (!haveWork) {
                 std::unique_lock<std::mutex> lock(mutex_);
@@ -429,7 +486,31 @@ namespace tinycoder {
             // the task data (task_, nextIndex_, endIndex_) with release
             // semantics before incrementing taskId_ (acq_rel), so observing
             // taskId_ != myGen guarantees the task data is visible.
-            myGen = taskId_.load(std::memory_order_acquire);
+            // A wake may also come from a cap change alone; then there is no
+            // new task and the last one, already completed, must not run again.
+            const uint64_t gen = taskId_.load(std::memory_order_acquire);
+            if (gen == myGen) {
+                continue;
+            }
+            myGen = gen;
+
+            // The task was partitioned for taskWorkers_ workers. A worker
+            // outside that count takes no part: it must not touch the shared
+            // index, the slabs or the pending count.
+            //
+            // A worker outside a cap does not acknowledge that task, so the
+            // main thread may already be publishing the next one while this
+            // worker is between the generation load and this read. The
+            // generation is therefore re-checked after the read: if it moved,
+            // taskWorkers_ may belong to the newer task and this one is left
+            // to the loop, which picks up the newer task with its own data.
+            const uint32_t workers = taskWorkers_;
+            if (taskId_.load(std::memory_order_acquire) != myGen) {
+                continue;
+            }
+            if (workerIndex >= workers) {
+                continue;
+            }
 
             // ---- Do the work ----
             if (slabTask_) {
@@ -572,7 +653,8 @@ namespace tinycoder {
         twoPhaseStealTask_ = false;
         nextIndex_.store(start, std::memory_order_relaxed);
         endIndex_ = end;
-        pendingWorkers_.store(numWorkers_, std::memory_order_relaxed);
+        taskWorkers_ = activeWorkers();
+        pendingWorkers_.store(taskWorkers_, std::memory_order_relaxed);
 
         // Publish the generation and wake blocked workers while holding the
         // mutex. This is REQUIRED to avoid a lost wakeup: a worker may have
@@ -665,7 +747,7 @@ namespace tinycoder {
         // the first numWorkers_ slabs, the main thread the last). Balanced by
         // giving the first `rem` threads one extra item.
         uint32_t total = end - start;
-        uint32_t nT = static_cast<uint32_t>(numThreads_);
+        uint32_t nT = activeThreads();
         uint32_t base = total / nT;
         uint32_t rem = total % nT;
 
@@ -677,7 +759,7 @@ namespace tinycoder {
             uint32_t s = cur;
             uint32_t e = cur + size;
             cur = e;
-            if (t < numWorkers_) {
+            if (t < activeWorkers()) {
                 slabStart_[t] = s;
                 slabEnd_[t] = e;
             } else {
@@ -694,7 +776,8 @@ namespace tinycoder {
         twoPhaseStealTask_ = false;
         nextIndex_.store(start, std::memory_order_relaxed);
         endIndex_ = end;
-        pendingWorkers_.store(numWorkers_, std::memory_order_relaxed);
+        taskWorkers_ = activeWorkers();
+        pendingWorkers_.store(taskWorkers_, std::memory_order_relaxed);
 
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -732,7 +815,7 @@ namespace tinycoder {
     // [slabStart_[t], slabEnd_[t]), the main thread [mainSlabStart_, mainSlabEnd_).
     void ThreadPool::partitionSlabs(uint32_t start, uint32_t end) {
         uint32_t total = end - start;
-        uint32_t nT = static_cast<uint32_t>(numThreads_);
+        uint32_t nT = activeThreads();
         uint32_t base = total / nT;
         uint32_t rem = total % nT;
 
@@ -744,7 +827,7 @@ namespace tinycoder {
             uint32_t s = cur;
             uint32_t e = cur + size;
             cur = e;
-            if (t < numWorkers_) {
+            if (t < activeWorkers()) {
                 slabStart_[t] = s;
                 slabEnd_[t] = e;
             } else {
@@ -812,7 +895,7 @@ namespace tinycoder {
         // main thread after `between`, which cannot race phase-1 reads).
         {
             uint32_t total = end1 - start1;
-            uint32_t nT = static_cast<uint32_t>(numThreads_);
+            uint32_t nT = activeThreads();
             uint32_t base = total / nT;
             uint32_t rem = total % nT;
             slabStart1_.resize(numWorkers_);
@@ -823,7 +906,7 @@ namespace tinycoder {
                 uint32_t s = cur;
                 uint32_t e = cur + size;
                 cur = e;
-                if (t < numWorkers_) {
+                if (t < activeWorkers()) {
                     slabStart1_[t] = s;
                     slabEnd1_[t] = e;
                 } else {
@@ -844,7 +927,8 @@ namespace tinycoder {
         phase2Func_ = hasPhase2 ? phase2 : std::function<void(uint32_t)>();
         phase2Ready_.store(false, std::memory_order_relaxed);
         phase1Arrived_.store(0, std::memory_order_relaxed);
-        pendingWorkers_.store(numWorkers_, std::memory_order_relaxed);
+        taskWorkers_ = activeWorkers();
+        pendingWorkers_.store(taskWorkers_, std::memory_order_relaxed);
         {
             std::lock_guard<std::mutex> lock(mutex_);
             taskId_.fetch_add(1, std::memory_order_acq_rel);
@@ -863,7 +947,7 @@ namespace tinycoder {
         // slabs are bounded and roughly balanced, so the main thread merely
         // spins until all workers arrive. A cv fallback would deadlock here —
         // nothing notifies the cv when phase1Arrived_ is incremented.
-        while (phase1Arrived_.load(std::memory_order_acquire) < numWorkers_) {
+        while (phase1Arrived_.load(std::memory_order_acquire) < taskWorkers_) {
             spinPause();
         }
 
@@ -956,7 +1040,8 @@ namespace tinycoder {
         stealChunk_ = chunkSize;
         nextIndex_.store(start, std::memory_order_relaxed);
         endIndex_ = end;
-        pendingWorkers_.store(numWorkers_, std::memory_order_relaxed);
+        taskWorkers_ = activeWorkers();
+        pendingWorkers_.store(taskWorkers_, std::memory_order_relaxed);
 
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -1075,7 +1160,8 @@ namespace tinycoder {
         phase2Func_ = hasPhase2 ? phase2 : std::function<void(uint32_t)>();
         phase2Ready_.store(false, std::memory_order_relaxed);
         phase1Arrived_.store(0, std::memory_order_relaxed);
-        pendingWorkers_.store(numWorkers_, std::memory_order_relaxed);
+        taskWorkers_ = activeWorkers();
+        pendingWorkers_.store(taskWorkers_, std::memory_order_relaxed);
 
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -1097,7 +1183,7 @@ namespace tinycoder {
         }
 
         // ---- Barrier 1: all workers finished phase 1 ----
-        while (phase1Arrived_.load(std::memory_order_acquire) < numWorkers_) {
+        while (phase1Arrived_.load(std::memory_order_acquire) < taskWorkers_) {
             spinPause();
         }
 

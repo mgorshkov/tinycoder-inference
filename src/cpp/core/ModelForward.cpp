@@ -35,6 +35,7 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <optional>
 #include <vector>
 
 #ifdef USE_CUDA
@@ -93,6 +94,17 @@ namespace tinycoder {
         // their dispatch state private instead of racing the shared singleton.
         // No-op when the model has no pool yet (forward before load()).
         ThreadPoolBinding poolBinding(pool_.get());
+
+        // Decode runs on fewer threads than the pool holds on the reference
+        // 2-socket host (see ThreadPool::decodeThreadCount). Prefill keeps
+        // every thread. Measured for gemma4 only, so no other architecture
+        // gets the cap until it is swept.
+        std::optional<ThreadPool::ActiveThreadCap> decodeCap;
+        if (tokens.size() == 1 && config_.architecture == ARCH_GEMMA4) {
+            decodeCap.emplace(ThreadPool::current(),
+                              ThreadPool::decodeThreadCount(
+                                      ThreadPool::current().numThreads()));
+        }
 
         // GPU-offload continuation state for the qwen35 hybrid (partial
         // offload): when the GPU runs only the first N layers ($TINYCODER_NGL),

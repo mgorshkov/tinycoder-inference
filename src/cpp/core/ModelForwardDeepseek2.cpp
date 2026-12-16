@@ -207,6 +207,10 @@ namespace tinycoder {
             return {};
         }
 
+        // No decode thread cap here. One at 28 of 36 threads was measured on
+        // GigaChat 3.1 and lost: tg128 23.8-24.0 -> 21.0 tok/s in two of three
+        // interleaved pairs (see ThreadPool::decodeThreadCount).
+
         // Latent K/V cache: per layer per position (lora latent + rope key).
         const size_t slot = static_cast<size_t>(config_.maxSeqLen) * kRow;
         if (mlaKvCache_.size() < static_cast<size_t>(nLayers) * slot)

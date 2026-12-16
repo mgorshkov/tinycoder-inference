@@ -115,6 +115,40 @@ namespace tinycoder {
         size_t numThreads() const { return numThreads_; }
         bool isInitialized() const { return initialized_; }
 
+        /// @brief Thread count the next dispatches run on (never above
+        /// numThreads()).
+        uint32_t activeThreads() const;
+
+        /// @brief Cap the thread count every dispatch runs with, until the
+        /// scope that owns the object ends.
+        ///
+        /// Decode (one token per forward) is faster on fewer threads than
+        /// prefill on the reference 2-socket host: at 36 threads the memory
+        /// system delivers about half the streaming bandwidth it delivers at
+        /// 24-28, and a decode token is bandwidth-bound. Workers beyond the cap
+        /// take no part in a dispatch and sleep instead of spinning. Prefill
+        /// keeps the full pool because it is compute-bound.
+        ///
+        /// Only the thread that dispatches may create it, between two
+        /// dispatches. `threads` 0 removes the cap; a count above the pool
+        /// size clamps to the pool size. Nesting restores the outer cap.
+        class ActiveThreadCap {
+        public:
+            ActiveThreadCap(ThreadPool &pool, uint32_t threads);
+            ~ActiveThreadCap();
+            ActiveThreadCap(const ActiveThreadCap &) = delete;
+            ActiveThreadCap &operator=(const ActiveThreadCap &) = delete;
+
+        private:
+            ThreadPool &pool_;
+            uint32_t prev_;
+        };
+
+        /// @brief The decode thread count for a pool of `poolThreads` threads.
+        ///
+        /// TINYCODER_DECODE_THREADS overrides it (0 disables the cap).
+        static uint32_t decodeThreadCount(size_t poolThreads);
+
         /// @brief Recommended initial thread count.
         //
         // The finer 8-way row split plus the pooled HT lanes keeps DRAM busier
@@ -273,6 +307,20 @@ namespace tinycoder {
 
         size_t numThreads_ = 1;
         bool initialized_ = false;
+
+        /// @brief Worker count the published task was partitioned for; workers
+        /// with an index at or above it take no part in that task. Plain:
+        /// written before the task's generation is published and read after a
+        /// worker observes it, like slabStart_.
+        uint32_t taskWorkers_ = 0;
+
+        /// @brief Thread count the dispatches run with; 0 means numThreads_.
+        /// Written by the main thread before a task is published (release
+        /// through taskId_) and read by every worker after it observes the
+        /// new generation, so a worker always sees the count its task was
+        /// partitioned for.
+        std::atomic<uint32_t> activeThreads_{0};
+        uint32_t activeWorkers() const;
         bool affinityEnabled_ = false;
         int numaNode_ = -1;
         // Resolved CPU ids of numaNode_ (empty -> use the flat CPU list).
@@ -360,6 +408,29 @@ namespace tinycoder {
         // checks this to decide whether a cv_.notify_all() is required.
         std::atomic<uint32_t> blockedWorkers_{0};
     };
+
+    namespace detail {
+        // Manual min/max so ThreadPool.hpp needs <atomic> only.
+        inline uint32_t clampThreads(uint32_t v, uint32_t lo, uint32_t hi) {
+            return v < lo ? lo : (v > hi ? hi : v);
+        }
+    }// namespace detail
+
+    inline ThreadPool::ActiveThreadCap::ActiveThreadCap(ThreadPool &pool,
+                                                        uint32_t threads)
+        : pool_(pool), prev_(pool.activeThreads_.load(std::memory_order_relaxed)) {
+        // 0 removes the cap; otherwise at least 2 threads (a main and a worker)
+        // and never more than the pool holds.
+        const uint32_t n = threads == 0
+                                   ? 0u
+                                   : detail::clampThreads(threads, 2u,
+                                                          static_cast<uint32_t>(pool.numThreads_));
+        pool.activeThreads_.store(n, std::memory_order_relaxed);
+    }
+
+    inline ThreadPool::ActiveThreadCap::~ActiveThreadCap() {
+        pool_.activeThreads_.store(prev_, std::memory_order_relaxed);
+    }
 
     /// @brief RAII binding of a Model's pool to the calling thread.
     ///

@@ -28,6 +28,12 @@
 // depend on (they call ThreadPool::current() instead of instance()).
 
 #include <atomic>
+#include <chrono>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <set>
+#include <thread>
 
 #include <gtest/gtest.h>
 
@@ -97,6 +103,117 @@ namespace {
         EXPECT_EQ(ranB.load(), 64);
         EXPECT_EQ(wrongA.load(), 0) << "a worker used the wrong pool for A";
         EXPECT_EQ(wrongB.load(), 0) << "a worker used the wrong pool for B";
+    }
+
+    // The decode thread cap (ThreadPool::ActiveThreadCap). Every dispatch
+    // type must visit each index exactly once while a cap is in force, no
+    // worker outside the cap may take part, and the pool must return to its
+    // full thread count once the cap goes out of scope.
+    class ThreadPoolCapTest : public ::testing::Test {
+    protected:
+        void SetUp() override {
+            pool_ = std::make_unique<ThreadPool>();
+            pool_->initialize(8);
+        }
+
+        void TearDown() override { pool_.reset(); }
+
+        // Records the distinct threads that ran a task body.
+        struct ThreadRecorder {
+            void record() {
+                std::lock_guard<std::mutex> lock(mutex);
+                ids.insert(std::this_thread::get_id());
+            }
+
+            // Distinct threads other than the dispatching (main) thread.
+            size_t workersExcept(std::thread::id main) {
+                std::lock_guard<std::mutex> lock(mutex);
+                size_t n = ids.count(main) ? ids.size() - 1 : ids.size();
+                return n;
+            }
+
+            std::mutex mutex;
+            std::set<std::thread::id> ids;
+        };
+
+        std::unique_ptr<ThreadPool> pool_;
+    };
+
+    TEST_F(ThreadPoolCapTest, CapLimitsParticipantsAndVisitsEveryIndex) {
+        constexpr uint32_t n = 1000;
+        for (int cap: {2, 4, 8}) {
+            std::atomic<int> visited{0};
+            ThreadRecorder recorder;
+            auto body = [&](uint32_t) {
+                visited.fetch_add(1, std::memory_order_relaxed);
+                recorder.record();
+            };
+            SCOPED_TRACE(::testing::Message() << "cap = " << cap);
+            {
+                ThreadPool::ActiveThreadCap c(*pool_, static_cast<uint32_t>(cap));
+                EXPECT_EQ(pool_->activeThreads(), static_cast<uint32_t>(cap));
+                pool_->parallelFor(0, n, body);
+                pool_->parallelForSlab(0, n, body);
+                pool_->parallelForChunks(32, body);
+                pool_->parallelForSteal(0, n, 4, body);
+                pool_->parallelForSlab2(0, n, body, [] {}, 0, n, body);
+                pool_->parallelForSteal2(0, n, 4, body, [] {}, 0, n, 4, body);
+            }
+            EXPECT_EQ(pool_->activeThreads(), pool_->numThreads());
+            // parallelFor, parallelForSlab, parallelForChunks (32), parallelForSteal
+            // visit n each; the two two-phase dispatches visit n in each phase.
+            EXPECT_EQ(visited.load(), 7 * static_cast<int>(n) + 32);
+            // No worker outside the cap may take part: the main thread plus at
+            // most (cap - 1) workers.
+            EXPECT_LE(recorder.workersExcept(std::this_thread::get_id()),
+                      static_cast<size_t>(cap - 1));
+        }
+    }
+
+    TEST_F(ThreadPoolCapTest, CapOfZeroRestoresFullPool) {
+        ThreadPool::ActiveThreadCap c(*pool_, 0);
+        EXPECT_EQ(pool_->activeThreads(), pool_->numThreads());
+        std::atomic<int> visited{0};
+        pool_->parallelFor(0, 256, [&](uint32_t) { visited.fetch_add(1); });
+        EXPECT_EQ(visited.load(), 256);
+    }
+
+    TEST_F(ThreadPoolCapTest, NestingRestoresTheOuterCap) {
+        std::optional<ThreadPool::ActiveThreadCap> outer;
+        outer.emplace(*pool_, 4);
+        {
+            ThreadPool::ActiveThreadCap inner(*pool_, 6);
+            EXPECT_EQ(pool_->activeThreads(), 6u);
+        }
+        EXPECT_EQ(pool_->activeThreads(), 4u);
+    }
+
+    TEST_F(ThreadPoolCapTest, ExcludedWorkersRejoinWhenCapLifted) {
+        // A body with a dependency chain, so one thread cannot drain the whole
+        // range before the others are scheduled: a worker woken from the
+        // condition variable needs tens of microseconds, and an empty body lets
+        // the main thread finish 500 indices in less than that.
+        volatile float sink = 0.0f;
+        auto work = [&](uint32_t) {
+            float a = 1.0f;
+            for (int i = 0; i < 20000; ++i) {
+                a = a * 1.0000001f + 0.5f;
+            }
+            sink = sink + a;
+        };
+        ThreadRecorder capped;
+        {
+            ThreadPool::ActiveThreadCap c(*pool_, 2);
+            pool_->parallelFor(0, 512, work);
+            pool_->parallelFor(0, 512, [&](uint32_t) { capped.record(); });
+            EXPECT_LE(capped.workersExcept(std::this_thread::get_id()), 1u);
+        }
+        // An excluded worker sleeps in 100 us intervals and re-checks the cap, so
+        // it is back to spinning well inside 20 ms. Then the full pool takes part.
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        ThreadRecorder full;
+        pool_->parallelFor(0, 512, [&](uint32_t) { work(0); full.record(); });
+        EXPECT_EQ(full.workersExcept(std::this_thread::get_id()), pool_->numThreads() - 1);
     }
 
 }// namespace
