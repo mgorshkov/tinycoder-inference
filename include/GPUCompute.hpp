@@ -294,6 +294,14 @@ namespace tinycoder::gpu {
                                             float *ffnOut, uint32_t seqLen)>;
         void setMoeCpuFn(MoeCpuFn fn) { moeCpuFn_ = std::move(fn); }
         bool moeOnCpu() const { return static_cast<bool>(moeCpuFn_); }
+        // Split hybrid callback (staged/resident prefill): phase 0 = router
+        // tables only (moeRouterIdxHost_/moeRouterWgtHost_), phase 1 =
+        // non-resident expert FFNs into moeDownTableHost_[residentHostSlot_].
+        // Splitting lets the driver enqueue the GPU resident experts between
+        // the two phases so GPU and CPU expert work run concurrently.
+        using MoeStageFn = std::function<bool(uint32_t layer, const float *ffnNorm,
+                                              uint32_t seqLen, int phase)>;
+        void setMoeStageFn(MoeStageFn fn) { moeStageFn_ = std::move(fn); }
 
         /// @brief True once the per-layer expert cache arenas exist (hybrid
         /// mode).  The driver uses this to pick the CPU-router + GPU-expert
@@ -755,6 +763,10 @@ namespace tinycoder::gpu {
         // callback fills for NON-resident ranks; H2D'd once per layer as the
         // device down table moeDownTable_.
         std::vector<std::vector<float>> moeDownTableHost_;
+        // Pinned registrations for the two host down-table slots so the per-
+        // layer H2D is truly asynchronous instead of a pageable host stall.
+        std::vector<void *> moeDownPinned_;
+        std::vector<size_t> moeDownPinnedBytes_;
         // Store the resident policy (adapter-side) + mark Option D active.
         void setResidentPolicy(std::vector<std::vector<uint32_t>> ids) {
             moeResidentIds_ = std::move(ids);
@@ -764,6 +776,8 @@ namespace tinycoder::gpu {
         // packed gate/up/down slices ONCE (public: the adapter calls this from
         // buildResidentExpertPolicy after setResidentPolicy).
         bool buildStagedArena(uint32_t expertsPerLayer, std::string &errMsg);
+        bool buildStaticResidentArena(uint32_t expertsPerLayer,
+                                      uint32_t expertStart, std::string &errMsg);
         void stageResidentExperts(uint32_t L);
         void stageWait(uint32_t L);
         void stageRelease(uint32_t L);
@@ -1087,6 +1101,13 @@ namespace tinycoder::gpu {
         // from moeDownTableHost_ (the CPU callback's non-resident output).
         float *moeDownTable_ = nullptr;
         uint64_t moeDownTableBytes_ = 0;
+        // Second device down table for the overlapped staged prefill path: the
+        // GPU resident experts scatter into moeDownTable_, the CPU non-resident
+        // experts fill moeDownTableHost_ which is H2D'd into moeDownTable2_;
+        // the two are additive (each leaves the other's slots zero) and merged
+        // before the rank-order accumulation.
+        float *moeDownTable2_ = nullptr;
+        uint64_t moeDownTable2Bytes_ = 0;
         // Device pointer tables for the batched GU/Down launches per layer
         // (rebuilt per layer from the resident slices).
         void **residentRankWq_ = nullptr;
@@ -1148,6 +1169,30 @@ namespace tinycoder::gpu {
         cudaEvent_t stageCopyDone_[kStageBufs] = {nullptr, nullptr};
         cudaEvent_t stageCompDone_[kStageBufs] = {nullptr, nullptr};
         uint32_t stageExperts_ = 0;
+        // True when the staged arena is the matrix-major [gates][ups][downs]
+        // layout of buildStagedArena (experts 0..stageExperts_-1 contiguous),
+        // which the batched MoE int8 GEMM consumes directly.
+        bool stageMatrixMajor_ = false;
+        // Device input tables for the batched staged-MoE int8 GEMM.
+        int32_t *moeStageTokDev_ = nullptr;// sorted pair -> token row in norm
+        uint64_t moeStageTokBytes_ = 0;
+        int32_t *moeStageDstDev_ = nullptr;// sorted pair -> rank-major row
+        uint64_t moeStageDstBytes_ = 0;
+        int32_t *moeStageBoundsDev_ = nullptr;// [S+1] expert row bounds
+        uint64_t moeStageBoundsBytes_ = 0;
+        int32_t *moeStageIdDev_ = nullptr;// identity ids for gate/up output
+        uint64_t moeStageIdBytes_ = 0;
+        // ---- Static resident VRAM expert set (uses the free VRAM above the
+        // staged buffers).  Matrix-major per layer: [gates][ups][downs] for
+        // experts expertStart_ .. expertStart_+staticExperts_-1.
+        uint32_t staticExperts_ = 0;
+        uint32_t staticExpertStart_ = 0;
+        uint8_t *staticArena_ = nullptr;
+        uint64_t staticArenaBytes_ = 0;
+        uint8_t *staticGateBase_[kResidentLayers] = {};
+        uint8_t *staticUpBase_[kResidentLayers] = {};
+        uint8_t *staticDownBase_[kResidentLayers] = {};
+        int32_t staticIdxMap_[kResidentLayers][256];
         // Pinned host mirror of every layer's staged slice, filled once at
         // load.  A cudaMemcpyAsync from PAGEABLE memory is not asynchronous
         // (the driver bounces it through a staging buffer and the call
@@ -1596,6 +1641,7 @@ namespace tinycoder::gpu {
         // Optional CPU-expert callback (see setMoeCpuFn).  Null = full-GPU MoE
         // (all expert matrices uploaded).
         MoeCpuFn moeCpuFn_;
+        MoeStageFn moeStageFn_;
         size_t kvPos_ = 0;
         /// Set when a forward was refused because kvPos_ + seqLen would exceed
         /// maxSeqLen; cleared on upload and by clearKVCache().

@@ -307,5 +307,9 @@ DEFINE_QUANT_GATHER(Q8_1_LAYOUT_D2S6, d2s6)
                 ncols_max);                                                                              \
     }
 
+// Q8_0 MoE gather tiles for the staged resident-expert prefill path.
+DEFINE_INT8_MOE(TC_TYPE_Q8_0, Q80, 32)
+DEFINE_INT8_MOE(TC_TYPE_Q8_0, Q80, 64)
+DEFINE_INT8_MOE(TC_TYPE_Q8_0, Q80, 128)
 
 #endif// USE_CUDA

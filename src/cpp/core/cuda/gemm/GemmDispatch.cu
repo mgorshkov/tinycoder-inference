@@ -115,6 +115,15 @@ DECL_INT8_SK(32)
 DECL_INT8_SK(64)
 DECL_INT8_SK(128)
 
+__global__ void tcInt8Moe_Q80_x32(
+        const unsigned long long x_addr, const int *__restrict__ y,
+        const int32_t *__restrict__ ids_dst,
+        const int32_t *__restrict__ expert_bounds,
+        float *__restrict__ dst, const int ncols_x, const int nrows_x,
+        const int ncols_dst, const int stride_row_x, const int ncols_y,
+        const int stride_col_dst, const int n_experts,
+        const int stride_channel_x, const int ncols_max);
+
 __global__ void int8GemmStreamKIQ2STile32(const char *, const int *, float *, float *, int, int, int, int, int, int, int);
 __global__ void int8GemmStreamKIQ2STile64(const char *, const int *, float *, float *, int, int, int, int, int, int, int);
 __global__ void int8GemmStreamKIQ2STile128(const char *, const int *, float *, float *, int, int, int, int, int, int, int);
@@ -1150,10 +1159,21 @@ namespace tinycoder::gpu {
         // 16 tiles, i.e. 16 of 68 SMs, measured at 12.95 TFLOPS against 55.1
         // for a shape that fills the grid.  `TINYCODER_INT8_GEMM_FILL=0`
         // restores the old clamp.
-        static const bool fillGrid = [] {
+        // Q8_0 underfilled shapes (Ornith dense/experts: e.g. 512 rows x 512
+        // tokens = 16 tiles on 82 SMs) measured 2,828 vs 2,497 pp512 when the
+        // block count clamps to ntiles: filling the grid k-splits each tile
+        // across hundreds of blocks and pays the fixup round-trip for a tiny
+        // GEMM.  Keep the old fill-grid default for the other quant types
+        // (where it was measured) and clamp Q8_0 to ntiles unless the env
+        // explicitly overrides.
+        static const int fillGridEnv = [] {
             const char *e = std::getenv("TINYCODER_INT8_GEMM_FILL");
-            return e == nullptr || e[0] != '0';
+            if (e == nullptr) return -1;
+            return e[0] != '0' ? 1 : 0;
         }();
+        const bool fillGrid = fillGridEnv >= 0
+                                      ? (fillGridEnv != 0)
+                                      : (type != kTypeQ8_0_);
         const bool underfilled = ntiles < nmax;
         const int nblocks = !underfilled ? nmax : (fillGrid ? nmax : ntiles);
         const size_t fixBytes =
@@ -1627,6 +1647,55 @@ namespace tinycoder::gpu {
                 break;
         }
         return checkCudaLaunch("int8 gemm/gemv launch") == cudaSuccess;
+    }
+
+    bool int8GemmMoE(int type, const void *w, const float *x,
+                     const int32_t *xRowIds, const int32_t *idsDst,
+                     const int32_t *expertBounds, float *out,
+                     uint32_t nExperts, uint32_t rowsPerExpert, uint32_t cols,
+                     uint32_t mTotal, uint32_t maxExpertRows, void *stream) {
+        if (!int8GemmAvailable()) return false;
+        if (type != kTypeQ8_0_ || !g_q8GemmEnabled) return false;
+        if (nExperts == 0 || rowsPerExpert == 0 || cols == 0 || mTotal == 0 ||
+            maxExpertRows == 0)
+            return false;
+        // Stream-k bookkeeping requires whole k-tiles (8 * 32 values).
+        if ((cols & 255u) != 0u) return false;
+        const Int8Ctx &c = ctx();
+        const uint32_t tileX = 32;
+        const uint32_t tileY = c.cc >= 750 ? 128u : 64u;
+        const uint32_t yRowBytes = (cols / 128u) * 144u;
+        // Extra rows cover the MoE token-tile overread at the last expert.
+        const size_t yBytes = static_cast<size_t>(mTotal) * yRowBytes +
+                              static_cast<size_t>(128) * 144u;
+        if (!ensure(g_yq, g_yqBytes, yBytes)) return false;
+        cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+        int8QuantizeQ8D4(x, xRowIds, g_yq, type, static_cast<int64_t>(cols),
+                         static_cast<int64_t>(cols), 0, 0,
+                         static_cast<int64_t>(cols),
+                         static_cast<int64_t>(mTotal), 1, 1,
+                         static_cast<void *>(s));
+        if (cudaGetLastError() != cudaSuccess) return false;
+        const size_t smem = gemmSmemBytes(tileX, kTypeQ8_0_);
+        if (cudaFuncSetAttribute(tcInt8Moe_Q80_x32,
+                                 cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 static_cast<int>(smem)) != cudaSuccess)
+            return false;
+        const uint32_t ntx = (maxExpertRows + tileX - 1u) / tileX;
+        const uint32_t nty = (rowsPerExpert + tileY - 1u) / tileY;
+        const uint32_t gridBlocks = nExperts * ntx * nty;
+        const int blocksPerRow = static_cast<int>(cols / 32u);
+        const int strideChannelX =
+                static_cast<int>(rowsPerExpert * blocksPerRow);
+        tcInt8Moe_Q80_x32<<<dim3(gridBlocks, 1, 1), dim3(32, 8, 1), smem, s>>>(
+                reinterpret_cast<unsigned long long>(w),
+                reinterpret_cast<const int *>(g_yq), idsDst, expertBounds, out,
+                static_cast<int>(cols), static_cast<int>(rowsPerExpert),
+                static_cast<int>(mTotal), blocksPerRow,
+                static_cast<int>(mTotal), static_cast<int>(rowsPerExpert),
+                static_cast<int>(nExperts), strideChannelX,
+                static_cast<int>(maxExpertRows));
+        return cudaGetLastError() == cudaSuccess;
     }
 
 }// namespace tinycoder::gpu

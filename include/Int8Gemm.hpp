@@ -173,5 +173,24 @@ namespace tinycoder::gpu {
                          float *gout, float *uout, uint32_t rows, uint32_t cols,
                          void *stream);
 
+    /// @brief Batched MoE int8 tensor-core GEMM (Q8_0 weights): one launch
+    ///        computes every expert's rows for its own token group.
+    /// @param w             contiguous experts [nExperts][rowsPerExpert][cols]
+    /// @param x             fp32 activation matrix; if xRowIds != null rows are
+    ///                      gathered via xRowIds[i], otherwise x rows are used
+    ///                      contiguously (0..mTotal-1)
+    /// @param xRowIds       device int32[mTotal] or null
+    /// @param idsDst        device int32[mTotal] output row index per sorted
+    ///                      activation row
+    /// @param expertBounds  device int32[nExperts+1] cumulative row bounds
+    /// @param out           output rows [*][rowsPerExpert]
+    /// @param maxExpertRows largest group size (sizes the token tile grid)
+    /// @return false for unsupported shape/type (caller falls back)
+    bool int8GemmMoE(int type, const void *w, const float *x,
+                     const int32_t *xRowIds, const int32_t *idsDst,
+                     const int32_t *expertBounds, float *out,
+                     uint32_t nExperts, uint32_t rowsPerExpert, uint32_t cols,
+                     uint32_t mTotal, uint32_t maxExpertRows, void *stream);
+
 }// namespace tinycoder::gpu
 #endif

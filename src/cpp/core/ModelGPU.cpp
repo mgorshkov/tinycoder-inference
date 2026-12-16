@@ -864,14 +864,28 @@ namespace tinycoder {
                             // only the non-resident ranks' outputs.
                             const int32_t slot = gpu_.residentHostSlot_;
                             auto &downTab = gpu_.moeDownTableHost_[slot];
-                            std::fill(downTab.begin(), downTab.end(), 0.0f);
+                            const size_t nDown =
+                                    static_cast<size_t>(seqLen) *
+                                    m.config_.expertUsedCount *
+                                    m.config_.hiddenSize;
+                            if (downTab.size() < nDown)
+                                downTab.resize(nDown);
+                            std::fill(downTab.begin(),
+                                      downTab.begin() + nDown, 0.0f);
                             uint32_t maskWords = 0;
                             const uint64_t *mask = nullptr;
-                            if (!m.moeResidentMask_.empty() &&
-                                layer < m.moeResidentMask_.size()) {
-                                const auto &mv = m.moeResidentMask_[layer];
-                                mask = mv.data();
-                                maskWords = static_cast<uint32_t>(mv.size());
+                            const std::vector<uint64_t> *maskVec = nullptr;
+                            if (seqLen == 1 && !decodeMask_.empty() &&
+                                layer < decodeMask_.size()) {
+                                maskVec = &decodeMask_[layer];
+                            } else if (!m.moeResidentMask_.empty() &&
+                                       layer < m.moeResidentMask_.size()) {
+                                maskVec = &m.moeResidentMask_[layer];
+                            }
+                            if (maskVec != nullptr) {
+                                mask = maskVec->data();
+                                maskWords =
+                                        static_cast<uint32_t>(maskVec->size());
                             }
                             m.computeQwen35MoENonResident(
                                     ffnNorm, downTab.data(), seqLen,
@@ -1063,6 +1077,61 @@ namespace tinycoder {
                         return true;
                     });
                     moeCpuEnabled_ = true;
+                    // Two-phase variant used by the overlapped staged/resident
+                    // prefill path: phase 0 fills the router tables only, then
+                    // the driver enqueues the GPU resident experts, then phase
+                    // 1 computes the non-resident experts on the CPU while the
+                    // GPU kernels run.
+                    gpu_.setMoeStageFn([this, &m](uint32_t layer,
+                                                  const float *ffnNorm,
+                                                  uint32_t seqLen,
+                                                  int phase) -> bool {
+                        const auto &w = m.layers_[layer];
+                        const uint32_t eu = m.config_.expertUsedCount;
+                        const size_t nPairs =
+                                static_cast<size_t>(seqLen) * eu;
+                        if (phase == 0) {
+                            gpu_.moeRouterIdxHost_.resize(nPairs);
+                            gpu_.moeRouterWgtHost_.resize(nPairs);
+                            m.computeQwen35MoERouterOnly(
+                                    ffnNorm, seqLen, m.config_.hiddenSize, w,
+                                    gpu_.moeRouterIdxHost_.data(),
+                                    gpu_.moeRouterWgtHost_.data());
+                            if (!m.moeUsageCounts_.empty())
+                                m.recordMoEUsage(
+                                        layer, gpu_.moeRouterIdxHost_.data(),
+                                        seqLen);
+                            return true;
+                        }
+                        if (phase == 1) {
+                            const int32_t slot = gpu_.residentHostSlot_;
+                            if (slot < 0 ||
+                                slot >= static_cast<int32_t>(
+                                                gpu_.moeDownTableHost_.size()))
+                                return false;
+                            auto &downTab = gpu_.moeDownTableHost_[slot];
+                            const size_t n = nPairs * m.config_.hiddenSize;
+                            if (downTab.size() < n) downTab.resize(n);
+                            std::fill(downTab.begin(), downTab.begin() + n,
+                                      0.0f);
+                            uint32_t maskWords = 0;
+                            const uint64_t *mask = nullptr;
+                            if (!m.moeResidentMask_.empty() &&
+                                layer < m.moeResidentMask_.size()) {
+                                const auto &mv = m.moeResidentMask_[layer];
+                                mask = mv.data();
+                                maskWords = static_cast<uint32_t>(mv.size());
+                            }
+                            m.computeQwen35MoENonResident(
+                                    ffnNorm, downTab.data(), seqLen,
+                                    m.config_.hiddenSize, w,
+                                    gpu_.moeRouterIdxHost_.data(),
+                                    gpu_.moeRouterWgtHost_.data(), mask,
+                                    maskWords);
+                            return true;
+                        }
+                        return false;
+                    });
                     // upload() releases every partially-allocated device buffer
                     // on failure (GPUComputeUpload.cu failCleanup), so this retry
                     // starts from a clean device.
@@ -1277,14 +1346,18 @@ namespace tinycoder {
                 // pp512 with decode unchanged, text gate PASS and moe_parity
                 // 13/13.  TINYCODER_MOE_STAGE=0 disables, any other value
                 // sets the fraction; the host-RAM guard below can decline it.
-                double stageFrac = 0.68;
+                // Default tuned with the batched MoE GEMM and static VRAM
+                // resident slice: staged fraction trades PCIe copy against CPU
+                // non-resident work; ~0.16 balances them on the 3090 (the
+                // static slice carries most of the GPU expert work).
+                double stageFrac = 0.16;
                 if (st != nullptr) {
                     const double parsed = std::atof(st);
                     stageFrac = (parsed > 0.0) ? parsed : 0.0;
                 }
                 if (stageFrac > 0.0) {
                     double f = stageFrac;
-                    if (!(f > 0.0 && f <= 1.0)) f = 0.68;
+                    if (!(f > 0.0 && f <= 1.0)) f = 0.16;
                     const uint32_t S = std::max<uint32_t>(
                             1u, static_cast<uint32_t>(std::llround(f * expertCount)));
                     // Host-RAM guard: the pinned mirror is
@@ -1339,16 +1412,63 @@ namespace tinycoder {
                         return;
                     }
                     gpu_.residentEnabled_ = true;
+                    // Static VRAM resident slice: fill the free VRAM above the
+                    // staged buffers with the last R experts of every layer.
+                    // They never cross PCIe in prefill and serve the decode
+                    // resident split too.
+                    uint32_t Rstatic = 0;
+                    uint32_t staticStart = 0;
+                    {
+                        size_t freeBytes = 0, totalBytes = 0;
+                        const cudaError_t ce =
+                                cudaMemGetInfo(&freeBytes, &totalBytes);
+                        const uint64_t perExpert =
+                                gpu_.residentPerExpertBytes();
+                        const uint64_t margin =
+                                static_cast<uint64_t>(1536) * 1024 * 1024;
+                        if (ce == cudaSuccess && perExpert > 0 &&
+                            freeBytes > margin && numLayers > 0 &&
+                            (m.config_.hiddenSize & 255u) == 0u &&
+                            (m.config_.expertFeedForwardLength & 255u) == 0u) {
+                            const uint64_t budget = freeBytes - margin;
+                            uint64_t maxTotal = budget / perExpert;
+                            uint32_t perLayer = static_cast<uint32_t>(
+                                    maxTotal / numLayers);
+                            if (perLayer > expertCount - S)
+                                perLayer = expertCount - S;
+                            if (perLayer > 0) {
+                                const uint32_t start = expertCount - perLayer;
+                                std::string sberr;
+                                if (gpu_.buildStaticResidentArena(
+                                            perLayer, start, sberr)) {
+                                    Rstatic = perLayer;
+                                    staticStart = start;
+                                } else {
+                                    std::fprintf(stderr, "[static] %s\n",
+                                                 sberr.c_str());
+                                }
+                            }
+                        }
+                    }
                     const uint32_t maskWords = (expertCount + 63u) / 64u;
                     // The mask vector is only sized later in the profiling
                     // path; sizing it here is required (the unsized version
                     // wrote out of bounds and crashed).
                     m.moeResidentMask_.assign(
                             numLayers, std::vector<uint64_t>(maskWords, 0));
+                    decodeMask_.assign(
+                            numLayers, std::vector<uint64_t>(maskWords, 0));
                     for (uint32_t L = 0; L < numLayers; ++L) {
                         m.moeResidentMask_[L].assign(maskWords, 0);
                         for (uint32_t e = 0; e < S && e < expertCount; ++e) {
                             m.moeResidentMask_[L][e / 64u] |=
+                                    (uint64_t(1) << (e % 64u));
+                        }
+                        for (uint32_t i = 0; i < Rstatic; ++i) {
+                            const uint32_t e = staticStart + i;
+                            m.moeResidentMask_[L][e / 64u] |=
+                                    (uint64_t(1) << (e % 64u));
+                            decodeMask_[L][e / 64u] |=
                                     (uint64_t(1) << (e % 64u));
                         }
                     }
@@ -1357,6 +1477,18 @@ namespace tinycoder {
                                  "(f=%.2f, %.0f MB arena); CPU streams the rest\n",
                                  S, expertCount, f,
                                  static_cast<double>(S) * 3342336.0 / (1024.0 * 1024.0));
+                    if (Rstatic > 0) {
+                        std::fprintf(stderr,
+                                     "[resident] %u/%u experts/layer static on "
+                                     "GPU (ids %u..%u, %.0f MB); prefill GPU "
+                                     "slice %u/%u\n",
+                                     Rstatic, expertCount, staticStart,
+                                     staticStart + Rstatic - 1,
+                                     static_cast<double>(Rstatic) * numLayers *
+                                             3342336.0 /
+                                             (1024.0 * 1024.0),
+                                     S + Rstatic, expertCount);
+                    }
                     m.moeUsageCounts_.clear();
                     return;
                 }
@@ -1577,6 +1709,11 @@ namespace tinycoder {
         // armed: the callback is registered on gpu_ and the expert matrices are
         // NOT uploaded.  Guards the retry from firing more than once.
         bool moeCpuEnabled_ = false;
+        // Per-layer resident mask used at decode: only the static VRAM-resident
+        // experts (the staged prefill slice is not valid at decode).  The
+        // prefill mask lives in Model::moeResidentMask_ and covers staged +
+        // static experts.
+        std::vector<std::vector<uint64_t>> decodeMask_;
         // Set true after a forward completed on the GPU, false on any failed
         // or faulted one.  Read by Model::gpuPathActive()/tinycoder_bench.
         std::atomic<bool> gpuSessionOk_{false};

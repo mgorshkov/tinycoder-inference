@@ -966,6 +966,125 @@ namespace tinycoder::gpu {
             }
         }
         residentActive_ = true;
+        stageMatrixMajor_ = true;
+        return true;
+    }
+
+    // Static VRAM-resident expert slice: the last R experts of every layer
+    // live permanently in one device arena, matrix-major per layer so the
+    // batched MoE int8 GEMM consumes it in one launch per matrix.  Uses the
+    // free VRAM the old staged path left idle (no PCIe copy in prefill, and
+    // the same set serves the decode resident split).
+    bool GPUModel::buildStaticResidentArena(uint32_t expertsPerLayer,
+                                            uint32_t expertStart,
+                                            std::string &errMsg) {
+        if (expertType_ != kTypeQ8_0 ||
+            (expertDownType_ != 0 && expertDownType_ != kTypeQ8_0)) {
+            errMsg = "buildStaticResidentArena: Q8_0 experts only";
+            return false;
+        }
+        if (expertFF_ == 0 || expertHM_ == 0 || expertCount_ == 0 ||
+            expertHostGate_ == nullptr || expertHostDown_ == nullptr) {
+            errMsg = "buildStaticResidentArena: missing host geometry";
+            return false;
+        }
+        if ((expertHM_ & 255u) != 0u || (expertFF_ & 255u) != 0u) {
+            errMsg = "buildStaticResidentArena: cols not a multiple of 256";
+            return false;
+        }
+        if (expertsPerLayer == 0 ||
+            expertStart + expertsPerLayer > expertCount_) {
+            errMsg = "buildStaticResidentArena: bad expert range";
+            return false;
+        }
+        if (stageActive() && expertStart < stageExperts_) {
+            errMsg = "buildStaticResidentArena: overlaps staged slice";
+            return false;
+        }
+        const uint64_t gateSlice =
+                static_cast<uint64_t>(expertFF_) * expertRowBytesGate_;
+        const uint64_t downSlice =
+                static_cast<uint64_t>(expertHM_) * expertRowBytesDown_;
+        if (gateSlice == 0 || downSlice == 0) {
+            errMsg = "buildStaticResidentArena: zero row geometry";
+            return false;
+        }
+        const uint32_t nGpu = geom_.numGpuLayers ? geom_.numGpuLayers
+                                                 : geom_.numLayers;
+        const uint64_t layerBytes =
+                static_cast<uint64_t>(expertsPerLayer) *
+                (2 * gateSlice + downSlice);
+        const uint64_t totalBytes = static_cast<uint64_t>(nGpu) * layerBytes;
+        uint8_t *arena = nullptr;
+        cudaError_t e = cudaMalloc(&arena, static_cast<size_t>(totalBytes));
+        if (e != cudaSuccess) {
+            errMsg = std::string("cudaMalloc(staticResidentArena): ") +
+                     cudaGetErrorString(e);
+            return false;
+        }
+        staticArena_ = arena;
+        staticArenaBytes_ = totalBytes;
+        staticExperts_ = expertsPerLayer;
+        staticExpertStart_ = expertStart;
+        for (uint32_t L = 0; L < kResidentLayers; ++L) {
+            for (uint32_t i = 0; i < 256; ++i) staticIdxMap_[L][i] = -1;
+        }
+        for (uint32_t L = 0; L < nGpu && L < kResidentLayers; ++L) {
+            uint8_t *base = arena + static_cast<uint64_t>(L) * layerBytes;
+            uint8_t *gBase = base;
+            uint8_t *uBase = base + static_cast<uint64_t>(expertsPerLayer) *
+                                            gateSlice;
+            uint8_t *dBase = base + 2 * static_cast<uint64_t>(expertsPerLayer) *
+                                            gateSlice;
+            staticGateBase_[L] = gBase;
+            staticUpBase_[L] = uBase;
+            staticDownBase_[L] = dBase;
+            for (uint32_t i = 0; i < expertsPerLayer; ++i)
+                staticIdxMap_[L][expertStart + i] = static_cast<int32_t>(i);
+            const uint8_t *srcGate = expertCache_[L].hostGate
+                                             ? expertCache_[L].hostGate
+                                             : expertHostGate_;
+            const uint8_t *srcUp = expertCache_[L].hostUp
+                                           ? expertCache_[L].hostUp
+                                           : expertHostUp_;
+            const uint8_t *srcDown = expertCache_[L].hostDown
+                                             ? expertCache_[L].hostDown
+                                             : expertHostDown_;
+            if (srcGate == nullptr || srcUp == nullptr || srcDown == nullptr)
+                continue;
+            cudaMemcpyAsync(gBase,
+                            srcGate + static_cast<uint64_t>(expertStart) *
+                                              gateSlice,
+                            static_cast<size_t>(expertsPerLayer * gateSlice),
+                            cudaMemcpyHostToDevice, g_stream);
+            cudaMemcpyAsync(uBase,
+                            srcUp + static_cast<uint64_t>(expertStart) *
+                                            gateSlice,
+                            static_cast<size_t>(expertsPerLayer * gateSlice),
+                            cudaMemcpyHostToDevice, g_stream);
+            cudaMemcpyAsync(dBase,
+                            srcDown + static_cast<uint64_t>(expertStart) *
+                                              downSlice,
+                            static_cast<size_t>(expertsPerLayer * downSlice),
+                            cudaMemcpyHostToDevice, g_stream);
+        }
+        const cudaError_t sy = cudaStreamSynchronize(g_stream);
+        if (sy != cudaSuccess) {
+            errMsg = std::string("staticResidentArena upload: ") +
+                     cudaGetErrorString(sy);
+            cudaFree(arena);
+            staticArena_ = nullptr;
+            staticArenaBytes_ = 0;
+            staticExperts_ = 0;
+            staticExpertStart_ = 0;
+            for (uint32_t L = 0; L < kResidentLayers; ++L) {
+                staticGateBase_[L] = nullptr;
+                staticUpBase_[L] = nullptr;
+                staticDownBase_[L] = nullptr;
+                for (uint32_t i = 0; i < 256; ++i) staticIdxMap_[L][i] = -1;
+            }
+            return false;
+        }
         return true;
     }
 
@@ -1104,6 +1223,7 @@ namespace tinycoder::gpu {
         }
         residentRowBytesGate_ = expertRowBytesGate_;
         residentRowBytesDown_ = expertRowBytesDown_;
+        stageMatrixMajor_ = false;
         // Pre-clear the maps.
         for (uint32_t L = 0; L < kResidentLayers; ++L) {
             for (uint32_t i = 0; i < 256; ++i) residentIdxMap_[L][i] = -1;
@@ -1290,12 +1410,17 @@ namespace tinycoder::gpu {
     void GPUModel::scheduleResidentExperts(uint32_t L, float *downOut) {
         if (!residentActive_) return;
         if (L >= kResidentLayers) return;
-        const uint32_t cnt = moeResidentCount_[L];
+        const bool useStatic = staticExperts_ > 0;
+        const uint32_t cnt = useStatic ? staticExperts_ : moeResidentCount_[L];
         if (cnt == 0) return;
         const uint32_t eu = expertUsed_;
         if (eu == 0) return;
         DeviceScratch &s = scratch_;
         const uint32_t H = expertHM_;
+        const uint64_t staticGateSlice =
+                static_cast<uint64_t>(expertFF_) * residentRowBytesGate_;
+        const uint64_t staticDownSlice =
+                static_cast<uint64_t>(expertHM_) * residentRowBytesDown_;
         // Compact per-rank tables: resident slots only (in routed-rank order).
         std::vector<const uint8_t *> slotWqHost;
         slotWqHost.reserve(3u * cnt);
@@ -1306,12 +1431,22 @@ namespace tinycoder::gpu {
             if (e0 < 0) continue;
             const uint32_t ue = static_cast<uint32_t>(e0);
             if (ue >= expertCount_) continue;
-            const int32_t slot = residentIdxMap_[L][ue];
+            const int32_t slot = useStatic ? staticIdxMap_[L][ue]
+                                           : residentIdxMap_[L][ue];
             if (slot < 0) continue;// non-resident: CPU already handled it
             const uint32_t us = static_cast<uint32_t>(slot);
-            slotWqHost.push_back(residentGateBase_[L][us]);
-            slotWqHost.push_back(residentUpBase_[L][us]);
-            slotWqHost.push_back(residentDownBase_[L][us]);
+            if (useStatic) {
+                slotWqHost.push_back(staticGateBase_[L] +
+                                     us * staticGateSlice);
+                slotWqHost.push_back(staticUpBase_[L] +
+                                     us * staticGateSlice);
+                slotWqHost.push_back(staticDownBase_[L] +
+                                     us * staticDownSlice);
+            } else {
+                slotWqHost.push_back(residentGateBase_[L][us]);
+                slotWqHost.push_back(residentUpBase_[L][us]);
+                slotWqHost.push_back(residentDownBase_[L][us]);
+            }
             rankOfHost.push_back(static_cast<int32_t>(r));
         }
         const uint32_t jn = static_cast<uint32_t>(rankOfHost.size());
@@ -1467,6 +1602,159 @@ namespace tinycoder::gpu {
             !ensure(reinterpret_cast<void **>(&residentRankDev_),
                     &residentRankDevBytes_, sizeof(int32_t) * seqLen)) {
             return;
+        }
+
+        // ---- Batched MoE int8 tensor-core path --------------------------
+        // Both the staged slice (experts 0..S-1) and the static VRAM-resident
+        // slice (experts expertStart..expertStart+R-1) are matrix-major
+        // contiguous arenas, so one MoE-gather int8 GEMM computes all of a
+        // set's experts in ONE launch per matrix (the per-expert path issued
+        // >1900 kernels/layer and queued ~35 ms/layer of GPU launch latency).
+        // Activations are gathered by token id into expert-sorted rows;
+        // ids_dst writes straight to the rank-major combined down table.
+        const bool fastMoE =
+                expertType_ == kTypeQ8_0 &&
+                (expertDownType_ == 0 || expertDownType_ == kTypeQ8_0) &&
+                (H & 255u) == 0u && (expertFF_ & 255u) == 0u &&
+                ((stageActive() && stageMatrixMajor_) || staticExperts_ > 0);
+        if (fastMoE) {
+            const size_t maxPairs = static_cast<size_t>(seqLen) * eu;
+            if (!ensure(reinterpret_cast<void **>(&moeStageTokDev_),
+                        &moeStageTokBytes_, maxPairs * 4) ||
+                !ensure(reinterpret_cast<void **>(&moeStageDstDev_),
+                        &moeStageDstBytes_, maxPairs * 4 + 128u * 4u) ||
+                !ensure(reinterpret_cast<void **>(&moeStageBoundsDev_),
+                        &moeStageBoundsBytes_,
+                        static_cast<size_t>(expertCount_ + 1) * 4) ||
+                !ensure(reinterpret_cast<void **>(&residentGuA_),
+                        &residentGuABytes_,
+                        maxPairs * expertFF_ * sizeof(float)) ||
+                !ensure(reinterpret_cast<void **>(&residentGuB_),
+                        &residentGuBBytes_,
+                        maxPairs * expertFF_ * sizeof(float))) {
+                return;
+            }
+            if (moeStageIdBytes_ < maxPairs * 4) {
+                if (moeStageIdDev_) cudaFree(moeStageIdDev_);
+                moeStageIdDev_ = nullptr;
+                moeStageIdBytes_ = 0;
+                uint32_t cap = std::max<uint32_t>(
+                        4096u, static_cast<uint32_t>((maxPairs + 1023u) &
+                                                     ~1023u));
+                if (cudaMalloc(&moeStageIdDev_,
+                               static_cast<size_t>(cap) * 4) != cudaSuccess) {
+                    moeStageIdDev_ = nullptr;
+                    return;
+                }
+                std::vector<int32_t> idH(cap);
+                for (uint32_t i = 0; i < cap; ++i)
+                    idH[i] = static_cast<int32_t>(i);
+                cudaMemcpy(moeStageIdDev_, idH.data(),
+                           static_cast<size_t>(cap) * 4,
+                           cudaMemcpyHostToDevice);
+                moeStageIdBytes_ = static_cast<uint64_t>(cap) * 4;
+            }
+            std::vector<int32_t> boundsH;
+            std::vector<int32_t> tokH, dstH;
+            std::vector<uint32_t> counts, curs;
+            auto runSet = [&](const uint8_t *gateBase, const uint8_t *upBase,
+                              const uint8_t *downBase, uint32_t nExp,
+                              uint32_t firstId) -> bool {
+                counts.assign(nExp, 0);
+                uint32_t mTotal = 0;
+                for (uint32_t s = 0; s < seqLen; ++s) {
+                    const int32_t *row = moeRouterIdxHost_.data() +
+                                         static_cast<size_t>(s) * eu;
+                    for (uint32_t r = 0; r < eu; ++r) {
+                        const int32_t e0 = row[r];
+                        if (e0 < static_cast<int32_t>(firstId) ||
+                            e0 >= static_cast<int32_t>(firstId + nExp))
+                            continue;
+                        ++counts[static_cast<uint32_t>(e0 - firstId)];
+                        ++mTotal;
+                    }
+                }
+                if (mTotal == 0) return true;
+                boundsH.assign(nExp + 1, 0);
+                uint32_t maxRows = 0;
+                for (uint32_t e = 0; e < nExp; ++e) {
+                    boundsH[e + 1] = boundsH[e] +
+                                     static_cast<int32_t>(counts[e]);
+                    maxRows = std::max<uint32_t>(maxRows, counts[e]);
+                }
+                tokH.resize(mTotal);
+                dstH.resize(mTotal);
+                curs.assign(nExp, 0);
+                for (uint32_t s = 0; s < seqLen; ++s) {
+                    const int32_t *row = moeRouterIdxHost_.data() +
+                                         static_cast<size_t>(s) * eu;
+                    for (uint32_t r = 0; r < eu; ++r) {
+                        const int32_t e0 = row[r];
+                        if (e0 < static_cast<int32_t>(firstId) ||
+                            e0 >= static_cast<int32_t>(firstId + nExp))
+                            continue;
+                        const uint32_t slot =
+                                static_cast<uint32_t>(e0 - firstId);
+                        const uint32_t pos =
+                                static_cast<uint32_t>(boundsH[slot]) +
+                                curs[slot]++;
+                        tokH[pos] = static_cast<int32_t>(s);
+                        dstH[pos] = static_cast<int32_t>(r * seqLen + s);
+                    }
+                }
+                const size_t tokBytes = static_cast<size_t>(mTotal) * 4;
+                cudaMemcpyAsync(moeStageTokDev_, tokH.data(), tokBytes,
+                                cudaMemcpyHostToDevice, g_stream);
+                cudaMemcpyAsync(moeStageDstDev_, dstH.data(), tokBytes,
+                                cudaMemcpyHostToDevice, g_stream);
+                cudaMemcpyAsync(moeStageBoundsDev_, boundsH.data(),
+                                static_cast<size_t>(nExp + 1) * 4,
+                                cudaMemcpyHostToDevice, g_stream);
+                bool ok = int8GemmMoE(
+                        kTypeQ8_0, gateBase, scratch_.norm, moeStageTokDev_,
+                        moeStageIdDev_, moeStageBoundsDev_, residentGuA_, nExp,
+                        expertFF_, H, mTotal, maxRows, g_stream);
+                ok = ok && int8GemmMoE(
+                                   kTypeQ8_0, upBase, scratch_.norm,
+                                   moeStageTokDev_, moeStageIdDev_,
+                                   moeStageBoundsDev_, residentGuB_, nExp,
+                                   expertFF_, H, mTotal, maxRows, g_stream);
+                if (ok) {
+                    const uint32_t totalGu = mTotal * expertFF_;
+                    kSiluMul<<<(totalGu + 255) / 256, 256, 0, g_stream>>>(
+                            residentGuA_, residentGuB_, totalGu);
+                    ok = int8GemmMoE(
+                            kTypeQ8_0, downBase, residentGuA_, nullptr,
+                            moeStageDstDev_, moeStageBoundsDev_, downOut, nExp,
+                            H, expertFF_, mTotal, maxRows, g_stream);
+                }
+                return ok;
+            };
+            bool did = false;
+            if (stageActive() && stageMatrixMajor_) {
+                const uint32_t S = moeResidentCount_[L];
+                bool contig = (S > 0 && S <= stageExperts_);
+                for (uint32_t i = 0; contig && i < S; ++i) {
+                    if (moeResidentIds_[L][i] != i ||
+                        residentIdxMap_[L][i] != static_cast<int32_t>(i))
+                        contig = false;
+                }
+                if (contig) {
+                    if (!runSet(residentGateBase_[L][0],
+                                residentUpBase_[L][0],
+                                residentDownBase_[L][0], S, 0))
+                        return;
+                    did = true;
+                }
+            }
+            if (staticExperts_ > 0) {
+                if (!runSet(staticGateBase_[L], staticUpBase_[L],
+                            staticDownBase_[L], staticExperts_,
+                            staticExpertStart_))
+                    return;
+                did = true;
+            }
+            if (did) return;
         }
 
         // ---- group the routed (token, rank) pairs by resident expert ----
