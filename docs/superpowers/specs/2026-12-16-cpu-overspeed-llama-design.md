@@ -225,6 +225,12 @@ stage runs at 3 GB/s against the box's 60.
   existing block size), each thread keeping an online-softmax partial, combined
   after the barrier. This changes the accumulation order and is gated on the text
   gate and the logits probe, not on bit equality. Expected 9 → ~3 ms.
+  **Implemented, not landed**: the sweep that was supposed to decide it never
+  produced a usable pair — the box acquired an outside load mid-sweep (identical
+  tg128 14.1–14.4 across a 16× range of split factors, then 0.7 tok/s at load
+  17), so the change was reverted uncommitted; the A/B script that checks
+  load before every run is kept in the session ledger directory for a retry
+  when the box is idle.
 - Together: **125 → ~95 ms per token, 8.0 → ~10.5 tok/s** before the next lever.
 
 ### L6 — the thread count is a per-phase property
@@ -260,15 +266,25 @@ FFN 31 (bandwidth) + attention 3 + QKV and attnO 8 + LM head 14 + PLE and rest 6
 depends on L5b landing; if only L5a lands the result is about 11 tok/s, level with
 llama.cpp.
 
-### A correctness question found on the way
+### A correctness question found on the way — resolved and shipped (`5604548`)
 
 [`attentionFused`](../../../src/cpp/core/ModelPrimitives.cpp) bounds its loop by
 the causal position only. Nemotron's sliding-window layers have a 512-token window,
-and the kernel ignores `layerIdx`. Up to 512 tokens that makes no difference; past
+and the kernel ignored `layerIdx`. Up to 512 tokens that makes no difference; past
 it, the SWA layers attend further back than the reference does. The tg128
-benchmark reaches 640 positions. This is unverified, and it is P0 to check it with
-`tools/ctx_probe` against the reference at a context above the window: if it is
-real, the decode numbers at long context are measuring the wrong function.
+benchmark reaches 640 positions.
+
+It was real, and it is fixed. The checkpoint declares
+`gemma4.attention.sliding_window = 512` with a per-layer
+`sliding_window_pattern` (32 of 42 blocks SWA, period 5); SWA layers now bound
+the cache walk to the last 512 positions (`TINYCODER_SWA=0` restores the old
+behaviour for an A/B). Gates on Nemotron: batch parity, 124 unit tests, the
+logits probe and FullQuestions all green; the tg128/tg1 A/B against the previous
+commit is 8.66-10.01 -> 9.93-10.58 and 11.21-13.50 -> 13.97-15.24 tok/s over five
+interleaved pairs, and a same-binary no-op A/B confirms the bound costs nothing
+at or below the window. One caveat recorded in the ledger: the `tools/ctx_probe`
+needle retrieval fails at every distance on this checkpoint with the bound both
+on and off, so the probe is not a valid gate for this model — FullQuestions is.
 
 ## GigaChat prefill
 

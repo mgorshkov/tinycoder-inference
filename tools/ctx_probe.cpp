@@ -38,6 +38,8 @@
 //   --needle-tokens T place the question at ~T tokens of prompt (default: the
 //                     granted window, minus a margin)
 //   --gen G           generate at most G tokens (default 16)
+//   --chat            send the document as one user turn through the model's
+//                     chat template (for checkpoints that need one)
 //
 // Prints `granted=<n> maxAllowed=<n> kv=<f32|int8>` and the generated text, and
 // exits 0 only if the answer contains the code.  Exit 1 means the model did not
@@ -82,6 +84,8 @@ int main(int argc, char **argv) {
     uint32_t ctx = 0;
     int32_t needleTokens = -1;
     int32_t gen = 16;
+    bool chat = false;
+    bool sample = false;
 
     for (int i = 1; i < argc; ++i) {
         const char *a = argv[i];
@@ -91,6 +95,10 @@ int main(int argc, char **argv) {
             needleTokens = std::atoi(argv[++i]);
         } else if (std::strcmp(a, "--gen") == 0 && i + 1 < argc) {
             gen = std::atoi(argv[++i]);
+        } else if (std::strcmp(a, "--chat") == 0) {
+            chat = true;
+        } else if (std::strcmp(a, "--sample") == 0) {
+            sample = true;
         } else if (a[0] != '-') {
             modelPath = a;
         } else {
@@ -100,7 +108,7 @@ int main(int argc, char **argv) {
     }
     if (modelPath == nullptr) {
         std::fprintf(stderr,
-                     "usage: %s <model.gguf> --ctx N [--needle-tokens T] [--gen G]\n",
+                     "usage: %s <model.gguf> --ctx N [--needle-tokens T] [--gen G] [--chat]\n",
                      argv[0]);
         return 3;
     }
@@ -186,7 +194,16 @@ int main(int argc, char **argv) {
                  std::chrono::duration<double>(tTok1 - tTok0).count(),
                  toks.size(), prompt.size());
 
-    std::printf("prompt_tokens=%zu target=%d\n", toks.size(), target);
+    // --chat: models trained on a chat template answer a bare document with
+    // turn markers only (Nemotron 3.5 Bolt emits `<turn|>` for every token),
+    // which says nothing about the window. The document becomes the user turn.
+    if (chat) {
+        prompt = model.formatChat({{"user", prompt}}, true);
+        toks = model.tokenize(prompt);
+    }
+
+    std::printf("prompt_tokens=%zu target=%d chat=%d\n", toks.size(), target,
+                chat ? 1 : 0);
 
     if (static_cast<int32_t>(toks.size()) > window) {
         std::fprintf(stderr, "prompt does not fit: %zu > %d granted\n",
@@ -196,9 +213,15 @@ int main(int argc, char **argv) {
 
     tinycoder::InferenceParams params;
     params.maxTokens = gen;
-    params.temperature = 0.0f;// greedy
-    params.topK = 1;
-    params.repeatPenalty = 1.0f;
+    // --sample: the settings the gated question tests use. A chat-trained
+    // checkpoint can collapse onto turn markers under greedy decoding on a
+    // long filler document at every needle distance (Nemotron 3.5 Bolt),
+    // which carries no information about the window.
+    params.temperature = sample ? 0.7f : 0.0f;
+    params.topP = sample ? 0.9f : 1.0f;
+    params.topK = sample ? 40 : 1;
+    params.repeatPenalty = sample ? 1.1f : 1.0f;
+    params.seed = 42;
     std::string out;
     // generate() takes the prompt text; it tokenizes to the same ids counted
     // above (same tokenizer, same bytes).

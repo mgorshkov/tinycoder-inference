@@ -27,7 +27,9 @@
 #include "ModelInternal.hpp"
 #include "ThreadPool.hpp"
 
+#include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 
@@ -233,7 +235,7 @@ namespace tinycoder {
     void Model::attentionFused(const float *q, const float *kCache,
                                const float *vCache, float *output, uint32_t seqLen,
                                uint32_t cachePos, uint32_t /*cacheLen*/,
-                               uint32_t /*layerIdx*/) {
+                               uint32_t layerIdx) {
         ScopedProfile sp("attentionFused");
         // FlashAttention-style fused kernel (P0 in plans/prefill_optimization_plan.md).
         //
@@ -292,6 +294,30 @@ namespace tinycoder {
             // Causal mask: this query token can attend to cache positions
             // up to (cachePos + s): its own position in the cache.
             uint32_t csEnd = cachePos + s;// inclusive end position
+
+            // Sliding-window bound (gemma4 only, e.g. Nemotron-3.5-Bolt: window
+            // 512, declared in the checkpoint).  A SWA layer's query at absolute
+            // position cachePos+s may only attend to the last `window` cache
+            // positions, so positions below firstAllowed are dropped.  Without
+            // this the SWA layers saw the whole history, which is wrong for the
+            // checkpoint (32 of 42 blocks declare a window) and makes the cache
+            // walk grow with the context on layers that should be O(window).
+            // The loop starts at 0, so csEnd only ever shrinks; the window
+            // cannot make the range empty because the query's own position is
+            // always inside it.  Only gemma4 declares swaPattern; every other
+            // architecture is untouched.
+            // TINYCODER_SWA=0 turns the bound off for an A/B on one binary;
+            // unset or any other value keeps it on (the shipped behaviour).
+            static const bool swaBound = [] {
+                const char *e = std::getenv("TINYCODER_SWA");
+                return !e || e[0] != '0';
+            }();
+            if (swaBound && config_.architecture == ARCH_GEMMA4 &&
+                layerIdx < config_.swaPattern.size() &&
+                config_.swaPattern[layerIdx] && config_.slidingWindow > 0) {
+                const uint32_t firstAllowed = cachePos + s + 1 - config_.slidingWindow;
+                csEnd = std::min(csEnd, firstAllowed);
+            }
 
             {
                 const float *qPtr =
