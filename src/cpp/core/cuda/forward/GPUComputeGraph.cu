@@ -675,6 +675,32 @@ namespace tinycoder::gpu {
         residentWgtBytes_ = 0;
         residentActive_ = false;
         residentMaskHost_.clear();
+        for (void *p: moeDownPinned_) {
+            if (p != nullptr) cudaHostUnregister(p);
+        }
+        moeDownPinned_.clear();
+        moeDownPinnedBytes_.clear();
+        if (moeDownTable2_) {
+            cudaFree(moeDownTable2_);
+            moeDownTable2_ = nullptr;
+        }
+        moeDownTable2Bytes_ = 0;
+        if (moeStageTokDev_) cudaFree(moeStageTokDev_);
+        moeStageTokDev_ = nullptr;
+        moeStageTokBytes_ = 0;
+        if (moeStageDstDev_) cudaFree(moeStageDstDev_);
+        moeStageDstDev_ = nullptr;
+        moeStageDstBytes_ = 0;
+        if (moeStageBoundsDev_) cudaFree(moeStageBoundsDev_);
+        moeStageBoundsDev_ = nullptr;
+        moeStageBoundsBytes_ = 0;
+        if (moeStageIdDev_) cudaFree(moeStageIdDev_);
+        moeStageIdDev_ = nullptr;
+        moeStageIdBytes_ = 0;
+        if (staticArena_) cudaFree(staticArena_);
+        staticArena_ = nullptr;
+        staticArenaBytes_ = 0;
+        staticExperts_ = 0;
         moeDownTableHost_.clear();
         residentMaxPerLayer_ = 0;
         residentRowBytesGate_ = 0;

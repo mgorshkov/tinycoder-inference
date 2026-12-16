@@ -148,6 +148,7 @@ namespace tinycoder::gpu {
         double syncWaitMs = 0.0;
         double rankLoopMs = 0.0;// rank GEMV loop: fills + enqueues (host-side)
         double fillMs = 0.0;    // batched-path parallel fill (PHASE 1b/1c)
+        double stRouterMs = 0.0, stSchedMs = 0.0, stH2dMs = 0.0;
         bool moeFallbackWarned = false;
 
         // ---- Device-side phase profile (TINYCODER_PHASE_PROFILE=1) ----
@@ -419,6 +420,16 @@ namespace tinycoder::gpu {
         // The MTP (NextN) block is never executed on the main decode path.
         const uint32_t nRealLayers =
                 geom_.numLayers - geom_.nextnPredictLayers;
+        // Overlapped staged-prefill priming: enqueue the first two layer
+        // copies BEFORE the layer loop so layer 0/1 staging overlaps the
+        // embedding + layer-0 trunk instead of starting at the MoE block.
+        const uint32_t nGpuLayersAll =
+                geom_.numGpuLayers ? geom_.numGpuLayers : geom_.numLayers;
+        if (stageActive() && seqLen > 1 && moeStageFn_ && residentEnabled_ &&
+            residentActive_ && nGpuLayersAll > 0) {
+            stageResidentExperts(0);
+            if (nGpuLayersAll > 1) stageResidentExperts(1);
+        }
         for (uint32_t L = 0; L < nGpu && L < nRealLayers; ++L) {
             const DeviceLayer &w = layers_[L];
             if (moeTr) startLayer();
@@ -921,8 +932,17 @@ namespace tinycoder::gpu {
                 //    input.  In-order AFTER this layer's RMSNorm (s.norm is
                 //    still this layer's; L+1's RMSNorm is not enqueued until
                 //    the next iteration), race-free by the sync in step 3.
+                // Record the norm-ready event RIGHT AFTER the D2H copy, before
+                // the shared-expert kernels are enqueued: the host only needs
+                // the norm, so it can route while the GPU runs shexp instead
+                // of waiting for the whole shared expert too.
+                static cudaEvent_t normReadyEv = nullptr;
+                if (normReadyEv == nullptr)
+                    cudaEventCreateWithFlags(&normReadyEv,
+                                             cudaEventDisableTiming);
                 cudaMemcpyAsync(moeNormHost_[buf].data(), s.norm, normBytes,
                                 cudaMemcpyDeviceToHost, g_stream);
+                cudaEventRecord(normReadyEv, g_stream);
                 phaseMark(L, 1);// ev1: after trunk+D2H+shexp enqueues
                 // 2) Shared-expert compute on g_stream (runs CONCURRENTLY with
                 //    the CPU callback below — this keeps the GPU busy): gate
@@ -953,14 +973,8 @@ namespace tinycoder::gpu {
                 //    lets the GPU run the shared expert while the CPU routes
                 //    -- the two used to serialize, costing ~7 ms/token.
                 if (moeTr) {
-                    static cudaEvent_t normEv = nullptr;
-                    if (normEv == nullptr) {
-                        cudaEventCreateWithFlags(&normEv,
-                                                 cudaEventDisableTiming);
-                    }
-                    cudaEventRecord(normEv, g_stream);
                     auto tSync0 = std::chrono::steady_clock::now();
-                    cudaEventSynchronize(normEv);
+                    cudaEventSynchronize(normReadyEv);
                     syncWaitMs += std::chrono::duration<double, std::milli>(
                                           std::chrono::steady_clock::now() -
                                           tSync0)
@@ -971,11 +985,7 @@ namespace tinycoder::gpu {
                     // the shared-expert kernels queued above, which defeats the
                     // intended shexp/router overlap and idles the GPU for the
                     // entire ~7 ms/token CPU router.
-                    static cudaEvent_t normEv2 = nullptr;
-                    if (normEv2 == nullptr)
-                        cudaEventCreateWithFlags(&normEv2, cudaEventDisableTiming);
-                    cudaEventRecord(normEv2, g_stream);
-                    cudaEventSynchronize(normEv2);
+                    cudaEventSynchronize(normReadyEv);
                 }
                 // TINYCODER_DUMP_NORM=1: verify the D2H mirror the CPU router
                 // is about to read equals a FRESH device read of s.norm at the
@@ -1039,20 +1049,53 @@ namespace tinycoder::gpu {
                 // experts of the layer most recently staged, so using it at
                 // decode would give every layer the last layer's weights.
                 const bool stagingHere = stageActive() && seqLen > 1;
+                // The static VRAM resident slice stays valid at decode even
+                // when the per-layer staged arena is in use for prefill.
+                const bool decodeStatic = staticExperts_ > 0 && seqLen == 1;
                 const bool residentOn =
                         residentEnabled_ && residentActive_ &&
-                        (stageActive() ? stagingHere
+                        (stageActive() ? (stagingHere || decodeStatic)
                                        : (seqLen == 1 || residentPrefill)) &&
                         (std::getenv("TINYCODER_MOE_FALLBACK") == nullptr) &&
-                        L < kResidentLayers && moeResidentCount_[L] > 0;
+                        L < kResidentLayers &&
+                        (moeResidentCount_[L] > 0 || staticExperts_ > 0);
+                // Overlapped staged prefill: split the callback into router
+                // and non-resident phases, enqueue the GPU resident experts
+                // between them so GPU and CPU expert work run concurrently.
+                const bool stagedOverlap =
+                        stageActive() && seqLen > 1 && moeStageFn_ != nullptr &&
+                        residentOn;
                 if (residentOn) {
                     // Grow the double-buffered HOST down table + DEVICE mirror
                     // for the combined rank-major layout [eu][seqLen][H].
                     const size_t downHostN =
                             static_cast<size_t>(seqLen) * expertUsed * H;
                     if (moeDownTableHost_.size() < 2) moeDownTableHost_.resize(2);
-                    for (auto &slot: moeDownTableHost_) {
+                    if (moeDownPinned_.size() < 2) {
+                        moeDownPinned_.resize(2, nullptr);
+                        moeDownPinnedBytes_.resize(2, 0);
+                    }
+                    for (size_t si = 0; si < moeDownTableHost_.size(); ++si) {
+                        auto &slot = moeDownTableHost_[si];
+                        if (slot.size() < downHostN &&
+                            si < moeDownPinned_.size() &&
+                            moeDownPinned_[si] != nullptr) {
+                            cudaHostUnregister(moeDownPinned_[si]);
+                            moeDownPinned_[si] = nullptr;
+                            moeDownPinnedBytes_[si] = 0;
+                        }
                         if (slot.size() < downHostN) slot.resize(downHostN);
+                        if (si < moeDownPinned_.size() &&
+                            moeDownPinned_[si] == nullptr && !slot.empty()) {
+                            const size_t bytes =
+                                    slot.size() * sizeof(float);
+                            if (cudaHostRegister(slot.data(), bytes,
+                                                 cudaHostRegisterPortable) ==
+                                cudaSuccess) {
+                                moeDownPinned_[si] = slot.data();
+                                moeDownPinnedBytes_[si] = bytes;
+                            }
+                        }
                     }
                     const uint64_t downBytes =
                             static_cast<uint64_t>(downHostN) * sizeof(float);
@@ -1067,6 +1110,20 @@ namespace tinycoder::gpu {
                             return false;
                         }
                         moeDownTableBytes_ = downBytes;
+                    }
+                    if (moeDownTable2Bytes_ < downBytes) {
+                        if (moeDownTable2_) cudaFree(moeDownTable2_);
+                        moeDownTable2_ = nullptr;
+                        moeDownTable2Bytes_ = 0;
+                        cudaError_t eT3 =
+                                cudaMalloc(&moeDownTable2_, downBytes);
+                        if (eT3 != cudaSuccess) {
+                            errMsg = std::string(
+                                             "cudaMalloc(moeDownTable2): ") +
+                                     cudaGetErrorString(eT3);
+                            return false;
+                        }
+                        moeDownTable2Bytes_ = downBytes;
                     }
                 }
                 // The adapter callback checks this to know whether to fill the
@@ -1152,18 +1209,115 @@ namespace tinycoder::gpu {
                 // Staged split: enqueue this layer's expert staging BEFORE the
                 // CPU callback so the PCIe copy overlaps the CPU's DRAM stream.
                 if (stageActive() && seqLen > 1) {
-                    // Prefetch the NEXT layer while this one computes; the next
-                    // iteration waits for its own copy (stageWait).
-                    const uint32_t nGpuL = geom_.numGpuLayers
-                                                   ? geom_.numGpuLayers
-                                                   : geom_.numLayers;
-                    // Two-deep: layer 0 primes the pipeline, then each layer
-                    // stages exactly the ONE layer one step ahead (a deeper
-                    // pipeline that re-staged L+1 and L+2 on every layer
-                    // collided on buffer indices and was 7x slower).
-                    if (L == 0) stageResidentExperts(0);
-                    if (L + 1 < nGpuL) stageResidentExperts(L + 1);
-                    stageWait(L);
+                    if (stagedOverlap) {
+                        // Copies for L (and the next buffer) were primed before
+                        // the loop / prefetched two layers ahead.
+                        stageWait(L);
+                    } else {
+                        // Prefetch the NEXT layer while this one computes; the
+                        // next iteration waits for its own copy (stageWait).
+                        const uint32_t nGpuL = geom_.numGpuLayers
+                                                       ? geom_.numGpuLayers
+                                                       : geom_.numLayers;
+                        // Two-deep: layer 0 primes the pipeline, then each
+                        // layer stages exactly the ONE layer one step ahead (a
+                        // deeper pipeline that re-staged L+1 and L+2 on every
+                        // layer collided on buffer indices and was 7x slower).
+                        if (L == 0) stageResidentExperts(0);
+                        if (L + 1 < nGpuL) stageResidentExperts(L + 1);
+                        stageWait(L);
+                    }
+                }
+                // TINYCODER_MOE_FALLBACK=1: force the old CPU-expert fallback
+                // (adapter computes the FULL routed experts with
+                // computeQwen35MoEFromLogits into moeFfnOutHost_, GPU only adds
+                // the shared expert + residual) even when the device cache
+                // exists.  Used to bisect the GPU-vs-CPU logits divergence:
+                // if the fallback path AGREES with pure CPU but the
+                // cache-driven GPU-expert path does NOT, the bug is in the
+                // cache slices / expert GEMVs (not the trunk + router).
+                const bool forceMoeFallback =
+                        (std::getenv("TINYCODER_MOE_FALLBACK") != nullptr);
+                if (stagedOverlap) {
+                    const size_t downHostN =
+                            static_cast<size_t>(seqLen) * expertUsed * H;
+                    const uint64_t downBytes =
+                            static_cast<uint64_t>(downHostN) * sizeof(float);
+                    // 4a) Router tables (host fp32 reference math).
+                    auto tSt0 = std::chrono::steady_clock::now();
+                    if (!moeStageFn_(L, moeNormHost_[buf].data(), seqLen, 0)) {
+                        errMsg = "CPU MoE router callback failed";
+                        return false;
+                    }
+                    stRouterMs += std::chrono::duration<double, std::milli>(
+                                          std::chrono::steady_clock::now() -
+                                          tSt0)
+                                          .count();
+                    // 4b) Zero the device table and enqueue the GPU resident
+                    // experts BEFORE the CPU non-resident phase so the two run
+                    // concurrently.  The resident experts scatter into their
+                    // own rank-major slots and leave the non-resident slots 0.
+                    auto tSt1 = std::chrono::steady_clock::now();
+                    cudaMemsetAsync(moeDownTable_, 0, downBytes, g_stream);
+                    scheduleResidentExpertsBatch(L, moeDownTable_, seqLen);
+                    // The arena kernels are enqueued: free this buffer for the
+                    // copy of layer L+2 and prefetch it now (it waits on the
+                    // compute event, then overlaps the CPU callback below).
+                    if (stageActive()) {
+                        stageRelease(L);
+                        const uint32_t nGpuL = geom_.numGpuLayers
+                                                       ? geom_.numGpuLayers
+                                                       : geom_.numLayers;
+                        if (L + 2 < nGpuL) stageResidentExperts(L + 2);
+                    }
+                    stSchedMs += std::chrono::duration<double, std::milli>(
+                                         std::chrono::steady_clock::now() -
+                                         tSt1)
+                                         .count();
+                    // 4c) CPU non-resident experts (grouped Q8_0 kernel into
+                    // the rank-major host table with resident slots zero).
+                    auto tCpu0 = std::chrono::steady_clock::now();
+                    const bool cpuOk =
+                            moeStageFn_(L, moeNormHost_[buf].data(), seqLen, 1);
+                    cpuRouterMs += std::chrono::duration<double, std::milli>(
+                                           std::chrono::steady_clock::now() -
+                                           tCpu0)
+                                           .count();
+                    if (!cpuOk) {
+                        errMsg = "CPU MoE non-resident callback failed";
+                        return false;
+                    }
+                    // 4d) H2D the CPU table into the second device buffer and
+                    // fold it into the resident table (slots are disjoint).
+                    auto tSt2 = std::chrono::steady_clock::now();
+                    cudaMemcpyAsync(moeDownTable2_,
+                                    moeDownTableHost_[buf].data(), downBytes,
+                                    cudaMemcpyHostToDevice, g_stream);
+                    const uint32_t nDownEl =
+                            static_cast<uint32_t>(downHostN);
+                    kAddResidual<<<(nDownEl + 255) / 256, 256, 0, g_stream>>>(
+                            moeDownTable_, moeDownTable2_, nDownEl);
+                    // 4e) Zero the accumulator, H2D the weights, accumulate in
+                    // exact rank order (same strict mul-then-add as before).
+                    cudaMemsetAsync(s.moeExpertOut, 0,
+                                    static_cast<uint64_t>(seqLen) * H *
+                                            sizeof(float),
+                                    g_stream);
+                    cudaMemcpyAsync(s.moeWgt, moeRouterWgtHost_.data(),
+                                    static_cast<size_t>(seqLen) * expertUsed *
+                                            sizeof(float),
+                                    cudaMemcpyHostToDevice, g_stream);
+                    for (uint32_t r = 0; r < expertUsed; ++r) {
+                        kQ35MoeAccumScaled<<<seqLen, 256, 0, g_stream>>>(
+                                s.moeWgt + r, expertUsed,
+                                moeDownTable_ +
+                                        static_cast<uint64_t>(r) * seqLen * H,
+                                s.moeExpertOut, seqLen, H);
+                    }
+                    stH2dMs += std::chrono::duration<double, std::milli>(
+                                       std::chrono::steady_clock::now() - tSt2)
+                                       .count();
+                    goto moeAddShared;
                 }
                 if (routerDone) {
                     // routing tables already in the host mirrors
@@ -1185,16 +1339,6 @@ namespace tinycoder::gpu {
                     errMsg = "CPU MoE expert callback failed";
                     return false;
                 }
-                // TINYCODER_MOE_FALLBACK=1: force the old CPU-expert fallback
-                // (adapter computes the FULL routed experts with
-                // computeQwen35MoEFromLogits into moeFfnOutHost_, GPU only adds
-                // the shared expert + residual) even when the device cache
-                // exists.  Used to bisect the GPU-vs-CPU logits divergence:
-                // if the fallback path AGREES with pure CPU but the
-                // cache-driven GPU-expert path does NOT, the bug is in the
-                // cache slices / expert GEMVs (not the trunk + router).
-                const bool forceMoeFallback =
-                        (std::getenv("TINYCODER_MOE_FALLBACK") != nullptr);
                 // ---- Option D: static resident-expert split dispatch.  The
                 // adapter callback (below) computed the router tables (all
                 // ranks) AND the NON-resident expert FFNs into the combined
@@ -2799,12 +2943,14 @@ namespace tinycoder::gpu {
                          "[moe fwd] seqLen=%u total=%.2f ms dev=%.1f "
                          "cacheHits=%llu cacheMisses=%llu missMB=%.0f "
                          "layerGpuMs=%.1f moeBlockMs=%.1f cpuRouterMs=%.1f "
-                         "syncWaitMs=%.1f rankLoopMs=%.1f fillMs=%.1f%s\n",
+                         "syncWaitMs=%.1f rankLoopMs=%.1f fillMs=%.1f "
+                         "stRouterMs=%.1f stSchedMs=%.1f stH2dMs=%.1f%s\n",
                          seqLen, totalMs, devMs,
                          static_cast<unsigned long long>(cacheHits),
                          static_cast<unsigned long long>(cacheMisses),
                          cacheMissBytes / 1048576.0, layerGpuMs, moeBlockMs,
                          cpuRouterMs, syncWaitMs, rankLoopMs, fillMs,
+                         stRouterMs, stSchedMs, stH2dMs,
                          moeFallbackWarned ? "  ** CPU-EXPERT FALLBACK ACTIVE **"
                                            : "");
         }

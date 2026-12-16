@@ -371,8 +371,18 @@ namespace tinycoder {
         // to the per-token matMulVec below.
         std::vector<float> routerLogits(static_cast<size_t>(seqLen) *
                                         expertCount);
+        // Measured on Ornith-1.5-35B-A3B (512 tokens, 256x2048 F32 router):
+        // the weight-stationary batch kernel took 12.8 ms/layer here while the
+        // per-token matVec loop from computeQwen35MoEFromLogits takes 4.5
+        // ms/layer (the 2 MB router stays in L3 across the 512 tokens), so the
+        // batch path is opt-in now instead of the default.
+        static const bool routerBatchEnv = [] {
+            const char *e = std::getenv("TINYCODER_ROUTER_BATCH");
+            return e != nullptr && e[0] != '\0' && e[0] != '0';
+        }();
         const bool routerBatched =
-                w.ffnGateInpMoe.type == GGML_TYPE_F32 && !forceScalarPath() &&
+                routerBatchEnv && w.ffnGateInpMoe.type == GGML_TYPE_F32 &&
+                !forceScalarPath() &&
                 matMulVecBatchF32_SIMD(
                         reinterpret_cast<const float *>(
                                 w.ffnGateInpMoe.data.data()),
@@ -511,124 +521,242 @@ namespace tinycoder {
             }
         };
 
-        std::vector<float> xg, gg, ug, dg;
-        for (uint32_t r = 0; r < eu; ++r) {
-            float *outRank = ffnOut + static_cast<size_t>(r) * seqLen * hiddenSize;
-            // Group this rank's tokens by expert.  The expert FFN is then a
-            // weight-stationary batch GEMM over the group instead of one
-            // mat-vec per token (the prefill bottleneck).
-            std::vector<std::vector<uint32_t>> byExpert(expertCount);
+        // Q8_0 fast path (2026-12-16): mirror computeQwen35MoEFromLogits'
+        // grouped kernel across ALL ranks at once.  The old loop below groups
+        // tokens by expert WITHIN each rank, so an expert selected at several
+        // ranks is read from DRAM once per rank (up to 8x the weight traffic)
+        // and each group is tiny.  One matMulVecBatchQ8_0Groups_SIMD dispatch
+        // per matrix reads every non-resident expert's weights once for all
+        // its (token, rank) members; the down output writes straight into the
+        // rank-major combined table via the member pair index, so the bits are
+        // the same per-(token, row) Q8_0 math and no extra scatter is needed.
+        bool groupedDone = false;
+        if (!forceScalarPath() && !fused &&
+            gateM.type == GGML_TYPE_Q8_0 &&
+            upM->type == GGML_TYPE_Q8_0 &&
+            w.ffnDownExpsMoe.type == GGML_TYPE_Q8_0 &&
+            (hiddenSize % 32u) == 0 && (expertFF % 32u) == 0) {
+            static thread_local std::vector<uint32_t> gExpert, gFirst,
+                    gCount, memberSelf, memberXRow, memberOut;
+            static thread_local std::vector<uint32_t> counts, cursor, bounds;
+            gExpert.clear();
+            gFirst.clear();
+            gCount.clear();
+            memberSelf.clear();
+            memberXRow.clear();
+            memberOut.clear();
+            counts.assign(expertCount, 0);
+            uint32_t nPairs = 0;
             for (uint32_t s = 0; s < seqLen; ++s) {
-                const int32_t e0 = expertIdx[static_cast<size_t>(s) * eu + r];
-                if (e0 < 0 || isResident(static_cast<uint32_t>(e0))) continue;
-                byExpert[static_cast<uint32_t>(e0)].push_back(s);
+                for (uint32_t r = 0; r < eu; ++r) {
+                    const int32_t e0 =
+                            expertIdx[static_cast<size_t>(s) * eu + r];
+                    if (e0 < 0 ||
+                        isResident(static_cast<uint32_t>(e0)))
+                        continue;
+                    ++counts[static_cast<uint32_t>(e0)];
+                    ++nPairs;
+                }
             }
-            for (uint32_t ue = 0; ue < expertCount; ++ue) {
-                const auto &toks = byExpert[ue];
-                if (toks.empty()) continue;
-                const uint32_t n = static_cast<uint32_t>(toks.size());
-                const uint32_t gRows0 = ue * expertFF;
-                const uint32_t dRows0 = ue * hiddenSize;
-                const uint64_t gRowBytes = rowBytesFor(gateM);
-                const uint64_t dRowBytes = rowBytesFor(w.ffnDownExpsMoe);
-                if (n == 1 || forceScalarPath()) {
-                    std::vector<float> g(expertFF), u(expertFF), d(hiddenSize);
-                    for (uint32_t ti = 0; ti < n; ++ti) {
-                        const uint32_t s = toks[ti];
-                        const float *x = ffnNorm + static_cast<size_t>(s) * hiddenSize;
-                        if (fused) {
-                            gateM.matMulVecRows(x, gRows0 * 2, expertFF, g.data());
-                            gateM.matMulVecRows(x, gRows0 * 2 + expertFF, expertFF, u.data());
-                        } else {
-                            gateM.matMulVecRows(x, gRows0, expertFF, g.data());
-                            upM->matMulVecRows(x, gRows0, expertFF, u.data());
-                        }
-                        for (uint32_t i = 0; i < expertFF; ++i)
-                            g[i] = (g[i] / (1.0f + std::exp(-g[i]))) * u[i];
-                        w.ffnDownExpsMoe.matMulVecRows(g.data(), dRows0, hiddenSize, d.data());
-                        std::memcpy(outRank + static_cast<size_t>(s) * hiddenSize,
-                                    d.data(), hiddenSize * sizeof(float));
+            if (nPairs > 0) {
+                bounds.resize(expertCount + 1);
+                bounds[0] = 0;
+                for (uint32_t e = 0; e < expertCount; ++e)
+                    bounds[e + 1] = bounds[e] + counts[e];
+                gExpert.reserve(expertCount);
+                gFirst.reserve(expertCount);
+                gCount.reserve(expertCount);
+                for (uint32_t e = 0; e < expertCount; ++e) {
+                    if (counts[e] == 0) continue;
+                    gExpert.push_back(e);
+                    gFirst.push_back(bounds[e]);
+                    gCount.push_back(counts[e]);
+                }
+                cursor.assign(expertCount, 0);
+                memberSelf.resize(nPairs);
+                memberXRow.resize(nPairs);
+                memberOut.resize(nPairs);
+                for (uint32_t s = 0; s < seqLen; ++s) {
+                    for (uint32_t r = 0; r < eu; ++r) {
+                        const int32_t e0 =
+                                expertIdx[static_cast<size_t>(s) * eu + r];
+                        if (e0 < 0 ||
+                            isResident(static_cast<uint32_t>(e0)))
+                            continue;
+                        const uint32_t ue = static_cast<uint32_t>(e0);
+                        const uint32_t g = bounds[ue] + cursor[ue]++;
+                        memberSelf[g] = g;
+                        memberXRow[g] = s;
+                        memberOut[g] = r * seqLen + s;
                     }
-                    continue;
                 }
-                xg.resize(static_cast<size_t>(n) * hiddenSize);
-                for (uint32_t ti = 0; ti < n; ++ti) {
-                    std::memcpy(xg.data() + static_cast<size_t>(ti) * hiddenSize,
-                                ffnNorm + static_cast<size_t>(toks[ti]) * hiddenSize,
-                                hiddenSize * sizeof(float));
+                const uint32_t nGroups =
+                        static_cast<uint32_t>(gExpert.size());
+                std::vector<float> gateBuf(
+                        static_cast<size_t>(nPairs) * expertFF);
+                std::vector<float> upBuf(
+                        static_cast<size_t>(nPairs) * expertFF);
+                const uint64_t gRB = rowBytesFor(gateM);
+                const uint64_t uRB = rowBytesFor(*upM);
+                const uint64_t dRB = rowBytesFor(w.ffnDownExpsMoe);
+                bool ok = matMulVecBatchQ8_0Groups_SIMD(
+                        gateM.data.data(), expertFF, gRB, gExpert.data(),
+                        gFirst.data(), gCount.data(), nGroups,
+                        memberSelf.data(), memberXRow.data(), nPairs, ffnNorm,
+                        hiddenSize, gateBuf.data());
+                if (ok)
+                    ok = matMulVecBatchQ8_0Groups_SIMD(
+                            upM->data.data(), expertFF, uRB, gExpert.data(),
+                            gFirst.data(), gCount.data(), nGroups,
+                            memberSelf.data(), memberXRow.data(), nPairs,
+                            ffnNorm, hiddenSize, upBuf.data());
+                if (ok) {
+                    float *const gBase = gateBuf.data();
+                    const float *const uBase = upBuf.data();
+                    ThreadPool::current().parallelForSlab(
+                            0, nPairs, [&, gBase, uBase](uint32_t p) {
+                                float *g = gBase +
+                                           static_cast<size_t>(p) * expertFF;
+                                const float *u = uBase +
+                                                 static_cast<size_t>(p) *
+                                                         expertFF;
+                                for (uint32_t i = 0; i < expertFF; ++i)
+                                    g[i] = (g[i] /
+                                            (1.0f + std::exp(-g[i]))) *
+                                           u[i];
+                            });
+                    ok = matMulVecBatchQ8_0Groups_SIMD(
+                            w.ffnDownExpsMoe.data.data(), hiddenSize, dRB,
+                            gExpert.data(), gFirst.data(), gCount.data(),
+                            nGroups, memberOut.data(), memberSelf.data(),
+                            nPairs, gateBuf.data(), expertFF, ffnOut);
                 }
-                bool ok = false;
-                if (fused) {
-                    gg.resize(static_cast<size_t>(n) * 2 * expertFF);
-                    ok = batchMat(gateM,
-                                  gateM.data.data() + static_cast<uint64_t>(ue) * 2 * expertFF * gRowBytes,
-                                  xg.data(), n, 2 * expertFF, hiddenSize, gg.data());
-                } else {
-                    gg.resize(static_cast<size_t>(n) * expertFF);
-                    ug.resize(static_cast<size_t>(n) * expertFF);
-                    ok = batchMat(gateM,
-                                  gateM.data.data() + static_cast<uint64_t>(ue) * expertFF * gRowBytes,
-                                  xg.data(), n, expertFF, hiddenSize, gg.data());
-                    if (ok)
-                        ok = batchMat(*upM,
-                                      upM->data.data() + static_cast<uint64_t>(ue) * expertFF * rowBytesFor(*upM),
-                                      xg.data(), n, expertFF, hiddenSize, ug.data());
+                if (ok) groupedDone = true;
+            } else {
+                groupedDone = true;
+            }
+        }
+
+        if (!groupedDone) {
+            std::vector<float> xg, gg, ug, dg;
+            for (uint32_t r = 0; r < eu; ++r) {
+                float *outRank = ffnOut + static_cast<size_t>(r) * seqLen * hiddenSize;
+                // Group this rank's tokens by expert.  The expert FFN is then a
+                // weight-stationary batch GEMM over the group instead of one
+                // mat-vec per token (the prefill bottleneck).
+                std::vector<std::vector<uint32_t>> byExpert(expertCount);
+                for (uint32_t s = 0; s < seqLen; ++s) {
+                    const int32_t e0 = expertIdx[static_cast<size_t>(s) * eu + r];
+                    if (e0 < 0 || isResident(static_cast<uint32_t>(e0))) continue;
+                    byExpert[static_cast<uint32_t>(e0)].push_back(s);
                 }
-                if (!ok) {
-                    // Type/shape not covered by a batch kernel: per-token.
-                    std::vector<float> g(expertFF), u(expertFF), d(hiddenSize);
-                    for (uint32_t ti = 0; ti < n; ++ti) {
-                        const uint32_t s = toks[ti];
-                        const float *x = ffnNorm + static_cast<size_t>(s) * hiddenSize;
-                        if (fused) {
-                            gateM.matMulVecRows(x, gRows0 * 2, expertFF, g.data());
-                            gateM.matMulVecRows(x, gRows0 * 2 + expertFF, expertFF, u.data());
-                        } else {
-                            gateM.matMulVecRows(x, gRows0, expertFF, g.data());
-                            upM->matMulVecRows(x, gRows0, expertFF, u.data());
+                for (uint32_t ue = 0; ue < expertCount; ++ue) {
+                    const auto &toks = byExpert[ue];
+                    if (toks.empty()) continue;
+                    const uint32_t n = static_cast<uint32_t>(toks.size());
+                    const uint32_t gRows0 = ue * expertFF;
+                    const uint32_t dRows0 = ue * hiddenSize;
+                    const uint64_t gRowBytes = rowBytesFor(gateM);
+                    const uint64_t dRowBytes = rowBytesFor(w.ffnDownExpsMoe);
+                    if (n == 1 || forceScalarPath()) {
+                        std::vector<float> g(expertFF), u(expertFF), d(hiddenSize);
+                        for (uint32_t ti = 0; ti < n; ++ti) {
+                            const uint32_t s = toks[ti];
+                            const float *x = ffnNorm + static_cast<size_t>(s) * hiddenSize;
+                            if (fused) {
+                                gateM.matMulVecRows(x, gRows0 * 2, expertFF, g.data());
+                                gateM.matMulVecRows(x, gRows0 * 2 + expertFF, expertFF, u.data());
+                            } else {
+                                gateM.matMulVecRows(x, gRows0, expertFF, g.data());
+                                upM->matMulVecRows(x, gRows0, expertFF, u.data());
+                            }
+                            for (uint32_t i = 0; i < expertFF; ++i)
+                                g[i] = (g[i] / (1.0f + std::exp(-g[i]))) * u[i];
+                            w.ffnDownExpsMoe.matMulVecRows(g.data(), dRows0, hiddenSize, d.data());
+                            std::memcpy(outRank + static_cast<size_t>(s) * hiddenSize,
+                                        d.data(), hiddenSize * sizeof(float));
                         }
-                        for (uint32_t i = 0; i < expertFF; ++i)
-                            g[i] = (g[i] / (1.0f + std::exp(-g[i]))) * u[i];
-                        w.ffnDownExpsMoe.matMulVecRows(g.data(), dRows0, hiddenSize, d.data());
-                        std::memcpy(outRank + static_cast<size_t>(s) * hiddenSize,
-                                    d.data(), hiddenSize * sizeof(float));
-                    }
-                    continue;
-                }
-                // SwiGLU for the whole batch.
-                if (fused) {
-                    for (uint32_t t = 0; t < n; ++t) {
-                        float *gp = gg.data() + static_cast<size_t>(t) * 2 * expertFF;
-                        for (uint32_t i = 0; i < expertFF; ++i) {
-                            const float gv = gp[i];
-                            const float uv = gp[expertFF + i];
-                            gp[i] = (gv / (1.0f + std::exp(-gv))) * uv;
-                        }
-                    }
-                    dg.resize(static_cast<size_t>(n) * hiddenSize);
-                    if (!batchMat(w.ffnDownExpsMoe,
-                                  w.ffnDownExpsMoe.data.data() + static_cast<uint64_t>(dRows0) * dRowBytes,
-                                  gg.data(), n, hiddenSize, expertFF, dg.data())) {
                         continue;
                     }
-                } else {
-                    for (uint32_t t = 0; t < n; ++t) {
-                        float *gp = gg.data() + static_cast<size_t>(t) * expertFF;
-                        const float *up = ug.data() + static_cast<size_t>(t) * expertFF;
-                        for (uint32_t i = 0; i < expertFF; ++i)
-                            gp[i] = (gp[i] / (1.0f + std::exp(-gp[i]))) * up[i];
+                    xg.resize(static_cast<size_t>(n) * hiddenSize);
+                    for (uint32_t ti = 0; ti < n; ++ti) {
+                        std::memcpy(xg.data() + static_cast<size_t>(ti) * hiddenSize,
+                                    ffnNorm + static_cast<size_t>(toks[ti]) * hiddenSize,
+                                    hiddenSize * sizeof(float));
                     }
-                    dg.resize(static_cast<size_t>(n) * hiddenSize);
-                    if (!batchMat(w.ffnDownExpsMoe,
-                                  w.ffnDownExpsMoe.data.data() + static_cast<uint64_t>(dRows0) * dRowBytes,
-                                  gg.data(), n, hiddenSize, expertFF, dg.data())) {
+                    bool ok = false;
+                    if (fused) {
+                        gg.resize(static_cast<size_t>(n) * 2 * expertFF);
+                        ok = batchMat(gateM,
+                                      gateM.data.data() + static_cast<uint64_t>(ue) * 2 * expertFF * gRowBytes,
+                                      xg.data(), n, 2 * expertFF, hiddenSize, gg.data());
+                    } else {
+                        gg.resize(static_cast<size_t>(n) * expertFF);
+                        ug.resize(static_cast<size_t>(n) * expertFF);
+                        ok = batchMat(gateM,
+                                      gateM.data.data() + static_cast<uint64_t>(ue) * expertFF * gRowBytes,
+                                      xg.data(), n, expertFF, hiddenSize, gg.data());
+                        if (ok)
+                            ok = batchMat(*upM,
+                                          upM->data.data() + static_cast<uint64_t>(ue) * expertFF * rowBytesFor(*upM),
+                                          xg.data(), n, expertFF, hiddenSize, ug.data());
+                    }
+                    if (!ok) {
+                        // Type/shape not covered by a batch kernel: per-token.
+                        std::vector<float> g(expertFF), u(expertFF), d(hiddenSize);
+                        for (uint32_t ti = 0; ti < n; ++ti) {
+                            const uint32_t s = toks[ti];
+                            const float *x = ffnNorm + static_cast<size_t>(s) * hiddenSize;
+                            if (fused) {
+                                gateM.matMulVecRows(x, gRows0 * 2, expertFF, g.data());
+                                gateM.matMulVecRows(x, gRows0 * 2 + expertFF, expertFF, u.data());
+                            } else {
+                                gateM.matMulVecRows(x, gRows0, expertFF, g.data());
+                                upM->matMulVecRows(x, gRows0, expertFF, u.data());
+                            }
+                            for (uint32_t i = 0; i < expertFF; ++i)
+                                g[i] = (g[i] / (1.0f + std::exp(-g[i]))) * u[i];
+                            w.ffnDownExpsMoe.matMulVecRows(g.data(), dRows0, hiddenSize, d.data());
+                            std::memcpy(outRank + static_cast<size_t>(s) * hiddenSize,
+                                        d.data(), hiddenSize * sizeof(float));
+                        }
                         continue;
                     }
-                }
-                for (uint32_t t = 0; t < n; ++t) {
-                    std::memcpy(outRank + static_cast<size_t>(toks[t]) * hiddenSize,
-                                dg.data() + static_cast<size_t>(t) * hiddenSize,
-                                hiddenSize * sizeof(float));
+                    // SwiGLU for the whole batch.
+                    if (fused) {
+                        for (uint32_t t = 0; t < n; ++t) {
+                            float *gp = gg.data() + static_cast<size_t>(t) * 2 * expertFF;
+                            for (uint32_t i = 0; i < expertFF; ++i) {
+                                const float gv = gp[i];
+                                const float uv = gp[expertFF + i];
+                                gp[i] = (gv / (1.0f + std::exp(-gv))) * uv;
+                            }
+                        }
+                        dg.resize(static_cast<size_t>(n) * hiddenSize);
+                        if (!batchMat(w.ffnDownExpsMoe,
+                                      w.ffnDownExpsMoe.data.data() + static_cast<uint64_t>(dRows0) * dRowBytes,
+                                      gg.data(), n, hiddenSize, expertFF, dg.data())) {
+                            continue;
+                        }
+                    } else {
+                        for (uint32_t t = 0; t < n; ++t) {
+                            float *gp = gg.data() + static_cast<size_t>(t) * expertFF;
+                            const float *up = ug.data() + static_cast<size_t>(t) * expertFF;
+                            for (uint32_t i = 0; i < expertFF; ++i)
+                                gp[i] = (gp[i] / (1.0f + std::exp(-gp[i]))) * up[i];
+                        }
+                        dg.resize(static_cast<size_t>(n) * hiddenSize);
+                        if (!batchMat(w.ffnDownExpsMoe,
+                                      w.ffnDownExpsMoe.data.data() + static_cast<uint64_t>(dRows0) * dRowBytes,
+                                      gg.data(), n, hiddenSize, expertFF, dg.data())) {
+                            continue;
+                        }
+                    }
+                    for (uint32_t t = 0; t < n; ++t) {
+                        std::memcpy(outRank + static_cast<size_t>(toks[t]) * hiddenSize,
+                                    dg.data() + static_cast<size_t>(t) * hiddenSize,
+                                    hiddenSize * sizeof(float));
+                    }
                 }
             }
         }
