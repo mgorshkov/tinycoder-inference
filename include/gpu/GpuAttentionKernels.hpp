@@ -1109,6 +1109,82 @@ __global__ void kAttnCombinePartialW4(const float *__restrict__ partAcc,
     }
 }
 
+template<uint32_t HDV, uint32_t NW>
+__global__ void kAttnCombinePartialGateW4(const float *__restrict__ partAcc,
+                                          const float *__restrict__ partM,
+                                          const float *__restrict__ partL,
+                                          const float *__restrict__ qGate,
+                                          float *__restrict__ out,
+                                          uint32_t seqLen, uint32_t nHeads,
+                                          uint32_t numChunks) {
+    constexpr uint32_t NV = HDV / 32;
+    const uint32_t s = blockIdx.x;
+    const uint32_t qHead = blockIdx.y;
+    const uint32_t warp = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31;
+    if (s >= seqLen || qHead >= nHeads || warp >= NW) return;
+    const uint64_t base =
+            (static_cast<uint64_t>(s) * nHeads + qHead) * numChunks;
+    float M = -1e30f;
+    for (uint32_t c = warp; c < numChunks; c += NW)
+        M = fmaxf(M, partM[base + c]);
+    float acc[NV];
+#pragma unroll
+    for (uint32_t i = 0; i < NV; ++i) acc[i] = 0.0f;
+    float lsum = 0.0f;
+    for (uint32_t c = warp; c < numChunks; c += NW) {
+        const float lc = partL[base + c];
+        if (lc <= 0.0f) continue;
+        const float w = exp2f((partM[base + c] - M) * LOG2E);
+        lsum += w * lc;
+        const float *pac = partAcc + (base + c) * HDV;
+#pragma unroll
+        for (uint32_t i = 0; i < NV; ++i)
+            acc[i] = fmaf(w, pac[lane + i * 32], acc[i]);
+    }
+    __shared__ float sm[NW], sl[NW], sacc[NW][32][NV];
+    sm[warp] = M;
+    sl[warp] = lsum;
+#pragma unroll
+    for (uint32_t i = 0; i < NV; ++i) sacc[warp][lane][i] = acc[i];
+    __syncthreads();
+    if (warp == 0) {
+        float gM = -1e30f;
+#pragma unroll
+        for (uint32_t w2 = 0; w2 < NW; ++w2) gM = fmaxf(gM, sm[w2]);
+        float gL = 0.0f;
+#pragma unroll
+        for (uint32_t i = 0; i < NV; ++i) acc[i] = 0.0f;
+#pragma unroll
+        for (uint32_t w2 = 0; w2 < NW; ++w2) {
+            const float w = exp2f((sm[w2] - gM) * LOG2E);
+            gL += w * sl[w2];
+#pragma unroll
+            for (uint32_t i = 0; i < NV; ++i)
+                acc[i] = fmaf(w, sacc[w2][lane][i], acc[i]);
+        }
+        const float inv = (gL > 0.0f) ? (1.0f / gL) : 0.0f;
+        float *outPtr =
+                out + (static_cast<size_t>(s) * nHeads + qHead) * HDV;
+        const float *gPtr =
+                qGate != nullptr
+                        ? qGate +
+                                  (static_cast<size_t>(s) * nHeads + qHead) *
+                                          2 * HDV +
+                                  HDV
+                        : nullptr;
+#pragma unroll
+        for (uint32_t i = 0; i < NV; ++i) {
+            float v = acc[i] * inv;
+            if (gPtr != nullptr) {
+                const float g = gPtr[lane + i * 32];
+                v *= 1.0f / (1.0f + __expf(-g));
+            }
+            outPtr[lane + i * 32] = v;
+        }
+    }
+}
+
 // Common launch path for both kernel variants (eager pos vs device
 // pos) at a fixed WSUB.
 template<uint32_t HD, typename KVT, uint32_t WSUB>

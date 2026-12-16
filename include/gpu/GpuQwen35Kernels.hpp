@@ -48,6 +48,26 @@ __forceinline__ __device__ float q35Softplus(float x) {
     return x > 20.0f ? x : log1pf(__expf(x));
 }
 
+__device__ __forceinline__ float q35BlockSum(float acc,
+                                             float *__restrict__ ssum) {
+    const uint32_t lane = threadIdx.x;
+#pragma unroll
+    for (uint32_t off = 16u; off > 0u; off >>= 1u)
+        acc += __shfl_down_sync(0xffffffffu, acc, off);
+    const uint32_t nw = (blockDim.x + 31u) >> 5u;
+    if ((lane & 31u) == 0u) ssum[lane >> 5u] = acc;
+    __syncthreads();
+    if (lane < 32u) {
+        float v = lane < nw ? ssum[lane] : 0.0f;
+#pragma unroll
+        for (uint32_t off = 16u; off > 0u; off >>= 1u)
+            v += __shfl_down_sync(0xffffffffu, v, off);
+        if (lane == 0u) ssum[0] = v;
+    }
+    __syncthreads();
+    return ssum[0];
+}
+
 // RMSNorm over a slice of length `n` with weight `w`, results OUT-OF-
 // PLACE into `out`.  One block per (token, head) slice, 128 threads.
 // Grid: total = number of [n]-wide slices (= seqLen * heads).
@@ -71,13 +91,8 @@ __global__ void kQ35QNormRoPE(const float *__restrict__ in,
         const float v = rp[j];
         acc = fmaf(v, v, acc);
     }
-    ssum[lane] = acc;
-    __syncthreads();
-    for (uint32_t st = blockDim.x / 2; st > 0; st >>= 1) {
-        if (lane < st) ssum[lane] += ssum[lane + st];
-        __syncthreads();
-    }
-    const float rms = rsqrtf(ssum[0] / static_cast<float>(hd) + 1e-6f);
+    const float rms =
+            rsqrtf(q35BlockSum(acc, ssum) / static_cast<float>(hd) + 1e-6f);
     const uint32_t p = (dpos != nullptr ? dpos[0] : pos) + s;
     const uint32_t half = nDims / 2;
     const float *c = cosT + static_cast<size_t>(p) * half;
@@ -111,13 +126,8 @@ __global__ void kQ35KNormRoPE(float *__restrict__ t,
         const float v = rp[j];
         acc = fmaf(v, v, acc);
     }
-    ssum[lane] = acc;
-    __syncthreads();
-    for (uint32_t st = blockDim.x / 2; st > 0; st >>= 1) {
-        if (lane < st) ssum[lane] += ssum[lane + st];
-        __syncthreads();
-    }
-    const float rms = rsqrtf(ssum[0] / static_cast<float>(hd) + 1e-6f);
+    const float rms =
+            rsqrtf(q35BlockSum(acc, ssum) / static_cast<float>(hd) + 1e-6f);
     const uint32_t p = (dpos != nullptr ? dpos[0] : pos) + s;
     const uint32_t half = nDims / 2;
     const float *c = cosT + static_cast<size_t>(p) * half;
@@ -131,6 +141,53 @@ __global__ void kQ35KNormRoPE(float *__restrict__ t,
     for (uint32_t j = nDims + lane; j < hd; j += blockDim.x) {
         rp[j] = rp[j] * rms * w[j];
     }
+}
+
+// Fused K RMSNorm+MRoPE and KV-cache store: writes the normalized/rotated
+// K slice straight into the f32 cache and copies the matching V slice,
+// deleting the separate kQ35StoreKV launch (one node + 34 us/token).
+__global__ void kQ35KNormRoPECache(
+        const float *__restrict__ kIn, const float *__restrict__ vIn,
+        const float *__restrict__ w, float *__restrict__ kCache,
+        float *__restrict__ vCache, uint32_t hd, uint32_t nDims,
+        uint32_t nKV, uint32_t seqLen, uint32_t pos,
+        const uint32_t *__restrict__ dpos,
+        const float *__restrict__ cosT,
+        const float *__restrict__ sinT) {
+    const uint32_t s = blockIdx.x, h = blockIdx.y;
+    if (s >= seqLen || h >= nKV) return;
+    extern __shared__ float ssum[];
+    const uint32_t lane = threadIdx.x;
+    const size_t srcOff =
+            (static_cast<size_t>(s) * nKV + h) * hd;
+    const float *rp = kIn + srcOff;
+    const float *vp = vIn + srcOff;
+    float acc = 0.0f;
+    for (uint32_t j = lane; j < hd; j += blockDim.x) {
+        const float v = rp[j];
+        acc = fmaf(v, v, acc);
+    }
+    const float rms =
+            rsqrtf(q35BlockSum(acc, ssum) / static_cast<float>(hd) + 1e-6f);
+    const uint32_t cp = dpos != nullptr ? dpos[0] : pos;
+    const uint32_t p = cp + s;
+    const size_t dstOff =
+            (static_cast<size_t>(cp + s) * nKV + h) * hd;
+    float *kd = kCache + dstOff;
+    float *vd = vCache + dstOff;
+    const uint32_t half = nDims / 2;
+    const float *c = cosT + static_cast<size_t>(p) * half;
+    const float *sn = sinT + static_cast<size_t>(p) * half;
+    for (uint32_t j = lane; j < half; j += blockDim.x) {
+        const float x0 = rp[j] * rms * w[j];
+        const float x1 = rp[j + half] * rms * w[j + half];
+        kd[j] = fmaf(x0, c[j], -x1 * sn[j]);
+        kd[j + half] = fmaf(x0, sn[j], x1 * c[j]);
+    }
+    for (uint32_t j = nDims + lane; j < hd; j += blockDim.x) {
+        kd[j] = rp[j] * rms * w[j];
+    }
+    for (uint32_t j = lane; j < hd; j += blockDim.x) vd[j] = vp[j];
 }
 
 // Batched sigmoid(beta) + softplus(alpha)+dt.bias scaled by ssm_a,
@@ -430,15 +487,18 @@ __global__ void kQ35L2NormHeads(const float *__restrict__ convOut,
     const float *vSrc = conv + 2 * keyDim +
                         static_cast<size_t>(hv) * headV;
     const uint32_t t = threadIdx.x;
-    double sq = 0.0, sk = 0.0;
+    // fp32 accumulation: the fp64 form ran at 1/64 rate on GA102 and cost
+    // 16.5 ms of a 512-token Bonsai prefill (48 launches), against 1.1 ms for
+    // the reference fork's fp32 l2_norm.
+    float sq = 0.0f, sk = 0.0f;
     for (uint32_t j = t; j < headK; j += blockDim.x) {
-        const double qv = qSrc[j];
-        const double kv = kSrc[j];
-        sq += qv * qv;
-        sk += kv * kv;
+        const float qv = qSrc[j];
+        const float kv = kSrc[j];
+        sq = fmaf(qv, qv, sq);
+        sk = fmaf(kv, kv, sk);
     }
-    __shared__ double redq[32];
-    __shared__ double redk[32];
+    __shared__ float redq[32];
+    __shared__ float redk[32];
     for (uint32_t off = 16; off; off >>= 1) {
         sq += __shfl_down_sync(0xffffffffu, sq, off);
         sk += __shfl_down_sync(0xffffffffu, sk, off);
@@ -450,14 +510,14 @@ __global__ void kQ35L2NormHeads(const float *__restrict__ convOut,
     __syncthreads();
     __shared__ float iq, ik;
     if (t == 0u) {
-        double tq = 0.0, tk = 0.0;
+        float tq = 0.0f, tk = 0.0f;
         const uint32_t nw = (blockDim.x + 31u) >> 5;
         for (uint32_t i = 0; i < nw; ++i) {
             tq += redq[i];
             tk += redk[i];
         }
-        iq = static_cast<float>(1.0 / std::sqrt(fmax(tq, 1e-6)));
-        ik = static_cast<float>(1.0 / std::sqrt(fmax(tk, 1e-6)));
+        iq = 1.0f / sqrtf(fmaxf(tq, 1e-6f));
+        ik = 1.0f / sqrtf(fmaxf(tk, 1e-6f));
     }
     __syncthreads();
     float *qDst = qN + (static_cast<size_t>(s) * nVHeads + hv) * headK;
@@ -741,8 +801,82 @@ __global__ void kQ35F32GemvDualBeta(
     const float *w = (isBeta ? wBeta : wAlpha) +
                      static_cast<size_t>(row) * cols;
     float acc = 0.0f;
-    for (uint32_t i = threadIdx.x; i < cols; i += blockDim.x) {
-        acc = fmaf(x[i], w[i], acc);
+    if ((cols & 3u) == 0u) {
+        const uint32_t n4 = cols >> 2u;
+        const float4 *x4 = reinterpret_cast<const float4 *>(x);
+        const float4 *w4 = reinterpret_cast<const float4 *>(w);
+        for (uint32_t i = threadIdx.x; i < n4; i += blockDim.x) {
+            const float4 xv = x4[i];
+            const float4 wv = w4[i];
+            acc = fmaf(xv.x, wv.x, acc);
+            acc = fmaf(xv.y, wv.y, acc);
+            acc = fmaf(xv.z, wv.z, acc);
+            acc = fmaf(xv.w, wv.w, acc);
+        }
+    } else {
+        for (uint32_t i = threadIdx.x; i < cols; i += blockDim.x) {
+            acc = fmaf(x[i], w[i], acc);
+        }
+    }
+    for (uint32_t off = 16; off; off >>= 1) {
+        acc += __shfl_down_sync(0xffffffffu, acc, off);
+    }
+    __shared__ float srow[32];
+    if (threadIdx.x % 32 == 0) srow[threadIdx.x / 32] = acc;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float sum = 0.0f;
+        for (uint32_t wq = 0; wq < blockDim.x / 32; ++wq)
+            sum += srow[wq];
+        if (isBeta) {
+            outBeta[row] = q35Sigmoid(sum);
+        } else {
+            const float a = q35Softplus(sum + dtBias[row]);
+            outAlpha[row] = a * aBroadcast[row];
+        }
+    }
+}
+
+// BF16 copy of the fused alpha/beta GEMV: same math and epilogue as
+// kQ35F32GemvDualBeta, reading packed bf16 weights (the original Bonsai
+// GGUF type 30 values are exactly representable, so the F32->BF16 shift
+// is lossless).  Halves the 94 MB/token weight stream.
+__global__ void kQ35Bf16GemvDualBeta(
+        const float *__restrict__ x, const uint16_t *__restrict__ wAlpha,
+        const uint16_t *__restrict__ wBeta, float *__restrict__ outAlpha,
+        float *__restrict__ outBeta,
+        const float *__restrict__ dtBias,
+        const float *__restrict__ aBroadcast, uint32_t rows,
+        uint32_t cols) {
+    const uint32_t bi = blockIdx.x;
+    const bool isBeta = bi >= rows;
+    const uint32_t row = isBeta ? (bi - rows) : bi;
+    if (row >= rows) return;
+    const uint16_t *w = (isBeta ? wBeta : wAlpha) +
+                        static_cast<size_t>(row) * cols;
+    float acc = 0.0f;
+    if ((cols & 3u) == 0u && (reinterpret_cast<uintptr_t>(w) & 7u) == 0u) {
+        const uint32_t n4 = cols >> 2u;
+        const uint2 *w2 = reinterpret_cast<const uint2 *>(w);
+        const float4 *x4 = reinterpret_cast<const float4 *>(x);
+        for (uint32_t i = threadIdx.x; i < n4; i += blockDim.x) {
+            const uint2 wv = w2[i];
+            const float4 xv = x4[i];
+            const float w0 = __uint_as_float((wv.x & 0xFFFFu) << 16);
+            const float w1 = __uint_as_float(wv.x & 0xFFFF0000u);
+            const float w2f = __uint_as_float((wv.y & 0xFFFFu) << 16);
+            const float w3 = __uint_as_float(wv.y & 0xFFFF0000u);
+            acc = fmaf(xv.x, w0, acc);
+            acc = fmaf(xv.y, w1, acc);
+            acc = fmaf(xv.z, w2f, acc);
+            acc = fmaf(xv.w, w3, acc);
+        }
+    } else {
+        for (uint32_t i = threadIdx.x; i < cols; i += blockDim.x) {
+            const float wf = __uint_as_float(
+                    static_cast<uint32_t>(w[i]) << 16);
+            acc = fmaf(x[i], wf, acc);
+        }
     }
     for (uint32_t off = 16; off; off >>= 1) {
         acc += __shfl_down_sync(0xffffffffu, acc, off);
@@ -876,48 +1010,86 @@ __global__ void kQ35F32GemmBatch(const float *__restrict__ x,
                                  const float *__restrict__ w,
                                  float *__restrict__ out, uint32_t rows,
                                  uint32_t cols, uint32_t seqLen) {
-    constexpr uint32_t TOKENS_PER_BLOCK = 8;
-    const uint32_t row = blockIdx.x;
-    const uint32_t s0 = blockIdx.y * TOKENS_PER_BLOCK;
-    if (row >= rows || s0 >= seqLen) return;
-    const float *wRow = w + static_cast<size_t>(row) * cols;
-    __shared__ float srow[32];
-    const uint32_t nTok = min(TOKENS_PER_BLOCK, seqLen - s0);
-    for (uint32_t t = 0; t < nTok; ++t) {
-        const uint32_t s = s0 + t;
-        const float *xRow = x + static_cast<size_t>(s) * cols;
-        // float4 + 4 accumulators (2026-11-04): the scalar strided
-        // loop was 1 fma per thread per step; this covers 4x the
-        // columns per step with 4 independent chains.  The reduction
-        // order changes, so the batch-vs-sequential gate (top-1,
-        // maxDiff < 40) is what this must keep.
-        float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
-        const uint32_t stride = blockDim.x * 4u;
-        uint32_t i = threadIdx.x * 4u;
-        for (; i + 3u < cols; i += stride) {
-            const float4 xv = *reinterpret_cast<const float4 *>(xRow + i);
-            const float4 wv = *reinterpret_cast<const float4 *>(wRow + i);
-            acc.x = fmaf(xv.x, wv.x, acc.x);
-            acc.y = fmaf(xv.y, wv.y, acc.y);
-            acc.z = fmaf(xv.z, wv.z, acc.z);
-            acc.w = fmaf(xv.w, wv.w, acc.w);
+    // 2D register tiling of the ssm_alpha/ssm_beta projections.  The old
+    // kernel held one row and 8 tokens and re-read both the weight row and
+    // the activation row for every (row, token) pair: 96 matrices moved
+    // ~257 GB through L2 for a 512-token prompt and took 40.7 ms.  Each block
+    // here owns R rows and T tokens, loads each weight row once for T tokens
+    // and each activation row once for R rows, while keeping the exact
+    // per-element dot and warp/shared reduction order of the 1-row kernel
+    // (same strided index map, same (x+y)+(z+w), same 8-warp sum).
+    constexpr uint32_t R = 4u;
+    constexpr uint32_t T = 4u;
+    const uint32_t row0 = blockIdx.x * R;
+    const uint32_t s0 = blockIdx.y * T;
+    if (row0 >= rows || s0 >= seqLen) return;
+    const uint32_t nR = min(R, rows - row0);
+    const uint32_t nT = min(T, seqLen - s0);
+    float4 acc[R][T];
+#pragma unroll
+    for (uint32_t r = 0; r < R; ++r)
+#pragma unroll
+        for (uint32_t t = 0; t < T; ++t)
+            acc[r][t] = make_float4(0.f, 0.f, 0.f, 0.f);
+    const uint32_t stride = blockDim.x * 4u;
+    uint32_t i = threadIdx.x * 4u;
+    for (; i + 3u < cols; i += stride) {
+        float4 wv[R];
+#pragma unroll
+        for (uint32_t r = 0; r < R; ++r) {
+            const uint32_t row = row0 + (r < nR ? r : nR - 1u);
+            wv[r] = *reinterpret_cast<const float4 *>(
+                    w + static_cast<size_t>(row) * cols + i);
         }
-        float accS = (acc.x + acc.y) + (acc.z + acc.w);
-        for (; i < cols; ++i) accS = fmaf(xRow[i], wRow[i], accS);
-        float acc2 = accS;
-        for (uint32_t off = 16; off; off >>= 1) {
-            acc2 += __shfl_down_sync(0xffffffffu, acc2, off);
+        float4 xv[T];
+#pragma unroll
+        for (uint32_t t = 0; t < T; ++t) {
+            const uint32_t s = s0 + (t < nT ? t : nT - 1u);
+            xv[t] = *reinterpret_cast<const float4 *>(
+                    x + static_cast<size_t>(s) * cols + i);
         }
-        if (threadIdx.x % 32 == 0) srow[threadIdx.x / 32] = acc2;
-        __syncthreads();
-        if (threadIdx.x == 0) {
+#pragma unroll
+        for (uint32_t r = 0; r < R; ++r)
+#pragma unroll
+            for (uint32_t t = 0; t < T; ++t) {
+                acc[r][t].x = fmaf(xv[t].x, wv[r].x, acc[r][t].x);
+                acc[r][t].y = fmaf(xv[t].y, wv[r].y, acc[r][t].y);
+                acc[r][t].z = fmaf(xv[t].z, wv[r].z, acc[r][t].z);
+                acc[r][t].w = fmaf(xv[t].w, wv[r].w, acc[r][t].w);
+            }
+    }
+    __shared__ float srow[R * T][8];
+    const uint32_t warp = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+#pragma unroll
+    for (uint32_t r = 0; r < R; ++r) {
+#pragma unroll
+        for (uint32_t t = 0; t < T; ++t) {
+            float accS = (acc[r][t].x + acc[r][t].y) +
+                         (acc[r][t].z + acc[r][t].w);
+            const uint32_t row = row0 + (r < nR ? r : nR - 1u);
+            const uint32_t s = s0 + (t < nT ? t : nT - 1u);
+            const float *xRow = x + static_cast<size_t>(s) * cols;
+            const float *wRow = w + static_cast<size_t>(row) * cols;
+            for (uint32_t j = i; j < cols; ++j)
+                accS = fmaf(xRow[j], wRow[j], accS);
+#pragma unroll
+            for (uint32_t off = 16; off; off >>= 1)
+                accS += __shfl_down_sync(0xffffffffu, accS, off);
+            if (lane == 0u) srow[r * T + t][warp] = accS;
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x < R * T) {
+        const uint32_t p = threadIdx.x;
+        const uint32_t r = p / T;
+        const uint32_t t = p - r * T;
+        if (r < nR && t < nT) {
             float sum = 0.0f;
-            for (uint32_t wq = 0; wq < blockDim.x / 32; ++wq)
-                sum += srow[wq];
-            out[static_cast<size_t>(s) * rows + row] = sum;
+#pragma unroll
+            for (uint32_t wq = 0; wq < 8u; ++wq) sum += srow[p][wq];
+            out[static_cast<size_t>(s0 + t) * rows + (row0 + r)] = sum;
         }
-        // srow is reused by the next token in this block.
-        __syncthreads();
     }
 }
 
@@ -1179,7 +1351,7 @@ __global__ void kQ35ConvStep4(const float *__restrict__ convWeight,
     if (c >= channels) return;
     // window: convIn[0..2] = state[0..2], convIn[3] = qkv
     const float xin = i < 3u ? convState[i * channels + c] : qkv[c];
-    convIn[i * channels + c] = xin;
+    (void) convIn;
     const float wv = convWeight[static_cast<size_t>(c) * 4u + i];
     float sum = wv * xin;
     sum += __shfl_xor_sync(0xffffffffu, sum, 1);
@@ -2282,6 +2454,113 @@ __global__ void kQ35PrefillAttnSharedKV(
     float *oPtr = out + (static_cast<size_t>(s) * nHeads + head0) * HD;
 #pragma unroll
     for (uint32_t i = 0; i < NV; ++i) oPtr[lane + i * 32] = acc[i] * invL;
+}
+
+// Multi-query-tile version of the grouped shared-KV prefill attention: one
+// block owns TQ query tokens of one KV head, so each staged K/V row feeds
+// TQ*group head-positions instead of group.  Qtile=4 on Bonsai (24 heads /
+// 4 KV -> 24 warps) cuts the K/V round-trips and barrier count 4x; the
+// per-head dot/softmax arithmetic and order are unchanged (bit-identical).
+template<uint32_t HD>
+__global__ void kQ35PrefillAttnSharedKVGroupMQ(
+        const float *__restrict__ q, const float *__restrict__ kCache,
+        const float *__restrict__ vCache, const float *__restrict__ qGate,
+        float *__restrict__ out, uint32_t seqLen, uint32_t nHeads,
+        uint32_t nKVHeads, uint32_t cachePos,
+        const uint32_t *__restrict__ dpos, float invSqrt, uint32_t tq) {
+    static_assert(HD == 256, "qwen35 uses headDim=256");
+    constexpr uint32_t NV = HD / 32;
+    constexpr uint32_t TS = 8u;
+    __shared__ float shK[TS * HD];
+    __shared__ float shV[TS * HD];
+    if (dpos != nullptr) cachePos = dpos[0];
+    const uint32_t kvHead = blockIdx.y;
+    const uint32_t group = nHeads / nKVHeads;
+    const uint32_t warp = threadIdx.y;
+    const uint32_t lane = threadIdx.x;
+    const uint32_t tqIdx = warp / group;
+    const uint32_t headInGroup = warp - tqIdx * group;
+    const uint32_t s = blockIdx.x * tq + tqIdx;
+    const bool active = (tqIdx < tq) && (s < seqLen);
+    const uint32_t head = kvHead * group + headInGroup;
+    const uint32_t csEnd = cachePos + s;
+    const float *qPtr = q + (static_cast<size_t>(s) * nHeads + head) * HD;
+    float qv[NV];
+    float acc[NV];
+    if (active) {
+#pragma unroll
+        for (uint32_t i = 0; i < NV; ++i) {
+            qv[i] = qPtr[lane + i * 32];
+            acc[i] = 0.0f;
+        }
+    }
+    float m = -1e30f, l = 0.0f;
+    const uint32_t nThreads = 32u * group * tq;
+    const uint32_t gtid = warp * 32u + lane;
+    const uint32_t lastT = (seqLen > 0) ? (seqLen - 1u) : 0u;
+    const uint32_t tileLastT = blockIdx.x * tq + (tq - 1u);
+    const uint32_t maxT = tileLastT < lastT ? tileLastT : lastT;
+    const uint32_t maxCs = cachePos + maxT;
+    constexpr uint32_t VEC = HD / 4u;
+    for (uint32_t cs0 = 0; cs0 <= maxCs; cs0 += TS) {
+        const uint32_t nr = min(TS, maxCs - cs0 + 1u);
+        const uint32_t vecs = nr * VEC;
+        for (uint32_t v = gtid; v < vecs; v += nThreads) {
+            const uint32_t r = v / VEC;
+            const uint32_t e = (v - r * VEC) * 4u;
+            const size_t off =
+                    (static_cast<size_t>(cs0 + r) * nKVHeads + kvHead) * HD + e;
+            *reinterpret_cast<float4 *>(shK + r * HD + e) =
+                    *reinterpret_cast<const float4 *>(kCache + off);
+            *reinterpret_cast<float4 *>(shV + r * HD + e) =
+                    *reinterpret_cast<const float4 *>(vCache + off);
+        }
+        __syncthreads();
+        if (active) {
+            for (uint32_t r = 0; r < nr; ++r) {
+                const uint32_t cs = cs0 + r;
+                if (cs > csEnd) break;
+                const float *sk = shK + r * HD;
+                const float *sv = shV + r * HD;
+                float sc0 = qv[0] * sk[lane + 0 * 32];
+                float sc1 = qv[1] * sk[lane + 1 * 32];
+                float sc2 = qv[2] * sk[lane + 2 * 32];
+                float sc3 = qv[3] * sk[lane + 3 * 32];
+                sc0 = fmaf(qv[4], sk[lane + 4 * 32], sc0);
+                sc1 = fmaf(qv[5], sk[lane + 5 * 32], sc1);
+                sc2 = fmaf(qv[6], sk[lane + 6 * 32], sc2);
+                sc3 = fmaf(qv[7], sk[lane + 7 * 32], sc3);
+                float sc = (sc0 + sc1) + (sc2 + sc3);
+                sc = kWarpReduceSum(sc) * invSqrt;
+                if (sc > m) {
+                    const float alpha = exp2f((m - sc) * LOG2E);
+#pragma unroll
+                    for (uint32_t i = 0; i < NV; ++i) acc[i] *= alpha;
+                    l *= alpha;
+                    m = sc;
+                }
+                const float p = exp2f((sc - m) * LOG2E);
+                l += p;
+#pragma unroll
+                for (uint32_t i = 0; i < NV; ++i)
+                    acc[i] = fmaf(p, sv[lane + i * 32], acc[i]);
+            }
+        }
+        __syncthreads();
+    }
+    if (!active) return;
+    const float invL = 1.0f / l;
+    float *oPtr = out + (static_cast<size_t>(s) * nHeads + head) * HD;
+    const float *gPtr =
+            qGate != nullptr
+                    ? qGate + (static_cast<size_t>(s) * nHeads + head) * 2 * HD + HD
+                    : nullptr;
+#pragma unroll
+    for (uint32_t i = 0; i < NV; ++i) {
+        float val = acc[i] * invL;
+        if (gPtr != nullptr) val *= q35Sigmoid(gPtr[lane + i * 32]);
+        oPtr[lane + i * 32] = val;
+    }
 }
 
 // ---- int8 K/V store: prefill attention over the quantized cache ----

@@ -13,6 +13,7 @@
 #
 #   ./scripts/text_gate.sh              # every checkpoint
 #   ./scripts/text_gate.sh qwen2.5      # only models whose path matches
+#   ./scripts/text_gate.sh bonsai       # only models whose label matches
 #
 set -uo pipefail
 
@@ -85,7 +86,12 @@ fail=0
 ran=0
 for entry in "${MODELS[@]}"; do
   IFS='|' read -r model want label extraEnv <<<"$entry"
-  if [ -n "$FILTER" ] && [[ "$model" != *"$FILTER"* ]]; then
+  # The filter matches the label too, not just the path: the paths are one
+  # family per directory ("/data/models/ornith/..."), so a human label such as
+  # "bonsai" or "35B-A3B" selects the rows it names, while a path substring
+  # ("Ornith-1.5-9B", "gigachat") keeps working.  Matching the path only made
+  # label-style filters silently fall through to exit 2.
+  if [ -n "$FILTER" ] && [[ "$model" != *"$FILTER"* && "$label" != *"$FILTER"* ]]; then
     continue
   fi
   if [ ! -e "$model" ]; then

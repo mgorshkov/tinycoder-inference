@@ -32,8 +32,8 @@ text-gate result for the non-RDC build.
 | [Qwen3.5-4B `Q4_K_M`](https://huggingface.co/LocalScribe/Qwen3.5-4B-Q4_K_M.gguf/resolve/main/Qwen3.5-4B-Q4_K_M.gguf) | 2.6 GB | full offload | 6 002 | **193.5** | llama.cpp | **6 823** | 179.9 |
 | [Qwen2.5-Coder-7B `iq2_s`](https://huggingface.co/ThomasBaruzier/Qwen2.5-Coder-7B-Instruct-GGUF/resolve/main/Qwen2.5-Coder-7B-Instruct-IQ2_S.gguf) | 2.6 GB | full offload | 4 148 | **160.3** | llama.cpp | **4 188** | 159.5 |
 | [Qwen2.5-Coder-7B `iq3_xxs`](https://huggingface.co/ThomasBaruzier/Qwen2.5-Coder-7B-Instruct-GGUF/resolve/main/Qwen2.5-Coder-7B-Instruct-IQ3_XXS.gguf) | 3.1 GB | full offload | 4 483 | **151.1** | llama.cpp | **5 134** | 147.8 |
-| [Ternary-Bonsai-2-27B `pq2_0` (Prism)](https://huggingface.co/prism-ml/Ternary-Bonsai-2-27B-gguf/resolve/main/Ternary-Bonsai-2-27B-PQ2_0.gguf) | 7.2 GB | full offload | 1 265 | 70.8 | PrismML llama.cpp (fork) | **1 457** | **75.3** |
-| [Ternary-Bonsai-2-27B `ptq1_0` (Prism)](https://huggingface.co/prism-ml/Ternary-Bonsai-2-27B-gguf/resolve/main/Ternary-Bonsai-2-27B-PTQ1_0.gguf) | 5.9 GB | full offload · 7.2 GB resident PQ2 layout | 1 268 | 70.9 | PrismML llama.cpp (fork) | **1 531** | **92.5** |
+| [Ternary-Bonsai-2-27B `pq2_0` (Prism)](https://huggingface.co/prism-ml/Ternary-Bonsai-2-27B-gguf/resolve/main/Ternary-Bonsai-2-27B-PQ2_0.gguf) | 7.2 GB | full offload | **1 513** | **83.8** | PrismML llama.cpp (fork) | 1 457 | 75.3 |
+| [Ternary-Bonsai-2-27B `ptq1_0` (Prism)](https://huggingface.co/prism-ml/Ternary-Bonsai-2-27B-gguf/resolve/main/Ternary-Bonsai-2-27B-PTQ1_0.gguf) | 5.9 GB | full offload · 7.2 GB resident PQ2 layout | **1 580** | **93.8** | PrismML llama.cpp (fork) | 1 531 | 92.5 |
 | [Ornith-1.5-9B `q4_k_m`](https://huggingface.co/bartowski/Ornith-1.5-9B-GGUF/resolve/main/Ornith-1.5-9B-Q4_K_M.gguf) | 5.9 GB | full offload | 3 978 | **121.4** | llama.cpp | **4 050** | 118.1 |
 | [Ornith-1.5-35B-A3B `q8_0`](https://huggingface.co/AtomicChat/Ornith-1.5-35B-A3B-GGUF/resolve/main/Ornith-1.5-35B-A3B-Q8_0.gguf) | 36.9 GB | GPU experts: static resident + staged slice, overlapped CPU non-resident | **394** | **29.5** | llama.cpp `-ncmoe 99` | 220 | 18.0 |
 | [Inkling-2-Mini `iq2_xxs`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/Inkling-2-Mini-UD-IQ2_XXS.gguf) | 8.5 GB | full offload | **1 669** | 60.9 | llama.cpp, Unsloth branch | 1 407 | **62.0** |
@@ -59,17 +59,18 @@ not taken. `n/r` = not run on this card.
 
 ## Where TinyCoder is slower
 
-Decode: behind on Bonsai `pq2_0` 70.8 vs 75.3 (−6.0%), `ptq1_0` 70.9 vs 92.5 (−23.4%),
-EXL3 42.7 vs 52.0 (−17.9%), GigaChat 179.4 vs 250.7 (−28.4%), Nemotron 113.2 vs 137.3
-(−17.6%) and Inkling 60.9 vs 62.0 (−1.8%); ahead on Qwen4-35B-A3B (35.6 vs 22.2,
-+60.4%, a reporter figure), Ornith-9B (121.4 vs 118.1, +2.8%), Ornith-35B (29.5 vs 18.0,
-+63.9%, a reporter figure) and the five small Qwen rows (+14.2% / +20.8% / +7.6% / +0.5% / +2.2%).
+Decode: behind on EXL3 42.7 vs 52.0 (−17.9%), GigaChat 179.4 vs 250.7 (−28.4%), Nemotron 113.2 vs 137.3
+(−17.6%) and Inkling 60.9 vs 62.0 (−1.8%); ahead on Bonsai `pq2_0` (83.8 vs 75.3,
++11.3%, a reporter figure), `ptq1_0` (93.8 vs 92.5, +1.4%, a reporter figure),
+Qwen4-35B-A3B (35.6 vs 22.2, +60.4%, a reporter figure), Ornith-9B (121.4 vs 118.1, +2.8%),
+Ornith-35B (29.5 vs 18.0, +63.9%, a reporter figure) and the five small Qwen rows
+(+14.2% / +20.8% / +7.6% / +0.5% / +2.2%).
 Prefill: ahead on 1.5B `q2_k` (+3.7%), Inkling (+18.6%), Nemotron (+19.3%), Ornith-35B
-(394 vs 220, +79.1%, a reporter figure) and
+(394 vs 220, +79.1%, a reporter figure), Bonsai `pq2_0` (1 513 vs 1 457, +3.8%, a reporter
+figure), Bonsai `ptq1_0` (1 580 vs 1 531, +3.2%, a reporter figure) and
 Qwen4-35B-A3B (396 vs 278, +42.4%, a reporter figure); behind on
 1.5B `iq3_xxs` (−5.9%), Qwen3.5-4B (−12.0%), 7B `iq2_s` (−1.0%), 7B `iq3_xxs` (−12.7%),
-Ornith-9B (−1.8%), PrismML on Bonsai
-(−13.2% / −17.2%), exllamav3 on EXL3 (−17.9%) and llama.cpp CUDA on GigaChat (−58.7%).
+Ornith-9B (−1.8%), exllamav3 on EXL3 (−17.9%) and llama.cpp CUDA on GigaChat (−58.7%).
 The Ornith-35B row keeps 130 of 256 experts per layer resident in VRAM and stages a
 41-expert slice; the llama.cpp baseline keeps every expert on the CPU (`-ncmoe 99`),
 so the comparison is of the shipped default paths, not of equal expert placement.

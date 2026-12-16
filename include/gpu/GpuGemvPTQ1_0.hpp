@@ -495,10 +495,10 @@ __global__ void __launch_bounds__(128) kQGemvPQ2_0Twin(
 inline uint32_t pq2Q8Rows() {
     static const uint32_t r = [] {
         const char *e = std::getenv("TINYCODER_PQ2_Q8R");
-        const long v = e ? std::strtol(e, nullptr, 10) : 1;
+        const long v = e ? std::strtol(e, nullptr, 10) : 2;
         return (v == 1 || v == 2 || v == 4 || v == 8)
                        ? static_cast<uint32_t>(v)
-                       : static_cast<uint32_t>(1);
+                       : static_cast<uint32_t>(2);
     }();
     return r;
 }
@@ -1548,4 +1548,549 @@ __device__ __forceinline__ void mmaS8_8x8x16(int32_t c[2], uint32_t a,
     (void) a;
     (void) b;
 #endif
+}
+
+// ==================================================================
+// Native PTQ1_0 GEMV against the planar-transposed (PT) q8 activation.
+//
+// Geometry follows the reference fork's sm_86 one-column kernel: a
+// 128-thread CTA's work items are flattened (row, 128-weight block)
+// pairs; rows_per_cta is chosen so items fill whole 128-thread
+// iterations (16 rows for the 40/48/80/136-block shapes here).  Each
+// thread owns one row-block, loads its 28 B weight block once and the
+// PT activation pieces of that block (8 planes of 16 bytes, plus the
+// 4 float scales / 4 int sums per 32-element chunk), runs the SWAR
+// base-3 trit decode + dp4a, and writes one fp32 partial per row-block
+// to shared; the epilogue reduces the K blocks per row.  Math is the
+// same per-32-chunk q8 dot as kQGemvPTQ1_0Q8 / kQGemvPQ2_0Q8F.
+// ==================================================================
+__device__ __forceinline__ void ptq1UnpackDs4(const int4 &ds,
+                                              float d8[4], int isum[4]) {
+    const uint32_t hb[4] = {static_cast<uint32_t>(ds.x),
+                            static_cast<uint32_t>(ds.y),
+                            static_cast<uint32_t>(ds.z),
+                            static_cast<uint32_t>(ds.w)};
+#pragma unroll
+    for (uint32_t c = 0; c < 4u; ++c) {
+        const uint16_t dbits = static_cast<uint16_t>(hb[c] & 0xFFFFu);
+        d8[c] = __half2float(__ushort_as_half(dbits));
+        isum[c] = static_cast<int>(static_cast<int16_t>(
+                static_cast<uint16_t>(hb[c] >> 16)));
+    }
+}
+
+__device__ __forceinline__ float ptq1PtBlockDot(
+        const uint32_t *__restrict__ wp,
+        const int4 *__restrict__ q4, uint32_t bpr, uint32_t kb,
+        const float d8[4], const int isum[4]) {
+    int sumi = 0;
+    float blk = 0.0f;
+    uint32_t vlo[4], vhi[4];
+#pragma unroll
+    for (uint32_t g = 0; g < 4u; ++g) {
+        vlo[g] = __byte_perm(wp[g], 0u, 0x4140);
+        vhi[g] = __byte_perm(wp[g], 0u, 0x4342);
+    }
+#pragma unroll
+    for (uint32_t t = 0; t < 5u; ++t) {
+        const int4 a = q4[t * bpr + kb];
+        const uint32_t q0 = ptq1TritStep(vlo[0], vhi[0]);
+        const uint32_t q1 = ptq1TritStep(vlo[1], vhi[1]);
+        const uint32_t q2 = ptq1TritStep(vlo[2], vhi[2]);
+        const uint32_t q3 = ptq1TritStep(vlo[3], vhi[3]);
+        sumi = ptq1Dp4aUs(q0, a.x, sumi);
+        sumi = ptq1Dp4aUs(q1, a.y, sumi);
+        sumi = ptq1Dp4aUs(q2, a.z, sumi);
+        sumi = ptq1Dp4aUs(q3, a.w, sumi);
+        if (t == 1u) {
+            blk = fmaf(d8[0], static_cast<float>(sumi - isum[0]), blk);
+            sumi = 0;
+        } else if (t == 3u) {
+            blk = fmaf(d8[1], static_cast<float>(sumi - isum[1]), blk);
+            sumi = 0;
+        }
+    }
+    const int4 p5 = q4[5u * bpr + kb];
+    const int4 p6 = q4[6u * bpr + kb];
+    const int4 p7 = q4[7u * bpr + kb];
+    uint32_t vlo2[2], vhi2[2];
+#pragma unroll
+    for (uint32_t g = 0; g < 2u; ++g) {
+        vlo2[g] = __byte_perm(wp[4u + g], 0u, 0x4140);
+        vhi2[g] = __byte_perm(wp[4u + g], 0u, 0x4342);
+    }
+#pragma unroll
+    for (uint32_t t = 0; t < 5u; ++t) {
+        const uint32_t q0 = ptq1TritStep(vlo2[0], vhi2[0]);
+        const uint32_t q1 = ptq1TritStep(vlo2[1], vhi2[1]);
+        int a0, a1;
+        if (t == 0u) {
+            a0 = p5.x;
+            a1 = p5.y;
+        } else if (t == 1u) {
+            a0 = p5.z;
+            a1 = p5.w;
+        } else if (t == 2u) {
+            a0 = p6.x;
+            a1 = p6.y;
+        } else if (t == 3u) {
+            a0 = p6.z;
+            a1 = p6.w;
+        } else {
+            a0 = p7.x;
+            a1 = p7.y;
+        }
+        sumi = ptq1Dp4aUs(q0, a0, sumi);
+        sumi = ptq1Dp4aUs(q1, a1, sumi);
+        if (t == 1u) {
+            blk = fmaf(d8[2], static_cast<float>(sumi - isum[2]), blk);
+            sumi = 0;
+        }
+    }
+    uint32_t v = (wp[6] & 0xFFu) | ((wp[6] & 0xFF00u) << 8);
+#pragma unroll
+    for (uint32_t t = 0; t < 4u; t += 2u) {
+        const uint32_t w0 = v * 3u;
+        v = w0 & 0x00FF00FFu;
+        const uint32_t w1 = v * 3u;
+        v = w1 & 0x00FF00FFu;
+        const uint32_t q = __byte_perm(w0, w1, 0x7531);
+        sumi = ptq1Dp4aUs(q, t == 0u ? p7.z : p7.w, sumi);
+    }
+    blk = fmaf(d8[3], static_cast<float>(sumi - isum[3]), blk);
+    const float dw = __half2float(__ushort_as_half(
+            static_cast<unsigned short>(wp[6] >> 16)));
+    return dw * blk;
+}
+
+__global__ void __launch_bounds__(128, 4) kQGemvPTQ1_0Pt(
+        const uint8_t *__restrict__ w, const int8_t *__restrict__ qsT,
+        const float *__restrict__ xd, float *__restrict__ out,
+        uint32_t rows, uint32_t cols, uint32_t rowBytes, uint32_t bpr,
+        uint32_t rowsPerCta) {
+    extern __shared__ float partials[];
+    const uint32_t tid = threadIdx.x;
+    const uint32_t row0 = blockIdx.x * rowsPerCta;
+    const uint32_t nRowsCta = min(rowsPerCta, rows - row0);
+    const uint32_t bprp = bpr + 1u;
+    const uint32_t nItems = rowsPerCta * bpr;
+    const int4 *q4 = reinterpret_cast<const int4 *>(qsT);
+    uint32_t idx = tid;
+    if (idx < nItems) {
+        uint32_t rg = idx / bpr;
+        uint32_t kb = idx - rg * bpr;
+        while (idx < nItems) {
+            const uint32_t rr = rg < nRowsCta ? rg : nRowsCta - 1u;
+            const uint32_t row = row0 + rr;
+            const uint32_t *wp = reinterpret_cast<const uint32_t *>(
+                    w + static_cast<uint64_t>(row) * rowBytes +
+                    static_cast<uint64_t>(kb) * 28u);
+            const int4 ds4 = q4[8u * bpr + kb];
+            float d8[4];
+            int isum[4];
+            ptq1UnpackDs4(ds4, d8, isum);
+            partials[rg * bprp + kb] =
+                    ptq1PtBlockDot(wp, q4, bpr, kb, d8, isum);
+            idx += 128u;
+            kb += 128u;
+            while (kb >= bpr) {
+                kb -= bpr;
+                ++rg;
+            }
+        }
+    }
+    __syncthreads();
+    if (tid < rowsPerCta && row0 + tid < rows) {
+        const float *src = partials + tid * bprp;
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        uint32_t k = 0;
+        for (; k + 4u <= bpr; k += 4u) {
+            s0 += src[k + 0u];
+            s1 += src[k + 1u];
+            s2 += src[k + 2u];
+            s3 += src[k + 3u];
+        }
+        for (; k < bpr; ++k) s0 += src[k];
+        out[row0 + tid] = (s0 + s1) + (s2 + s3);
+    }
+}
+
+
+__device__ __forceinline__ void ptq1PtBlockDotPair(
+        const uint32_t *__restrict__ wp0,
+        const uint32_t *__restrict__ wp1,
+        const int4 *__restrict__ q4, uint32_t bpr, uint32_t kb,
+        const float d8[4], const int isum[4], float &out0, float &out1) {
+    uint32_t vlo0[4], vhi0[4], vlo1[4], vhi1[4];
+#pragma unroll
+    for (uint32_t g = 0; g < 4u; ++g) {
+        vlo0[g] = __byte_perm(wp0[g], 0u, 0x4140);
+        vhi0[g] = __byte_perm(wp0[g], 0u, 0x4342);
+        vlo1[g] = __byte_perm(wp1[g], 0u, 0x4140);
+        vhi1[g] = __byte_perm(wp1[g], 0u, 0x4342);
+    }
+    int sumi0 = 0, sumi1 = 0;
+    float blk0 = 0.0f, blk1 = 0.0f;
+#pragma unroll
+    for (uint32_t t = 0; t < 5u; ++t) {
+        const int4 a = q4[t * bpr + kb];
+        const uint32_t q0 = ptq1TritStep(vlo0[0], vhi0[0]);
+        const uint32_t q1 = ptq1TritStep(vlo0[1], vhi0[1]);
+        const uint32_t q2 = ptq1TritStep(vlo0[2], vhi0[2]);
+        const uint32_t q3 = ptq1TritStep(vlo0[3], vhi0[3]);
+        sumi0 = ptq1Dp4aUs(q0, a.x, sumi0);
+        sumi0 = ptq1Dp4aUs(q1, a.y, sumi0);
+        sumi0 = ptq1Dp4aUs(q2, a.z, sumi0);
+        sumi0 = ptq1Dp4aUs(q3, a.w, sumi0);
+        const uint32_t r0 = ptq1TritStep(vlo1[0], vhi1[0]);
+        const uint32_t r1 = ptq1TritStep(vlo1[1], vhi1[1]);
+        const uint32_t r2 = ptq1TritStep(vlo1[2], vhi1[2]);
+        const uint32_t r3 = ptq1TritStep(vlo1[3], vhi1[3]);
+        sumi1 = ptq1Dp4aUs(r0, a.x, sumi1);
+        sumi1 = ptq1Dp4aUs(r1, a.y, sumi1);
+        sumi1 = ptq1Dp4aUs(r2, a.z, sumi1);
+        sumi1 = ptq1Dp4aUs(r3, a.w, sumi1);
+        if (t == 1u) {
+            blk0 = fmaf(d8[0], static_cast<float>(sumi0 - isum[0]), blk0);
+            sumi0 = 0;
+            blk1 = fmaf(d8[0], static_cast<float>(sumi1 - isum[0]), blk1);
+            sumi1 = 0;
+        } else if (t == 3u) {
+            blk0 = fmaf(d8[1], static_cast<float>(sumi0 - isum[1]), blk0);
+            sumi0 = 0;
+            blk1 = fmaf(d8[1], static_cast<float>(sumi1 - isum[1]), blk1);
+            sumi1 = 0;
+        }
+    }
+    const int4 p5 = q4[5u * bpr + kb];
+    const int4 p6 = q4[6u * bpr + kb];
+    const int4 p7 = q4[7u * bpr + kb];
+    uint32_t vlo20[2], vhi20[2], vlo21[2], vhi21[2];
+#pragma unroll
+    for (uint32_t g = 0; g < 2u; ++g) {
+        vlo20[g] = __byte_perm(wp0[4u + g], 0u, 0x4140);
+        vhi20[g] = __byte_perm(wp0[4u + g], 0u, 0x4342);
+        vlo21[g] = __byte_perm(wp1[4u + g], 0u, 0x4140);
+        vhi21[g] = __byte_perm(wp1[4u + g], 0u, 0x4342);
+    }
+#pragma unroll
+    for (uint32_t t = 0; t < 5u; ++t) {
+        int a0, a1;
+        if (t == 0u) {
+            a0 = p5.x;
+            a1 = p5.y;
+        } else if (t == 1u) {
+            a0 = p5.z;
+            a1 = p5.w;
+        } else if (t == 2u) {
+            a0 = p6.x;
+            a1 = p6.y;
+        } else if (t == 3u) {
+            a0 = p6.z;
+            a1 = p6.w;
+        } else {
+            a0 = p7.x;
+            a1 = p7.y;
+        }
+        const uint32_t q0 = ptq1TritStep(vlo20[0], vhi20[0]);
+        const uint32_t q1 = ptq1TritStep(vlo20[1], vhi20[1]);
+        sumi0 = ptq1Dp4aUs(q0, a0, sumi0);
+        sumi0 = ptq1Dp4aUs(q1, a1, sumi0);
+        const uint32_t r0 = ptq1TritStep(vlo21[0], vhi21[0]);
+        const uint32_t r1 = ptq1TritStep(vlo21[1], vhi21[1]);
+        sumi1 = ptq1Dp4aUs(r0, a0, sumi1);
+        sumi1 = ptq1Dp4aUs(r1, a1, sumi1);
+        if (t == 1u) {
+            blk0 = fmaf(d8[2], static_cast<float>(sumi0 - isum[2]), blk0);
+            sumi0 = 0;
+            blk1 = fmaf(d8[2], static_cast<float>(sumi1 - isum[2]), blk1);
+            sumi1 = 0;
+        }
+    }
+    uint32_t v0 = (wp0[6] & 0xFFu) | ((wp0[6] & 0xFF00u) << 8);
+    uint32_t v1 = (wp1[6] & 0xFFu) | ((wp1[6] & 0xFF00u) << 8);
+#pragma unroll
+    for (uint32_t t = 0; t < 4u; t += 2u) {
+        const uint32_t x0 = v0 * 3u;
+        v0 = x0 & 0x00FF00FFu;
+        const uint32_t x1 = v0 * 3u;
+        v0 = x1 & 0x00FF00FFu;
+        const uint32_t q = __byte_perm(x0, x1, 0x7531);
+        sumi0 = ptq1Dp4aUs(q, t == 0u ? p7.z : p7.w, sumi0);
+        const uint32_t y0 = v1 * 3u;
+        v1 = y0 & 0x00FF00FFu;
+        const uint32_t y1 = v1 * 3u;
+        v1 = y1 & 0x00FF00FFu;
+        const uint32_t r = __byte_perm(y0, y1, 0x7531);
+        sumi1 = ptq1Dp4aUs(r, t == 0u ? p7.z : p7.w, sumi1);
+    }
+    blk0 = fmaf(d8[3], static_cast<float>(sumi0 - isum[3]), blk0);
+    blk1 = fmaf(d8[3], static_cast<float>(sumi1 - isum[3]), blk1);
+    out0 = __half2float(__ushort_as_half(
+                   static_cast<unsigned short>(wp0[6] >> 16))) *
+           blk0;
+    out1 = __half2float(__ushort_as_half(
+                   static_cast<unsigned short>(wp1[6] >> 16))) *
+           blk1;
+}
+
+// Two-row variant of the native PTQ1_0 PT GEMV: each item owns a pair of
+// adjacent rows at the same K block, so the 144-byte activation block is
+// loaded once for two weight blocks (same pair dot as the gate+up kernel).
+// Cuts activation/L1 traffic and loop overhead in half with the same fp32
+// arithmetic per output row.
+__global__ void __launch_bounds__(128, 4) kQGemvPTQ1_0PtR2(
+        const uint8_t *__restrict__ w, const int8_t *__restrict__ qsT,
+        const float *__restrict__ xd, float *__restrict__ out,
+        uint32_t rows, uint32_t cols, uint32_t rowBytes, uint32_t bpr,
+        uint32_t rowsPerCta) {
+    extern __shared__ float partials[];
+    const uint32_t tid = threadIdx.x;
+    const uint32_t pair0 = blockIdx.x * rowsPerCta;
+    const uint32_t totalPairs = (rows + 1u) / 2u;
+    if (pair0 >= totalPairs) return;
+    const uint32_t nPairsCta = min(rowsPerCta, totalPairs - pair0);
+    const uint32_t bprp = bpr + 1u;
+    const uint32_t plane = rowsPerCta * bprp;
+    const uint32_t nItems = rowsPerCta * bpr;
+    const int4 *q4 = reinterpret_cast<const int4 *>(qsT);
+    uint32_t idx = tid;
+    if (idx < nItems) {
+        uint32_t rg = idx / bpr;
+        uint32_t kb = idx - rg * bpr;
+        while (idx < nItems) {
+            const uint32_t rr = rg < nPairsCta ? rg : nPairsCta - 1u;
+            const uint32_t rowA = (pair0 + rr) * 2u;
+            const uint32_t rowB = (rowA + 1u < rows) ? (rowA + 1u) : rowA;
+            const uint32_t *wp0 = reinterpret_cast<const uint32_t *>(
+                    w + static_cast<uint64_t>(rowA) * rowBytes +
+                    static_cast<uint64_t>(kb) * 28u);
+            const uint32_t *wp1 = reinterpret_cast<const uint32_t *>(
+                    w + static_cast<uint64_t>(rowB) * rowBytes +
+                    static_cast<uint64_t>(kb) * 28u);
+            const int4 ds4 = q4[8u * bpr + kb];
+            float d8[4];
+            int isum[4];
+            ptq1UnpackDs4(ds4, d8, isum);
+            float o0 = 0.0f, o1 = 0.0f;
+            ptq1PtBlockDotPair(wp0, wp1, q4, bpr, kb, d8, isum, o0, o1);
+            partials[rg * bprp + kb] = o0;
+            partials[plane + rg * bprp + kb] = o1;
+            idx += 128u;
+            kb += 128u;
+            while (kb >= bpr) {
+                kb -= bpr;
+                ++rg;
+            }
+        }
+    }
+    __syncthreads();
+    if (tid < nPairsCta) {
+        const uint32_t rowA = (pair0 + tid) * 2u;
+        const float *s0 = partials + tid * bprp;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        uint32_t k = 0;
+        for (; k + 4u <= bpr; k += 4u) {
+            a0 += s0[k + 0u];
+            a1 += s0[k + 1u];
+            a2 += s0[k + 2u];
+            a3 += s0[k + 3u];
+        }
+        for (; k < bpr; ++k) a0 += s0[k];
+        out[rowA] = (a0 + a1) + (a2 + a3);
+        if (rowA + 1u < rows) {
+            const float *s1 = partials + plane + tid * bprp;
+            float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+            k = 0;
+            for (; k + 4u <= bpr; k += 4u) {
+                b0 += s1[k + 0u];
+                b1 += s1[k + 1u];
+                b2 += s1[k + 2u];
+                b3 += s1[k + 3u];
+            }
+            for (; k < bpr; ++k) b0 += s1[k];
+            out[rowA + 1u] = (b0 + b1) + (b2 + b3);
+        }
+    }
+}
+
+inline bool launchQGemvPTQ1_0PtR2(const uint8_t *w, const int8_t *qsT,
+                                  const float *xd, float *out, uint32_t rows,
+                                  uint32_t cols, uint32_t rowBytes,
+                                  uint32_t bpr) {
+    if (bpr == 0u || cols != bpr * 128u || rows == 0u) return false;
+    static const uint32_t targetBlocks = [] {
+        const char *e = std::getenv("TINYCODER_PT_R2_TARGET");
+        const long v = e ? std::strtol(e, nullptr, 10) : 320;
+        return (v > 0) ? static_cast<uint32_t>(v) : 320u;
+    }();
+    const uint32_t pairsTotal = (rows + 1u) / 2u;
+    uint32_t rmax = 16u;
+    if (rmax > pairsTotal) rmax = pairsTotal;
+    const uint32_t bySmem = 8192u / (2u * (bpr + 1u));
+    if (rmax > bySmem) rmax = bySmem;
+    if (targetBlocks > 0u && pairsTotal > targetBlocks) {
+        const uint32_t byBlocks = pairsTotal / targetBlocks;
+        if (rmax > byBlocks) rmax = byBlocks;
+    }
+    if (rmax == 0u) rmax = 1u;
+    uint32_t best = 1u;
+    double bestUtil = 0.0;
+    for (uint32_t r = 1u; r <= rmax; ++r) {
+        const uint32_t items = r * bpr;
+        const uint32_t iters = (items + 127u) / 128u;
+        const double util =
+                static_cast<double>(items) /
+                static_cast<double>(iters * 128u);
+        if (util > bestUtil + 1e-9) {
+            bestUtil = util;
+            best = r;
+            if (util > 0.999) break;
+        }
+    }
+    const uint32_t grid = (pairsTotal + best - 1u) / best;
+    const size_t smem =
+            2u * static_cast<size_t>(best) * (bpr + 1u) * sizeof(float);
+    kQGemvPTQ1_0PtR2<<<grid, 128u, smem, g_stream>>>(
+            w, qsT, xd, out, rows, cols, rowBytes, bpr, best);
+    return true;
+}
+
+inline bool launchQGemvPTQ1_0Pt(const uint8_t *w, const int8_t *qsT,
+                                const float *xd, float *out,
+                                uint32_t rows, uint32_t cols,
+                                uint32_t rowBytes, uint32_t bpr) {
+    static const bool r2On = [] {
+        const char *e = std::getenv("TINYCODER_PT_R2");
+        return e == nullptr || e[0] != '0';
+    }();
+    if (r2On && rows >= 2u && bpr != 0u && cols == bpr * 128u) {
+        return launchQGemvPTQ1_0PtR2(w, qsT, xd, out, rows, cols, rowBytes, bpr);
+    }
+    if (bpr == 0u || cols != bpr * 128u || rows == 0u) return false;
+    uint32_t rmax = 16u;
+    if (rmax > rows) rmax = rows;
+    const uint32_t bySmem = 8192u / (bpr + 1u);
+    if (rmax > bySmem) rmax = bySmem;
+    if (rmax == 0u) rmax = 1u;
+    uint32_t best = 1u;
+    double bestUtil = 0.0;
+    for (uint32_t r = 1u; r <= rmax; ++r) {
+        const uint32_t items = r * bpr;
+        const uint32_t iters = (items + 127u) / 128u;
+        const double util =
+                static_cast<double>(items) /
+                static_cast<double>(iters * 128u);
+        if (util > bestUtil + 1e-9) {
+            bestUtil = util;
+            best = r;
+            if (util > 0.999) break;
+        }
+    }
+    const uint32_t grid = (rows + best - 1u) / best;
+    const size_t smem = static_cast<size_t>(best) * (bpr + 1u) * sizeof(float);
+    kQGemvPTQ1_0Pt<<<grid, 128u, smem, g_stream>>>(
+            w, qsT, xd, out, rows, cols, rowBytes, bpr, best);
+    return true;
+}
+
+__global__ void __launch_bounds__(128, 4) kQGemvPTQ1_0PtDual(
+        const uint8_t *__restrict__ w0, const uint8_t *__restrict__ w1,
+        const int8_t *__restrict__ qsT, const float *__restrict__ xd,
+        float *__restrict__ out0, float *__restrict__ out1, uint32_t rows,
+        uint32_t cols, uint32_t rowBytes, uint32_t bpr,
+        uint32_t rowsPerCta) {
+    extern __shared__ float partials[];
+    const uint32_t tid = threadIdx.x;
+    const uint32_t row0 = blockIdx.x * rowsPerCta;
+    const uint32_t nRowsCta = min(rowsPerCta, rows - row0);
+    const uint32_t bprp = bpr + 1u;
+    const uint32_t plane = rowsPerCta * bprp;
+    const uint32_t nItems = rowsPerCta * bpr;
+    const int4 *q4 = reinterpret_cast<const int4 *>(qsT);
+    uint32_t idx = tid;
+    if (idx < nItems) {
+        uint32_t rg = idx / bpr;
+        uint32_t kb = idx - rg * bpr;
+        while (idx < nItems) {
+            const uint32_t rr = rg < nRowsCta ? rg : nRowsCta - 1u;
+            const uint32_t row = row0 + rr;
+            const uint32_t *wp0 = reinterpret_cast<const uint32_t *>(
+                    w0 + static_cast<uint64_t>(row) * rowBytes +
+                    static_cast<uint64_t>(kb) * 28u);
+            const uint32_t *wp1 = reinterpret_cast<const uint32_t *>(
+                    w1 + static_cast<uint64_t>(row) * rowBytes +
+                    static_cast<uint64_t>(kb) * 28u);
+            const int4 ds4 = q4[8u * bpr + kb];
+            float d8[4];
+            int isum[4];
+            ptq1UnpackDs4(ds4, d8, isum);
+            float o0 = 0.0f, o1 = 0.0f;
+            ptq1PtBlockDotPair(wp0, wp1, q4, bpr, kb, d8, isum, o0, o1);
+            partials[rg * bprp + kb] = o0;
+            partials[plane + rg * bprp + kb] = o1;
+            idx += 128u;
+            kb += 128u;
+            while (kb >= bpr) {
+                kb -= bpr;
+                ++rg;
+            }
+        }
+    }
+    __syncthreads();
+    if (tid < rowsPerCta && row0 + tid < rows) {
+        const float *s0 = partials + tid * bprp;
+        const float *s1 = partials + plane + tid * bprp;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+        uint32_t k = 0;
+        for (; k + 4u <= bpr; k += 4u) {
+            a0 += s0[k + 0u];
+            a1 += s0[k + 1u];
+            a2 += s0[k + 2u];
+            a3 += s0[k + 3u];
+            b0 += s1[k + 0u];
+            b1 += s1[k + 1u];
+            b2 += s1[k + 2u];
+            b3 += s1[k + 3u];
+        }
+        for (; k < bpr; ++k) {
+            a0 += s0[k];
+            b0 += s1[k];
+        }
+        out0[row0 + tid] = (a0 + a1) + (a2 + a3);
+        out1[row0 + tid] = (b0 + b1) + (b2 + b3);
+    }
+}
+
+inline bool launchQGemvPTQ1_0PtDual(
+        const uint8_t *w0, const uint8_t *w1, const int8_t *qsT,
+        const float *xd, float *out0, float *out1, uint32_t rows,
+        uint32_t cols, uint32_t rowBytes, uint32_t bpr) {
+    if (bpr == 0u || cols != bpr * 128u || rows == 0u) return false;
+    uint32_t rmax = 16u;
+    if (rmax > rows) rmax = rows;
+    const uint32_t bySmem = 8192u / (2u * (bpr + 1u));
+    if (rmax > bySmem) rmax = bySmem;
+    if (rmax == 0u) rmax = 1u;
+    uint32_t best = 1u;
+    double bestUtil = 0.0;
+    for (uint32_t r = 1u; r <= rmax; ++r) {
+        const uint32_t items = r * bpr;
+        const uint32_t iters = (items + 127u) / 128u;
+        const double util =
+                static_cast<double>(items) /
+                static_cast<double>(iters * 128u);
+        if (util > bestUtil + 1e-9) {
+            bestUtil = util;
+            best = r;
+            if (util > 0.999) break;
+        }
+    }
+    const uint32_t grid = (rows + best - 1u) / best;
+    const size_t smem =
+            2u * static_cast<size_t>(best) * (bpr + 1u) * sizeof(float);
+    kQGemvPTQ1_0PtDual<<<grid, 128u, smem, g_stream>>>(
+            w0, w1, qsT, xd, out0, out1, rows, cols, rowBytes, bpr, best);
+    return true;
 }

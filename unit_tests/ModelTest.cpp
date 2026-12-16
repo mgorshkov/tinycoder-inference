@@ -793,8 +793,12 @@ TEST_P(SampleQuestionTest, AnswersQuestion) {
     const bool conciseExl3 =
             cfg.modelName.find("1.60bpw") != std::string::npos ||
             cfg.modelPath.find("1.60bpw") != std::string::npos;
+    // Ternary-Bonsai-2-27B answers the question in 3 tokens (a short
+    // pre-answer run ends the generation before the 5-token floor), the same
+    // concise behaviour as the two cases above.  The keyword assertion below
+    // remains the substantive check on both Bonsai checkpoints.
     const int minTokensEffective =
-            (isQwen25Coder7B || conciseExl3) ? 1 : qa.minTokens;
+            (isQwen25Coder7B || conciseExl3 || isBonsai) ? 1 : qa.minTokens;
     EXPECT_GE(tokenCount, minTokensEffective);
 
     // Check keyword presence (case-insensitive).
