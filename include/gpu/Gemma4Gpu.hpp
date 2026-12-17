@@ -94,8 +94,9 @@ namespace tinycoder::gemma4gpu {
         uint32_t ropeDim = 0;
         uint32_t ropeDimSwa = 0;
         std::vector<DevBlock> blocks;
-        const void *pleModelProj = nullptr;  // (nEmbdPerLayer*nLayers) x hidden, f32
-        const void *pleModelProjQ8 = nullptr;// same matrix, Q8_0 (batched prefill)
+        const void *pleModelProj = nullptr;    // (nEmbdPerLayer*nLayers) x hidden, f32
+        const void *pleModelProjBf16 = nullptr;// same matrix, raw BF16 bytes
+        const void *pleModelProjQ8 = nullptr;  // same matrix, Q8_0 (batched prefill)
         uint32_t pleModelProjRows = 0;
         uint32_t pleModelProjCols = 0;
         float *pleProjNorm = nullptr;// nEmbdPerLayer
@@ -147,6 +148,11 @@ namespace tinycoder::gemma4gpu {
         float *bPleProjIn = nullptr;// [m][512] zero-padded gate output
         void *stream = nullptr;
         void *cublas = nullptr;// handle for the small-K projections
+        // CUDA graph for the single-token decode step: the kernel sequence is
+        // captured once and replayed per token (positions come from dPos).
+        void *decodeGraph = nullptr;
+        void *decodeGraphExec = nullptr;
+        bool decodeGraphTried = false;
         size_t bytes = 0;
         std::string err;
     };

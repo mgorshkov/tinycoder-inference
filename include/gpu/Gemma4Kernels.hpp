@@ -77,9 +77,19 @@ namespace tinycoder::gemma4gpu {
         uint8_t *q = q81All != nullptr ? q81All + static_cast<size_t>(row) * (n / 32u) * 36u
                                        : q81;
         float acc = 0.0f;
-        for (uint32_t i = threadIdx.x; i < n; i += blockDim.x) {
-            const float v = xr[i];
-            acc = fmaf(v, v, acc);
+        if (n == 2560u && blockDim.x == 256u) {
+            // Unroll the fixed hidden width so the loads issue in parallel
+            // instead of serialising behind the loop's accumulator dependency.
+#pragma unroll
+            for (uint32_t k = 0; k < 10u; ++k) {
+                const float v = xr[threadIdx.x + k * 256u];
+                acc = fmaf(v, v, acc);
+            }
+        } else {
+            for (uint32_t i = threadIdx.x; i < n; i += blockDim.x) {
+                const float v = xr[i];
+                acc = fmaf(v, v, acc);
+            }
         }
         sh[threadIdx.x] = acc;
         __syncthreads();
@@ -89,10 +99,20 @@ namespace tinycoder::gemma4gpu {
         }
         const float rms = rsqrtf(sh[0] / static_cast<float>(n) + eps);
         __syncthreads();
-        for (uint32_t i = threadIdx.x; i < n; i += blockDim.x) {
-            const float v = xr[i] * rms * w[i];
-            yr[i] = v;
-            sh[i] = v;
+        if (n == 2560u && blockDim.x == 256u) {
+#pragma unroll
+            for (uint32_t k = 0; k < 10u; ++k) {
+                const uint32_t i = threadIdx.x + k * 256u;
+                const float v = xr[i] * rms * w[i];
+                yr[i] = v;
+                sh[i] = v;
+            }
+        } else {
+            for (uint32_t i = threadIdx.x; i < n; i += blockDim.x) {
+                const float v = xr[i] * rms * w[i];
+                yr[i] = v;
+                sh[i] = v;
+            }
         }
         __syncthreads();
         const uint32_t lane = threadIdx.x & 31u;
@@ -100,24 +120,40 @@ namespace tinycoder::gemma4gpu {
         const uint32_t warps = blockDim.x >> 5u;
         const uint32_t blocks = n / 32u;
         if (q == nullptr) return;// the batched-GEMM path never reads Q8_1
-        for (uint32_t b = warp; b < blocks; b += warps)
-            kG4EmitQ81(sh[b * 32u + lane], q + static_cast<size_t>(b) * 36u, lane);
+        if (n == 2560u && warps == 8u) {
+#pragma unroll
+            for (uint32_t k = 0; k < 10u; ++k) {
+                const uint32_t b = warp + k * 8u;
+                kG4EmitQ81(sh[b * 32u + lane], q + static_cast<size_t>(b) * 36u, lane);
+            }
+        } else {
+            for (uint32_t b = warp; b < blocks; b += warps)
+                kG4EmitQ81(sh[b * 32u + lane], q + static_cast<size_t>(b) * 36u, lane);
+        }
     }
 
     /// residual += rmsNorm(branch, w).
     __global__ void kG4PostNormAdd(float *__restrict__ residual,
                                    const float *__restrict__ branch,
                                    const float *__restrict__ w, uint32_t n, uint32_t rows,
-                                   float eps) {
+                                   float eps, float scale, uint8_t *__restrict__ q81) {
         extern __shared__ float sh[];
         const uint32_t row = blockIdx.x;
         if (row >= rows) return;
         float *res = residual + static_cast<size_t>(row) * n;
         const float *br = branch + static_cast<size_t>(row) * n;
         float acc = 0.0f;
-        for (uint32_t i = threadIdx.x; i < n; i += blockDim.x) {
-            const float v = br[i];
-            acc = fmaf(v, v, acc);
+        if (n == 2560u && blockDim.x == 256u) {
+#pragma unroll
+            for (uint32_t k = 0; k < 10u; ++k) {
+                const float v = br[threadIdx.x + k * 256u];
+                acc = fmaf(v, v, acc);
+            }
+        } else {
+            for (uint32_t i = threadIdx.x; i < n; i += blockDim.x) {
+                const float v = br[i];
+                acc = fmaf(v, v, acc);
+            }
         }
         sh[threadIdx.x] = acc;
         __syncthreads();
@@ -126,8 +162,21 @@ namespace tinycoder::gemma4gpu {
             __syncthreads();
         }
         const float rms = rsqrtf(sh[0] / static_cast<float>(n) + eps);
-        for (uint32_t i = threadIdx.x; i < n; i += blockDim.x)
-            res[i] += br[i] * rms * w[i];
+        if (n == 2560u && blockDim.x == 256u) {
+            const uint32_t lane = threadIdx.x & 31u;
+            const uint32_t warp = threadIdx.x >> 5u;
+#pragma unroll
+            for (uint32_t k = 0; k < 10u; ++k) {
+                const uint32_t i = threadIdx.x + k * 256u;
+                const float out = (res[i] + br[i] * rms * w[i]) * scale;
+                res[i] = out;
+                if (q81 != nullptr)
+                    kG4EmitQ81(out, q81 + static_cast<size_t>(warp + k * 8u) * 36u, lane);
+            }
+        } else {
+            for (uint32_t i = threadIdx.x; i < n; i += blockDim.x)
+                res[i] = (res[i] + br[i] * rms * w[i]) * scale;
+        }
     }
 
     /// gate = gelu(gate) * up, tanh form.  Also used for the per-layer input gate
@@ -140,6 +189,29 @@ namespace tinycoder::gemma4gpu {
         const float g =
                 0.5f * v * (1.0f + tanhf(0.7978845608028654f * (v + 0.044715f * v * v * v)));
         gate[i] = g * up[i];
+    }
+
+    /// kG4GeluMul plus the Q8_1 quantization row the following int8 GEMV reads.
+    /// One warp per 32-value block; lanes past n emit a zero block (the padded
+    /// tail int8Gemv expects).
+    __global__ void kG4GeluMulQ81(float *__restrict__ gate, const float *__restrict__ up,
+                                  uint8_t *__restrict__ q81, uint32_t n, uint32_t nPadded) {
+        const uint32_t lane = threadIdx.x & 31u;
+        const uint32_t warp = threadIdx.x >> 5u;
+        const uint32_t b = blockIdx.x * (blockDim.x >> 5u) + warp;
+        const uint32_t base = b * 32u;
+        if (base >= nPadded) return;
+        if (base < n) {
+            const uint32_t i = base + lane;
+            const float v = gate[i];
+            const float g =
+                    0.5f * v * (1.0f + tanhf(0.7978845608028654f * (v + 0.044715f * v * v * v)));
+            const float out = g * up[i];
+            gate[i] = out;
+            kG4EmitQ81(out, q81 + static_cast<size_t>(b) * 36u, lane);
+        } else {
+            kG4EmitQ81(0.0f, q81 + static_cast<size_t>(b) * 36u, lane);
+        }
     }
 
     /// Per-layer input gate, batched and zero-padded in one pass:
@@ -214,7 +286,8 @@ namespace tinycoder::gemma4gpu {
                                       const __half *__restrict__ vCache,
                                       float *__restrict__ part,// [rows][nHeads][chunks][HD+2]
                                       uint32_t nHeads, uint32_t nKVHeads, uint32_t rowStride,
-                                      uint32_t pos0, uint32_t rows, float scale) {
+                                      uint32_t pos0, const uint32_t *posDev,
+                                      uint32_t rows, float scale) {
         constexpr uint32_t NV = HD / 32u;
         const uint32_t s = blockIdx.x;
         const uint32_t warps = blockDim.y;
@@ -223,7 +296,7 @@ namespace tinycoder::gemma4gpu {
         const uint32_t head = wid / kG4SplitChunks;
         const uint32_t lane = threadIdx.x;
         if (s >= rows || head >= nHeads) return;
-        const uint32_t pos = pos0 + s;
+        const uint32_t pos = (posDev != nullptr ? *posDev : pos0) + s;
         const uint32_t nPos = pos + 1u;
         const uint32_t per = (nPos + kG4SplitChunks - 1u) / kG4SplitChunks;
         const uint32_t lo = chunk * per;
@@ -257,20 +330,24 @@ namespace tinycoder::gemma4gpu {
 #pragma unroll
             for (int o = 16; o > 0; o >>= 1) sc += __shfl_xor_sync(0xffffffffu, sc, o);
             sc *= scale;
-            const float mn = fmaxf(m, sc);
-            const float al = exp2f((m - mn) * 1.4426950408889634f);
-            if (al != 1.0f) {
-#pragma unroll
-                for (uint32_t i = 0; i < NV; ++i) acc[i] *= al;
-            }
-            l = l * al + exp2f((sc - mn) * 1.4426950408889634f);
-            m = mn;
-            const float p = exp2f((sc - m) * 1.4426950408889634f);
             const __half *vRow = vCache + static_cast<size_t>(cs) * rowStride +
                                  static_cast<size_t>(kvHead) * HD;
+            if (sc > m) {
+                const float al = exp2f((m - sc) * 1.4426950408889634f);
 #pragma unroll
-            for (uint32_t i = 0; i < NV; ++i)
-                acc[i] = fmaf(p, __half2float(vRow[lane + i * 32u]), acc[i]);
+                for (uint32_t i = 0; i < NV; ++i) acc[i] *= al;
+                l = l * al + 1.0f;
+                m = sc;
+#pragma unroll
+                for (uint32_t i = 0; i < NV; ++i)
+                    acc[i] = fmaf(1.0f, __half2float(vRow[lane + i * 32u]), acc[i]);
+            } else {
+                const float p = exp2f((sc - m) * 1.4426950408889634f);
+                l += p;
+#pragma unroll
+                for (uint32_t i = 0; i < NV; ++i)
+                    acc[i] = fmaf(p, __half2float(vRow[lane + i * 32u]), acc[i]);
+            }
         }
 #pragma unroll
         for (uint32_t i = 0; i < NV; ++i) out[lane + i * 32u] = acc[i];
@@ -284,37 +361,150 @@ namespace tinycoder::gemma4gpu {
     template<uint32_t HD>
     __global__ void kG4AttentionCombine(const float *__restrict__ part,
                                         float *__restrict__ out, uint32_t nHeads,
-                                        uint32_t rows) {
+                                        uint32_t rows, uint8_t *__restrict__ q81) {
         constexpr uint32_t NV = HD / 32u;
+        constexpr uint32_t NW = 4u;
+        constexpr uint32_t K = NV / NW;
+        __shared__ float sM[NW];
+        __shared__ float sL;
         const uint32_t s = blockIdx.x;
-        const uint32_t head = blockIdx.y * blockDim.y + threadIdx.y;
+        const uint32_t head = blockIdx.y;
+        const uint32_t warp = threadIdx.y;
         const uint32_t lane = threadIdx.x;
         if (s >= rows || head >= nHeads) return;
+        const float *base = part + (static_cast<size_t>(s) * nHeads + head) *
+                                           kG4SplitChunks * (HD + 2u);
+        // Phase 1: max over the chunk maxima; max is exact and order-free.
         float M = -1e30f;
-        for (uint32_t c = 0; c < kG4SplitChunks; ++c) {
-            const float *p = part + ((static_cast<size_t>(s) * nHeads + head) *
-                                             kG4SplitChunks +
-                                     c) * (HD + 2u);
-            // m is broadcast from lane 0 of the chunk's writer; read it redundantly.
+        for (uint32_t c = warp; c < kG4SplitChunks; c += NW) {
+            const float *p = base + static_cast<size_t>(c) * (HD + 2u);
             M = fmaxf(M, p[HD]);
         }
-        float acc[NV];
+        if (lane == 0u) sM[warp] = M;
+        __syncthreads();
+        M = sM[0];
 #pragma unroll
-        for (uint32_t i = 0; i < NV; ++i) acc[i] = 0.0f;
+        for (uint32_t w = 1; w < NW; ++w) M = fmaxf(M, sM[w]);
+        // Phase 2: each warp owns a subset of the 32-wide output strips and runs
+        // the chunk accumulation in the original c = 0..47 order, so the result
+        // is bit-identical while four warps share one head's work.
+        float acc[K];
+#pragma unroll
+        for (uint32_t k = 0; k < K; ++k) acc[k] = 0.0f;
         float lSum = 0.0f;
         for (uint32_t c = 0; c < kG4SplitChunks; ++c) {
-            const float *p = part + ((static_cast<size_t>(s) * nHeads + head) *
-                                             kG4SplitChunks +
-                                     c) * (HD + 2u);
+            const float *p = base + static_cast<size_t>(c) * (HD + 2u);
             const float w = exp2f((p[HD] - M) * 1.4426950408889634f);
-            lSum += w * p[HD + 1u];
+            if (warp == 0u) lSum += w * p[HD + 1u];
 #pragma unroll
-            for (uint32_t i = 0; i < NV; ++i) acc[i] += w * p[lane + i * 32u];
+            for (uint32_t k = 0; k < K; ++k)
+                acc[k] += w * p[lane + (warp + k * NW) * 32u];
         }
-        const float inv = 1.0f / lSum;
+        if (warp == 0u && lane == 0u) sL = lSum;
+        __syncthreads();
+        const float inv = 1.0f / sL;
         float *o = out + (static_cast<size_t>(s) * nHeads + head) * HD;
 #pragma unroll
-        for (uint32_t i = 0; i < NV; ++i) o[lane + i * 32u] = acc[i] * inv;
+        for (uint32_t k = 0; k < K; ++k) {
+            const uint32_t i = warp + k * NW;
+            const float val = acc[k] * inv;
+            o[lane + i * 32u] = val;
+            if (q81 != nullptr)
+                kG4EmitQ81(val, q81 + static_cast<size_t>(head * NV + i) * 36u, lane);
+        }
+    }
+
+    /// Decode-step attention preparation in one launch: per-head RMS norm for Q
+    /// (with qNorm) and RoPE on Q, the same norm+RoPE+store for the owning K/V
+    /// block (kNorm, weightless V).  One block per head, 128 threads, the exact
+    /// reduction tree of kG4HeadNorm, so the arithmetic is unchanged; shared
+    /// blocks launch only the Q heads until they own their K/V cache.
+    template<uint32_t HD>
+    __global__ void kG4DecodeAttnPrep(
+            float *__restrict__ q, const float *__restrict__ qNorm,
+            float *__restrict__ k, const float *__restrict__ kNorm,
+            float *__restrict__ v, __half *__restrict__ kDst,
+            __half *__restrict__ vDst, const float *__restrict__ cosT,
+            const float *__restrict__ sinT, uint32_t posArg,
+            const uint32_t *posDev, uint32_t nHeads, uint32_t nKVHeads,
+            uint32_t rowStride, uint32_t ownsKv, float eps) {
+        __shared__ float sh[HD];
+        const uint32_t tid = threadIdx.x;
+        const uint32_t blk = blockIdx.x;
+        const uint32_t pairs = HD / 2u;
+        const uint32_t pos = posDev != nullptr ? *posDev : posArg;
+        const float *c = cosT + static_cast<size_t>(pos) * pairs;
+        const float *sn = sinT + static_cast<size_t>(pos) * pairs;
+        if (blk < nHeads) {
+            float *x = q + static_cast<size_t>(blk) * HD;
+            float acc = 0.0f;
+            for (uint32_t i = tid; i < HD; i += 128u) {
+                const float t = x[i];
+                acc = fmaf(t, t, acc);
+            }
+            sh[tid] = acc;
+            __syncthreads();
+            for (uint32_t s = 64u; s > 0u; s >>= 1u) {
+                if (tid < s) sh[tid] += sh[tid + s];
+                __syncthreads();
+            }
+            const float rms = rsqrtf(sh[0] / static_cast<float>(HD) + eps);
+            __syncthreads();
+            for (uint32_t i = tid; i < HD; i += 128u)
+                sh[i] = x[i] * rms * qNorm[i];
+            __syncthreads();
+            for (uint32_t j = tid; j < pairs; j += 128u) {
+                const float x0 = sh[j], x1 = sh[j + pairs];
+                x[j] = fmaf(x0, c[j], -x1 * sn[j]);
+                x[j + pairs] = fmaf(x0, sn[j], x1 * c[j]);
+            }
+        } else if (blk < nHeads + nKVHeads) {
+            const uint32_t h = blk - nHeads;
+            float *x = k + static_cast<size_t>(h) * HD;
+            float acc = 0.0f;
+            for (uint32_t i = tid; i < HD; i += 128u) {
+                const float t = x[i];
+                acc = fmaf(t, t, acc);
+            }
+            sh[tid] = acc;
+            __syncthreads();
+            for (uint32_t s = 64u; s > 0u; s >>= 1u) {
+                if (tid < s) sh[tid] += sh[tid + s];
+                __syncthreads();
+            }
+            const float rms = rsqrtf(sh[0] / static_cast<float>(HD) + eps);
+            __syncthreads();
+            for (uint32_t i = tid; i < HD; i += 128u)
+                sh[i] = x[i] * rms * kNorm[i];
+            __syncthreads();
+            __half *dst = kDst + static_cast<size_t>(pos) * rowStride +
+                          static_cast<size_t>(h) * HD;
+            for (uint32_t j = tid; j < pairs; j += 128u) {
+                const float x0 = sh[j], x1 = sh[j + pairs];
+                dst[j] = __float2half(fmaf(x0, c[j], -x1 * sn[j]));
+                dst[j + pairs] = __float2half(fmaf(x0, sn[j], x1 * c[j]));
+            }
+        } else {
+            const uint32_t h = blk - nHeads - nKVHeads;
+            float *x = v + static_cast<size_t>(h) * HD;
+            float acc = 0.0f;
+            for (uint32_t i = tid; i < HD; i += 128u) {
+                const float t = x[i];
+                acc = fmaf(t, t, acc);
+            }
+            sh[tid] = acc;
+            __syncthreads();
+            for (uint32_t s = 64u; s > 0u; s >>= 1u) {
+                if (tid < s) sh[tid] += sh[tid + s];
+                __syncthreads();
+            }
+            const float rms = rsqrtf(sh[0] / static_cast<float>(HD) + eps);
+            __half *dst = vDst + static_cast<size_t>(pos) * rowStride +
+                          static_cast<size_t>(h) * HD;
+            for (uint32_t i = tid; i < HD; i += 128u)
+                dst[i] = __float2half(x[i] * rms);
+        }
+        (void) ownsKv;
     }
 
     /// Per-head RMS norm in place.  `w` null means weightless (the value path).
@@ -360,11 +550,12 @@ namespace tinycoder::gemma4gpu {
     /// NEOX RoPE for one token's query heads: dim j rotates against j + headDim/2.
     __global__ void kG4RoPEQ(float *__restrict__ q, const float *__restrict__ cosT,
                              const float *__restrict__ sinT, uint32_t heads,
-                             uint32_t headDim, uint32_t pos0, uint32_t rows) {
+                             uint32_t headDim, uint32_t pos0, const uint32_t *posDev,
+                             uint32_t rows) {
         const uint32_t pairs = headDim / 2u;
         const uint32_t row = blockIdx.y;
         if (row >= rows) return;
-        const uint32_t pos = pos0 + row;
+        const uint32_t pos = (posDev != nullptr ? *posDev : pos0) + row;
         const float *c = cosT + static_cast<size_t>(pos) * pairs;
         const float *sn = sinT + static_cast<size_t>(pos) * pairs;
         const uint32_t total = heads * pairs;
@@ -385,10 +576,11 @@ namespace tinycoder::gemma4gpu {
                                __half *__restrict__ kDst, __half *__restrict__ vDst,
                                uint32_t nKVHeads, uint32_t headDim, uint32_t rowStride,
                                uint32_t pos0, const float *__restrict__ cosT,
-                               const float *__restrict__ sinT, uint32_t rows) {
+                               const float *__restrict__ sinT, const uint32_t *posDev,
+                               uint32_t rows) {
         const uint32_t row = blockIdx.y;
         if (row >= rows) return;
-        const uint32_t pos = pos0 + row;
+        const uint32_t pos = (posDev != nullptr ? *posDev : pos0) + row;
         const uint32_t pairs = headDim / 2u;
         const float *c = cosT + static_cast<size_t>(pos) * pairs;
         const float *sn = sinT + static_cast<size_t>(pos) * pairs;
@@ -431,6 +623,27 @@ namespace tinycoder::gemma4gpu {
         float acc = 0.0f;
         for (uint32_t i = threadIdx.x; i < cols; i += blockDim.x)
             acc = fmaf(wr[i], x[i], acc);
+        __shared__ float sh[128];
+        sh[threadIdx.x] = acc;
+        __syncthreads();
+        for (uint32_t s2 = blockDim.x / 2u; s2 > 0u; s2 >>= 1u) {
+            if (threadIdx.x < s2) sh[threadIdx.x] += sh[threadIdx.x + s2];
+            __syncthreads();
+        }
+        if (threadIdx.x == 0u) out[row] = sh[0];
+    }
+
+    /// Same fp32 math for weights kept as raw BF16 (the per-layer model
+    /// projection arrives BF16): expanding each 16-bit value to its exact f32
+    /// bit pattern halves the bytes streamed from the device.
+    __global__ void kG4Bf16MatVec(const uint16_t *__restrict__ w, const float *__restrict__ x,
+                                  float *__restrict__ out, uint32_t rows, uint32_t cols) {
+        const uint32_t row = blockIdx.x;
+        if (row >= rows) return;
+        const uint16_t *wr = w + static_cast<size_t>(row) * cols;
+        float acc = 0.0f;
+        for (uint32_t i = threadIdx.x; i < cols; i += blockDim.x)
+            acc = fmaf(__uint_as_float(static_cast<uint32_t>(wr[i]) << 16), x[i], acc);
         __shared__ float sh[128];
         sh[threadIdx.x] = acc;
         __syncthreads();
@@ -498,8 +711,11 @@ namespace tinycoder::gemma4gpu {
     bool launchNormQ81(const float *x, const float *w, float *y, uint8_t *q81, uint32_t n,
                        uint32_t rows, float eps, cudaStream_t st);
     bool launchPostNormAdd(float *residual, const float *branch, const float *w, uint32_t n,
-                           uint32_t rows, float eps, cudaStream_t st);
+                           uint32_t rows, float eps, cudaStream_t st, float scale = 1.0f,
+                           uint8_t *q81 = nullptr);
     bool launchGeluMul(float *gate, const float *up, uint32_t n, cudaStream_t st);
+    bool launchGeluMulQ81(float *gate, const float *up, uint8_t *q81, uint32_t n,
+                          uint32_t nPadded, cudaStream_t st);
     bool launchPleGateMul(const float *gate, const float *pe, float *dst, uint32_t nEmbd,
                           uint32_t pleStride, uint32_t layerBase, uint32_t padCols,
                           uint32_t rows, cudaStream_t st);
@@ -511,11 +727,12 @@ namespace tinycoder::gemma4gpu {
     bool launchSoftcap(float *logits, uint32_t n, float cap, cudaStream_t st);
     bool launchScale(float *x, uint32_t n, float s, cudaStream_t st);
     bool launchRoPEQ(float *q, const float *cosT, const float *sinT, uint32_t heads,
-                     uint32_t headDim, uint32_t pos, uint32_t rows, cudaStream_t st);
+                     uint32_t headDim, uint32_t pos, uint32_t rows, cudaStream_t st,
+                     const uint32_t *posDev = nullptr);
     bool launchStoreKV(const float *kSrc, const float *vSrc, void *kDst, void *vDst,
                        uint32_t nKVHeads, uint32_t headDim, uint32_t rowStride, uint32_t pos,
                        uint32_t rows, const float *cosT, const float *sinT,
-                       cudaStream_t st);
+                       cudaStream_t st, const uint32_t *posDev = nullptr);
     bool launchAttention(const float *q, const void *kCache, const void *vCache, float *out,
                          uint32_t nHeads, uint32_t nKVHeads, uint32_t headDim,
                          uint32_t rowStride, uint32_t pos, uint32_t rows, float scale,
@@ -523,8 +740,17 @@ namespace tinycoder::gemma4gpu {
     bool launchAttentionSplit(const float *q, const void *kCache, const void *vCache,
                               float *out, float *part, uint32_t nHeads, uint32_t nKVHeads,
                               uint32_t headDim, uint32_t rowStride, uint32_t pos,
-                              uint32_t rows, float scale, cudaStream_t st);
+                              uint32_t rows, float scale, cudaStream_t st,
+                              const uint32_t *posDev = nullptr, uint8_t *q81 = nullptr);
+    bool launchDecodeAttnPrep(float *q, const float *qNorm, float *k,
+                              const float *kNorm, float *v, void *kDst, void *vDst,
+                              const float *cosT, const float *sinT, uint32_t pos,
+                              const uint32_t *posDev, uint32_t nHeads, uint32_t nKVHeads,
+                              uint32_t headDim, uint32_t rowStride, bool ownsKv, float eps,
+                              cudaStream_t st);
     bool launchF32MatVec(const float *w, const float *x, float *out, uint32_t rows,
                          uint32_t cols, cudaStream_t st);
+    bool launchBf16MatVec(const void *w, const float *x, float *out, uint32_t rows,
+                          uint32_t cols, cudaStream_t st);
 
 }// namespace tinycoder::gemma4gpu
