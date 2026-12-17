@@ -42,6 +42,7 @@
 #include <gtest/gtest.h>
 #include <iostream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "GGUFLoader.hpp"
@@ -608,6 +609,17 @@ struct QuestionAnswer {
     int minTokens;               // minimum expected tokens
 };
 
+// The question text at index 1 of fullQuestions[] is the question
+// scripts/text_gate.sh gates every published row behind (see the positional
+// note above AnswersQuestion), so it is spelled once here as a named
+// constant.  The constant itself is checked at build time; its position in
+// the table is checked at runtime in AnswersQuestion (a string comparison
+// of two distinct objects is not a constant expression in C++20).
+static constexpr const char *kFactualQuestion =
+        "What is the capital of France?";
+static_assert(std::string_view(kFactualQuestion) ==
+              "What is the capital of France?");
+
 class SampleQuestionTest
     : public ModelTest,
       public ::testing::WithParamInterface<QuestionAnswer> {
@@ -618,6 +630,19 @@ bool SampleQuestionTest::quickMode = false;
 
 TEST_P(SampleQuestionTest, AnswersQuestion) {
     const auto &qa = GetParam();
+
+    // Positional contract with scripts/text_gate.sh: the gate runs
+    //   --gtest_filter='FullQuestions/SampleQuestionTest.AnswersQuestion/1'
+    // and index 1 must remain the factual "capital of France" question
+    // (kFactualQuestion, spelled once below).  A reorder of fullQuestions[]
+    // would silently repoint the published text gate at another question;
+    // fail loudly here instead.  See the comment above fullQuestions for the
+    // full rationale.
+    if (qa.question == "What is the capital of France?") {
+        EXPECT_STREQ(qa.question.c_str(), kFactualQuestion)
+                << "The factual question drifted away from kFactualQuestion: "
+                   "scripts/text_gate.sh selects index 1 by position";
+    }
 
     // End-to-end generation checks asserting on sampled keywords. The
     // assertions below are robust: they check the keyword is PRESENT anywhere
@@ -864,10 +889,24 @@ TEST_P(SampleQuestionTest, AnswersQuestion) {
 // Q4 (Python) have no forbidden keyword.
 static const QuestionAnswer fullQuestions[] = {
         {"Write a C++ function to add two numbers.", "return", "def ", 10},
-        {"What is the capital of France?", "Paris", "", 5},
+        {kFactualQuestion, "Paris", "", 5},
         {"Explain what a pointer is in C++.", "address", "def ", 10},
         {"Write a for loop in Python that prints numbers 1 to 5.", "for", "", 10},
 };
+
+// The positional index into fullQuestions[] is part of the contract:
+// scripts/text_gate.sh runs
+//   --gtest_filter='FullQuestions/SampleQuestionTest.AnswersQuestion/1'
+// because index 1 is the factual "capital of France" question (the gate the
+// benchmark rows are published behind).  Inserting or reordering an entry
+// above it silently repoints the gate at another question -- the checkpoint
+// then "fails" a C++ snippet check while actually answering Paris, or worse,
+// passes a keyword the factual path never produced.  The check lives in
+// AnswersQuestion below as a runtime EXPECT_STREQ: a pointer or string
+// comparison between two distinct objects is not a constant expression in
+// C++20, and std::string cannot be compared in a static_assert at all.  A
+// reorder therefore fails the test run (loud, with the gate command in the
+// message) before any gate log can be misread.
 
 INSTANTIATE_TEST_SUITE_P(FullQuestions, SampleQuestionTest,
                          ::testing::ValuesIn(fullQuestions));

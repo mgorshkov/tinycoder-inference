@@ -14,6 +14,9 @@
 #   ./scripts/text_gate.sh              # every checkpoint
 #   ./scripts/text_gate.sh qwen2.5      # only models whose path matches
 #   ./scripts/text_gate.sh bonsai       # only models whose label matches
+#   ./scripts/text_gate.sh --list [f]   # print what a filter would run, run
+#                                       # nothing (verify a filter before the
+#                                       # hour-long gate starts)
 #
 set -uo pipefail
 
@@ -82,6 +85,17 @@ MODELS=(
   "/data/models/nemotron/NVIDIA-Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf|Paris|nemotron bolt e4b|TINYCODER_GEMMA4_GPU=1"
 )
 
+# --list: print the rows a filter selects and exit without running anything.
+# A filter that selects the wrong rows (a typo, or an argument meant for
+# another knob) used to be indistinguishable from "the gate runs everything"
+# until the first checkpoint had loaded; this makes the selection visible in
+# one second.
+LIST_ONLY=0
+if [ "$FILTER" = "--list" ]; then
+  LIST_ONLY=1
+  FILTER="${2:-}"
+fi
+
 fail=0
 ran=0
 for entry in "${MODELS[@]}"; do
@@ -92,6 +106,11 @@ for entry in "${MODELS[@]}"; do
   # ("Ornith-1.5-9B", "gigachat") keeps working.  Matching the path only made
   # label-style filters silently fall through to exit 2.
   if [ -n "$FILTER" ] && [[ "$model" != *"$FILTER"* && "$label" != *"$FILTER"* ]]; then
+    continue
+  fi
+  if [ "$LIST_ONLY" = "1" ]; then
+    printf '%-14s %s\n' "$label" "$model"
+    ran=$((ran + 1))
     continue
   fi
   if [ ! -e "$model" ]; then
@@ -122,5 +141,9 @@ done
 if [ "$ran" -eq 0 ]; then
   echo "no checkpoint matched filter '$FILTER'" >&2
   exit 2
+fi
+if [ "$LIST_ONLY" = "1" ]; then
+  echo "# $ran row(s) selected; rerun without --list to execute"
+  exit 0
 fi
 exit "$fail"
