@@ -139,26 +139,45 @@ namespace tinycoder::gpu {
                                  1024ull * 1024ull;
             return;
         }
-        const uint64_t smallCap = 7168ull * 1024ull * 1024ull;
-        streamCacheBudget_ = smallCap;
+
         size_t freeBytes = 0, totalBytes = 0;
         if (cudaMemGetInfo(&freeBytes, &totalBytes) != cudaSuccess ||
             totalBytes == 0) {
+            // Fallback if CUDA query fails: use conservative 4 GiB
+            streamCacheBudget_ = 4096ull * 1024ull * 1024ull;
             return;
         }
+
         const uint64_t total = static_cast<uint64_t>(totalBytes);
         const uint64_t freeB = static_cast<uint64_t>(freeBytes);
-        // Small cards keep the old 7 GiB budget (leaves room for activations,
-        // KV and the driver); a 24 GiB card can hold every dense matrix plus
-        // the whole MoE expert set, so spend the free VRAM down to a margin.
-        if (total <= 12ull * 1024ull * 1024ull * 1024ull) return;
-        const uint64_t headroom = 2560ull * 1024ull * 1024ull;
-        const uint64_t avail = freeB > headroom ? freeB - headroom : 0;
-        const uint64_t cap = total > 4096ull * 1024ull * 1024ull
-                                     ? total - 4096ull * 1024ull * 1024ull
-                                     : 0;
-        const uint64_t dyn = std::min(avail, cap);
-        if (dyn > streamCacheBudget_) streamCacheBudget_ = dyn;
+
+        // Adaptive cache budget based on total VRAM:
+        // - >= 24 GB: use dynamic allocation (free VRAM minus headroom)
+        // - 10-24 GB: use 7 GiB (current behavior for 2080 Ti etc.)
+        // - 8-10 GB: use 4 GiB (optimized for 5060, matches user's CACHE=4000)
+        // - < 8 GB: use 3 GiB (very constrained)
+
+        const uint64_t gib = 1024ull * 1024ull * 1024ull;
+
+        if (total >= 24ull * gib) {
+            // Large cards (>24 GB): dynamic allocation
+            const uint64_t headroom = 2560ull * 1024ull * 1024ull;
+            const uint64_t avail = freeB > headroom ? freeB - headroom : 0;
+            const uint64_t cap = total > 4096ull * 1024ull * 1024ull
+                                         ? total - 4096ull * 1024ull * 1024ull
+                                         : 0;
+            streamCacheBudget_ = std::min(avail, cap);
+        } else if (total >= 10ull * gib) {
+            // Mid-range cards (10-24 GB): 7 GiB budget
+            streamCacheBudget_ = 7168ull * 1024ull * 1024ull;
+        } else if (total >= 8ull * gib) {
+            // 8 GB cards (5060): 4 GiB budget to leave room for activations/KV
+            // User-reported CACHE=4000 outperforms the default 7 GiB on this card
+            streamCacheBudget_ = 4096ull * 1024ull * 1024ull;
+        } else {
+            // Very constrained (<8 GB): conservative 3 GiB
+            streamCacheBudget_ = 3072ull * 1024ull * 1024ull;
+        }
     }
 
 
