@@ -349,15 +349,22 @@ namespace tinycoder::gpu {
                 std::fprintf(stderr, "[gpu] split-KV: chunk=%u chunks=%u\n",
                              attnChunk_, attnChunks_);
             }
-            // The split-KV path is decode-only (seqLen == 1); both the split and
-            // combine kernels index the partials by (token, head, chunk) with
-            // token always 0 (kWarpAttentionSplit grid.x is seqLen).  Sizing the
-            // partials by `cap` (up to maxSeqLen) multiplied this by up to 2048x
-            // and, for wide-head models (Ternary-Bonsai: 96 q-heads), needed
-            // ~3.2 GB — exhausting VRAM at upload.  Size for one token.
+            // The split and combine kernels index the partials by
+            // (token, head, chunk); kWarpAttentionSplit grid.x is seqLen.
+            // Sizing the partials by `cap` (up to maxSeqLen) multiplied this
+            // by up to 2048x and, for wide-head models (Ternary-Bonsai: 96
+            // q-heads), needed ~3.2 GB — exhausting VRAM at upload.  Decode
+            // needs ONE token; the dense qwen2 verification batch (speculative
+            // decoding) reuses the same kernel for up to kAttnSplitMaxSeq
+            // rows, which costs only a few MB (rows * heads * chunks * headDim
+            // floats).  Other architectures keep one row (their decode still
+            // uses the same partials, at seqLen == 1).
             const uint64_t nq = static_cast<uint64_t>(geom_.numAttentionHeads);
-            const uint64_t accFloats = nq * attnChunks_ * geom_.headDim;
-            const uint64_t mlFloats = nq * attnChunks_;
+            const uint64_t splitRows = (geom_.architecture == 0)
+                                               ? static_cast<uint64_t>(kAttnSplitMaxSeq)
+                                               : 1ull;
+            const uint64_t accFloats = splitRows * nq * attnChunks_ * geom_.headDim;
+            const uint64_t mlFloats = splitRows * nq * attnChunks_;
             if (!allocT(attnPartialAcc_, accFloats * sizeof(float),
                         "attnPartialAcc") ||
                 !allocT(attnPartialM_, mlFloats * sizeof(float), "attnPartialM") ||

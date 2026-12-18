@@ -24,12 +24,15 @@
 
 #include "ChatTemplateRenderer.hpp"
 #include "Model.hpp"
+#include "SpeculativeDecode.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <functional>
 #include <iostream>
+#include <limits>
+#include <random>
 #include <string>
 #include <utility>
 #include <vector>
@@ -412,16 +415,17 @@ namespace tinycoder {
         penaltyHistory.reserve(tokens.size() + params.maxTokens);
         penaltyHistory.insert(penaltyHistory.end(), tokens.begin(), tokens.end());
 
-        auto applyRepeatPenalty = [&](tinycoder::Array<float> &logitsArr) {
+        auto applyRepeatPenaltyTo = [&](tinycoder::Array<float> &logitsArr,
+                                        const std::vector<int32_t> &history) {
             if (params.repeatPenalty == 1.0f) {
                 return;
             }
             float *logitsPtr = logitsArr.data();
             int32_t startPenalty = std::max(
-                    0, static_cast<int32_t>(penaltyHistory.size()) - params.repeatLastN);
-            for (int32_t p = startPenalty; p < static_cast<int32_t>(penaltyHistory.size());
+                    0, static_cast<int32_t>(history.size()) - params.repeatLastN);
+            for (int32_t p = startPenalty; p < static_cast<int32_t>(history.size());
                  ++p) {
-                int32_t prevToken = penaltyHistory[p];
+                int32_t prevToken = history[p];
                 float &logit = logitsPtr[prevToken];
                 if (logit < 0) {
                     logit = logit * params.repeatPenalty;
@@ -429,6 +433,9 @@ namespace tinycoder {
                     logit = logit / params.repeatPenalty;
                 }
             }
+        };
+        auto applyRepeatPenalty = [&](tinycoder::Array<float> &logitsArr) {
+            applyRepeatPenaltyTo(logitsArr, penaltyHistory);
         };
 
         applyRepeatPenalty(lastLogits);
@@ -443,6 +450,25 @@ namespace tinycoder {
             return generated;
         }
 
+        // ---- Speculative decoding (N-gram / suffix lookup drafter) ----
+        // Each step drafts up to K tokens from the prompt + generated history,
+        // verifies them with ONE multi-token forward (computeAllLogits=true),
+        // keeps the accepted prefix, samples the correction/bonus token from
+        // the first rejected (or final) logits row, and rolls the KV cache back
+        // to the accepted prefix.  With no n-gram match the loop below is the
+        // original single-token decode, unchanged.
+        const spec::DraftConfig specCfg = spec::draftConfigFromEnv();
+        bool specOn = specCfg.enabled && speculativeSupported();
+        std::vector<int32_t> specHistory;
+        if (specOn) {
+            specHistory.reserve(tokens.size() + params.maxTokens + 1);
+            specHistory.insert(specHistory.end(), tokens.begin(), tokens.end());
+            specHistory.push_back(nextToken);
+        }
+        static thread_local std::uniform_real_distribution<float> specUniform(0.0f,
+                                                                              1.0f);
+        auto drawUniform = [&]() -> float { return specUniform(rng_); };
+
         // Generate remaining tokens
         auto tGen0 = std::chrono::high_resolution_clock::now();
         // P0 (BENCHMARK_REPORT §5/P0): exact two-pass LM-head top-K pruning.
@@ -452,7 +478,8 @@ namespace tinycoder {
         // Pruning only applies to the separate (non-tied) LM head single-token
         // path and only when topK is finite (>= 1).
         std::vector<int32_t> forceInclude;
-        for (int32_t i = 1; i < params.maxTokens; ++i) {
+        int32_t emitted = 1;// generated tokens so far (the first came from prefill)
+        while (emitted < params.maxTokens) {
             // Cooperative abort between decoded tokens (cheap; complements the
             // per-layer check inside forward()).
             if (abortRequested()) {
@@ -465,50 +492,220 @@ namespace tinycoder {
             if (kvCache_.pos + 1 > config_.maxSeqLen) {
                 break;
             }
-            // Forward pass for single token (P0 top-K pruning of the LM head).
-            forceInclude.clear();
-            if (params.repeatPenalty != 1.0f && !penaltyHistory.empty()) {
-                int32_t startPenalty = std::max(
-                        0, static_cast<int32_t>(penaltyHistory.size()) - params.repeatLastN);
-                for (int32_t p = startPenalty; p < static_cast<int32_t>(penaltyHistory.size());
-                     ++p) {
-                    forceInclude.push_back(penaltyHistory[p]);
+
+            // ---- draft (N-gram suffix lookup) ----
+            std::vector<int32_t> draft;
+            if (specOn) {
+                const size_t windowRoom =
+                        config_.maxSeqLen > kvCache_.pos
+                                ? static_cast<size_t>(config_.maxSeqLen) - kvCache_.pos
+                                : 0;
+                const int32_t budgetLeft = params.maxTokens - emitted;
+                uint32_t k = specCfg.maxDraft;
+                // A step emits and feeds at most K+1 tokens.
+                if (budgetLeft <= 1) {
+                    k = 0;
+                } else if (static_cast<int32_t>(k) + 1 > budgetLeft) {
+                    k = static_cast<uint32_t>(budgetLeft - 1);
+                }
+                if (static_cast<size_t>(k) + 1 > windowRoom) {
+                    k = windowRoom > 0 ? static_cast<uint32_t>(windowRoom - 1) : 0;
+                }
+                if (k > 0) {
+                    draft = spec::ngramDraft(specHistory, k, specCfg.minMatch,
+                                             specCfg.maxMatch);
                 }
             }
-            tinycoder::Array<float> newLogits;
-            if (params.topK > 0) {
-                newLogits = forward({nextToken}, false, params.topK, &forceInclude);
-            } else {
-                newLogits = forward({nextToken});
+
+            if (draft.empty()) {
+                // Forward pass for single token (P0 top-K pruning of the LM head).
+                forceInclude.clear();
+                if (params.repeatPenalty != 1.0f && !penaltyHistory.empty()) {
+                    int32_t startPenalty = std::max(
+                            0, static_cast<int32_t>(penaltyHistory.size()) -
+                                       params.repeatLastN);
+                    for (int32_t p = startPenalty;
+                         p < static_cast<int32_t>(penaltyHistory.size()); ++p) {
+                        forceInclude.push_back(penaltyHistory[p]);
+                    }
+                }
+                tinycoder::Array<float> newLogits;
+                if (params.topK > 0) {
+                    newLogits = forward({nextToken}, false, params.topK, &forceInclude);
+                } else {
+                    newLogits = forward({nextToken});
+                }
+
+                // A refused forward (window full, GPU fault) returns an empty array;
+                // cache-reading it as a token row would read from address 0.  Stop
+                // generation cleanly with the tokens produced so far.
+                if (newLogits.size() < static_cast<size_t>(config_.vocabSize)) {
+                    break;
+                }
+                // Get logits (memcpy instead of per-element virtual get()/set(), see §4.4)
+                std::memcpy(lastLogits.data(), newLogits.data(),
+                            static_cast<size_t>(config_.vocabSize) * sizeof(float));
+
+                // Apply repetition penalty over the prompt-seeded history window
+                // using raw pointer arithmetic instead of per element virtual
+                // get()/set() dispatch (see §4.4 / §9.1).
+                applyRepeatPenalty(lastLogits);
+
+                nextToken = sampleToken(lastLogits, params);
+
+                // Check for end of generation (multiple EOG tokens for Qwen2.5-Coder)
+                if (tokenizer_.isEogToken(nextToken)) {
+                    break;
+                }
+
+                tokenText = tokenizer_.decodeToken(nextToken);
+                generated.push_back(nextToken);
+                penaltyHistory.push_back(nextToken);
+                if (specOn) specHistory.push_back(nextToken);
+                ++emitted;
+
+                if (!callback(nextToken, tokenText)) {
+                    break;
+                }
+                continue;
             }
 
-            // A refused forward (window full, GPU fault) returns an empty array;
-            // cache-reading it as a token row would read from address 0.  Stop
-            // generation cleanly with the tokens produced so far.
-            if (newLogits.size() < static_cast<size_t>(config_.vocabSize)) {
+            // ---- verification pass over [pending, draft...] ----
+            const size_t posBefore = kvCache_.pos;
+            std::vector<int32_t> verifyTokens;
+            verifyTokens.reserve(draft.size() + 1);
+            verifyTokens.push_back(nextToken);
+            verifyTokens.insert(verifyTokens.end(), draft.begin(), draft.end());
+            tinycoder::Array<float> allLogits = forward(verifyTokens, true);
+            const size_t vocab = config_.vocabSize;
+            if (allLogits.size() < verifyTokens.size() * vocab) {
+                // Verification refused (window full / GPU fault).  forward()
+                // leaves the position untouched on refusal; disable speculation
+                // and let the next iteration take the single-token path.
+                truncateKVCache(posBefore);
+                specOn = false;
+                continue;
+            }
+
+            // Verification walks the rows in order; workHistory tracks the
+            // tokens generated up to each row for the repeat penalty.
+            std::vector<int32_t> workHistory = penaltyHistory;
+            const uint32_t drafts = static_cast<uint32_t>(draft.size());
+            uint32_t accepted = 0;// draft tokens committed so far
+            bool stopped = false;
+            bool rejected = false;
+            int32_t correction = -1;
+            for (uint32_t j = 0; j < drafts; ++j) {
+                const float *row =
+                        allLogits.data() + static_cast<size_t>(j) * vocab;
+                tinycoder::Array<float> rowLogits(tinycoder::Shape{vocab});
+                std::memcpy(rowLogits.data(), row, vocab * sizeof(float));
+                applyRepeatPenaltyTo(rowLogits, workHistory);
+                tinycoder::Array<float> probs =
+                        applySamplingParams(rowLogits, params);
+                const int32_t cand = draft[j];
+                const float pc = probs.data()[cand];
+                // Deterministic drafter (point mass q(cand) = 1): accept with
+                // probability min(1, p(cand)/1) = p(cand).  On rejection sample
+                // the residual distribution p restricted to tokens != cand,
+                // renormalized — exact speculative sampling, so the emitted
+                // distribution matches the non-speculative sampler.
+                if (drawUniform() < pc) {
+                    if (tokenizer_.isEogToken(cand)) {
+                        // Accepted EOG: normal decoding stops before emitting it.
+                        stopped = true;
+                        break;
+                    }
+                    accepted = j + 1;
+                    tokenText = tokenizer_.decodeToken(cand);
+                    generated.push_back(cand);
+                    penaltyHistory.push_back(cand);
+                    workHistory.push_back(cand);
+                    if (specOn) specHistory.push_back(cand);
+                    ++emitted;
+                    if (!callback(cand, tokenText)) {
+                        stopped = true;
+                        break;
+                    }
+                    continue;
+                }
+                const double remain = 1.0 - static_cast<double>(pc);
+                int32_t chosen = -1;
+                if (remain > 0.0) {
+                    const double target =
+                            static_cast<double>(drawUniform()) * remain;
+                    double cum = 0.0;
+                    for (size_t t = 0; t < vocab; ++t) {
+                        if (static_cast<int32_t>(t) == cand) continue;
+                        cum += static_cast<double>(probs.data()[t]);
+                        if (cum > target) {
+                            chosen = static_cast<int32_t>(t);
+                            break;
+                        }
+                    }
+                }
+                if (chosen < 0) {
+                    // Numerical fallback: argmax over the allowed tokens.
+                    float best = -std::numeric_limits<float>::infinity();
+                    for (size_t t = 0; t < vocab; ++t) {
+                        if (static_cast<int32_t>(t) == cand) continue;
+                        if (probs.data()[t] > best) {
+                            best = probs.data()[t];
+                            chosen = static_cast<int32_t>(t);
+                        }
+                    }
+                }
+                correction = chosen;
+                rejected = true;
                 break;
             }
-            // Get logits (memcpy instead of per-element virtual get()/set(), see §4.4)
-            std::memcpy(lastLogits.data(), newLogits.data(),
-                        static_cast<size_t>(config_.vocabSize) * sizeof(float));
 
-            // Apply repetition penalty over the prompt-seeded history window
-            // using raw pointer arithmetic instead of per element virtual
-            // get()/set() dispatch (see §4.4 / §9.1).
-            applyRepeatPenalty(lastLogits);
+            if (stopped) {
+                // EOG / callback stop: keep KV at the committed prefix.
+                truncateKVCache(posBefore + 1 + accepted);
+                break;
+            }
+            if (rejected) {
+                // Keep [pending, accepted drafts); the rejected drafts are
+                // dropped from the cache and the correction token is not fed.
+                truncateKVCache(posBefore + 1 + accepted);
+                nextToken = correction;
+                if (tokenizer_.isEogToken(nextToken)) {
+                    break;
+                }
+                tokenText = tokenizer_.decodeToken(nextToken);
+                generated.push_back(nextToken);
+                penaltyHistory.push_back(nextToken);
+                if (specOn) specHistory.push_back(nextToken);
+                ++emitted;
+                if (!callback(nextToken, tokenText)) {
+                    break;
+                }
+                continue;
+            }
 
-            nextToken = sampleToken(lastLogits, params);
-
-            // Check for end of generation (multiple EOG tokens for Qwen2.5-Coder)
+            // All drafts accepted: sample the bonus token from the last row.
+            {
+                const float *row =
+                        allLogits.data() + static_cast<size_t>(drafts) * vocab;
+                tinycoder::Array<float> rowLogits(tinycoder::Shape{vocab});
+                std::memcpy(rowLogits.data(), row, vocab * sizeof(float));
+                applyRepeatPenaltyTo(rowLogits, workHistory);
+                nextToken = sampleToken(rowLogits, params);
+            }
             if (tokenizer_.isEogToken(nextToken)) {
+                // Keep the accepted drafts (they are committed); the bonus token
+                // is not fed and generation ends.
+                truncateKVCache(posBefore + 1 + drafts);
                 break;
             }
-
             tokenText = tokenizer_.decodeToken(nextToken);
             generated.push_back(nextToken);
             penaltyHistory.push_back(nextToken);
-
+            if (specOn) specHistory.push_back(nextToken);
+            ++emitted;
             if (!callback(nextToken, tokenText)) {
+                truncateKVCache(posBefore + 1 + drafts);
                 break;
             }
         }

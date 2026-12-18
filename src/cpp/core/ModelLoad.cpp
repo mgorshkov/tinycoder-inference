@@ -2493,6 +2493,41 @@ namespace tinycoder {
         }
     }
 
+    void Model::truncateKVCache(size_t newPos) {
+        if (newPos > kvCache_.pos) return;
+        kvCache_.pos = newPos;
+        // A shorter window is not full.
+        contextFull_ = false;
+        gpuContextFull_ = false;
+        // When the CUDA engine owns the session its own write position must
+        // move with the host counter (Model::forward keeps kvCache_.pos as the
+        // host mirror of GPUModel::kvPos_).
+        gpuTruncateKV(newPos);
+    }
+
+    bool Model::speculativeSupported() const {
+        // Only position-indexed full-attention caches can be rolled back: the
+        // hybrid linear-attention architectures keep a recurrent Gated-Delta-
+        // Net / conv state that is mutated in place per token and cannot be
+        // undone by moving a position.  They stay on the non-speculative path.
+        if (config_.architecture != ARCH_QWEN2 &&
+            config_.architecture != ARCH_GEMMA4) {
+            return false;
+        }
+        // The gemma4 CUDA resident path runs one token per call (enqueueToken
+        // loops the batch sequentially, so a verification forward costs the
+        // same per token as decode and a rejected draft pays full price —
+        // measured 87 vs 119 tg on Nemotron).  The CPU gemma4 path batches
+        // through the shared dense forward and does support verification.
+        if (config_.architecture == ARCH_GEMMA4 && gemma4GpuRan_) return false;
+        // The CUDA dense path falls back to a ONE-row logits scratch when VRAM
+        // is tight; computeAllLogits over a verification batch would then
+        // leave rows 0..seqLen-2 uninitialised (zero rows would make every
+        // drafted token look accepted).  Refuse speculation in that case.
+        if (gpuLogitsCapOneRow()) return false;
+        return true;
+    }
+
     void Model::resetCpuKVState() {
         // Same CPU-side reset body as clearKVCache(), but NEVER touches the GPU
         // engine (no gpuClearKV).  Used by the GPU adapter's Option-D profiling

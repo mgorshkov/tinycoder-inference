@@ -598,6 +598,37 @@ namespace tinycoder {
         /// @brief Clear the KV cache.
         void clearKVCache();
 
+        /// @brief Truncate the KV cache back to `newPos` cached tokens.
+        ///
+        /// Speculative decoding feeds the pending token plus a draft batch in
+        /// one verification forward and then keeps only the accepted prefix;
+        /// this rolls the cache back to that prefix.  Only valid on
+        /// architectures where speculativeSupported() is true (position-indexed
+        /// full-attention caches): stale rows past `newPos` are never read
+        /// (attention reads only `pos + seqLen`) and are overwritten before
+        /// use.  Needs the CPU cache and the CUDA engine position (when the
+        /// GPU owns the session) to be rewound together.
+        void truncateKVCache(size_t newPos);
+
+        /// @brief True when speculative decoding is safe on the active path.
+        ///
+        /// Full-attention architectures (qwen2, gemma4) whose cache is purely
+        /// position-indexed.  Hybrid linear-attention models (qwen35,
+        /// qwen35moe, qwen4exp: Gated-Delta-Net + conv recurrent state) are
+        /// refused until a recurrent-state snapshot is wired, because a
+        /// rejected draft cannot be undone by moving a position.  Also false
+        /// when the CUDA dense path fell back to a one-row logits scratch
+        /// (computeAllLogits over a batch could not fill every row).
+        bool speculativeSupported() const;
+
+        /// @brief True when the CUDA dense engine's logits scratch holds a
+        /// single row only (VRAM pressure); a multi-row all-logits forward
+        /// then cannot populate rows 0..seqLen-2.
+        bool gpuLogitsCapOneRow() const;
+
+        /// @brief Rewind the CUDA engine's KV write position.
+        void gpuTruncateKV(size_t newPos);
+
         /// @brief gemma4 resident GPU decode: empty when the device path is
         /// unavailable, the caller then runs the CPU loop.
         tinycoder::Array<float> forwardGemma4Gpu(const std::vector<int32_t> &tokens,

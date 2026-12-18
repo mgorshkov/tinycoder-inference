@@ -16,11 +16,11 @@ with the old and new path in the same binary.
 
 | Model | File size | GPU mode TinyCoder | **TinyCoder pp512** | **TinyCoder tg128** | Baseline engine | **Baseline pp512** | **Baseline tg128** |
 |---|---|---|---|---|---|---|---|
-| [Qwen2.5-Coder-1.5B `q2_k`](https://huggingface.co/unsloth/Qwen2.5-Coder-1.5B-Instruct-GGUF/resolve/main/Qwen2.5-Coder-1.5B-Instruct-Q2_K.gguf) | 0.7 GB | full offload | **12,268.2 tok/s** | **348.10 tok/s** | llama.cpp | 7,708.6 tok/s | 321.5 tok/s |
-| [Qwen2.5-Coder-1.5B `iq3_xxs`](https://huggingface.co/ggml-org/Qwen2.5-Coder-1.5B-IQ3_XXS-GGUF/resolve/main/qwen2.5-coder-1.5b-iq3_xxs-imat.gguf) | 0.9 GB | full offload | **12,360.5 tok/s** | **289.80 tok/s** | llama.cpp | 10,007.0 tok/s | 262.2 tok/s |
+| [Qwen2.5-Coder-1.5B `q2_k`](https://huggingface.co/unsloth/Qwen2.5-Coder-1.5B-Instruct-GGUF/resolve/main/Qwen2.5-Coder-1.5B-Instruct-Q2_K.gguf) | 0.7 GB | full offload | **12,379.6 tok/s** | **793.95 tok/s** | llama.cpp | 7,708.6 tok/s | 321.5 tok/s |
+| [Qwen2.5-Coder-1.5B `iq3_xxs`](https://huggingface.co/ggml-org/Qwen2.5-Coder-1.5B-IQ3_XXS-GGUF/resolve/main/qwen2.5-coder-1.5b-iq3_xxs-imat.gguf) | 0.9 GB | full offload | **12,466.1 tok/s** | **778.45 tok/s** | llama.cpp | 10,007.0 tok/s | 262.2 tok/s |
 | [Qwen3.5-4B `Q4_K_M`](https://huggingface.co/LocalScribe/Qwen3.5-4B-Q4_K_M.gguf/resolve/main/Qwen3.5-4B-Q4_K_M.gguf) | 2.6 GB | full offload | **4,218.9 tok/s** | **135.50 tok/s** | llama.cpp | 4,123.2 tok/s | 133.6 tok/s |
-| [Qwen2.5-Coder-7B `iq2_s`](https://huggingface.co/ThomasBaruzier/Qwen2.5-Coder-7B-Instruct-GGUF/resolve/main/Qwen2.5-Coder-7B-Instruct-IQ2_S.gguf) | 2.4 GB | full offload | **2,748.5 tok/s** | 89.10 tok/s | llama.cpp | 2,482.0 tok/s | **96.5 tok/s** |
-| [Qwen2.5-Coder-7B `iq3_xxs`](https://huggingface.co/ThomasBaruzier/Qwen2.5-Coder-7B-Instruct-GGUF/resolve/main/Qwen2.5-Coder-7B-Instruct-IQ3_XXS.gguf) | 2.9 GB | full offload | **3,076.9 tok/s** | 95.20 tok/s | llama.cpp | 2,938.0 tok/s | **97.4 tok/s** |
+| [Qwen2.5-Coder-7B `iq2_s`](https://huggingface.co/ThomasBaruzier/Qwen2.5-Coder-7B-Instruct-GGUF/resolve/main/Qwen2.5-Coder-7B-Instruct-IQ2_S.gguf) | 2.4 GB | full offload | **2,747.6 tok/s** | **209.38 tok/s** | llama.cpp | 2,482.0 tok/s | 96.5 tok/s |
+| [Qwen2.5-Coder-7B `iq3_xxs`](https://huggingface.co/ThomasBaruzier/Qwen2.5-Coder-7B-Instruct-GGUF/resolve/main/Qwen2.5-Coder-7B-Instruct-IQ3_XXS.gguf) | 2.9 GB | full offload | **3,206.5 tok/s** | **101.23 tok/s** | llama.cpp | 2,938.0 tok/s | 97.4 tok/s |
 | [Ternary-Bonsai-2-27B `pq2_0` (Prism)](https://huggingface.co/prism-ml/Ternary-Bonsai-2-27B-gguf/resolve/main/Ternary-Bonsai-2-27B-PQ2_0.gguf) | 6.7 GB | full offload | 879.7 tok/s | **54.30 tok/s** | PrismML llama.cpp (fork) | **880.7 tok/s** | 50.56 tok/s |
 | [Ternary-Bonsai-2-27B `ptq1_0` (Prism)](https://huggingface.co/prism-ml/Ternary-Bonsai-2-27B-gguf/resolve/main/Ternary-Bonsai-2-27B-PTQ1_0.gguf) | 5.5 GB | full offload | **881.9 tok/s** | 54.40 tok/s | PrismML llama.cpp (fork) | 859.2 tok/s | **65.02 tok/s** |
 | [Ornith-1.5-9B `q4_k_m`](https://huggingface.co/bartowski/Ornith-1.5-9B-GGUF/resolve/main/Ornith-1.5-9B-Q4_K_M.gguf) | 5.9 GB | full offload | 2,587.7 tok/s | **85.80 tok/s** | llama.cpp | **2,652.0 tok/s** | 84.2 tok/s |
@@ -113,49 +113,6 @@ three pairs, spread (max - min)/2. The 27B EXL3 TinyCoder cells are three serial
 default path (pp512 737.2 +/- 2.2, tg128 37.85 +/- 0.05); the decode default is now the int8
 DP4A GEMV (`TINYCODER_EXL3_INT8=2`), which is not bit-identical to the fp32 GEMV that
 `TINYCODER_EXL3_INT8=0` still selects. The exllamav3 column was not re-run in that session.
-
-The Ornith-1.5-35B-A3B row describes **one configuration only**: the hybrid mode in which
-the routed expert FFNs are split per layer between the CPU (streaming the checkpoint's native
-**Q8_0** bytes from system RAM) and the GPU (a pinned, per-layer staged slice), and both columns
-use the same expert-offload mode (`-ncmoe 99` on the llama.cpp side).
-Neither side requantises: native Q8_0 expert blobs run CPU FFNs by default (the
-device LRU cache does not support the 3.34 MB Q8_0 slot; it remains the default for
-K-quant experts). The CPU path is llama.cpp-shaped: a Q8_0 GEMV with one
-accumulator per (row, token), a 4-row x 2-token tile, F16C scales, and one fused
-dispatch per matrix for the whole layer (work-stealing over the expert-group x
-row-tile axis for prefill; a static split for decode). It is not a statement about the model on a fully
-GPU-resident path, and it must not be compared against one; at 34.4 GB the model
-does not fit on this card, so no fully resident number exists for it here.
-
-The row is the **staged split**, which is the default: each layer's first 68% of experts are
-mirrored into pinned host memory at load, copied per layer over PCIe on a second stream, and
-multiplied by the int8 tensor-core GEMM, while the CPU streams the remaining 32% of that layer's
-experts from RAM at the same time. The two channels run concurrently, so the row is 141.2 tok/s
-instead of the 126.3 tok/s the CPU-only path gives on the same tree (decode is unaffected, because
-the split is prefill-only: the shared arena holds the layer most recently staged). The fraction is a
-measured optimum, not a tuned constant: 0.50 gives 115.1, 0.65 gives 140.5, 0.68 gives 141.2, 0.80
-gives 136.2, 1.00 gives 113.2. It costs about 23 GB of pinned host RAM and 1.1 GB of VRAM, so a host-RAM guard declines it (falling back to the 126.3 tok/s CPU path) when that memory is not available;
-`TINYCODER_MOE_STAGE=0` disables it and `TINYCODER_MOE_STAGE=<f>` sets another fraction.
-
-## NVIDIA-Nemotron-3.5-Bolt-E4B (gemma4): the row's caveats
-
-The Nemotron row is the first in this table whose **tg128 is measured at a 512-token
-context** while its baseline column is llama-bench's own `-n 128` case, which runs at a
-short context: llama.cpp's 108.35 never pays for a 512-position attention scan, ours does.
-At a 16-token context this engine also measures ~94 tok/s, so the two conventions happen
-to agree here; the honest statement is "87% of the baseline on decode either way".
-
-Prefill is 53.6% of the baseline, and it is **not** a tuning gap: `int8Gemm` measures
-25-34 TFLOPS on these exact shapes in isolation
-(`Gemma4GpuTest.Int8GemmThroughputOnPrefillShapes`) against llama.cpp's ~44 TFLOPS
-effective, so closing it needs a better int8 GEMM kernel. Decode's remaining 13% is the
-same problem smaller: the projections with few rows (attnO 2560x2048 at 172 GB/s, q/k/v
-at 146, ffn_down at 313) under-fill the card because `int8Gemv`'s grid is rows-based, and
-a split-k GEMV is required. Both are tracked in
-[`docs/specs/2026-12-04-gigachat-nemotron-status.md`](../../docs/specs/2026-12-04-gigachat-nemotron-status.md).
-
-The checkpoint's CPU path, for reference (this box, `TINYCODER_GPU=0`, canonical
-protocol): pp512 3.9 / tg128 3.98 tok/s.
 
 ## How the exllamav3 EXL3 baseline was measured
 

@@ -599,6 +599,108 @@ TEST_F(ModelTest, GenerateTokens) {
 }
 
 // ---------------------------------------------------------------------------
+// Test: KV cache truncation rolls the state back to an accepted prefix
+// (the rollback the speculative-decoding verification pass relies on)
+// ---------------------------------------------------------------------------
+
+TEST_F(ModelTest, TruncateKVCacheRollsBackToPrefix) {
+    auto &m = *SharedTestEnv::model;
+    if (!m.speculativeSupported()) {
+        GTEST_SKIP() << "KV rollback is not safe on this architecture";
+    }
+    const auto toks = m.tokenizer().encode("The quick brown fox jumps over the lazy dog.");
+    ASSERT_GE(toks.size(), 4u);
+    const std::vector<int32_t> prefix(toks.begin(), toks.begin() + 2);
+    const int32_t a = toks[2];
+    const int32_t b = toks[3];
+    const auto vocab = static_cast<size_t>(SharedTestEnv::config.vocabSize);
+    auto argmaxOf = [&](const tinycoder::Array<float> &logits) -> int32_t {
+        const float *row = logits.size() > vocab
+                                   ? logits.data() + (logits.size() - vocab)
+                                   : logits.data();
+        int32_t best = 0;
+        float bestVal = row[0];
+        for (size_t i = 1; i < vocab; ++i) {
+            if (row[i] > bestVal) {
+                bestVal = row[i];
+                best = static_cast<int32_t>(i);
+            }
+        }
+        return best;
+    };
+
+    m.clearKVCache();
+    (void) m.forward(prefix, false);
+    ASSERT_EQ(m.kvCacheSize(), prefix.size());
+    auto logitsA = m.forward({a}, false);
+    ASSERT_GE(logitsA.size(), 1u);
+    // Truncating back to the prefix removes token `a` from the cache.
+    m.truncateKVCache(prefix.size());
+    EXPECT_EQ(m.kvCacheSize(), prefix.size());
+    // A larger position is refused (no-op).
+    m.truncateKVCache(prefix.size() + 7);
+    EXPECT_EQ(m.kvCacheSize(), prefix.size());
+    auto logitsB = m.forward({b}, false);
+    ASSERT_GE(logitsB.size(), 1u);
+
+    // Clean reference: fresh cache -> same prefix -> b.
+    m.clearKVCache();
+    (void) m.forward(prefix, false);
+    auto logitsBClean = m.forward({b}, false);
+    ASSERT_GE(logitsBClean.size(), 1u);
+    EXPECT_EQ(argmaxOf(logitsB), argmaxOf(logitsBClean))
+            << "truncateKVCache left stale state in the prefix";
+    m.clearKVCache();
+}
+
+// ---------------------------------------------------------------------------
+// Test: speculative decoding keeps greedy output token-identical
+// ---------------------------------------------------------------------------
+
+TEST_F(ModelTest, SpeculativeGenerateGreedyParity) {
+    auto &m = *SharedTestEnv::model;
+    if (!m.speculativeSupported()) {
+        GTEST_SKIP() << "Speculative decoding is not active on this model/path";
+    }
+    // Repetitive text so the N-gram drafter finds suffix matches during
+    // generation and the verification path actually runs.
+    const std::string prompt =
+            "def add(a, b):\n    return a + b\n\n"
+            "def add(a, b):\n    return a + b\n\n"
+            "def add(a, b):\n    return a + b\n\n";
+    InferenceParams params;
+    params.maxTokens = 24;
+    params.temperature = 0.0f;// greedy (engine clamps to a near-one-hot softmax)
+    params.topP = 1.0f;
+    params.topK = 0;
+    params.repeatPenalty = 1.0f;
+    params.seed = 42;
+
+    const char *oldEnv = std::getenv("TINYCODER_SPEC");
+    const std::string saved = oldEnv != nullptr ? std::string(oldEnv) : std::string();
+    auto run = [&]() {
+        return m.generate(prompt, params,
+                          [](int32_t, const std::string &) { return true; });
+    };
+
+    ::setenv("TINYCODER_SPEC", "0", 1);
+    const auto plain = run();
+    ::setenv("TINYCODER_SPEC", "1", 1);
+    const auto spec = run();
+    if (saved.empty()) {
+        ::unsetenv("TINYCODER_SPEC");
+    } else {
+        ::setenv("TINYCODER_SPEC", saved.c_str(), 1);
+    }
+
+    ASSERT_GT(plain.size(), 1u);
+    EXPECT_EQ(spec.size(), plain.size());
+    EXPECT_EQ(spec, plain)
+            << "speculative decoding changed the greedy token sequence";
+    m.clearKVCache();
+}
+
+// ---------------------------------------------------------------------------
 // Test: Sample question answering (parameterized)
 // ---------------------------------------------------------------------------
 

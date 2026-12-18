@@ -38,6 +38,14 @@
 
 namespace tinycoder::gpu {
 
+    /// @brief Maximum batch (tokens) the split-KV attention partials are
+    /// sized for.  Decode uses 1 row; a speculative verification batch (the
+    /// dense qwen2 path) can use up to this many rows so the same tiled
+    /// split-KV kernel serves it instead of the serial warp attention (which
+    /// measured ~0.23 ms/layer at a 512-token context for 2 tokens — the
+    /// verification batch must not pay that O(context) serial scan per token).
+    inline constexpr uint32_t kAttnSplitMaxSeq = 16u;
+
     /// @brief One quantized weight matrix uploaded to the device.
     //
     // There are NO persistent FP16 twins anymore: the cuBLAS tensor-core
@@ -265,6 +273,18 @@ namespace tinycoder::gpu {
 
         /// @brief Zero the GPU KV cache and reset the cache position.
         void clearKVCache();
+
+        /// @brief Rewind the device KV write position (speculative decoding
+        /// rollback: the verification forward advanced it past the rejected
+        /// draft tokens).  Only lowers the position; a larger value is ignored.
+        void truncateKV(size_t newPos) {
+            if (newPos <= kvPos_) kvPos_ = newPos;
+        }
+
+        /// @brief True when the logits scratch holds ONE row only (VRAM pressure
+        /// fallback): computeAllLogits over a multi-token batch then leaves
+        /// rows 0..seqLen-2 unwritten.
+        bool logitsCapOneRow() const { return logitsCapOneRow_; }
 
         /// @brief True when the last forward was refused for lack of window.
         bool contextFull() const { return contextFull_; }

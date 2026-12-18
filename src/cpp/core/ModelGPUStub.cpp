@@ -65,6 +65,10 @@ namespace tinycoder {
 
     void Model::gpuClearKV() {}
 
+    void Model::gpuTruncateKV(size_t newPos) { (void) newPos; }
+
+    bool Model::gpuLogitsCapOneRow() const { return false; }
+
     uint32_t Model::gpuNGpuLayers() const { return 0; }
 
     bool Model::gpuPathActive() const { return false; }

@@ -38,6 +38,7 @@ set(TINYCODER_TEST_SOURCES
     GPUCpuCompareTest.cpp
     Int8PackParityTest.cpp
     ArchPolicyTest.cpp
+    SpeculativeDecodeTest.cpp
     SharedTestEnv.cpp
 )
 if(ENABLE_CUDA)

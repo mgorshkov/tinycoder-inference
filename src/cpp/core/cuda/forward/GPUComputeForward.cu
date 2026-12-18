@@ -78,6 +78,49 @@ namespace tinycoder::gpu {
                                  : (hasTwin ? "fp16 twin"
                                             : "fp16 streaming dequant"));
         }
+
+        // ---- Small-batch (speculative verification) decode path ----
+        // For 2 <= seqLen <= 8 the batched per-token int8 GEMV (int8Gemv in
+        // GemmDispatch.cu) runs its DP4A kernels with the weight rows read ONCE
+        // for the whole batch and the quantized bytes read directly (no fp16
+        // twin, no streaming dequant).  That is what makes a verification
+        // forward cheap next to per-token decode:
+        //   * On a 7B iq3_xxs checkpoint the twin set does not fit (68 of 196
+        //     matrices get one), so the prefill path streamed a dequant per
+        //     matrix per call — measured a 7-token verification at ~63 ms
+        //     against ~10.5 ms per decode token, i.e. speculation regressed 5%
+        //     on that row.
+        //   * The all-logits LM head loop re-read the whole LM head seqLen
+        //     times (7 x 182 MB on the 1.5B); one batched GEMV reads it once.
+        // Only used when the shape is exactly divisible by the type's block
+        // size (int8Gemv's kernels index blocks_per_row = cols / qk) and the
+        // type is one int8Gemv implements.  The 0.5B model (hidden 896) is
+        // not a multiple of 256 and simply keeps the prefill path.
+        constexpr uint32_t kSmallBatchSeqMax = 8u;
+
+        bool int8GemvShapeOk(uint32_t type, uint32_t cols) {
+            const bool q6kOff = [] {
+                const char *e = std::getenv("TINYCODER_INT8_Q6K");
+                return e != nullptr && e[0] == '0';
+            }();
+            switch (type) {
+                case kTypeQ8_0:
+                    return (cols & 31u) == 0u;
+                case kTypeQ2K:
+                case kTypeQ3K:
+                case kTypeQ4K:
+                case kTypeQ5K:
+                case kTypeQ6K:
+                    return !(type == kTypeQ6K && q6kOff) && (cols & 255u) == 0u;
+                case kTypeIQ2S:
+                case kTypeIQ2XS:
+                case kTypeIQ3S:
+                case kTypeIQ3_XXS:
+                    return (cols & 255u) == 0u;
+                default:
+                    return false;
+            }
+        }
     }// namespace
     bool GPUModel::forward(const std::vector<int32_t> &tokens, bool computeAllLogits,
                            float *logitsOut, std::string &errMsg) {
@@ -123,6 +166,15 @@ namespace tinycoder::gpu {
         cudaStreamSynchronize(g_stream);
 
         uint32_t pos = static_cast<uint32_t>(kvPos_);
+        // Speculative verification batch (2..8 rows) uses the batched DP4A
+        // GEMV instead of the fp16/cuBLAS prefill path; see int8GemvShapeOk.
+        static const bool smallBatchGemvEnv = [] {
+            const char *e = std::getenv("TINYCODER_SMALLBATCH_GEMV");
+            return e == nullptr || e[0] != '0';
+        }();
+        const bool smallBatchGemv = smallBatchGemvEnv && seqLen >= 2 &&
+                                    seqLen <= kSmallBatchSeqMax &&
+                                    int8GemmAvailable();
 
         // ---- CUDA-graph decode fast path ----
         // When the graph is compiled, seqLen==1 decode (greedy) replays it:
@@ -437,6 +489,25 @@ namespace tinycoder::gpu {
                                 w.attnV.rows, w.attnV.cols, w.attnV.rowBytes,
                                 w.attnV.blocksPerRow, q8k_, q8kBytes_);
                 }
+            } else if (smallBatchGemv &&
+                       int8GemvShapeOk(w.attnQ.type, w.attnQ.cols) &&
+                       int8GemvShapeOk(w.attnK.type, w.attnK.cols) &&
+                       int8GemvShapeOk(w.attnV.type, w.attnV.cols)) {
+                // Small verification batch: weight rows are read ONCE for all
+                // seqLen rows, straight from the quantized blocks (no fp16
+                // twin, no streaming dequant).  Rows are laid out [seqLen][rows].
+                if (!int8Gemv(static_cast<int>(w.attnQ.type), w.attnQ.q, s.norm,
+                              s.q, seqLen, w.attnQ.rows, w.attnQ.cols,
+                              reinterpret_cast<void *>(g_stream)) ||
+                    !int8Gemv(static_cast<int>(w.attnK.type), w.attnK.q, s.norm,
+                              s.k, seqLen, w.attnK.rows, w.attnK.cols,
+                              reinterpret_cast<void *>(g_stream)) ||
+                    !int8Gemv(static_cast<int>(w.attnV.type), w.attnV.q, s.norm,
+                              s.v, seqLen, w.attnV.rows, w.attnV.cols,
+                              reinterpret_cast<void *>(g_stream))) {
+                    errMsg = "small-batch QKV gemv failed";
+                    return false;
+                }
             } else {
                 // cuBLAS fp16 GEMM (batch): cublasGemmEx tensor-op requires BOTH
                 // A and B in fp16 (fp32 x fp16 returns CUBLAS_STATUS_NOT_SUPPORTED),
@@ -576,13 +647,19 @@ namespace tinycoder::gpu {
                     scratch_.attnKV16 != nullptr &&
                     seqLen <= scratch_.attnGemmCap && (nKV > 0) &&
                     (nHeads % nKV == 0);
-            // Split-KV decode attention: batch==1 dense decode only.  The
-            // one-warp-per-head kernel leaves 56/68 SMs idle and costs a hard
-            // O(cachePos) wall; the split kernel tiles the KV range so every SM
-            // stays busy.  TINYCODER_ATTN_SPLIT=0 restores the eager kernel.
+            // Split-KV attention: dense qwen2 decode AND small verification
+            // batches.  The one-warp-per-head kernel leaves 56/68 SMs idle and
+            // costs a hard O(cachePos) wall; the split kernel tiles the KV
+            // range so every SM stays busy.  Up to kAttnSplitMaxSeq rows
+            // (speculative decoding's verification forward) are covered by the
+            // partials allocated in GPUComputeUpload.cu; a longer batch takes
+            // the serial warp kernel (correct, just slower).  CUDA-graph
+            // capture only ever records seqLen == 1.  TINYCODER_ATTN_SPLIT=0
+            // restores the eager kernel.
             const char *asEnv = std::getenv("TINYCODER_ATTN_SPLIT");
             const bool splitAttn =
-                    (seqLen == 1) && (geom_.architecture == 0) &&
+                    seqLen >= 1 && seqLen <= kAttnSplitMaxSeq &&
+                    (geom_.architecture == 0) &&
                     (asEnv == nullptr || asEnv[0] == '\0' || asEnv[0] != '0') &&
                     attnPartialAcc_ != nullptr && attnChunks_ > 1;
             // Producer Q8_1 fold (2026-10-10, plan section 9.26 lever 1): the
@@ -808,6 +885,15 @@ namespace tinycoder::gpu {
                     launchQGemv(w.attnO.type, w.attnO.q, s.attnOut, s.attnProj,
                                 w.attnO.rows, w.attnO.cols, w.attnO.rowBytes,
                                 w.attnO.blocksPerRow, q8k_, q8kBytes_);
+                }
+            } else if (smallBatchGemv &&
+                       int8GemvShapeOk(w.attnO.type, w.attnO.cols)) {
+                if (!int8Gemv(static_cast<int>(w.attnO.type), w.attnO.q,
+                              s.attnOut, s.attnProj, seqLen, w.attnO.rows,
+                              w.attnO.cols,
+                              reinterpret_cast<void *>(g_stream))) {
+                    errMsg = "small-batch attnO gemv failed";
+                    return false;
                 }
             } else {
                 // int8 tensor-core route for attnO (3,584 x 3,584).
@@ -1045,6 +1131,25 @@ namespace tinycoder::gpu {
                                     w.ffnUp.rowBytes, w.ffnUp.blocksPerRow, q8k_,
                                     q8kBytes_);
                     }
+                } else if (smallBatchGemv &&
+                           int8GemvShapeOk(w.ffnGate.type, w.ffnGate.cols) &&
+                           int8GemvShapeOk(w.ffnUp.type, w.ffnUp.cols)) {
+                    // Small verification batch: one batched DP4A GEMV per
+                    // matrix reads its quantized weight rows once for every
+                    // token in the batch (the prefill path would read fp16
+                    // twins or stream a dequant per matrix, and on a 7B
+                    // checkpoint the twin budget runs out mid-model).
+                    if (!int8Gemv(static_cast<int>(w.ffnGate.type),
+                                  w.ffnGate.q, s.norm, s.gate, seqLen,
+                                  w.ffnGate.rows, w.ffnGate.cols,
+                                  reinterpret_cast<void *>(g_stream)) ||
+                        !int8Gemv(static_cast<int>(w.ffnUp.type), w.ffnUp.q,
+                                  s.norm, s.up, seqLen, w.ffnUp.rows,
+                                  w.ffnUp.cols,
+                                  reinterpret_cast<void *>(g_stream))) {
+                        errMsg = "small-batch FFN gate/up gemv failed";
+                        return false;
+                    }
                 } else {
                     // IQ/K-quant prefill through int8 tensor cores: the FFN
                     // gate/up matrices are the largest in the model (18,944 x
@@ -1197,6 +1302,15 @@ namespace tinycoder::gpu {
                                     w.ffnDown.rows, w.ffnDown.cols,
                                     w.ffnDown.rowBytes, w.ffnDown.blocksPerRow,
                                     q8k_, q8kBytes_);
+                    }
+                } else if (smallBatchGemv &&
+                           int8GemvShapeOk(w.ffnDown.type, w.ffnDown.cols)) {
+                    if (!int8Gemv(static_cast<int>(w.ffnDown.type),
+                                  w.ffnDown.q, s.gate, s.ffnOut, seqLen,
+                                  w.ffnDown.rows, w.ffnDown.cols,
+                                  reinterpret_cast<void *>(g_stream))) {
+                        errMsg = "small-batch FFN down gemv failed";
+                        return false;
                     }
                 } else {
                     // Same int8 tensor-core route for the down projection
@@ -1451,10 +1565,21 @@ namespace tinycoder::gpu {
         // and skip the host D2H during capture (replay copies them out).
         // logitsCapOneRow_: ONE-row logits scratch -> last token only.
         if (computeAllLogits && !logitsCapOneRow_) {
-            for (uint32_t si = 0; si < seqLen; ++si) {
-                launchQGemv(lmType, lmQ, s.hidden + si * H,
-                            s.logits + si * geom_.vocabSize, geom_.vocabSize, H,
-                            lmRowBytes, blocksPerRow, q8k_, q8kBytes_);
+            // Verification batch: one batched GEMV reads the LM head once for
+            // all rows; the row-by-row loop reads it seqLen times (7 x 182 MB
+            // on the 1.5B, 7 x 357 MB on the 7B).
+            bool lmBatchDone = false;
+            if (smallBatchGemv && int8GemvShapeOk(lmType, H)) {
+                lmBatchDone = int8Gemv(static_cast<int>(lmType), lmQ, s.hidden,
+                                       s.logits, seqLen, geom_.vocabSize, H,
+                                       reinterpret_cast<void *>(g_stream));
+            }
+            if (!lmBatchDone) {
+                for (uint32_t si = 0; si < seqLen; ++si) {
+                    launchQGemv(lmType, lmQ, s.hidden + si * H,
+                                s.logits + si * geom_.vocabSize, geom_.vocabSize,
+                                H, lmRowBytes, blocksPerRow, q8k_, q8kBytes_);
+                }
             }
         } else {
             uint32_t si = seqLen - 1;

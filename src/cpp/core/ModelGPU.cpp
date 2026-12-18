@@ -1675,6 +1675,20 @@ namespace tinycoder {
             if (uploaded_) gpu_.clearKVCache();
         }
 
+        // Speculative decoding rollback: the verification forward advanced the
+        // device write position past the rejected drafts; rewind it.
+        void truncateKV(size_t newPos) {
+            std::lock_guard<std::mutex> lk(mtx_);
+            if (uploaded_) gpu_.truncateKV(newPos);
+        }
+
+        // True when the logits scratch is one row only (VRAM pressure); a
+        // multi-token computeAllLogits forward cannot then fill every row.
+        bool logitsCapOneRow() {
+            std::lock_guard<std::mutex> lk(mtx_);
+            return uploaded_ && gpu_.logitsCapOneRow();
+        }
+
         // Public entry for explicit pre-upload (Model::gpuUploadIfEnabled).
         bool uploadIfEnabled(Model &m, std::string &err) {
             std::lock_guard<std::mutex> lk(mtx_);
@@ -1780,6 +1794,17 @@ namespace tinycoder {
         if (gpuState_ && gpuState_->adapter) {
             gpuState_->adapter->clearKVCache();
         }
+    }
+
+    void Model::gpuTruncateKV(size_t newPos) {
+        if (gpuState_ && gpuState_->adapter) {
+            gpuState_->adapter->truncateKV(newPos);
+        }
+    }
+
+    bool Model::gpuLogitsCapOneRow() const {
+        if (!gpuState_ || !gpuState_->adapter) return false;
+        return gpuState_->adapter->logitsCapOneRow();
     }
 
     uint32_t Model::gpuNGpuLayers() const {

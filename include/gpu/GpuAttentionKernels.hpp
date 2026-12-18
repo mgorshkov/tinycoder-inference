@@ -1240,7 +1240,10 @@ void launchDecodeAttentionSplit(const float *q, const void *kvK,
     // Device-position graph capture keeps the fixed shape.
     uint32_t activeChunks = numChunks;
     if (!devicePos && chunkSize != 0) {
-        const uint32_t need = (pos + 1u + chunkSize - 1u) / chunkSize;
+        // The longest row in the batch is the last one: its causal bound is
+        // pos + seqLen - 1, so pos + seqLen rows are live (seqLen == 1 decode
+        // reduces to pos + 1, unchanged).
+        const uint32_t need = (pos + seqLen + chunkSize - 1u) / chunkSize;
         activeChunks = numChunks < need ? numChunks : need;
         if (activeChunks == 0) activeChunks = 1;
     }

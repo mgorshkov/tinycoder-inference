@@ -47,6 +47,7 @@
 
 #include "Model.hpp"
 #include "ModelConfig.hpp"
+#include "SpeculativeDecode.hpp"
 #include "ThreadPool.hpp"
 #include "gpu/GpuCaps.hpp"
 
@@ -68,6 +69,12 @@ namespace {
         int forceGpu = -1;     // --gpu = 1, --cpu/--no-gpu = 0, unset = -1
         bool printCaps = false;// --print-caps: device + policy, then exit
         double paramsB = 0.0;  // --params-b: model params (billions) for the TFLOPS check
+        // --prompt-text: tokenise this text instead of the deterministic random
+        // prompt (the canonical protocol leaves it empty).  Exists so the
+        // speculative-decoding speedup can be measured on code-like text with
+        // repeated n-grams; with the random prompt the drafter finds no match
+        // and the decode loop is the original single-token path.
+        std::string promptText;
         // --active-b: bytes (GB) streamed per token.  For an MoE, only the routed
         // experts are read, so the checkpoint size overstates decode traffic by the
         // expert ratio and the bandwidth ceiling then reads as "IMPOSSIBLE" on a
@@ -256,24 +263,122 @@ namespace {
                                 timesTok[0] != '0';
         std::vector<double> tokenMs;
         if (tokenTimes) tokenMs.reserve(static_cast<size_t>(nGen));
-        if (dump) std::fprintf(stderr, "[tokens]");
-        int32_t gen = 0;
-        for (int32_t i = 0; i < nGen; ++i) {
-            if (dump) std::fprintf(stderr, " %d", tok);
-            const double tTok0 = tokenTimes ? nowMs() : 0.0;
-            logits = model.forward({tok}, false);
-            tok = argmaxTop(logits.data(), vocabSize);
-            if (const char *ac = std::getenv("TINYCODER_ARGMAX_CHECK");
-                ac != nullptr && ac[0] != '0') {
-                const int32_t ref = argmaxScalar(logits.data(), vocabSize);
-                if (ref != tok)
-                    std::fprintf(stderr,
-                                 "[argmax] MISMATCH simd=%d scalar=%d\n", tok, ref);
-            }
-            ++gen;
-            if (tokenTimes) tokenMs.push_back(nowMs() - tTok0);
+        std::vector<int32_t> dumped;
+        if (dump) dumped.push_back(tok);
+        const bool specDbg = std::getenv("TINYCODER_SPEC_DBG") != nullptr;
+        // ---- Speculative decode (greedy) ----
+        // The pending token `tok` is already generated and not yet fed.  A
+        // suffix-lookup draft proposes K following tokens; ONE multi-token
+        // forward over [tok, draft...] with computeAllLogits=true yields the
+        // logits row after tok (verify draft[0]) ... and a final row (bonus
+        // token when every draft was accepted).  Rejected drafts are rolled
+        // back from the KV cache with Model::truncateKVCache.
+        const tinycoder::spec::DraftConfig specCfg =
+                tinycoder::spec::draftConfigFromEnv();
+        bool specOn = specCfg.enabled && model.speculativeSupported();
+        std::vector<int32_t> specHistory;
+        if (specOn) {
+            specHistory.reserve(prompt.size() + static_cast<size_t>(nGen) + 1);
+            specHistory.insert(specHistory.end(), prompt.begin(), prompt.end());
+            specHistory.push_back(tok);
         }
-        if (dump) std::fprintf(stderr, " %d\n", tok);
+        int32_t gen = 0;
+        while (gen < nGen) {
+            std::vector<int32_t> draft;
+            if (specOn) {
+                const int32_t remaining = nGen - gen;
+                const size_t windowRoom =
+                        model.config().maxSeqLen > model.kvCacheSize()
+                                ? model.config().maxSeqLen - model.kvCacheSize()
+                                : 0;
+                uint32_t k = specCfg.maxDraft;
+                if (remaining <= 1) {
+                    k = 0;
+                } else if (static_cast<int32_t>(k) + 1 > remaining) {
+                    k = static_cast<uint32_t>(remaining - 1);
+                }
+                if (static_cast<size_t>(k) + 1 > windowRoom) {
+                    k = windowRoom > 0 ? static_cast<uint32_t>(windowRoom - 1) : 0;
+                }
+                if (k > 0) {
+                    draft = tinycoder::spec::ngramDraft(
+                            specHistory, k, specCfg.minMatch, specCfg.maxMatch);
+                }
+            }
+            if (draft.empty()) {
+                const double tTok0 = tokenTimes ? nowMs() : 0.0;
+                logits = model.forward({tok}, false);
+                tok = argmaxTop(logits.data(), vocabSize);
+                if (const char *ac = std::getenv("TINYCODER_ARGMAX_CHECK");
+                    ac != nullptr && ac[0] != '0') {
+                    const int32_t ref = argmaxScalar(logits.data(), vocabSize);
+                    if (ref != tok)
+                        std::fprintf(stderr,
+                                     "[argmax] MISMATCH simd=%d scalar=%d\n", tok,
+                                     ref);
+                }
+                ++gen;
+                if (specOn) specHistory.push_back(tok);
+                if (dump) dumped.push_back(tok);
+                if (tokenTimes) tokenMs.push_back(nowMs() - tTok0);
+                continue;
+            }
+            const double tStep0 = tokenTimes || specDbg ? nowMs() : 0.0;
+            const double dbgT0 = specDbg ? nowMs() : 0.0;
+            const size_t posBefore = model.kvCacheSize();
+            std::vector<int32_t> verify;
+            verify.reserve(draft.size() + 1);
+            verify.push_back(tok);
+            verify.insert(verify.end(), draft.begin(), draft.end());
+            tinycoder::Array<float> all = model.forward(verify, true);
+            if (all.size() < verify.size() * static_cast<size_t>(vocabSize)) {
+                // Verification refused (window full / GPU fault).  forward()
+                // leaves the position untouched on refusal; disable speculation
+                // and continue with the single-token loop.
+                model.truncateKVCache(posBefore);
+                specOn = false;
+                continue;
+            }
+            const uint32_t K = static_cast<uint32_t>(draft.size());
+            uint32_t acc = 0;
+            while (acc < K &&
+                   argmaxTop(all.data() + static_cast<size_t>(acc) * vocabSize,
+                             vocabSize) == draft[acc]) {
+                ++acc;
+            }
+            int32_t nextTok;
+            if (acc < K) {
+                nextTok = argmaxTop(all.data() + static_cast<size_t>(acc) * vocabSize,
+                                    vocabSize);
+                model.truncateKVCache(posBefore + 1 + acc);
+            } else {
+                nextTok = argmaxTop(all.data() + static_cast<size_t>(K) * vocabSize,
+                                    vocabSize);
+            }
+            const uint32_t produced = acc + 1;
+            if (specDbg) {
+                std::fprintf(stderr, "[spec] K=%u acc=%u produced=%u stepMs=%.2f\n",
+                             K, acc, produced, nowMs() - dbgT0);
+            }
+            for (uint32_t j = 0; j < acc; ++j) {
+                if (dump) dumped.push_back(draft[j]);
+                if (specOn) specHistory.push_back(draft[j]);
+            }
+            if (dump) dumped.push_back(nextTok);
+            if (specOn) specHistory.push_back(nextTok);
+            gen += static_cast<int32_t>(produced);
+            tok = nextTok;
+            if (tokenTimes) {
+                const double stepMs = nowMs() - tStep0;
+                for (uint32_t j = 0; j < produced; ++j)
+                    tokenMs.push_back(stepMs / static_cast<double>(produced));
+            }
+        }
+        if (dump) {
+            std::fprintf(stderr, "[tokens]");
+            for (int32_t t: dumped) std::fprintf(stderr, " %d", t);
+            std::fprintf(stderr, "\n");
+        }
         double tDec1 = nowMs();
         if (tokenTimes) reportTokenTimes(label, tokenMs);
 
@@ -384,6 +489,8 @@ namespace {
                      "                   ceiling; without it only the decode check runs\n"
                      "  --print-caps     print the device, the roof and the dispatch policy\n"
                      "                   as one machine-readable line, then exit\n"
+                     "  --prompt-text T  tokenise T as the prompt (for measuring speculative\n"
+                     "                   decoding on repetitive/code-like text)\n"
                      "  --gpu            use the CUDA offload engine (the default in a CUDA\n"
                      "                   build; overrides TINYCODER_GPU=0)\n"
                      "  --cpu, --no-gpu  force the CPU path (CPU baseline of the same run)\n"
@@ -426,6 +533,8 @@ int main(int argc, char **argv) {
             opt.threads = std::atoi(next().c_str());
         } else if (std::strcmp(argv[i], "--print-caps") == 0) {
             opt.printCaps = true;
+        } else if (std::strcmp(argv[i], "--prompt-text") == 0) {
+            opt.promptText = next();
         } else if (std::strcmp(argv[i], "--params-b") == 0) {
             opt.paramsB = std::atof(next().c_str());
         } else if (std::strcmp(argv[i], "--active-gb") == 0) {
@@ -578,7 +687,17 @@ int main(int argc, char **argv) {
     }
 #endif
 
-    const auto prompt = buildPrompt(opt.nPrompts);
+    std::vector<int32_t> prompt;
+    if (!opt.promptText.empty()) {
+        prompt = model.tokenizer().encode(opt.promptText);
+        if (prompt.empty()) {
+            std::fprintf(stderr, "FATAL: --prompt-text produced no tokens\n");
+            return 2;
+        }
+        opt.nPrompts = static_cast<int32_t>(prompt.size());
+    } else {
+        prompt = buildPrompt(opt.nPrompts);
+    }
     const int32_t vocab = static_cast<int32_t>(model.config().vocabSize);
 
     std::fprintf(stderr,
