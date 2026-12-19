@@ -56,9 +56,9 @@ namespace tinycoder::simd {
     static void q4kBatchImpl(const uint8_t *W_q4k,
                              const tinycoder::Q8KBlock *q8Data, uint32_t seqLen,
                              uint32_t rows, uint32_t cols, float *out) {
-        static constexpr uint32_t BATCH_SIZE = 8;
-        static constexpr uint32_t BLOCK_SIZE = 256;
-        static constexpr uint32_t Q4K_BLOCK_BYTES = 144;
+        constexpr uint32_t BATCH_SIZE = 8;
+        constexpr uint32_t BLOCK_SIZE = 256;
+        constexpr uint32_t Q4K_BLOCK_BYTES = 144;
         uint32_t blocksPerRow = (cols + BLOCK_SIZE - 1) / BLOCK_SIZE;
         uint64_t rowStride = static_cast<uint64_t>(blocksPerRow) * Q4K_BLOCK_BYTES;
 
@@ -328,9 +328,9 @@ namespace tinycoder::simd {
     void matMulVecBatchQ5K_Q8K_AVX2(const uint8_t *W_q5k, const float *X,
                                     uint32_t seqLen, uint32_t rows,
                                     uint32_t cols, float *out) {
-        static constexpr uint32_t BATCH_SIZE = 8;
-        static constexpr uint32_t BLOCK_SIZE = 256;
-        static constexpr uint32_t Q5K_BLOCK_BYTES = 176;
+        constexpr uint32_t BATCH_SIZE = 8;
+        constexpr uint32_t BLOCK_SIZE = 256;
+        constexpr uint32_t Q5K_BLOCK_BYTES = 176;
         uint32_t blocksPerRow = (cols + BLOCK_SIZE - 1) / BLOCK_SIZE;
         uint64_t rowStride = static_cast<uint64_t>(blocksPerRow) * Q5K_BLOCK_BYTES;
 
@@ -476,9 +476,9 @@ namespace tinycoder::simd {
     void matMulVecBatchIQ4XS_Q8K_AVX2(const uint8_t *W_iq4xs, const float *X,
                                       uint32_t seqLen, uint32_t rows,
                                       uint32_t cols, float *out) {
-        static constexpr uint32_t BATCH_SIZE = 8;
-        static constexpr uint32_t BLOCK_SIZE = 256;
-        static constexpr uint32_t IQ4XS_BLOCK_BYTES = 136;
+        constexpr uint32_t BATCH_SIZE = 8;
+        constexpr uint32_t BLOCK_SIZE = 256;
+        constexpr uint32_t IQ4XS_BLOCK_BYTES = 136;
         uint32_t blocksPerRow = (cols + BLOCK_SIZE - 1) / BLOCK_SIZE;
         uint64_t rowStride = static_cast<uint64_t>(blocksPerRow) * IQ4XS_BLOCK_BYTES;
 
@@ -616,9 +616,9 @@ namespace tinycoder::simd {
     void matMulVecBatchIQ4NL_Q8K_AVX2(const uint8_t *W_iq4nl, const float *X,
                                       uint32_t seqLen, uint32_t rows,
                                       uint32_t cols, float *out) {
-        static constexpr uint32_t BATCH_SIZE = 8;
-        static constexpr uint32_t BLOCK_SIZE = 32;
-        static constexpr uint32_t IQ4NL_BLOCK_BYTES = 18;
+        constexpr uint32_t BATCH_SIZE = 8;
+        constexpr uint32_t BLOCK_SIZE = 32;
+        constexpr uint32_t IQ4NL_BLOCK_BYTES = 18;
         uint32_t blocksPerRow = (cols + BLOCK_SIZE - 1) / BLOCK_SIZE;
         uint64_t rowStride = static_cast<uint64_t>(blocksPerRow) * IQ4NL_BLOCK_BYTES;
 
@@ -739,8 +739,8 @@ namespace tinycoder::simd {
                                  uint32_t blocksPerRow,
                                  float *const *outPtr,
                                  const float *const *dRows = nullptr) {
-        static constexpr uint32_t BLOCK_SIZE = 32;
-        static constexpr uint32_t Q8_0_BLOCK_BYTES = 34;
+        constexpr uint32_t BLOCK_SIZE = 32;
+        constexpr uint32_t Q8_0_BLOCK_BYTES = 34;
         __m256 acc[RN][SN];
         const __m256i one16 = _mm256_set1_epi16(1);
 #pragma GCC unroll 2
@@ -810,9 +810,9 @@ namespace tinycoder::simd {
         //   * one vector accumulator per (row, token) across ALL blocks,
         //     hsum once (ggml_vec_dot_q8_0_q8_0's `acc = fmadd(d, q, acc)`).
         //   * activation quantised once per call (phase 1), not per worker.
-        static constexpr uint32_t BLOCK_SIZE = 32;
-        static constexpr uint32_t Q8_0_BLOCK_BYTES = 34;
-        static constexpr uint32_t TILE_ROWS = 4;
+        constexpr uint32_t BLOCK_SIZE = 32;
+        constexpr uint32_t Q8_0_BLOCK_BYTES = 34;
+        constexpr uint32_t TILE_ROWS = 4;
         const uint32_t blocksPerRow = (cols + BLOCK_SIZE - 1) / BLOCK_SIZE;
         const uint64_t rowStride =
                 static_cast<uint64_t>(blocksPerRow) * Q8_0_BLOCK_BYTES;
@@ -936,9 +936,9 @@ namespace tinycoder::simd {
             const uint32_t *groupCount, uint32_t nGroups,
             const uint32_t *memberPair, const uint32_t *memberXRow,
             uint32_t xRows, const float *X, uint32_t cols, float *out) {
-        static constexpr uint32_t BLOCK_SIZE = 32;
-        static constexpr uint32_t Q8_0_BLOCK_BYTES = 34;
-        static constexpr uint32_t TILE_ROWS = 4;
+        constexpr uint32_t BLOCK_SIZE = 32;
+        constexpr uint32_t Q8_0_BLOCK_BYTES = 34;
+        constexpr uint32_t TILE_ROWS = 4;
         const uint32_t blocksPerRow = (cols + BLOCK_SIZE - 1) / BLOCK_SIZE;
         const uint32_t tilesPerExpert =
                 (rowsPerExpert + TILE_ROWS - 1) / TILE_ROWS;
@@ -1144,9 +1144,9 @@ namespace tinycoder::simd {
     void matMulVecBatchQ6K_Q8K_AVX2(const uint8_t *W_q6k, const float *X,
                                     uint32_t seqLen, uint32_t rows,
                                     uint32_t cols, float *out) {
-        static constexpr uint32_t BATCH_SIZE = 2;
-        static constexpr uint32_t BLOCK_SIZE = 256;
-        static constexpr uint32_t Q6K_BLOCK_BYTES = 210;
+        constexpr uint32_t BATCH_SIZE = 2;
+        constexpr uint32_t BLOCK_SIZE = 256;
+        constexpr uint32_t Q6K_BLOCK_BYTES = 210;
         uint32_t blocksPerRow = (cols + BLOCK_SIZE - 1) / BLOCK_SIZE;
         uint64_t rowStride = static_cast<uint64_t>(blocksPerRow) * Q6K_BLOCK_BYTES;
 
@@ -1494,9 +1494,9 @@ namespace tinycoder::simd {
                                             const float *X,
                                             uint32_t seqLen, uint32_t rows,
                                             uint32_t cols, float *out) {
-        static constexpr uint32_t BATCH_SIZE = 8;
-        static constexpr uint32_t BLOCK_SIZE = 256;
-        static constexpr uint32_t COMPACT_BLOCK_BYTES = 84;
+        constexpr uint32_t BATCH_SIZE = 8;
+        constexpr uint32_t BLOCK_SIZE = 256;
+        constexpr uint32_t COMPACT_BLOCK_BYTES = 84;
         uint32_t blocksPerRow = (cols + BLOCK_SIZE - 1) / BLOCK_SIZE;
         uint64_t rowStrideBytes = static_cast<uint64_t>(blocksPerRow) * COMPACT_BLOCK_BYTES;
 
