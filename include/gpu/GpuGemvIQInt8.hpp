@@ -723,7 +723,7 @@ __global__ void kDequantF16(const uint8_t *__restrict__ w,
                 if (col < cols) orow[col] = __float2half(0.0f);
             }
         }
-        static constexpr uint32_t SZ = (TYPE == kTypeQ5_0 || TYPE == kTypeQ8_0 ||
+        constexpr uint32_t SZ = (TYPE == kTypeQ5_0 || TYPE == kTypeQ8_0 ||
                                         TYPE == kTypeIQ4NL)
                                                ? (TYPE == kTypeQ5_0
                                                           ? kQ5_0_BYTES

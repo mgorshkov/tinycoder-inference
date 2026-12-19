@@ -825,8 +825,8 @@ namespace tinycoder {
 
         static std::vector<float> dequantizeQ5_0(const uint8_t *data,
                                                  uint64_t numElements) {
-            static constexpr uint32_t BLOCK_SIZE = 32;
-            static constexpr uint32_t BLOCK_BYTES = 22;// d(2) + qh(4) + ql(16)
+            constexpr uint32_t BLOCK_SIZE = 32;
+            constexpr uint32_t BLOCK_BYTES = 22;// d(2) + qh(4) + ql(16)
             uint64_t numBlocks = (numElements + BLOCK_SIZE - 1) / BLOCK_SIZE;
             std::vector<float> result(numElements);
 
@@ -859,8 +859,8 @@ namespace tinycoder {
 
         static std::vector<float> dequantizeQ5_1(const uint8_t *data,
                                                  uint64_t numElements) {
-            static constexpr uint32_t BLOCK_SIZE = 32;
-            static constexpr uint32_t BLOCK_BYTES = 24;// d(2) + m(2) + qh(4) + ql(16)
+            constexpr uint32_t BLOCK_SIZE = 32;
+            constexpr uint32_t BLOCK_BYTES = 24;// d(2) + m(2) + qh(4) + ql(16)
             uint64_t numBlocks = (numElements + BLOCK_SIZE - 1) / BLOCK_SIZE;
             std::vector<float> result(numElements);
 
@@ -891,8 +891,8 @@ namespace tinycoder {
 
         static std::vector<float> dequantizeQ8_0(const uint8_t *data,
                                                  uint64_t numElements) {
-            static constexpr uint32_t BLOCK_SIZE = 32;
-            static constexpr uint32_t BLOCK_BYTES = 34;// d(2) + qs(32)
+            constexpr uint32_t BLOCK_SIZE = 32;
+            constexpr uint32_t BLOCK_BYTES = 34;// d(2) + qs(32)
             uint64_t numBlocks = (numElements + BLOCK_SIZE - 1) / BLOCK_SIZE;
             std::vector<float> result(numElements);
 
@@ -922,8 +922,8 @@ namespace tinycoder {
 
         static std::vector<float> dequantizeQ8_1(const uint8_t *data,
                                                  uint64_t numElements) {
-            static constexpr uint32_t BLOCK_SIZE = 32;
-            static constexpr uint32_t BLOCK_BYTES = 36;// d(2) + s(2) + qs(32)
+            constexpr uint32_t BLOCK_SIZE = 32;
+            constexpr uint32_t BLOCK_BYTES = 36;// d(2) + s(2) + qs(32)
             uint64_t numBlocks = (numElements + BLOCK_SIZE - 1) / BLOCK_SIZE;
             std::vector<float> result(numElements);
 
@@ -956,8 +956,8 @@ namespace tinycoder {
 
         static std::vector<float> dequantizeQ8_K(const uint8_t *data,
                                                  uint64_t numElements) {
-            static constexpr uint32_t BLOCK_SIZE = 256;
-            static constexpr uint32_t BLOCK_BYTES = 292;// d(4) + qs(256) + bsums(32)
+            constexpr uint32_t BLOCK_SIZE = 256;
+            constexpr uint32_t BLOCK_BYTES = 292;// d(4) + qs(256) + bsums(32)
             uint64_t numBlocks = (numElements + BLOCK_SIZE - 1) / BLOCK_SIZE;
             std::vector<float> result(numElements);
 
@@ -1055,8 +1055,8 @@ namespace tinycoder {
 
         static std::vector<float> dequantizeQ5_K(const uint8_t *data,
                                                  uint64_t numElements) {
-            static constexpr uint32_t BLOCK_SIZE = 256;
-            static constexpr uint32_t BLOCK_BYTES = 176;
+            constexpr uint32_t BLOCK_SIZE = 256;
+            constexpr uint32_t BLOCK_BYTES = 176;
             uint64_t numBlocks = (numElements + BLOCK_SIZE - 1) / BLOCK_SIZE;
             std::vector<float> result(numElements);
 
@@ -1118,8 +1118,8 @@ namespace tinycoder {
 
         static std::vector<float> dequantizeQ4_K(const uint8_t *data,
                                                  uint64_t numElements) {
-            static constexpr uint32_t BLOCK_SIZE = 256;
-            static constexpr uint32_t BLOCK_BYTES = 144;
+            constexpr uint32_t BLOCK_SIZE = 256;
+            constexpr uint32_t BLOCK_BYTES = 144;
             uint64_t numBlocks = (numElements + BLOCK_SIZE - 1) / BLOCK_SIZE;
             std::vector<float> result(numElements);
 
@@ -1168,8 +1168,8 @@ namespace tinycoder {
 
         static std::vector<float> dequantizeQ6_K(const uint8_t *data,
                                                  uint64_t numElements) {
-            static constexpr uint32_t BLOCK_SIZE = 256;
-            static constexpr uint32_t BLOCK_BYTES = 210;
+            constexpr uint32_t BLOCK_SIZE = 256;
+            constexpr uint32_t BLOCK_BYTES = 210;
             uint64_t numBlocks = (numElements + BLOCK_SIZE - 1) / BLOCK_SIZE;
             std::vector<float> result(numElements);
 
@@ -1231,8 +1231,8 @@ namespace tinycoder {
 
         static std::vector<float> dequantizeQ2_K(const uint8_t *data,
                                                  uint64_t numElements) {
-            static constexpr uint32_t BLOCK_SIZE = 256;
-            static constexpr uint32_t BLOCK_BYTES = 84;
+            constexpr uint32_t BLOCK_SIZE = 256;
+            constexpr uint32_t BLOCK_BYTES = 84;
             uint64_t numBlocks = (numElements + BLOCK_SIZE - 1) / BLOCK_SIZE;
             std::vector<float> result(numElements);
             for (uint64_t b = 0; b < numBlocks; ++b) {
@@ -1290,8 +1290,8 @@ namespace tinycoder {
 
         static std::vector<float> dequantizeQ3_K(const uint8_t *data,
                                                  uint64_t numElements) {
-            static constexpr uint32_t BLOCK_SIZE = 256;
-            static constexpr uint32_t BLOCK_BYTES = 110;
+            constexpr uint32_t BLOCK_SIZE = 256;
+            constexpr uint32_t BLOCK_BYTES = 110;
             uint64_t numBlocks = (numElements + BLOCK_SIZE - 1) / BLOCK_SIZE;
             std::vector<float> result(numElements);
             for (uint64_t b = 0; b < numBlocks; ++b) {
@@ -1470,8 +1470,8 @@ namespace tinycoder {
         /// Block layout: d(2) + qs[64] + qh[8] + scales[8] = 82 bytes.
         static std::vector<float> dequantizeIQ2_S(const uint8_t *data,
                                                   uint64_t numElements) {
-            static constexpr uint32_t BLOCK_SIZE = 256;
-            static constexpr uint32_t BLOCK_BYTES = 82;
+            constexpr uint32_t BLOCK_SIZE = 256;
+            constexpr uint32_t BLOCK_BYTES = 82;
             uint64_t numBlocks = (numElements + BLOCK_SIZE - 1) / BLOCK_SIZE;
             std::vector<float> result(numElements);
 
@@ -1514,8 +1514,8 @@ namespace tinycoder {
         /// Block layout: d(2) + qs[64] + scales[8] = 74 bytes.
         static std::vector<float> dequantizeIQ2_XS(const uint8_t *data,
                                                    uint64_t numElements) {
-            static constexpr uint32_t BLOCK_SIZE = 256;
-            static constexpr uint32_t BLOCK_BYTES = 74;
+            constexpr uint32_t BLOCK_SIZE = 256;
+            constexpr uint32_t BLOCK_BYTES = 74;
             uint64_t numBlocks = (numElements + BLOCK_SIZE - 1) / BLOCK_SIZE;
             std::vector<float> result(numElements);
 
@@ -1560,8 +1560,8 @@ namespace tinycoder {
         /// Block layout: d(2) + qs[32 x uint16] = 66 bytes.
         static std::vector<float> dequantizeIQ2_XXS(const uint8_t *data,
                                                     uint64_t numElements) {
-            static constexpr uint32_t BLOCK_SIZE = 256;
-            static constexpr uint32_t BLOCK_BYTES = 66;
+            constexpr uint32_t BLOCK_SIZE = 256;
+            constexpr uint32_t BLOCK_BYTES = 66;
             uint64_t numBlocks = (numElements + BLOCK_SIZE - 1) / BLOCK_SIZE;
             std::vector<float> result(numElements);
 
@@ -1582,8 +1582,8 @@ namespace tinycoder {
         /// Block layout: d(2) + qs[64] + qh[8] + signs[32] + scales[4] = 110 bytes.
         static std::vector<float> dequantizeIQ3_S(const uint8_t *data,
                                                   uint64_t numElements) {
-            static constexpr uint32_t BLOCK_SIZE = 256;
-            static constexpr uint32_t BLOCK_BYTES = 110;
+            constexpr uint32_t BLOCK_SIZE = 256;
+            constexpr uint32_t BLOCK_BYTES = 110;
             uint64_t numBlocks = (numElements + BLOCK_SIZE - 1) / BLOCK_SIZE;
             std::vector<float> result(numElements);
 
@@ -1656,8 +1656,8 @@ namespace tinycoder {
         ///   d * kvalues_iq4nl[nibble]  (table has signed int8 entries).
         static std::vector<float> dequantizeIQ4_NL(const uint8_t *data,
                                                    uint64_t numElements) {
-            static constexpr uint32_t BLOCK_SIZE = 32;
-            static constexpr uint32_t BLOCK_BYTES = 18;
+            constexpr uint32_t BLOCK_SIZE = 32;
+            constexpr uint32_t BLOCK_BYTES = 18;
             uint64_t numBlocks = (numElements + BLOCK_SIZE - 1) / BLOCK_SIZE;
             std::vector<float> result(numElements);
 
@@ -1690,8 +1690,8 @@ namespace tinycoder {
         ///   value[j] = dl * kvalues_iq4nl[nibble]
         static std::vector<float> dequantizeIQ4_XS(const uint8_t *data,
                                                    uint64_t numElements) {
-            static constexpr uint32_t BLOCK_SIZE = 256;
-            static constexpr uint32_t BLOCK_BYTES = 136;
+            constexpr uint32_t BLOCK_SIZE = 256;
+            constexpr uint32_t BLOCK_BYTES = 136;
             uint64_t numBlocks = (numElements + BLOCK_SIZE - 1) / BLOCK_SIZE;
             std::vector<float> result(numElements);
 
@@ -1730,8 +1730,8 @@ namespace tinycoder {
         /// Block layout: d(2) + qs[96] = 98 bytes.
         static std::vector<float> dequantizeIQ3_XXS(const uint8_t *data,
                                                     uint64_t numElements) {
-            static constexpr uint32_t BLOCK_SIZE = 256;
-            static constexpr uint32_t BLOCK_BYTES = 98;
+            constexpr uint32_t BLOCK_SIZE = 256;
+            constexpr uint32_t BLOCK_BYTES = 98;
             uint64_t numBlocks = (numElements + BLOCK_SIZE - 1) / BLOCK_SIZE;
             std::vector<float> result(numElements);
 
@@ -3258,7 +3258,7 @@ namespace tinycoder {
         static void matMulVecFusedQ8K(uint32_t ggmlType, const uint8_t *data,
                                       const float *x, uint32_t rows, uint32_t cols,
                                       float *result) {
-            static constexpr uint32_t MAX_STACK_BLOCKS = 64;
+            constexpr uint32_t MAX_STACK_BLOCKS = 64;
             uint32_t blockSize = ggmlBlockSize(ggmlType);
             uint32_t typeSize = ggmlTypeSize(ggmlType);
             uint32_t blocksPerRow = (cols + blockSize - 1) / blockSize;
@@ -3294,7 +3294,7 @@ namespace tinycoder {
         static void matMulVecBatchQ8K(uint32_t ggmlType, const uint8_t *data,
                                       const float *X, uint32_t seqLen,
                                       uint32_t rows, uint32_t cols, float *out) {
-            static constexpr uint32_t MAX_STACK_BLOCKS = 64;
+            constexpr uint32_t MAX_STACK_BLOCKS = 64;
             uint32_t blockSize = ggmlBlockSize(ggmlType);
             uint32_t typeSize = ggmlTypeSize(ggmlType);
             uint32_t blocksPerRow = (cols + blockSize - 1) / blockSize;
@@ -3747,9 +3747,9 @@ namespace tinycoder {
         /// @return Pre-packed data vector, or empty if numElements is 0
         static std::vector<uint8_t> prepackQ2_K(const uint8_t *data,
                                                 uint64_t numElements) {
-            static constexpr uint32_t BLOCK_SIZE = 256;
-            static constexpr uint32_t BLOCK_BYTES = 84;
-            static constexpr uint32_t PREPACKED_BLOCK_BYTES = 276;
+            constexpr uint32_t BLOCK_SIZE = 256;
+            constexpr uint32_t BLOCK_BYTES = 84;
+            constexpr uint32_t PREPACKED_BLOCK_BYTES = 276;
 
             if (numElements == 0) {
                 return {};
@@ -3832,8 +3832,8 @@ namespace tinycoder {
         static void matMulVecFusedQ2_K_PrePacked(const uint8_t *prepackedData,
                                                  const float *x, uint32_t rows,
                                                  uint32_t cols, float *result) {
-            static constexpr uint32_t BLOCK_SIZE = 256;
-            static constexpr uint32_t PREPACKED_BLOCK_BYTES = 276;
+            constexpr uint32_t BLOCK_SIZE = 256;
+            constexpr uint32_t PREPACKED_BLOCK_BYTES = 276;
 
             uint32_t blocksPerRow = (cols + BLOCK_SIZE - 1) / BLOCK_SIZE;
             uint64_t rowStrideBytes = static_cast<uint64_t>(blocksPerRow) * PREPACKED_BLOCK_BYTES;
@@ -3925,7 +3925,7 @@ namespace tinycoder {
 
         static void quantizeQ8K(const float *x, uint32_t numElements,
                                 Q8KBlock *out) {
-            static constexpr uint32_t BLOCK_SIZE = 256;
+            constexpr uint32_t BLOCK_SIZE = 256;
             uint32_t numBlocks = numElements / BLOCK_SIZE;
 
 #if defined(__AVX2__) && defined(__FMA__)
@@ -4059,8 +4059,8 @@ namespace tinycoder {
         ///                     (numElements/256 blocks × 84 bytes)
         static void quantizeQ2KRow(const float *x, uint32_t numElements,
                                    uint8_t *outQ2K) {
-            static constexpr uint32_t BLOCK_SIZE = 256;
-            static constexpr uint32_t BLOCK_BYTES = 84;
+            constexpr uint32_t BLOCK_SIZE = 256;
+            constexpr uint32_t BLOCK_BYTES = 84;
             const uint32_t numBlocks = numElements / BLOCK_SIZE;
 
             for (uint32_t b = 0; b < numBlocks; ++b) {
@@ -4166,11 +4166,11 @@ namespace tinycoder {
             // batch GEMM kernel for single-token generation because the batch GEMM
             // allocates xCopy/q8 vectors on the heap on every call (slow) and its
             // 8-row register tiling gives no benefit when the matrix is cache-resident.
-            static constexpr uint32_t BLOCK_SIZE = 256;
-            static constexpr uint32_t PREPACKED_BLOCK_BYTES = 276;
+            constexpr uint32_t BLOCK_SIZE = 256;
+            constexpr uint32_t PREPACKED_BLOCK_BYTES = 276;
             // Max Q8_K blocks we can hold on the stack (covers cols up to 16384).
             // Q8KBlock is 292 B, so 64 blocks = ~18 KB of stack.
-            static constexpr uint32_t MAX_STACK_BLOCKS = 64;
+            constexpr uint32_t MAX_STACK_BLOCKS = 64;
 
             uint32_t blocksPerRow = (cols + BLOCK_SIZE - 1) / BLOCK_SIZE;
             uint64_t rowStrideBytes = static_cast<uint64_t>(blocksPerRow) * PREPACKED_BLOCK_BYTES;
@@ -4235,7 +4235,7 @@ namespace tinycoder {
             // Use register-tiled batch GEMM for large matrices (BATCH_SIZE=8 rows).
             // This keeps Q8_K data in registers across all rows in the batch AND
             // across both gate/up matrices, eliminating redundant memory reads.
-            static constexpr uint32_t MIN_ROWS_FOR_BATCH = 64;
+            constexpr uint32_t MIN_ROWS_FOR_BATCH = 64;
 
             if (rows >= MIN_ROWS_FOR_BATCH && cols % 256 == 0) {
                 tinycoder::matMulVecBatchGateUpQ2_K_PrePacked_Q8_SIMD(
@@ -4243,8 +4243,8 @@ namespace tinycoder {
                 return;
             }
 
-            static constexpr uint32_t BLOCK_SIZE = 256;
-            static constexpr uint32_t PREPACKED_BLOCK_BYTES = 276;
+            constexpr uint32_t BLOCK_SIZE = 256;
+            constexpr uint32_t PREPACKED_BLOCK_BYTES = 276;
 
             uint32_t blocksPerRow = (cols + BLOCK_SIZE - 1) / BLOCK_SIZE;
             uint64_t rowStrideBytes = static_cast<uint64_t>(blocksPerRow) * PREPACKED_BLOCK_BYTES;
@@ -4319,7 +4319,7 @@ namespace tinycoder {
             // rows). This keeps Q8_K data in registers across all rows in the
             // batch AND across both gate/up matrices, eliminating redundant
             // memory reads.
-            static constexpr uint32_t MIN_ROWS_FOR_BATCH = 64;
+            constexpr uint32_t MIN_ROWS_FOR_BATCH = 64;
 
             if (rows >= MIN_ROWS_FOR_BATCH && cols % 256 == 0) {
                 tinycoder::matMulVecFusedGateUpQ2_K_Compact_Q8_SIMD(
@@ -4328,8 +4328,8 @@ namespace tinycoder {
                 return;
             }
 
-            static constexpr uint32_t BLOCK_SIZE = 256;
-            static constexpr uint32_t COMPACT_BLOCK_BYTES = 84;
+            constexpr uint32_t BLOCK_SIZE = 256;
+            constexpr uint32_t COMPACT_BLOCK_BYTES = 84;
 
             uint32_t blocksPerRow = (cols + BLOCK_SIZE - 1) / BLOCK_SIZE;
             uint64_t rowStrideBytes =

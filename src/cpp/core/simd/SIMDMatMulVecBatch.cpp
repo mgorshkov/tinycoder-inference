@@ -85,8 +85,8 @@ namespace tinycoder {
                     // Any CPU without the AVX2 kernel gets correct (not zero) output.
                     impl = [](const uint8_t *prepackedData, const float *x,
                               uint32_t rows, uint32_t cols, float *result) {
-                        static constexpr uint32_t BLOCK = 256;
-                        static constexpr uint32_t PREPACKED_BLOCK_BYTES = 276;
+                        constexpr uint32_t BLOCK = 256;
+                        constexpr uint32_t PREPACKED_BLOCK_BYTES = 276;
                         uint32_t blocksPerRow = (cols + BLOCK - 1) / BLOCK;
                         std::vector<float> xCopy(cols +
                                                  (blocksPerRow * BLOCK - cols));
@@ -150,8 +150,8 @@ namespace tinycoder {
                     impl = [](const uint8_t *gatePrepacked, const uint8_t *upPrepacked,
                               const float *x, uint32_t rows, uint32_t cols,
                               float *gateOut, float *upOut) {
-                        static constexpr uint32_t BLOCK = 256;
-                        static constexpr uint32_t PREPACKED_BLOCK_BYTES = 276;
+                        constexpr uint32_t BLOCK = 256;
+                        constexpr uint32_t PREPACKED_BLOCK_BYTES = 276;
                         uint32_t blocksPerRow = (cols + BLOCK - 1) / BLOCK;
                         std::vector<float> xCopy(cols +
                                                  (blocksPerRow * BLOCK - cols));
@@ -226,8 +226,8 @@ namespace tinycoder {
                               const float *X, uint32_t seqLen, uint32_t rows,
                               uint32_t cols, float *gateOut, float *upOut,
                               bool applySwish) {
-                        static constexpr uint32_t BLOCK = 256;
-                        static constexpr uint32_t PREPACKED_BLOCK_BYTES = 276;
+                        constexpr uint32_t BLOCK = 256;
+                        constexpr uint32_t PREPACKED_BLOCK_BYTES = 276;
                         uint32_t blocksPerRow = (cols + BLOCK - 1) / BLOCK;
                         for (uint32_t s = 0; s < seqLen; ++s) {
                             const float *x = X + static_cast<uint64_t>(s) * cols;
@@ -308,8 +308,8 @@ namespace tinycoder {
                     impl = [](const uint8_t *prepackedData, const float *X,
                               uint32_t seqLen, uint32_t rows, uint32_t cols,
                               float *out) {
-                        static constexpr uint32_t BLOCK = 256;
-                        static constexpr uint32_t PREPACKED_BLOCK_BYTES = 276;
+                        constexpr uint32_t BLOCK = 256;
+                        constexpr uint32_t PREPACKED_BLOCK_BYTES = 276;
                         uint32_t blocksPerRow = (cols + BLOCK - 1) / BLOCK;
                         for (uint32_t s = 0; s < seqLen; ++s) {
                             const float *x = X + static_cast<uint64_t>(s) * cols;
@@ -865,8 +865,8 @@ namespace tinycoder {
                               const float *x, uint32_t rows, uint32_t cols,
                               float *gateOut, float *upOut, bool applySwish) {
                         using tinycoder::GGMLDequantize;
-                        static constexpr uint32_t BLOCK = 256;
-                        static constexpr uint32_t B = 84;
+                        constexpr uint32_t BLOCK = 256;
+                        constexpr uint32_t B = 84;
                         uint32_t blocksPerRow = (cols + BLOCK - 1) / BLOCK;
                         uint64_t rowStride = static_cast<uint64_t>(blocksPerRow) * B;
                         auto half = [](uint16_t h) {
@@ -970,8 +970,8 @@ namespace tinycoder {
                               const float *x, uint32_t qRows, uint32_t kRows,
                               uint32_t cols, float *qOut, float *kOut) {
                         using tinycoder::GGMLDequantize;
-                        static constexpr uint32_t BLOCK = 256;
-                        static constexpr uint32_t B = 84;
+                        constexpr uint32_t BLOCK = 256;
+                        constexpr uint32_t B = 84;
                         uint32_t blocksPerRow = (cols + BLOCK - 1) / BLOCK;
                         uint64_t rowStride = static_cast<uint64_t>(blocksPerRow) * B;
                         auto half = [](uint16_t h) {
