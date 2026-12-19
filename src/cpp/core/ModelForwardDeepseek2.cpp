@@ -127,6 +127,7 @@ namespace tinycoder {
         }();
         if (!on) return false;
         const char *e = std::getenv("TINYCODER_DEEPSEEK2_GPU");
+        if (e == nullptr || e[0] == '\0') return false;
         if (e[0] == '1' && e[1] == '\0') return true;
         return std::strstr(e, tag) != nullptr;
     }
