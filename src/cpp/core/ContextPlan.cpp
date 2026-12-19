@@ -217,6 +217,15 @@ namespace tinycoder::detail {
                 }
             }
         }
+        if (chosen == nullptr) {
+            plan.seqLen = 0;
+            plan.maxAllowed = 0;
+            plan.kvOnGpu = gpu;
+            reason = "no context plan fits the available memory";
+            if (!gpu) reason += "; no GPU, RAM path";
+            plan.reason = reason;
+            return plan;
+        }
 
         plan.kv = chosen->kv;
         plan.kvMirror = chosen->mirror;

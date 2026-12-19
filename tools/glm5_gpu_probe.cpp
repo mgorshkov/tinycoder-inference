@@ -431,6 +431,10 @@ int main(int argc, char **argv) {
     // and must carry over exactly as the CPU engine's do.  Split the token list
     // into two forward() calls and compare the second call's logits.
     if (!streamOnly && doCpu && tokens.size() > 1) {
+        if (!gpu) {
+            std::fprintf(stderr, "FAIL: GPU engine missing for state persistence check\n");
+            ++failures;
+        } else {
         Glm5Engine cpu2;
         std::string err2;
         if (cpu2.load(loader, cfg, &err2)) {
@@ -455,6 +459,7 @@ int main(int argc, char **argv) {
                     ++failures;
                 }
             }
+        }
         }
     }
 
