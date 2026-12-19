@@ -1113,20 +1113,24 @@ namespace tinycoder {
                     convF16 ? reinterpret_cast<const uint16_t *>(
                                       w.qwen4PleConv1d.data.data())
                             : nullptr;
-            for (uint32_t ch = 0; ch < hcDim; ++ch) {
-                float acc = 0.0f;
-                for (uint32_t k = 0; k < pleKernel; ++k) {
-                    // tap k reads (pleKernel-1-k)*dilation positions back
-                    const uint32_t back = (pleKernel - 1 - k) * pleDil;
-                    const uint32_t row = pleHist - back;
-                    const size_t wi = static_cast<size_t>(ch) * pleKernel + k;
-                    const float wv = convF16
-                                             ? GGMLDequantize::halfToFloat(convW16[wi])
-                                             : convW[wi];
-                    acc += wv *
-                           qwen4PleConvHist_[static_cast<size_t>(row) * hcDim + ch];
+            if ((convF16 && convW16 == nullptr) || (!convF16 && convW == nullptr)) {
+                std::fill(pleConv.begin(), pleConv.end(), 0.0f);
+            } else {
+                for (uint32_t ch = 0; ch < hcDim; ++ch) {
+                    float acc = 0.0f;
+                    for (uint32_t k = 0; k < pleKernel; ++k) {
+                        // tap k reads (pleKernel-1-k)*dilation positions back
+                        const uint32_t back = (pleKernel - 1 - k) * pleDil;
+                        const uint32_t row = pleHist - back;
+                        const size_t wi = static_cast<size_t>(ch) * pleKernel + k;
+                        const float wv = convF16
+                                                 ? GGMLDequantize::halfToFloat(convW16[wi])
+                                                 : convW[wi];
+                        acc += wv *
+                               qwen4PleConvHist_[static_cast<size_t>(row) * hcDim + ch];
+                    }
+                    pleConv[ch] = acc;
                 }
-                pleConv[ch] = acc;
             }
             if (qw4Trace) std::fprintf(stderr, "[qw4] PLE conv loop ok c0=%f\n", pleConv[0]);
             siluSIMD(pleConv.data(), hcDim);

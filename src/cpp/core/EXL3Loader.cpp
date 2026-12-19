@@ -1177,6 +1177,10 @@ namespace tinycoder {
             } else {
                 // Tied: alias output.weight to the token embedding buffer.
                 auto it = recIndex_.find("token_embd.weight");
+                if (it == recIndex_.end()) {
+                    std::cerr << "[EXL3] Missing token_embd.weight for tied lm_head" << std::endl;
+                    return false;
+                }
                 TensorInfo info = records_[it->second];
                 info.name = "output.weight";
                 recIndex_["output.weight"] = records_.size();

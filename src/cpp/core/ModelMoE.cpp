@@ -279,6 +279,9 @@ namespace tinycoder {
                                             expertFF, upBuf.data());
                     } else {
                         // separate gate/up
+                        if (upM == nullptr) {
+                            continue;
+                        }
                         gateM.matMulVecRows(inputPtr, expertIdx * expertFF,
                                             expertFF, gateBuf.data());
                         upM->matMulVecRows(inputPtr, expertIdx * expertFF,
@@ -531,7 +534,7 @@ namespace tinycoder {
         // rank-major combined table via the member pair index, so the bits are
         // the same per-(token, row) Q8_0 math and no extra scatter is needed.
         bool groupedDone = false;
-        if (!forceScalarPath() && !fused &&
+        if (!forceScalarPath() && !fused && upM != nullptr &&
             gateM.type == GGML_TYPE_Q8_0 &&
             upM->type == GGML_TYPE_Q8_0 &&
             w.ffnDownExpsMoe.type == GGML_TYPE_Q8_0 &&
@@ -947,9 +950,10 @@ namespace tinycoder {
             return (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K) &&
                    cols != 0 && (cols & 255) == 0;
         };
-        const uint32_t upType = fused ? gateM.type : upM->type;
+        const uint32_t upType = fused ? gateM.type : (upM ? upM->type : GGML_TYPE_F32);
         const bool canBatch =
-                !forceScalarPath() && batchable(gateM.type, hiddenSize) &&
+                !forceScalarPath() && (fused || upM != nullptr) &&
+                batchable(gateM.type, hiddenSize) &&
                 batchable(upType, hiddenSize) &&
                 batchable(w.ffnDownExpsMoe.type, expertFF);
 
