@@ -82,7 +82,7 @@ namespace tinycoder::gpu {
         // Values are the guide's KB figures in bytes.  sm_70/sm_60/sm_61 are the
         // CUDA 12.x table rows; CUDA 13 dropped offline compilation for them but
         // the numbers still describe the hardware a 12.x build targets.
-        static constexpr Row kRows[] = {
+        constexpr Row kRows[] = {
                 {600, 64 * 1024, 64 * 1024, 2048, 32},   // P100
                 {610, 96 * 1024, 96 * 1024, 2048, 32},   // P40 / P4 / P6
                 {700, 96 * 1024, 96 * 1024, 2048, 32},   // V100
@@ -230,7 +230,7 @@ namespace tinycoder::gpu {
                 int gbps;
             };
             // Most specific first: "A100" must not swallow "A100 ... 80GB".
-            static constexpr Named kNames[] = {
+            constexpr Named kNames[] = {
                     {"2080 Ti", 616},
                     {"T4", 320},
                     {"A100-SXM4-80GB", 2039},

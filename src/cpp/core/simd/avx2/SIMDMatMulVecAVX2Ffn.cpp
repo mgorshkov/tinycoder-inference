@@ -96,13 +96,13 @@ namespace tinycoder::simd {
             uint32_t cols,
             float *out,
             float *residual) {
-        static constexpr uint32_t BATCH_SIZE = 16;
-        static constexpr uint32_t BLOCK_SIZE = 256;
-        static constexpr uint32_t Q2K_COMPACT_BLOCK_BYTES = 84;
-        static constexpr uint32_t Q3K_BLOCK_BYTES = 110;
+        constexpr uint32_t BATCH_SIZE = 16;
+        constexpr uint32_t BLOCK_SIZE = 256;
+        constexpr uint32_t Q2K_COMPACT_BLOCK_BYTES = 84;
+        constexpr uint32_t Q3K_BLOCK_BYTES = 110;
         // ffnDown row stride (bytes): Q3_K source 110 B/block vs load-time
         // Q2_K re-quant 84 B/block (Lever C).
-        static constexpr uint32_t DOWN_BLOCK_BYTES =
+        constexpr uint32_t DOWN_BLOCK_BYTES =
                 DownIsQ2K ? Q2K_COMPACT_BLOCK_BYTES : Q3K_BLOCK_BYTES;
 
         // Fixed-point table for branch-free fp16->fp32 (the fused kernel calls

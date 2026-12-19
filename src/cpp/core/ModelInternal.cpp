@@ -509,8 +509,8 @@ namespace tinycoder::detail {
         // Q2_K pre-packed fast path: quantize each token's x to Q8_K once,
         // then use the int8 SIMD kernel for every (row, token) pair.
         if (W.type == GGML_TYPE_Q2_K && !W.prepackedData.empty()) {
-            static constexpr uint32_t BLOCK_SIZE = 256;
-            static constexpr uint32_t PREPACKED_BLOCK_BYTES = 276;
+            constexpr uint32_t BLOCK_SIZE = 256;
+            constexpr uint32_t PREPACKED_BLOCK_BYTES = 276;
             uint32_t blocksPerRow = (cols + BLOCK_SIZE - 1) / BLOCK_SIZE;
             uint64_t rowStrideBytes =
                     static_cast<uint64_t>(blocksPerRow) * PREPACKED_BLOCK_BYTES;
@@ -706,8 +706,8 @@ namespace tinycoder::detail {
                 return;
             }
 
-            static constexpr uint32_t BLOCK_SIZE = 256;
-            static constexpr uint32_t PREPACKED_BLOCK_BYTES = 276;
+            constexpr uint32_t BLOCK_SIZE = 256;
+            constexpr uint32_t PREPACKED_BLOCK_BYTES = 276;
             uint32_t blocksPerRow = (cols + BLOCK_SIZE - 1) / BLOCK_SIZE;
             uint64_t rowStrideBytes =
                     static_cast<uint64_t>(blocksPerRow) * PREPACKED_BLOCK_BYTES;

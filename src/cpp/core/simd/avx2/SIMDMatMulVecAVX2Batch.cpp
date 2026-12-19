@@ -49,9 +49,9 @@ namespace tinycoder::simd {
             uint32_t rows,
             uint32_t cols,
             float *result) {
-        static constexpr uint32_t BATCH_SIZE = 8;
-        static constexpr uint32_t BLOCK_SIZE = 256;
-        static constexpr uint32_t PREPACKED_BLOCK_BYTES = 276;
+        constexpr uint32_t BATCH_SIZE = 8;
+        constexpr uint32_t BLOCK_SIZE = 256;
+        constexpr uint32_t PREPACKED_BLOCK_BYTES = 276;
 
         auto halfToFloat = [](uint16_t h) -> float {
             uint32_t sign = (h >> 15) & 1;
@@ -389,9 +389,9 @@ namespace tinycoder::simd {
             uint32_t cols,
             float *gateOut,
             float *upOut) {
-        static constexpr uint32_t BATCH_SIZE = 8;
-        static constexpr uint32_t BLOCK_SIZE = 256;
-        static constexpr uint32_t PREPACKED_BLOCK_BYTES = 276;
+        constexpr uint32_t BATCH_SIZE = 8;
+        constexpr uint32_t BLOCK_SIZE = 256;
+        constexpr uint32_t PREPACKED_BLOCK_BYTES = 276;
 
         auto halfToFloat = [](uint16_t h) -> float {
             uint32_t sign = (h >> 15) & 1;
@@ -731,9 +731,9 @@ namespace tinycoder::simd {
             float *gateOut,
             float *upOut,
             bool applySwish) {
-        static constexpr uint32_t BATCH_SIZE = 8;
-        static constexpr uint32_t BLOCK_SIZE = 256;
-        static constexpr uint32_t PREPACKED_BLOCK_BYTES = 276;
+        constexpr uint32_t BATCH_SIZE = 8;
+        constexpr uint32_t BLOCK_SIZE = 256;
+        constexpr uint32_t PREPACKED_BLOCK_BYTES = 276;
 
         auto halfToFloat = [](uint16_t h) -> float {
             uint32_t sign = (h >> 15) & 1;
@@ -1076,9 +1076,9 @@ namespace tinycoder::simd {
             float *gateOut,
             float *upOut,
             bool applySwish) {
-        static constexpr uint32_t BATCH_SIZE = 8;
-        static constexpr uint32_t BLOCK_SIZE = 256;
-        static constexpr uint32_t COMPACT_BLOCK_BYTES = 84;
+        constexpr uint32_t BATCH_SIZE = 8;
+        constexpr uint32_t BLOCK_SIZE = 256;
+        constexpr uint32_t COMPACT_BLOCK_BYTES = 84;
 
         // Branch-free fp16->fp32 via the shared LUT (this fused Q+K kernel
         // calls it per (row, block) for both matrices — per generated token).
@@ -1413,9 +1413,9 @@ namespace tinycoder::simd {
             uint32_t cols,
             float *qOut,
             float *kOut) {
-        static constexpr uint32_t BATCH_SIZE = 8;
-        static constexpr uint32_t BLOCK_SIZE = 256;
-        static constexpr uint32_t COMPACT_BLOCK_BYTES = 84;
+        constexpr uint32_t BATCH_SIZE = 8;
+        constexpr uint32_t BLOCK_SIZE = 256;
+        constexpr uint32_t COMPACT_BLOCK_BYTES = 84;
 
         auto halfToFloat = [](uint16_t h) -> float {
             uint32_t sign = (h >> 15) & 1;
@@ -1729,9 +1729,9 @@ namespace tinycoder::simd {
             uint32_t rows,
             uint32_t cols,
             float *out) {
-        static constexpr uint32_t BATCH_SIZE = 8;
-        static constexpr uint32_t BLOCK_SIZE = 256;
-        static constexpr uint32_t PREPACKED_BLOCK_BYTES = 276;
+        constexpr uint32_t BATCH_SIZE = 8;
+        constexpr uint32_t BLOCK_SIZE = 256;
+        constexpr uint32_t PREPACKED_BLOCK_BYTES = 276;
 
         auto halfToFloat = [](uint16_t h) -> float {
             uint32_t sign = (h >> 15) & 1;
@@ -2054,7 +2054,7 @@ namespace tinycoder::simd {
     void matMulVecBatchF32_AVX2(const float *W_f32, const float *X,
                                 uint32_t seqLen, uint32_t rows, uint32_t cols,
                                 float *out) {
-        static constexpr uint32_t BATCH_SIZE = 8;
+        constexpr uint32_t BATCH_SIZE = 8;
         if (seqLen == 0 || rows == 0 || cols == 0) {
             return;
         }
@@ -2185,8 +2185,8 @@ namespace tinycoder::simd {
                                     const float *X, uint32_t seqLen,
                                     uint32_t rows, uint32_t cols,
                                     float *out) {
-        static constexpr uint32_t BATCH_SIZE = 8;
-        static constexpr uint32_t BLOCK_SIZE = 256;
+        constexpr uint32_t BATCH_SIZE = 8;
+        constexpr uint32_t BLOCK_SIZE = 256;
         uint32_t blocksPerRow = (cols + BLOCK_SIZE - 1) / BLOCK_SIZE;
 
         // Quantize each token's x to Q8_K once (reused across all rows). SHARED
@@ -2291,9 +2291,9 @@ namespace tinycoder::simd {
                                     uint32_t seqLen, uint32_t rows,
                                     uint32_t cols, float *out,
                                     const float *residual) {
-        static constexpr uint32_t BATCH_SIZE = 8;
-        static constexpr uint32_t BLOCK_SIZE = 256;
-        static constexpr uint32_t Q3K_BLOCK_BYTES = 110;
+        constexpr uint32_t BATCH_SIZE = 8;
+        constexpr uint32_t BLOCK_SIZE = 256;
+        constexpr uint32_t Q3K_BLOCK_BYTES = 110;
         uint32_t blocksPerRow = (cols + BLOCK_SIZE - 1) / BLOCK_SIZE;
         uint64_t rowStride = static_cast<uint64_t>(blocksPerRow) * Q3K_BLOCK_BYTES;
 

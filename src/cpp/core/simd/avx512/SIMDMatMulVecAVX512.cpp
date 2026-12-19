@@ -570,8 +570,8 @@ namespace tinycoder::simd {
                                     const float *const *xdS,
                                     uint32_t blocksPerRow,
                                     float *const *outPtr) {
-        static constexpr uint32_t BLOCK_SIZE = 32;
-        static constexpr uint32_t Q8_0_BLOCK_BYTES = 34;
+        constexpr uint32_t BLOCK_SIZE = 32;
+        constexpr uint32_t Q8_0_BLOCK_BYTES = 34;
         __m256 acc[RN][SN];
         const __m256i one16 = _mm256_set1_epi16(1);
         const __m512i one16_512 = _mm512_set1_epi16(1);
@@ -683,10 +683,10 @@ namespace tinycoder::simd {
         // token (xq is token-major, so 64 bytes are contiguous); the low/high
         // 256-bit halves are fmadd'ed into the row's accumulator in block
         // order, which keeps it bit-exact with the AVX2 kernel.
-        static constexpr uint32_t BLOCK_SIZE = 32;
-        static constexpr uint32_t Q8_0_BLOCK_BYTES = 34;
-        static constexpr uint32_t TILE_ROWS = 4;
-        static constexpr uint32_t ROW_GROUP = 4;
+        constexpr uint32_t BLOCK_SIZE = 32;
+        constexpr uint32_t Q8_0_BLOCK_BYTES = 34;
+        constexpr uint32_t TILE_ROWS = 4;
+        constexpr uint32_t ROW_GROUP = 4;
         const uint32_t blocksPerRow = (cols + BLOCK_SIZE - 1) / BLOCK_SIZE;
         const uint64_t rowStride =
                 static_cast<uint64_t>(blocksPerRow) * Q8_0_BLOCK_BYTES;
@@ -819,8 +819,8 @@ namespace tinycoder::simd {
             const uint32_t *groupCount, uint32_t nGroups,
             const uint32_t *memberPair, const uint32_t *memberXRow,
             uint32_t xRows, const float *X, uint32_t cols, float *out) {
-        static constexpr uint32_t BLOCK_SIZE = 32;
-        static constexpr uint32_t TILE_ROWS = 4;
+        constexpr uint32_t BLOCK_SIZE = 32;
+        constexpr uint32_t TILE_ROWS = 4;
         const uint32_t blocksPerRow = (cols + BLOCK_SIZE - 1) / BLOCK_SIZE;
         const uint32_t tilesPerExpert =
                 (rowsPerExpert + TILE_ROWS - 1) / TILE_ROWS;
