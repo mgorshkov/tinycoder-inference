@@ -603,23 +603,76 @@ namespace tinycoder {
         /// Speculative decoding feeds the pending token plus a draft batch in
         /// one verification forward and then keeps only the accepted prefix;
         /// this rolls the cache back to that prefix.  Only valid on
-        /// architectures where speculativeSupported() is true (position-indexed
-        /// full-attention caches): stale rows past `newPos` are never read
-        /// (attention reads only `pos + seqLen`) and are overwritten before
-        /// use.  Needs the CPU cache and the CUDA engine position (when the
-        /// GPU owns the session) to be rewound together.
+        /// architectures where speculativeSupported() is true: stale rows past
+        /// `newPos` are never read (attention reads only `pos + seqLen`) and
+        /// are overwritten before use.  Hybrid recurrent architectures
+        /// (qwen35/qwen35moe/qwen4exp) also restore their conv + gated-delta-
+        /// net state and replay the committed tail through forward(); when a
+        /// snapshot saved by saveRecurrentSnapshot() covers the rollback the
+        /// replay starts at the snapshot instead of position 0.  Needs the CPU
+        /// cache and the CUDA engine position (when the GPU owns the session)
+        /// to be rewound together.
         void truncateKVCache(size_t newPos);
+
+        /// @brief True when this architecture keeps recurrent state (conv +
+        /// gated-delta-net / short-conv) that a KV-position rewind alone
+        /// cannot restore.
+        bool hasRecurrentState() const;
+
+        /// @brief Snapshot the recurrent state at the current position before
+        /// a speculative verification forward, so truncateKVCache() can roll
+        /// back without replaying from position 0.  Cheap no-op on purely
+        /// position-indexed architectures.
+        void saveRecurrentSnapshot();
+
+        /// @brief Drop any saved recurrent snapshot (verification finished and
+        /// no rollback is needed).
+        void clearRecurrentSnapshot();
 
         /// @brief True when speculative decoding is safe on the active path.
         ///
         /// Full-attention architectures (qwen2, gemma4) whose cache is purely
-        /// position-indexed.  Hybrid linear-attention models (qwen35,
-        /// qwen35moe, qwen4exp: Gated-Delta-Net + conv recurrent state) are
-        /// refused until a recurrent-state snapshot is wired, because a
-        /// rejected draft cannot be undone by moving a position.  Also false
+        /// position-indexed, plus hybrid linear-attention models (qwen35,
+        /// qwen35moe, qwen4exp) with a recurrent-state snapshot wired, and
+        /// deepseek2 whose MLA latent cache is position-indexed.  Also false
         /// when the CUDA dense path fell back to a one-row logits scratch
         /// (computeAllLogits over a batch could not fill every row).
         bool speculativeSupported() const;
+
+        /// @brief True when speculative decoding is on by default for this
+        /// architecture (verified faster or neutral on its canonical path:
+        /// qwen2, gemma4, qwen4exp).  qwen35 / qwen35moe / deepseek2 support
+        /// it (speculativeSupported() is true) but their multi-token
+        /// verification path measured slower than single-token decode on the
+        /// benchmark protocol, so they require an explicit opt-in
+        /// (TINYCODER_SPEC=1 or DraftConfig::explicitlyEnabled).
+        bool speculativeDefaultEnabled() const;
+
+        /// @brief True when the checkpoint carries a native MTP head
+        /// (nextn.* weights) and the current path captured the target hidden
+        /// rows needed to drive it (qwen35 / qwen35moe / qwen4exp).
+        bool mtpAvailable() const;
+
+        /// @brief Reset the native MTP drafter's KV cache and pending hidden
+        /// state (called from clearKVCache()).
+        void mtpReset();
+
+        /// @brief Enable target hidden-row capture for the native MTP drafter.
+        /// Capture is off by default so the normal paths keep their exact
+        /// numerics and pay no copy; the MTP opt-in turns it on.
+        void setMtpCapture(bool on);
+
+        /// @brief Feed the newly committed target tokens to the MTP block so
+        /// its own KV cache matches the target prefix.  `newTokens` is the
+        /// number of tokens from the last forward() that were committed;
+        /// returns false when no hidden capture is available (the caller then
+        /// keeps the N-gram drafter).
+        bool mtpSyncCommitted(size_t newTokens);
+
+        /// @brief Draft up to maxDraft tokens following `pendingToken` using
+        /// the MTP head.  Returns an empty vector when the MTP head is not
+        /// ready (caller falls back to the N-gram drafter).
+        std::vector<int32_t> mtpDraft(int32_t pendingToken, uint32_t maxDraft);
 
         /// @brief True when the CUDA dense engine's logits scratch holds a
         /// single row only (VRAM pressure); a multi-row all-logits forward
@@ -628,6 +681,11 @@ namespace tinycoder {
 
         /// @brief Rewind the CUDA engine's KV write position.
         void gpuTruncateKV(size_t newPos);
+
+        /// @brief Snapshot / restore the CUDA engine's recurrent (qwen35
+        /// gated-delta-net + conv) state for speculative rollback.
+        bool gpuSnapshotRecurrent();
+        bool gpuRestoreRecurrent();
 
         /// @brief gemma4 resident GPU decode: empty when the device path is
         /// unavailable, the caller then runs the CPU loop.
@@ -867,6 +925,30 @@ namespace tinycoder {
                             uint32_t seqLen) const;
 
     private:
+        /// @brief Core forward implementation (dispatches by architecture);
+        /// forward() wraps it to keep the recurrent-state token history in
+        /// sync for hybrid architectures.
+        tinycoder::Array<float> forwardImpl(const std::vector<int32_t> &tokens,
+                                            bool computeAllLogits);
+
+        // ---- Native MTP (multi-token prediction) drafter ----
+        bool mtpHeadCandidate() const;
+        uint32_t mtpLayerIndex() const;
+        void mtpBeginCapture(uint32_t rows, uint32_t width);
+        void mtpCaptureRows(const float *rows, uint32_t rowsCount, uint32_t width);
+        void mtpStepQwen35(int32_t token, const float *hIn, size_t pos,
+                           float *hOut, float *logitsOut, bool computeLogits);
+        void mtpStepQwen4(int32_t token, const float *hIn, size_t pos,
+                          float *hOut, float *logitsOut, bool computeLogits);
+        void computeLmHeadRow(const float *hiddenRow, float *logitOut);
+        /// @brief Record tokens accepted by a successful forward for the
+        /// hybrid recurrent-state history used by truncateKVCache().
+        void recordHybridHistory(const std::vector<int32_t> &tokens,
+                                 size_t posBefore);
+        /// @brief Zero KV + recurrent state (no RNG reset) for a full replay
+        /// from position 0 in truncateKVCache().
+        void resetHybridStateForReplay();
+
         // ---- Model weights (stored in native quantized format) ----
 
         // Persistent model-file loader (GGUFLoader for .gguf, EXL3Loader for an
@@ -1053,6 +1135,33 @@ namespace tinycoder {
             std::vector<uint64_t> kvStrideV;
         };
         KVCache kvCache_;
+
+        // ---- Native MTP drafter state ----
+        bool mtpInitialized_ = false;
+        bool mtpCaptureRequested_ = false;
+        size_t mtpPos_ = 0;
+        std::vector<float> mtpPendingH_;
+        std::vector<float> mtpKvK_;
+        std::vector<float> mtpKvV_;
+        uint32_t mtpKvHeads_ = 0;
+        uint32_t mtpHeadDim_ = 0;
+        uint32_t mtpHiddenWidth_ = 0;
+        std::vector<int32_t> lastFwdTokens_;
+        std::vector<float> lastFwdHidden_;
+        uint32_t lastFwdHiddenWidth_ = 0;
+        bool lastFwdHiddenValid_ = false;
+
+        // ---- Hybrid recurrent-state snapshot (speculative rollback) ----
+        // Tokens fed to the model so far, used to replay a prefix when no
+        // snapshot covers a truncateKVCache() request.
+        std::vector<int32_t> hybridHistory_;
+        std::vector<std::vector<float>> recSnapConv_;
+        std::vector<std::vector<float>> recSnapGdn_;
+        std::vector<float> recSnapQwen4Ple_;
+        size_t recSnapQwen4Tokens_ = 0;
+        std::vector<std::vector<float>> recSnapInkling_;
+        size_t recSnapPos_ = 0;
+        bool recSnapValid_ = false;
 
         // Thread pool owned by this model (created in load() from
         // config_.nThreads). Model::forward binds it via

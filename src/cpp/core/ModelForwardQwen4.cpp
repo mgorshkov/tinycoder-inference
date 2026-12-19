@@ -1494,6 +1494,11 @@ namespace tinycoder {
         }
 #endif// USE_CUDA
 
+        if (!useBatch) {
+            if (mtpCaptureRequested_ && mtpHeadCandidate()) {
+                mtpBeginCapture(static_cast<uint32_t>(tokens.size()), hcDim);
+            }
+        }
         if (!useBatch)
             for (size_t ti = 0; ti < tokens.size(); ++ti) {
                 const int32_t tok = tokens[ti];
@@ -1538,6 +1543,14 @@ namespace tinycoder {
                         std::memcpy(qw4Dump[layer].data() + ti * hcDim, res.data(),
                                     hcDim * sizeof(float));
                     }
+                }
+                // Native MTP drafter: the nextn head consumes the flat hc-stream
+                // residual (before the head mixer).
+                if (mtpCaptureRequested_ && mtpHeadCandidate() && !gpuFailed &&
+                    lastFwdHidden_.size() >=
+                            (ti + 1) * static_cast<size_t>(hcDim)) {
+                    std::memcpy(lastFwdHidden_.data() + ti * hcDim, res.data(),
+                                hcDim * sizeof(float));
                 }
 
                 // ---- head mixer (its own norm; there is no output_norm) ----

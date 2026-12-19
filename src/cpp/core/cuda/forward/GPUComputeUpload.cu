@@ -1225,6 +1225,8 @@ namespace tinycoder::gpu {
                     q35HeadV * sizeof(float);
             if (q35ConvBytes == 0) q35ConvBytes = 1;
             if (q35GdnBytes == 0) q35GdnBytes = 1;
+            q35ConvBytes_ = static_cast<size_t>(q35ConvBytes);
+            q35GdnBytes_ = static_cast<size_t>(q35GdnBytes);
             if (!allocRaw(reinterpret_cast<void **>(&q35ConvState_),
                           static_cast<size_t>(q35ConvBytes), "q35ConvState") ||
                 !allocRaw(reinterpret_cast<void **>(&q35GdnState_),

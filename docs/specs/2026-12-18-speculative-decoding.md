@@ -148,13 +148,104 @@ against 5,439.2 (unchanged, as expected — speculation only runs in decode).
 
 `include/SpeculativeDecode.hpp` is the drafter interface; a DFlash/MTP drafter
 plugs into the same verification step (`forward([pending, draft...], true)`,
-accept/reject, `truncateKVCache`). Not done here:
+accept/reject, `truncateKVCache`). Status of the four follow-ups:
 
-1. Neural drafter backend (DFlash / DFlash-2 / native MTP heads for qwen4exp
-   and deepseek2) — needs draft checkpoint loading and tensor mappings.
-2. Recurrent-state snapshot for the hybrid GDN architectures so the same
-   pipeline can cover Ornith-9B, Qwen3.5-4B, qwen35moe and EXL3 27B.
-3. Batched verification for the gemma4 CUDA resident path (its 128-row chunked
-   prefill only batches full tiles; small `n` loops per token).
-4. Exposing drafter configuration through the extension/bridge API (currently
-   environment knobs only).
+1. **Native MTP heads (qwen35 / qwen35moe / qwen4exp)** — implemented in
+   `src/cpp/core/ModelMtp.cpp`.  The drafter owns the MTP block's KV cache,
+   pairs every committed target token with the target hidden of the previous
+   position (`mtpSyncCommitted`), and walks the single MTP block
+   autoregressively (`mtpDraft`) to propose up to K tokens.  Hidden capture is
+   wired into the qwen35/qwen35moe CPU forward (post-final-norm hidden) and the
+   qwen4exp host forward (flat `hc * hidden` residual, both token-major and
+   batched prefill, including the device-front download).  `TINYCODER_SPEC_DRAFTER=mtp`
+   forces it; `auto` (the default) stays on the zero-cost N-gram drafter
+   because MTP measured slower than plain decode on every host/CPU path tried
+   (canonical Qwen4-35B-A3B pp512/tg128: default MTP tg128 2.12 against 4.06
+   with `TINYCODER_SPEC=0` in the same window, while N-gram stays flat on that
+   random prompt) -- see the remeasurement below.  DFlash / DFlash-2 checkpoint loading
+   is still not implemented, and deepseek2 checkpoints in this tree carry no
+   `nextn.*` tensors, so no draft head exists there to bind.
+2. **Recurrent-state snapshot** — `Model::saveRecurrentSnapshot()` copies the
+   host conv/GDN state (and qwen4 PLE conv history/token history) and the
+   device qwen35 recurrent buffers (D2D into lazily allocated snapshots), and
+   `truncateKVCache()` restores the snapshot and replays the committed tail.
+   `speculativeSupported()` now accepts qwen35, qwen35moe, qwen4exp and
+   deepseek2 (plus gemma4 CUDA).  Verified by
+   `ModelTest.{TruncateKVCacheRollsBackToPrefix,SpeculativeGenerateGreedyParity}`
+   on Qwen3.5-4B (GPU), GigaChat3.1 (deepseek2), Nemotron (gemma4 CUDA) and
+   Ornith-1.5-9B-Q8_0 (qwen35 CPU).  Ornith-1.5-9B-Q8_0 CPU native-MTP greedy
+   output is token-identical to `TINYCODER_SPEC=0`; on that CPU path MTP is
+   slower than plain decode in the 4-token probe (1.59 vs 4.69 tok/s) because
+   the host MTP block plus its per-draft LM head reads are expensive on CPU —
+   the N-gram drafter remains the right auto choice there and MTP is for the
+   host-orchestrated qwen4exp path and future GPU-MTP kernels.  On Qwen4-35B-A3B
+   (`UD-IQ4_XS`, GPU streamed path, `Hello`, `--n-gen 4`) the MTP drafter
+   accepted 2 of 3 drafts per step on both warm reps and emitted the
+   token-identical stream to `TINYCODER_SPEC=0` (`11 353 2688 4313 310`);
+   `--cpu` emitted the same stream.  The 4-token probe is too short to be a
+   throughput row.
+3. **Gemma4 CUDA batched verification** — `enqueuePrefill` now accepts an
+   `allLogits` mode that runs 2..8-row chunks through the batched kernels
+   (`gemm()`/`gemm640()` fall back to the batched `int8Gemv` for 2..7 rows)
+   and writes a logit row per token.  The gemma4 CUDA gate is removed;
+   `SpeculativeGenerateGreedyParity` and the code-prompt greedy stream are
+   token-identical on Nemotron.
+4. **Drafter configuration through the engine API** — `InferenceParams`
+   carries `spec::DraftConfig speculative` (`enabled`, `maxDraft`, `minMatch`,
+   `maxMatch`, `drafter`, `explicitlyEnabled`); `draftConfigFromEnv(&params.speculative)`
+   uses the API values as defaults and lets the environment knobs override them
+   for A/B runs.  The extension bridge can set this field directly;
+   environment-only configuration is no longer required.
+
+## Remeasurement after implementation — 2026-12-19
+
+Protocol: Release CUDA build, `tinycoder_bench --model <checkpoint> --n-prompts
+512 --n-gen 128 --reps 1 --threads 36`, one process at a time, three runs per
+arm, mean ± spread, default environment except where the published row's own
+documented env knobs are named.  Runnable method: `scripts/spec_remeasure.sh`.
+`spec0` = `TINYCODER_SPEC=0`; default now includes the default-on speculative
+decoding on qwen2, gemma4 and qwen4exp only.
+
+| Checkpoint | arm | pp512 (tok/s) | tg128 (tok/s) |
+|---|---|---|---|
+| Qwen2.5-Coder-1.5B `q2_k` | spec0 | 12,383.73 ± 5.90 | 355.20 ± 0.40 |
+| | default | 12,390.07 ± 7.00 | **795.28 ± 0.22** (+124%) |
+| Qwen3.5-4B `Q4_K_M` | spec0 | 4,367.13 ± 3.65 | 144.96 ± 0.09 |
+| | default | 4,351.87 ± 5.05 | 144.92 ± 0.25 (0% — default off) |
+| Ornith-1.5-9B `Q4_K_M` | spec0 | 2,705.00 ± 4.60 | 91.43 ± 0.03 |
+| | default | 2,699.70 ± 3.90 | 91.30 ± 0.07 (0% — default off) |
+| NVIDIA-Nemotron-3.5-Bolt-E4B `Q4_K_M` (gemma4 CUDA) | spec0 | 3,208.63 ± 3.40 | 113.26 ± 0.04 |
+| | default | 3,235.20 ± 5.15 | **159.84 ± 2.82** (+41.1%) |
+| GigaChat3.1-10B-A1.8B `q4_K_M` (deepseek2 resident, row env) | spec0 | 1,319.17 ± 3.40 | 196.69 ± 0.24 |
+| | default | 1,315.83 ± 2.60 | 196.74 ± 0.12 (0% — default off) |
+| Qwen4-35B-A3B `UD-IQ4_XS` (qwen4exp, GPU streamed) | spec0 | 156.57 ± 0.25 | 6.05 ± 0.00 |
+| | default | 156.10 ± 0.35 | **10.67 ± 0.04** (+76.4%) |
+
+Why the default is gated by architecture: with `TINYCODER_SPEC=1`
+explicitly on, the canonical random-prompt protocol measured **slower** on the
+architectures whose multi-token verification is not cheaper than their
+single-token path: Qwen3.5-4B 145.32 -> 109.75 tg128 (all 36 steps accepted
+K=6, step 64 ms for 7 tokens against 48 ms for seven single tokens because the
+CUDA-graph single-token path is skipped for batches), Ornith-1.5-9B 91.48 ->
+74.26, GigaChat `q4_K_M` 196.47 -> 150.62 (mixed acceptance pays the
+verification batch on rejected drafts).  They remain fully supported via
+`TINYCODER_SPEC=1` or `DraftConfig::explicitlyEnabled = true`.  Conversely the
+gemma4 CUDA batched verification path and the qwen4exp host-orchestrated
+batched-prefill verification path gain substantially and stay default-on.
+The native MTP drafter is opt-in (`TINYCODER_SPEC_DRAFTER=mtp`) for the same
+reason: on the canonical Qwen4 probe it measured tg128 2.12 against 4.06 with
+`TINYCODER_SPEC=0` (the host MTP block plus per-draft LM-head reads dominate).
+
+Notes on this run: GigaChat `q6_K`'s resident upload failed in this session
+(`cudaMalloc(attn_v_b(padded))` OOM on the 11 GB card), so it was not
+re-measured; its default is speculative-off (deepseek2), so the published row's
+path is unchanged.  Text gates passed on this tree for Qwen2.5-Coder-1.5B
+`q2_k`, Qwen3.5-4B, Ornith-1.5-9B, Nemotron and GigaChat `q4_K_M`; the Qwen4
+gate fails identically on `TINYCODER_SPEC=0` and on the pre-change Dec-16 build
+in `build/` (the GPU batched-prefill path emits a preamble instead of Paris;
+`TINYCODER_QWEN4_BATCH=0` answers "Paris"), so the Qwen4 figures above are
+diagnostic A/B measurements, not a newly published row.  The absolute pp512
+values today differ from the table files' earlier sessions (Qwen4 prefill
+156 vs 203.5, Nemotron 3,235 vs 2,989, Qwen3.5 4,367 vs 4,219) while the
+same-window `spec0` and default arms agree; the benchmark files are therefore
+left unchanged.

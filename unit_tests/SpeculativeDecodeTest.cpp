@@ -36,7 +36,9 @@
 
 namespace {
 
+    using tinycoder::spec::DraftConfig;
     using tinycoder::spec::draftConfigFromEnv;
+    using tinycoder::spec::Drafter;
     using tinycoder::spec::ngramDraft;
 
     std::string getEnvOrEmpty(const char *name) {
@@ -139,6 +141,7 @@ TEST(SpeculativeDecodeTest, ConfigFromEnvDefaultsAndOverrides) {
     {
         const auto c = draftConfigFromEnv();
         EXPECT_TRUE(c.enabled);
+        EXPECT_FALSE(c.explicitlyEnabled);
         EXPECT_EQ(c.maxDraft, 6u);
         EXPECT_EQ(c.minMatch, 3u);
         EXPECT_EQ(c.maxMatch, 5u);
@@ -150,10 +153,18 @@ TEST(SpeculativeDecodeTest, ConfigFromEnvDefaultsAndOverrides) {
     {
         const auto c = draftConfigFromEnv();
         EXPECT_FALSE(c.enabled);
+        EXPECT_FALSE(c.explicitlyEnabled);
         EXPECT_EQ(c.maxDraft, 4u);
         EXPECT_EQ(c.minMatch, 2u);
         EXPECT_EQ(c.maxMatch, 4u);
     }
+    ::setenv("TINYCODER_SPEC", "1", 1);
+    {
+        const auto c = draftConfigFromEnv();
+        EXPECT_TRUE(c.enabled);
+        EXPECT_TRUE(c.explicitlyEnabled);
+    }
+    ::setenv("TINYCODER_SPEC", "0", 1);
     // maxMatch below minMatch is repaired upwards.
     ::setenv("TINYCODER_SPEC_MIN_N", "5", 1);
     ::setenv("TINYCODER_SPEC_MAX_N", "2", 1);
@@ -167,4 +178,42 @@ TEST(SpeculativeDecodeTest, ConfigFromEnvDefaultsAndOverrides) {
     setEnvOrUnset("TINYCODER_SPEC_K", oldK);
     setEnvOrUnset("TINYCODER_SPEC_MIN_N", oldMin);
     setEnvOrUnset("TINYCODER_SPEC_MAX_N", oldMax);
+}
+
+TEST(SpeculativeDecodeTest, ConfigFromEnvHonoursApiDefaultsAndDrafterKnob) {
+    const std::string oldDrafter = getEnvOrEmpty("TINYCODER_SPEC_DRAFTER");
+    const std::string oldK = getEnvOrEmpty("TINYCODER_SPEC_K");
+    ::unsetenv("TINYCODER_SPEC_DRAFTER");
+    ::unsetenv("TINYCODER_SPEC_K");
+
+    DraftConfig api;
+    api.enabled = false;
+    api.maxDraft = 3;
+    api.minMatch = 2;
+    api.maxMatch = 4;
+    api.drafter = Drafter::Mtp;
+    {
+        const auto c = draftConfigFromEnv(&api);
+        EXPECT_FALSE(c.enabled);
+        EXPECT_EQ(c.maxDraft, 3u);
+        EXPECT_EQ(c.minMatch, 2u);
+        EXPECT_EQ(c.maxMatch, 4u);
+        EXPECT_EQ(c.drafter, Drafter::Mtp);
+    }
+    ::setenv("TINYCODER_SPEC_DRAFTER", "ngram", 1);
+    ::setenv("TINYCODER_SPEC_K", "5", 1);
+    {
+        const auto c = draftConfigFromEnv(&api);
+        EXPECT_FALSE(c.enabled);
+        EXPECT_EQ(c.maxDraft, 5u);
+        EXPECT_EQ(c.drafter, Drafter::Ngram);
+    }
+    ::setenv("TINYCODER_SPEC_DRAFTER", "auto", 1);
+    {
+        const auto c = draftConfigFromEnv(&api);
+        EXPECT_EQ(c.drafter, Drafter::Auto);
+    }
+
+    setEnvOrUnset("TINYCODER_SPEC_DRAFTER", oldDrafter);
+    setEnvOrUnset("TINYCODER_SPEC_K", oldK);
 }

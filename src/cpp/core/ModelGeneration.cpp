@@ -370,6 +370,9 @@ namespace tinycoder {
         // but the last token (the LM head reads the full vocabSize x hiddenSize
         // embedding matrix per token).
         auto tPrefill0 = std::chrono::high_resolution_clock::now();
+        const spec::DraftConfig specCfg = spec::draftConfigFromEnv(&params.speculative);
+        const bool useMtp = specCfg.drafter == spec::Drafter::Mtp;
+        setMtpCapture(useMtp);
         auto logits = forward(tokens, false);
         // A cooperative abort during prefill returns an uninitialized (but
         // correctly sized) logits array and leaves kvCache_.pos untouched;
@@ -387,6 +390,10 @@ namespace tinycoder {
                       << config_.maxSeqLen << " tokens, prompt " << tokens.size()
                       << ")" << std::endl;
             return {};
+        }
+        // Native MTP drafter: seed its KV cache from the prompt hidden rows.
+        if (specCfg.enabled && useMtp) {
+            (void) mtpSyncCommitted(tokens.size());
         }
         auto tPrefill1 = std::chrono::high_resolution_clock::now();
         auto prefillMs =
@@ -457,8 +464,10 @@ namespace tinycoder {
         // the first rejected (or final) logits row, and rolls the KV cache back
         // to the accepted prefix.  With no n-gram match the loop below is the
         // original single-token decode, unchanged.
-        const spec::DraftConfig specCfg = spec::draftConfigFromEnv();
-        bool specOn = specCfg.enabled && speculativeSupported();
+        bool specOn = specCfg.enabled && speculativeSupported() &&
+                      (specCfg.explicitlyEnabled ||
+                       specCfg.drafter == spec::Drafter::Mtp ||
+                       speculativeDefaultEnabled());
         std::vector<int32_t> specHistory;
         if (specOn) {
             specHistory.reserve(tokens.size() + params.maxTokens + 1);
@@ -512,8 +521,17 @@ namespace tinycoder {
                     k = windowRoom > 0 ? static_cast<uint32_t>(windowRoom - 1) : 0;
                 }
                 if (k > 0) {
-                    draft = spec::ngramDraft(specHistory, k, specCfg.minMatch,
-                                             specCfg.maxMatch);
+                    const bool allowMtp = specCfg.drafter == spec::Drafter::Mtp;
+                    const bool allowNgram =
+                            specCfg.drafter == spec::Drafter::Auto ||
+                            specCfg.drafter == spec::Drafter::Ngram;
+                    if (allowMtp && mtpAvailable()) {
+                        draft = mtpDraft(nextToken, k);
+                    }
+                    if (draft.empty() && allowNgram) {
+                        draft = spec::ngramDraft(specHistory, k, specCfg.minMatch,
+                                                 specCfg.maxMatch);
+                    }
                 }
             }
 
@@ -541,6 +559,11 @@ namespace tinycoder {
                 // generation cleanly with the tokens produced so far.
                 if (newLogits.size() < static_cast<size_t>(config_.vocabSize)) {
                     break;
+                }
+                // The pending token was fed and committed: keep the native
+                // MTP KV cache aligned with the target prefix (MTP opt-in).
+                if (specOn && useMtp) {
+                    (void) mtpSyncCommitted(1);
                 }
                 // Get logits (memcpy instead of per-element virtual get()/set(), see §4.4)
                 std::memcpy(lastLogits.data(), newLogits.data(),
@@ -576,6 +599,10 @@ namespace tinycoder {
             verifyTokens.reserve(draft.size() + 1);
             verifyTokens.push_back(nextToken);
             verifyTokens.insert(verifyTokens.end(), draft.begin(), draft.end());
+            // Hybrid recurrent models (qwen35/qwen35moe/qwen4exp) need a state
+            // snapshot before the multi-token verification forward so a
+            // rejected draft can be rolled back without replaying from 0.
+            saveRecurrentSnapshot();
             tinycoder::Array<float> allLogits = forward(verifyTokens, true);
             const size_t vocab = config_.vocabSize;
             if (allLogits.size() < verifyTokens.size() * vocab) {
@@ -660,6 +687,17 @@ namespace tinycoder {
                 break;
             }
 
+            // Native MTP bookkeeping: the verification forward committed
+            // [pending, accepted drafts] = accepted + 1 rows (or drafts + 1 when
+            // every draft was accepted).  Sync before truncateKVCache(), whose
+            // hybrid rollback replay overwrites the captured hidden rows.
+            if (specOn && useMtp) {
+                const size_t committed =
+                        (rejected || stopped) ? static_cast<size_t>(accepted) + 1
+                                              : static_cast<size_t>(drafts) + 1;
+                (void) mtpSyncCommitted(committed);
+            }
+
             if (stopped) {
                 // EOG / callback stop: keep KV at the committed prefix.
                 truncateKVCache(posBefore + 1 + accepted);
@@ -704,6 +742,9 @@ namespace tinycoder {
             penaltyHistory.push_back(nextToken);
             if (specOn) specHistory.push_back(nextToken);
             ++emitted;
+            // All drafts accepted: the cache already holds the committed
+            // prefix (pending + drafts); the snapshot is no longer needed.
+            clearRecurrentSnapshot();
             if (!callback(nextToken, tokenText)) {
                 truncateKVCache(posBefore + 1 + drafts);
                 break;

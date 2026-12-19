@@ -51,21 +51,46 @@
 
 namespace tinycoder::spec {
 
-    /// Speculative decoding parameters.  Read from the environment by
-    /// draftConfigFromEnv() so a run can be A/B'd without recompiling:
-    ///   TINYCODER_SPEC=0          disable (default: enabled)
-    ///   TINYCODER_SPEC_K=N        max draft tokens per step (default 6)
-    ///   TINYCODER_SPEC_MIN_N=N    shortest suffix n-gram (default 3)
-    ///   TINYCODER_SPEC_MAX_N=N    longest suffix n-gram (default 5)
+    /// Which drafter backend to use.
+    ///   Auto  - zero-cost N-gram suffix lookup (prompt lookup decoding);
+    ///           never pays for an extra forward, so it is the safe default.
+    ///   Ngram - same as Auto.
+    ///   Mtp   - native MTP head (nextn.*) only, explicit opt-in: measured
+    ///           slower than plain decode on the host/CPU paths because the
+    ///           MTP block and its per-draft LM head read the weights on the
+    ///           CPU.  Empty draft when unavailable, so the caller falls back
+    ///           to a normal single-token step.
+    enum class Drafter : uint8_t { Auto = 0,
+                                   Ngram = 1,
+                                   Mtp = 2 };
+
+    /// Speculative decoding parameters.  The caller can pass them through
+    /// InferenceParams::speculative (the engine/bridge API); env knobs
+    /// override them so a run can still be A/B'd without recompiling:
+    ///   TINYCODER_SPEC=0              disable (default: enabled)
+    ///   TINYCODER_SPEC_K=N            max draft tokens per step (default 6)
+    ///   TINYCODER_SPEC_MIN_N=N        shortest suffix n-gram (default 3)
+    ///   TINYCODER_SPEC_MAX_N=N        longest suffix n-gram (default 5)
+    ///   TINYCODER_SPEC_DRAFTER=...    auto | ngram | mtp (default: auto)
     struct DraftConfig {
         bool enabled = true;
         uint32_t maxDraft = 6;
         uint32_t minMatch = 3;
         uint32_t maxMatch = 5;
+        Drafter drafter = Drafter::Auto;
+        /// True when the caller/test explicitly opted in (TINYCODER_SPEC set,
+        /// or an API caller setting this field).  Architectures whose
+        /// canonical verification path is slower than single-token decode
+        /// (qwen35 / qwen35moe / deepseek2) stay off under the default unless
+        /// this is set (or enabled is turned off, which disables them).
+        bool explicitlyEnabled = false;
     };
 
     /// Parse the TINYCODER_SPEC* environment variables into a DraftConfig.
-    DraftConfig draftConfigFromEnv();
+    /// When `defaults` is non-null, its values are used for any knob the
+    /// environment does not override (so API callers keep control unless a
+    /// test env var is explicitly set).
+    DraftConfig draftConfigFromEnv(const DraftConfig *defaults = nullptr);
 
     /// Propose up to maxDraft tokens that follow the current history.
     ///

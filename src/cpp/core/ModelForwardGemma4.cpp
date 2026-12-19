@@ -107,6 +107,12 @@ namespace tinycoder {
                                          static_cast<uint32_t>(tokens.size()),
                                          static_cast<uint32_t>(kvCache_.pos),
                                          logits.data(), err)
+                       : (tokens.size() > 1 && computeAllLogits)
+                               ? tinycoder::gemma4gpu::enqueuePrefill(
+                                         R, *this, tokens.data(),
+                                         static_cast<uint32_t>(tokens.size()),
+                                         static_cast<uint32_t>(kvCache_.pos),
+                                         nullptr, err, true, logits.data())
                                : tinycoder::gemma4gpu::enqueueToken(
                                          R, *this, tokens.data(),
                                          static_cast<uint32_t>(tokens.size()),

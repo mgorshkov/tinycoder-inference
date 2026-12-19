@@ -28,13 +28,15 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <string>
 
 namespace tinycoder::spec {
 
-    DraftConfig draftConfigFromEnv() {
-        DraftConfig c;
+    DraftConfig draftConfigFromEnv(const DraftConfig *defaults) {
+        DraftConfig c = defaults != nullptr ? *defaults : DraftConfig{};
         if (const char *e = std::getenv("TINYCODER_SPEC")) {
             c.enabled = !(e[0] == '0' || e[0] == '\0');
+            if (c.enabled) c.explicitlyEnabled = true;
         }
         if (const char *e = std::getenv("TINYCODER_SPEC_K")) {
             const long v = std::strtol(e, nullptr, 10);
@@ -47,6 +49,16 @@ namespace tinycoder::spec {
         if (const char *e = std::getenv("TINYCODER_SPEC_MAX_N")) {
             const long v = std::strtol(e, nullptr, 10);
             if (v >= 1 && v <= 64) c.maxMatch = static_cast<uint32_t>(v);
+        }
+        if (const char *e = std::getenv("TINYCODER_SPEC_DRAFTER")) {
+            const std::string d(e);
+            if (d == "ngram" || d == "1") {
+                c.drafter = Drafter::Ngram;
+            } else if (d == "mtp" || d == "2") {
+                c.drafter = Drafter::Mtp;
+            } else if (d == "auto" || d == "0" || d.empty()) {
+                c.drafter = Drafter::Auto;
+            }
         }
         if (c.maxMatch < c.minMatch) c.maxMatch = c.minMatch;
         return c;

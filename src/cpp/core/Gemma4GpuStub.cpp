@@ -63,7 +63,7 @@ namespace tinycoder::gemma4gpu {
 
     int enqueuePrefill(Resident & /*R*/, const Model & /*m*/, const int32_t * /*tokens*/,
                        uint32_t /*n*/, uint32_t /*pos*/, float * /*logitsLast*/,
-                       std::string &err) {
+                       std::string &err, bool /*allLogits*/, float * /*logitsAll*/) {
         err = "built without CUDA";
         return 0;
     }

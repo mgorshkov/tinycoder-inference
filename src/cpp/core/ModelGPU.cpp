@@ -1682,6 +1682,18 @@ namespace tinycoder {
             if (uploaded_) gpu_.truncateKV(newPos);
         }
 
+        bool snapshotRecurrent() {
+            std::lock_guard<std::mutex> lk(mtx_);
+            if (!uploaded_) return true;
+            return gpu_.snapshotRecurrent();
+        }
+
+        bool restoreRecurrent() {
+            std::lock_guard<std::mutex> lk(mtx_);
+            if (!uploaded_) return true;
+            return gpu_.restoreRecurrent();
+        }
+
         // True when the logits scratch is one row only (VRAM pressure); a
         // multi-token computeAllLogits forward cannot then fill every row.
         bool logitsCapOneRow() {
@@ -1800,6 +1812,16 @@ namespace tinycoder {
         if (gpuState_ && gpuState_->adapter) {
             gpuState_->adapter->truncateKV(newPos);
         }
+    }
+
+    bool Model::gpuSnapshotRecurrent() {
+        if (!gpuState_ || !gpuState_->adapter) return true;
+        return gpuState_->adapter->snapshotRecurrent();
+    }
+
+    bool Model::gpuRestoreRecurrent() {
+        if (!gpuState_ || !gpuState_->adapter) return true;
+        return gpuState_->adapter->restoreRecurrent();
     }
 
     bool Model::gpuLogitsCapOneRow() const {

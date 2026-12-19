@@ -1581,6 +1581,25 @@ namespace tinycoder {
         }// layer
 
         if (!gpuFailed) {
+            if (mtpCaptureRequested_ && mtpHeadCandidate()) {
+                bool ok = true;
+                if (devFront) {
+                    std::string derr;
+                    if (!qwen4GpuModel()->qwen4FrontResDownload(resAll.data(), derr)) {
+                        std::fprintf(stderr,
+                                     "[qwen4] MTP hidden download failed: %s\n",
+                                     derr.c_str());
+                        ok = false;
+                    }
+                }
+                if (ok) {
+                    lastFwdHiddenWidth_ = hcDim;
+                    lastFwdHidden_.assign(resAll.begin(),
+                                          resAll.begin() +
+                                                  static_cast<std::ptrdiff_t>(N * hcDim));
+                    lastFwdHiddenValid_ = true;
+                }
+            }
             // Batch the output head mixer over the prompt too: the
             // per-token hcMix ran two resident GEMVs per token.
             std::string headErr;

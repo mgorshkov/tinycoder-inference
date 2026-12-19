@@ -404,6 +404,55 @@ namespace tinycoder::gpu {
         cudaStreamSynchronize(g_stream);
     }
 
+    bool GPUModel::snapshotRecurrent() {
+        if (!allocated_ ||
+            (geom_.architecture != 1 && geom_.architecture != 2) ||
+            q35ConvState_ == nullptr || q35GdnState_ == nullptr) {
+            return true;
+        }
+        if (q35ConvBytes_ == 0 || q35GdnBytes_ == 0) return false;
+        if (q35ConvSnap_ == nullptr) {
+            if (cudaMalloc(reinterpret_cast<void **>(&q35ConvSnap_), q35ConvBytes_) !=
+                cudaSuccess) {
+                cudaGetLastError();
+                return false;
+            }
+        }
+        if (q35GdnSnap_ == nullptr) {
+            if (cudaMalloc(reinterpret_cast<void **>(&q35GdnSnap_), q35GdnBytes_) !=
+                cudaSuccess) {
+                cudaFree(q35ConvSnap_);
+                q35ConvSnap_ = nullptr;
+                cudaGetLastError();
+                return false;
+            }
+        }
+        if (cudaMemcpyAsync(q35ConvSnap_, q35ConvState_, q35ConvBytes_,
+                            cudaMemcpyDeviceToDevice, g_stream) != cudaSuccess ||
+            cudaMemcpyAsync(q35GdnSnap_, q35GdnState_, q35GdnBytes_,
+                            cudaMemcpyDeviceToDevice, g_stream) != cudaSuccess) {
+            cudaGetLastError();
+            return false;
+        }
+        return true;
+    }
+
+    bool GPUModel::restoreRecurrent() {
+        if (!allocated_ ||
+            (geom_.architecture != 1 && geom_.architecture != 2)) {
+            return true;
+        }
+        if (q35ConvSnap_ == nullptr || q35GdnSnap_ == nullptr) return true;
+        if (cudaMemcpyAsync(q35ConvState_, q35ConvSnap_, q35ConvBytes_,
+                            cudaMemcpyDeviceToDevice, g_stream) != cudaSuccess ||
+            cudaMemcpyAsync(q35GdnState_, q35GdnSnap_, q35GdnBytes_,
+                            cudaMemcpyDeviceToDevice, g_stream) != cudaSuccess) {
+            cudaGetLastError();
+            return false;
+        }
+        return true;
+    }
+
     void GPUModel::destroy() {
         if (!allocated_) return;
         // CUDA-graph decode resources (TINYCODER_GPU_GRAPH).  destroyGraph()
@@ -512,6 +561,10 @@ namespace tinycoder::gpu {
         cudaFree(mropeSin_);
         cudaFree(q35ConvState_);
         cudaFree(q35GdnState_);
+        if (q35ConvSnap_ != nullptr) cudaFree(q35ConvSnap_);
+        if (q35GdnSnap_ != nullptr) cudaFree(q35GdnSnap_);
+        q35ConvSnap_ = q35GdnSnap_ = nullptr;
+        q35ConvBytes_ = q35GdnBytes_ = 0;
         kvK_ = kvV_ = nullptr;
         finalNorm_ = embedQ_ = nullptr;
         lmHeadQ_ = nullptr;

@@ -223,6 +223,10 @@ namespace {
     RepResult runOneRep(tinycoder::Model &model, const std::vector<int32_t> &prompt,
                         int32_t nGen, double &prefillMsOut,
                         const int32_t vocabSize, const char *label = "") {
+        // Native MTP hidden capture costs a copy and is only needed when the
+        // MTP drafter is explicitly selected; every other path pays nothing.
+        const auto preCfg = tinycoder::spec::draftConfigFromEnv();
+        model.setMtpCapture(preCfg.drafter == tinycoder::spec::Drafter::Mtp);
         // Prefill on a cleared cache, timed separately as a diagnostic
         // (EXCLUDED from the decode rate).
         model.clearKVCache();
@@ -275,12 +279,18 @@ namespace {
         // back from the KV cache with Model::truncateKVCache.
         const tinycoder::spec::DraftConfig specCfg =
                 tinycoder::spec::draftConfigFromEnv();
-        bool specOn = specCfg.enabled && model.speculativeSupported();
+        const bool useMtp = specCfg.drafter == tinycoder::spec::Drafter::Mtp;
+        bool specOn = specCfg.enabled && model.speculativeSupported() &&
+                      (specCfg.explicitlyEnabled || useMtp ||
+                       model.speculativeDefaultEnabled());
         std::vector<int32_t> specHistory;
         if (specOn) {
             specHistory.reserve(prompt.size() + static_cast<size_t>(nGen) + 1);
             specHistory.insert(specHistory.end(), prompt.begin(), prompt.end());
             specHistory.push_back(tok);
+        }
+        if (specCfg.enabled && useMtp) {
+            (void) model.mtpSyncCommitted(prompt.size());
         }
         int32_t gen = 0;
         while (gen < nGen) {
@@ -301,13 +311,26 @@ namespace {
                     k = windowRoom > 0 ? static_cast<uint32_t>(windowRoom - 1) : 0;
                 }
                 if (k > 0) {
-                    draft = tinycoder::spec::ngramDraft(
-                            specHistory, k, specCfg.minMatch, specCfg.maxMatch);
+                    const bool allowMtp =
+                            specCfg.drafter == tinycoder::spec::Drafter::Mtp;
+                    const bool allowNgram =
+                            specCfg.drafter == tinycoder::spec::Drafter::Auto ||
+                            specCfg.drafter == tinycoder::spec::Drafter::Ngram;
+                    if (allowMtp && model.mtpAvailable()) {
+                        draft = model.mtpDraft(tok, k);
+                    }
+                    if (draft.empty() && allowNgram) {
+                        draft = tinycoder::spec::ngramDraft(
+                                specHistory, k, specCfg.minMatch, specCfg.maxMatch);
+                    }
                 }
             }
             if (draft.empty()) {
                 const double tTok0 = tokenTimes ? nowMs() : 0.0;
                 logits = model.forward({tok}, false);
+                if (specOn && useMtp) {
+                    (void) model.mtpSyncCommitted(1);
+                }
                 tok = argmaxTop(logits.data(), vocabSize);
                 if (const char *ac = std::getenv("TINYCODER_ARGMAX_CHECK");
                     ac != nullptr && ac[0] != '0') {
@@ -330,6 +353,8 @@ namespace {
             verify.reserve(draft.size() + 1);
             verify.push_back(tok);
             verify.insert(verify.end(), draft.begin(), draft.end());
+            // Hybrid recurrent models need a state snapshot for rollback.
+            model.saveRecurrentSnapshot();
             tinycoder::Array<float> all = model.forward(verify, true);
             if (all.size() < verify.size() * static_cast<size_t>(vocabSize)) {
                 // Verification refused (window full / GPU fault).  forward()
@@ -346,6 +371,9 @@ namespace {
                              vocabSize) == draft[acc]) {
                 ++acc;
             }
+            if (specOn && useMtp) {
+                (void) model.mtpSyncCommitted(static_cast<size_t>(acc) + 1);
+            }
             int32_t nextTok;
             if (acc < K) {
                 nextTok = argmaxTop(all.data() + static_cast<size_t>(acc) * vocabSize,
@@ -354,6 +382,7 @@ namespace {
             } else {
                 nextTok = argmaxTop(all.data() + static_cast<size_t>(K) * vocabSize,
                                     vocabSize);
+                model.clearRecurrentSnapshot();
             }
             const uint32_t produced = acc + 1;
             if (specDbg) {

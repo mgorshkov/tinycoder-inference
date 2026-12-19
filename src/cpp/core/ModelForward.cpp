@@ -50,6 +50,24 @@ namespace tinycoder {
 
     tinycoder::Array<float> Model::forward(const std::vector<int32_t> &tokens,
                                            bool computeAllLogits) {
+        const size_t posBefore = kvCache_.pos;
+        const bool mtpWanted = mtpCaptureRequested_ && mtpHeadCandidate();
+        if (mtpWanted) lastFwdHiddenValid_ = false;
+        tinycoder::Array<float> logits = forwardImpl(tokens, computeAllLogits);
+        recordHybridHistory(tokens, posBefore);
+        if (mtpWanted) {
+            if (lastFwdHiddenValid_ &&
+                kvCache_.pos == posBefore + tokens.size()) {
+                lastFwdTokens_ = tokens;
+            } else {
+                lastFwdHiddenValid_ = false;
+            }
+        }
+        return logits;
+    }
+
+    tinycoder::Array<float> Model::forwardImpl(const std::vector<int32_t> &tokens,
+                                               bool computeAllLogits) {
         if (tokens.empty()) {
             return tinycoder::Array<float>{};
         }
@@ -1496,6 +1514,14 @@ namespace tinycoder {
             rmsNormSIMD(hiddenData + s * hiddenSize, hiddenData + s * hiddenSize,
                         finalNormData, hiddenSize);
         });
+        // Native MTP drafter: capture the post-final-norm hidden rows for the
+        // qwen35/qwen35moe nextn head (the MTP block pairs each committed token
+        // with the target hidden of the previous position).
+        if (mtpCaptureRequested_ && mtpHeadCandidate() &&
+            (config_.architecture == ARCH_QWEN35 ||
+             config_.architecture == ARCH_QWEN35MOE)) {
+            mtpCaptureRows(hiddenData, seqLen, hiddenSize);
+        }
 
         // The GPU full-offload path releases the pre-dequantised embedding
         // tables (ModelGPU.cpp) because the device LM head never reads them.  A

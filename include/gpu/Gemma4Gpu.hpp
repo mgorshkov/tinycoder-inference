@@ -175,8 +175,12 @@ namespace tinycoder::gemma4gpu {
 
     /// Prompt of any length: whole 128-row chunks on the device, the remainder
     /// through the per-token path.  Leaves the last token's logits in `logitsLast`.
+    /// When `allLogits` is true (speculative verification batch), the batch
+    /// runs in chunks of at most 8 rows through the batched kernels and writes
+    /// one logit row per input token to `logitsAll`.
     int enqueuePrefill(Resident &R, const Model &m, const int32_t *tokens, uint32_t n,
-                       uint32_t pos, float *logitsLast, std::string &err);
+                       uint32_t pos, float *logitsLast, std::string &err,
+                       bool allLogits = false, float *logitsAll = nullptr);
 
     bool hasBlockWeights(const Resident &R, uint32_t layer);
     uint32_t blockAttnRows(const Resident &R, uint32_t layer);

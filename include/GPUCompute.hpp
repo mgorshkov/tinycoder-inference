@@ -281,6 +281,12 @@ namespace tinycoder::gpu {
             if (newPos <= kvPos_) kvPos_ = newPos;
         }
 
+        /// @brief Snapshot / restore the persistent recurrent (qwen35 gated-
+        /// delta-net + conv) device state for speculative rollback.  A no-op
+        /// (returns true) on architectures without device recurrent state.
+        bool snapshotRecurrent();
+        bool restoreRecurrent();
+
         /// @brief True when the logits scratch holds ONE row only (VRAM pressure
         /// fallback): computeAllLogits over a multi-token batch then leaves
         /// rows 0..seqLen-2 unwritten.
@@ -1305,6 +1311,12 @@ namespace tinycoder::gpu {
         // (fp32; persistent across tokens, reset on clearKVCache).
         float *q35ConvState_ = nullptr;
         float *q35GdnState_ = nullptr;
+        // Snapshot copies for speculative rollback (allocated lazily on the
+        // first save so a run that never speculates pays no extra VRAM).
+        float *q35ConvSnap_ = nullptr;
+        float *q35GdnSnap_ = nullptr;
+        size_t q35ConvBytes_ = 0;
+        size_t q35GdnBytes_ = 0;
         // MRoPE cache [maxSeqLen][ropeDimensionCount/2] (qwen35 only; uploaded
         // from the CPU-side table so the GPU kernels need not recompute cos/sin).
         float *mropeCos_ = nullptr;

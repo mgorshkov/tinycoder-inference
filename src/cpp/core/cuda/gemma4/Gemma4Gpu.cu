@@ -655,6 +655,14 @@ namespace tinycoder::gemma4gpu {
                 default:
                     return false;
             }
+            // Speculative verification batches are small (2..8 rows): int8Gemm
+            // requires at least 8 rows and a 128-row tile, so 2..7 rows use the
+            // batched DP4A GEMV instead (the weight rows are still read once for
+            // the whole batch).
+            if (m < 8u) {
+                return ::tinycoder::gpu::int8Gemv(static_cast<int>(w.type), devW, x, out,
+                                                  m, rows, cols, static_cast<void *>(st));
+            }
             return ::tinycoder::gpu::int8Gemm(static_cast<int>(w.type), devW, x, out, m, rows,
                                               cols, blocksPerRow, static_cast<void *>(st));
         }
@@ -664,6 +672,10 @@ namespace tinycoder::gemma4gpu {
         bool gemm640(const QuantizedMatrix &w, const void *devW, const float *x, float *out,
                      uint32_t m, uint32_t rows, uint32_t padCols, cudaStream_t st) {
             if (w.empty() || w.type != 12 || padCols % 256u != 0) return false;
+            if (m < 8u) {
+                return ::tinycoder::gpu::int8Gemv(12, devW, x, out, m, rows, padCols,
+                                                  static_cast<void *>(st));
+            }
             return ::tinycoder::gpu::int8Gemm(12, devW, x, out, m, rows, padCols,
                                               padCols / 256u, static_cast<void *>(st));
         }
@@ -1060,7 +1072,8 @@ namespace tinycoder::gemma4gpu {
     }// namespace
 
     int enqueuePrefill(Resident &R, const Model &m, const int32_t *tokens, uint32_t n,
-                       uint32_t pos, float *logitsLast, std::string &err) {
+                       uint32_t pos, float *logitsLast, std::string &err,
+                       bool allLogits, float *logitsAll) {
         if (!R.built) {
             err = "resident state not built";
             return 0;
@@ -1085,8 +1098,16 @@ namespace tinycoder::gemma4gpu {
                 const uint32_t v = e != nullptr ? static_cast<uint32_t>(std::atoi(e)) : 0u;
                 return (v >= 128u && v <= Resident::mMax) ? v : Resident::mMax;
             }();
-            const uint32_t m32 = std::min<uint32_t>(chunkCap, ((n - done) / 128u) * 128u);
-            if (m32 < 128u) break;
+            uint32_t m32 = 0;
+            if (allLogits && logitsAll != nullptr) {
+                // Verification batch: up to 8 rows go through the batched
+                // kernels (gemm()/gemm640() fall back to int8Gemv below 8 rows).
+                m32 = std::min<uint32_t>(8u, n - done);
+            } else {
+                m32 = std::min<uint32_t>(chunkCap, ((n - done) / 128u) * 128u);
+                if (m32 < 128u) break;
+            }
+            if (m32 == 0) break;
             const uint32_t p0 = pos + done;
 
             // ---- embeddings and per-layer inputs for the chunk ----
@@ -1119,10 +1140,18 @@ namespace tinycoder::gemma4gpu {
                                     R.bHidden + static_cast<size_t>(r) * R.hidden,
                                     R.bPleModel + static_cast<size_t>(r) * ple,
                                     R.pleModelProjRows, R.pleModelProjCols, st);
-            } else if (!::tinycoder::gpu::int8Gemm(
-                               8 /*Q8_0*/, R.pleModelProjQ8, R.bHidden, R.bPleModel, m32,
-                               R.pleModelProjRows, R.pleModelProjCols,
-                               R.pleModelProjCols / 32u, static_cast<void *>(st))) {
+            } else if (m32 < 8u
+                               ? !::tinycoder::gpu::int8Gemv(
+                                         8 /*Q8_0*/, R.pleModelProjQ8, R.bHidden,
+                                         R.bPleModel, m32, R.pleModelProjRows,
+                                         R.pleModelProjCols,
+                                         static_cast<void *>(st))
+                               : !::tinycoder::gpu::int8Gemm(
+                                         8 /*Q8_0*/, R.pleModelProjQ8, R.bHidden,
+                                         R.bPleModel, m32, R.pleModelProjRows,
+                                         R.pleModelProjCols,
+                                         R.pleModelProjCols / 32u,
+                                         static_cast<void *>(st))) {
                 // Q8_0 wants blocksPerRow = cols/32; int8Gemm's signature takes the
                 // block count, so this call is the Q8_0 form.
                 err = "per_layer_model_proj GEMM refused";
@@ -1259,10 +1288,44 @@ namespace tinycoder::gemma4gpu {
                                  nan ? " NaN" : "");
                 }
             }
+            if (allLogits && logitsAll != nullptr) {
+                for (uint32_t r = 0; r < m32; ++r) {
+                    const float *row =
+                            R.bHidden + static_cast<size_t>(r) * R.hidden;
+                    if (!launchNormQ81(row, R.finalNorm, R.dNorm, R.dQ81,
+                                       R.hidden, 1, R.rmsEps, st))
+                        return err = "final norm", -1;
+                    if (!::tinycoder::gpu::int8GemvQ8(
+                                static_cast<int>(R.lmHeadType), R.lmHead, R.dQ81,
+                                R.dLogits, R.lmHeadRows, R.hidden, st))
+                        return err = "LM head GEMV", -1;
+                    if (R.softcap > 0.0f &&
+                        !launchSoftcap(R.dLogits, R.vocab, R.softcap, st))
+                        return err = "softcap", -1;
+                    if (cudaMemcpyAsync(
+                                logitsAll +
+                                        static_cast<size_t>(done + r) * R.vocab,
+                                R.dLogits,
+                                static_cast<size_t>(R.vocab) * sizeof(float),
+                                cudaMemcpyDeviceToHost, st) != cudaSuccess) {
+                        cudaGetLastError();
+                        return err = "logits copy", -1;
+                    }
+                }
+                if (cudaStreamSynchronize(st) != cudaSuccess) {
+                    cudaGetLastError();
+                    return err = "prefill stream", -1;
+                }
+            }
             if (std::getenv("TINYCODER_GEMMA4_DEBUG") != nullptr)
                 std::fprintf(stderr, "[g4m] chunk m32=%u done=%u n=%u\n", m32, done, n);
             lastChunkRows = m32;
             done += m32;
+        }
+
+        if (allLogits && logitsAll != nullptr) {
+            if (done < n) return err = "verify batch incomplete", -1;
+            return 1;
         }
 
         // Remainder (and any prompt shorter than one chunk) through the per-token

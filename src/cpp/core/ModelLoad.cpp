@@ -2452,6 +2452,9 @@ namespace tinycoder {
 
         // Clear KV cache position and reset RNG state
         kvCache_.pos = 0;
+        hybridHistory_.clear();
+        recSnapValid_ = false;
+        mtpReset();
         // A cleared window is usable again.
         contextFull_ = false;
         gpuContextFull_ = false;
@@ -2493,33 +2496,255 @@ namespace tinycoder {
         }
     }
 
-    void Model::truncateKVCache(size_t newPos) {
-        if (newPos > kvCache_.pos) return;
-        kvCache_.pos = newPos;
-        // A shorter window is not full.
+    bool Model::hasRecurrentState() const {
+        return config_.architecture == ARCH_QWEN35 ||
+               config_.architecture == ARCH_QWEN35MOE ||
+               config_.architecture == ARCH_QWEN4EXP ||
+               config_.architecture == ARCH_INKLING2 ||
+               config_.architecture == ARCH_INKLING2_LOOP;
+    }
+
+    void Model::recordHybridHistory(const std::vector<int32_t> &tokens,
+                                    size_t posBefore) {
+        if (!hasRecurrentState()) return;
+        if (kvCache_.pos == posBefore + tokens.size()) {
+            if (hybridHistory_.size() > posBefore) {
+                hybridHistory_.resize(posBefore);
+            }
+            if (hybridHistory_.size() < posBefore) {
+                // History diverged (a debug path mutated the cache); do not
+                // fabricate entries.  A later truncate falls back to replay
+                // only when the history covers the requested prefix.
+                hybridHistory_.clear();
+                recSnapValid_ = false;
+                return;
+            }
+            hybridHistory_.insert(hybridHistory_.end(), tokens.begin(),
+                                  tokens.end());
+            return;
+        }
+        // Refused / partial forward: keep the history consistent with the
+        // committed position.
+        if (kvCache_.pos < hybridHistory_.size()) {
+            hybridHistory_.resize(kvCache_.pos);
+        }
+    }
+
+    void Model::resetHybridStateForReplay() {
+        kvCache_.pos = 0;
         contextFull_ = false;
         gpuContextFull_ = false;
-        // When the CUDA engine owns the session its own write position must
-        // move with the host counter (Model::forward keeps kvCache_.pos as the
-        // host mirror of GPUModel::kvPos_).
-        gpuTruncateKV(newPos);
+        recSnapValid_ = false;
+        hybridHistory_.clear();
+        if (!kvCache_.k.empty()) {
+            std::fill(kvCache_.k.data(),
+                      kvCache_.k.data() + kvCache_.k.size(), 0.0f);
+        }
+        if (!kvCache_.v.empty()) {
+            std::fill(kvCache_.v.data(),
+                      kvCache_.v.data() + kvCache_.v.size(), 0.0f);
+        }
+        for (auto &buf: kvCache_.q35ConvState) {
+            std::fill(buf.begin(), buf.end(), 0.0f);
+        }
+        for (auto &state: kvCache_.q35GdnState) {
+            std::fill(state.begin(), state.end(), 0.0f);
+        }
+        for (auto &buf: kvCache_.ssmConvBuf) {
+            std::fill(buf.begin(), buf.end(), 0.0f);
+        }
+        for (auto &state: kvCache_.ssmState) {
+            std::fill(state.begin(), state.end(), 0.0f);
+        }
+        qwen4Tokens_.clear();
+        std::fill(qwen4PleConvHist_.begin(), qwen4PleConvHist_.end(), 0.0f);
+        for (auto &buf: inklingConvState_) {
+            std::fill(buf.begin(), buf.end(), 0.0f);
+        }
+        gpuClearKV();
+    }
+
+    void Model::saveRecurrentSnapshot() {
+        recSnapValid_ = false;
+        if (!hasRecurrentState()) return;
+        recSnapPos_ = kvCache_.pos;
+
+        // Host recurrent states.  On a fully GPU-offloaded qwen35/qwen35moe
+        // session the host arrays are not read, so skip the copy; on a partial
+        // qwen35 offload only the CPU tail layers [firstCpu, nLayer) matter.
+        uint32_t firstCpuLayer = 0;
+        bool hostStateUsed = true;
+        if (config_.architecture == ARCH_QWEN35 ||
+            config_.architecture == ARCH_QWEN35MOE) {
+            const bool gpuSession = gpuSessionActive_;
+            const uint32_t nGpu = gpuSession ? gpuNGpuLayers() : 0u;
+            const uint32_t nReal =
+                    config_.numLayers > config_.nextnPredictLayers
+                            ? config_.numLayers - config_.nextnPredictLayers
+                            : config_.numLayers;
+            if (gpuSession && nGpu >= nReal) {
+                hostStateUsed = false;
+            } else if (gpuSession && nGpu > 0) {
+                firstCpuLayer = nGpu;
+            }
+        }
+        recSnapConv_.resize(kvCache_.q35ConvState.size());
+        recSnapGdn_.resize(kvCache_.q35GdnState.size());
+        for (size_t i = 0; i < kvCache_.q35ConvState.size(); ++i) {
+            if (hostStateUsed && i >= firstCpuLayer) {
+                recSnapConv_[i] = kvCache_.q35ConvState[i];
+            } else {
+                recSnapConv_[i].clear();
+            }
+        }
+        for (size_t i = 0; i < kvCache_.q35GdnState.size(); ++i) {
+            if (hostStateUsed && i >= firstCpuLayer) {
+                recSnapGdn_[i] = kvCache_.q35GdnState[i];
+            } else {
+                recSnapGdn_[i].clear();
+            }
+        }
+        if (config_.architecture == ARCH_QWEN4EXP) {
+            recSnapQwen4Ple_ = qwen4PleConvHist_;
+            recSnapQwen4Tokens_ = qwen4Tokens_.size();
+        }
+        if (config_.architecture == ARCH_INKLING2 ||
+            config_.architecture == ARCH_INKLING2_LOOP) {
+            recSnapInkling_ = inklingConvState_;
+        }
+
+#ifndef USE_CUDA
+        recSnapValid_ = true;
+#else
+        // Device recurrent state (qwen35/qwen35moe GPU layers).  A failed
+        // device snapshot leaves the flag false, so truncateKVCache() falls
+        // back to a full replay instead of silently keeping stale state.
+        if (!gpuSnapshotRecurrent()) {
+            recSnapValid_ = false;
+            return;
+        }
+        recSnapValid_ = true;
+#endif
+    }
+
+    void Model::clearRecurrentSnapshot() { recSnapValid_ = false; }
+
+    void Model::truncateKVCache(size_t newPos) {
+        if (newPos > kvCache_.pos) return;
+        const size_t curPos = kvCache_.pos;
+        if (!hasRecurrentState()) {
+            kvCache_.pos = newPos;
+            // A shorter window is not full.
+            contextFull_ = false;
+            gpuContextFull_ = false;
+            // When the CUDA engine owns the session its own write position must
+            // move with the host counter (Model::forward keeps kvCache_.pos as
+            // the host mirror of GPUModel::kvPos_).
+            gpuTruncateKV(newPos);
+            return;
+        }
+        if (newPos == curPos) {
+            // Nothing to undo (the common all-drafts-accepted stopping path).
+            clearRecurrentSnapshot();
+            contextFull_ = false;
+            gpuContextFull_ = false;
+            return;
+        }
+
+        // Hybrid recurrent architecture: restore the state as of `newPos`.
+        // 1. Fast path: restore the snapshot at posBefore and replay the
+        //    committed tail [snapPos, newPos) through forward().
+        const bool haveHistory =
+                hybridHistory_.size() >= newPos &&
+                hybridHistory_.size() >= recSnapPos_;
+        if (recSnapValid_ && recSnapPos_ <= newPos && recSnapPos_ <= curPos &&
+            haveHistory) {
+            const size_t snapPos = recSnapPos_;
+            std::vector<int32_t> replay(hybridHistory_.begin() +
+                                                static_cast<std::ptrdiff_t>(snapPos),
+                                        hybridHistory_.begin() +
+                                                static_cast<std::ptrdiff_t>(newPos));
+            // Restore host state.
+            for (size_t i = 0; i < recSnapConv_.size() &&
+                               i < kvCache_.q35ConvState.size();
+                 ++i) {
+                if (!recSnapConv_[i].empty()) {
+                    kvCache_.q35ConvState[i] = recSnapConv_[i];
+                }
+            }
+            for (size_t i = 0; i < recSnapGdn_.size() &&
+                               i < kvCache_.q35GdnState.size();
+                 ++i) {
+                if (!recSnapGdn_[i].empty()) {
+                    kvCache_.q35GdnState[i] = recSnapGdn_[i];
+                }
+            }
+            if (config_.architecture == ARCH_QWEN4EXP) {
+                qwen4PleConvHist_ = recSnapQwen4Ple_;
+                if (qwen4Tokens_.size() > recSnapQwen4Tokens_) {
+                    qwen4Tokens_.resize(recSnapQwen4Tokens_);
+                }
+            }
+            if (config_.architecture == ARCH_INKLING2 ||
+                config_.architecture == ARCH_INKLING2_LOOP) {
+                inklingConvState_ = recSnapInkling_;
+            }
+            recSnapValid_ = false;
+            kvCache_.pos = snapPos;
+            contextFull_ = false;
+            gpuContextFull_ = false;
+            gpuRestoreRecurrent();
+            gpuTruncateKV(snapPos);
+            hybridHistory_.resize(snapPos);
+            if (!replay.empty()) {
+                (void) forward(replay, false);
+            }
+            lastFwdHiddenValid_ = false;
+            return;
+        }
+
+        // 2. Fallback: replay the whole committed prefix from position 0.
+        std::vector<int32_t> prefix;
+        if (hybridHistory_.size() >= newPos) {
+            prefix.assign(hybridHistory_.begin(),
+                          hybridHistory_.begin() +
+                                  static_cast<std::ptrdiff_t>(newPos));
+        }
+        resetHybridStateForReplay();
+        if (!prefix.empty()) {
+            (void) forward(prefix, false);
+        } else {
+            // No prefix to replay: make sure the position matches the request.
+            kvCache_.pos = newPos;
+            gpuTruncateKV(newPos);
+        }
+        lastFwdHiddenValid_ = false;
+    }
+
+    bool Model::speculativeDefaultEnabled() const {
+        return config_.architecture == ARCH_QWEN2 ||
+               config_.architecture == ARCH_GEMMA4 ||
+               config_.architecture == ARCH_QWEN4EXP;
     }
 
     bool Model::speculativeSupported() const {
-        // Only position-indexed full-attention caches can be rolled back: the
-        // hybrid linear-attention architectures keep a recurrent Gated-Delta-
-        // Net / conv state that is mutated in place per token and cannot be
-        // undone by moving a position.  They stay on the non-speculative path.
+        // Position-indexed caches (qwen2, gemma4, deepseek2) can be rolled
+        // back by moving the position; hybrid recurrent architectures
+        // (qwen35, qwen35moe, qwen4exp) additionally restore their conv +
+        // gated-delta-net state through the snapshot/replay path in
+        // truncateKVCache().  Inkling has its own short-conv state and stays
+        // out until that state is snapshotted too.
         if (config_.architecture != ARCH_QWEN2 &&
-            config_.architecture != ARCH_GEMMA4) {
+            config_.architecture != ARCH_GEMMA4 &&
+            config_.architecture != ARCH_DEEPSEEK2 &&
+            config_.architecture != ARCH_QWEN35 &&
+            config_.architecture != ARCH_QWEN35MOE &&
+            config_.architecture != ARCH_QWEN4EXP) {
             return false;
         }
-        // The gemma4 CUDA resident path runs one token per call (enqueueToken
-        // loops the batch sequentially, so a verification forward costs the
-        // same per token as decode and a rejected draft pays full price —
-        // measured 87 vs 119 tg on Nemotron).  The CPU gemma4 path batches
-        // through the shared dense forward and does support verification.
-        if (config_.architecture == ARCH_GEMMA4 && gemma4GpuRan_) return false;
+        // The gemma4 CUDA resident path now runs a small verification batch
+        // through the chunked prefill path (chunks of at most 8 rows, with the
+        // batched int8Gemv fallback for 2..7 rows), so it supports verification.
         // The CUDA dense path falls back to a ONE-row logits scratch when VRAM
         // is tight; computeAllLogits over a verification batch would then
         // leave rows 0..seqLen-2 uninitialised (zero rows would make every
@@ -2534,6 +2759,9 @@ namespace tinycoder {
         // pass, which runs with the adapter mutex held — calling clearKVCache()
         // -> gpuClearKV() -> adapter->clearKVCache() would deadlock.
         kvCache_.pos = 0;
+        hybridHistory_.clear();
+        recSnapValid_ = false;
+        mtpReset();
         rngInitialized_ = false;
         // An empty cache is not full: the latches describe the last forward.
         contextFull_ = false;

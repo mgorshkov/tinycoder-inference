@@ -30,6 +30,8 @@
 #include <string>
 #include <vector>
 
+#include "SpeculativeDecode.hpp"
+
 namespace tinycoder {
 
     /// @brief Supported model architecture identifiers (from GGUF
@@ -372,6 +374,10 @@ namespace tinycoder {
         float presencePenalty = 0.0f;
         float frequencyPenalty = 0.0f;
         uint32_t seed = 0;// 0 = random
+        // Speculative decoding configuration (engine/bridge API).  The
+        // TINYCODER_SPEC* environment variables, when set, override these for
+        // A/B testing.
+        spec::DraftConfig speculative;
     };
 
 }// namespace tinycoder
