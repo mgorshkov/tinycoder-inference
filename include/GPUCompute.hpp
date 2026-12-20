@@ -38,6 +38,11 @@
 
 namespace tinycoder::gpu {
 
+    /// @brief The calling thread's CUDA stream.  Streams are per thread (see
+    ///        ensureThreadCuda), so a cross-device caller must call this from
+    ///        the device that will execute the copy.
+    cudaStream_t currentStream();
+
     /// @brief Maximum batch (tokens) the split-KV attention partials are
     /// sized for.  Decode uses 1 row; a speculative verification batch (the
     /// dense qwen2 path) can use up to this many rows so the same tiled

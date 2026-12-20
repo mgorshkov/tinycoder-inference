@@ -69,6 +69,7 @@ int main(int argc, char **argv) {
     const char *modelPath = std::getenv("TINYCODER_MODEL_PATH");
     std::string prompt;
     std::string promptLabel;
+    std::string logitsOut;
     std::vector<int32_t> idsPrompt;// --ids-file: raw ids, no tokenizer
     int seqGen = 0;                // --seq-gen: decode-vs-prefill chain
     bool dumpTokens = false;
@@ -101,6 +102,9 @@ int main(int argc, char **argv) {
             i += 2;
         } else if (strcmp(a, "--seq-gen") == 0 && i + 1 < argc) {
             seqGen = std::atoi(argv[i + 1]);
+            i += 2;
+        } else if (strcmp(a, "--logits-out") == 0 && i + 1 < argc) {
+            logitsOut = argv[i + 1];
             i += 2;
         } else if (strcmp(a, "--tokens") == 0) {
             dumpTokens = true;
@@ -422,6 +426,17 @@ int main(int argc, char **argv) {
     const float *lastRow = logits.data() + populatedRow * (size_t) vocabSize;
     printf("  logits array size=%zu (stride=vocab=%lld)\n", logits.size(),
            (long long) vocabSize);
+    if (!logitsOut.empty()) {
+        FILE *lf = std::fopen(logitsOut.c_str(), "w");
+        if (lf == nullptr) {
+            std::fprintf(stderr, "  cannot open %s for writing\n",
+                         logitsOut.c_str());
+            return 3;
+        }
+        for (int64_t i = 0; i < vocabSize; ++i)
+            std::fprintf(lf, "%.9g\n", static_cast<double>(lastRow[i]));
+        std::fclose(lf);
+    }
     // Which rows does the engine actually populate?  A [seqLen, vocab] result
     // with only one row written is the difference between "the model produced
     // nothing" and "this probe read the wrong row"; the norms say which.
