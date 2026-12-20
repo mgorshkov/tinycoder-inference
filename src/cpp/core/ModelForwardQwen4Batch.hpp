@@ -57,6 +57,7 @@
 #include "gpu/Qwen4Attn.hpp"
 #include "gpu/Qwen4Shexp.hpp"
 #include "gpu/Qwen4Router.hpp"
+#include "gpu/Qwen4GdnState.hpp"
 #include <cuda_runtime.h>
 #endif
 
