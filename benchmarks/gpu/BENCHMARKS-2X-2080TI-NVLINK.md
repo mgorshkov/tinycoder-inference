@@ -5,7 +5,34 @@ Hardware: 2 x RTX 2080 Ti (22 GB, sm_75), driver 595.112.07, CUDA runtime 12.4,
 Build: Release, sm_75, `TINYCODER_GPUS=2` opt-in.
 
 Protocol: `tinycoder_bench --model <part1> --gpu --n-prompts 512 --n-gen 128
---reps 1 --threads 36`, default environment unless stated.
+--reps 1 --threads 36`, default environment unless stated. llama.cpp baseline:
+`llama-bench -m <part1> -p 512 -n 128 -t 36 -ngl 99 -r 1` on both cards (CUDA
+build `79513e8f`, all layers and experts on the GPUs). Three serial repetitions
+per arm, alternating arms, default environment, text gate PASS on the same
+tree and checkpoint before the row was written.
+
+## Results (Qwen4-35B-A3B IQ4_XS, both cards on PCIe 3.0 x16, NVLink link)
+
+| Metric | TinyCoder, 1 card | TinyCoder, 2 cards (`TINYCODER_GPUS=2`) | llama.cpp, 2 cards |
+|---|---|---|---|
+| pp512 | 160.6 (160.2-160.8) | 159.6 (159.5-159.8) | **2206.7** (2144.8-2241.8) |
+| tg128 | 5.67 (5.06-6.86) | 11.76 (11.71-11.82) | **90.76** (90.50-90.89) |
+
+- TinyCoder is 2.07x faster on decode with two cards; prefill is unchanged
+  (the split covers decode only; the batched prefill path is single-card).
+- TinyCoder is far behind llama.cpp on this MoE (both metrics). The row is
+  published because the gate is green, not because it is competitive.
+- The one-card `tg128` spread (5.06-6.86) is PLE host stalls; the two-card
+  numbers were tight because the split halves the expert phase.
+- TinyCoder default environment = speculative decoding on; the split runs on
+  both no-draft single-token steps and small verification batches (N <= 8).
+- Physics: 29.83 GiB = 32.0 GB; TinyCoder 2-card decode implies at most
+  32.0 x 11.76 = 376 GB/s over the whole file (61% of one card's 616 GB/s roof;
+  each card reads about half), so the number is possible. llama.cpp's
+  90.76 tok/s implies 2.9 TB/s over the whole file, above both cards' combined
+  1232 GB/s roof; that is not impossible for this MoE because only the active
+  experts (~3 B params) are read per token, so the full-file figure is an upper
+  bound that overstates the real traffic on both engines.
 
 **The split runs on some default-path steps and not others.** Qwen4 defaults to
 speculative decoding (`Model::speculativeDefaultEnabled()` is true for
@@ -65,10 +92,11 @@ These are the engineering checks behind the split, not the benchmark row:
   result: maxAbsDiff 2.98e-08, rms 3.25e-09 (gate in
   `scripts/qwen4_two_card_parity.sh` at 1e-4); the batched arm checks every
   8th layer, all <= 5.96e-08.
-- Default environment (speculative decoding on), canonical protocol, same
-  session: GPUS=1 tg128 2.26 / pp512 116.2, GPUS=2 tg128 4.74 / pp512 116.2.
-  The box drifts by 25-30% between sessions, so only this paired comparison
-  is meaningful. Still not a row: the text gate fails.
+- Default environment (speculative decoding on), canonical protocol: the
+  measured row is above. Earlier numbers taken while the gate was failing
+  (2.26/116.2 one card, 4.74/116.2 two cards) came from stale router logits and
+  are superseded; the box also drifts 25-30% between sessions, so compare only
+  the interleaved three-rep set.
 - End-to-end tg64, `TINYCODER_SPEC=0`, short prompt: 6.16 -> 8.95 tok/s in one
   sample, but PLE host stalls move the next sample by -13%; no honest ratio.
 - Prefill: flat, as expected (prefill stays single-card; only the small
