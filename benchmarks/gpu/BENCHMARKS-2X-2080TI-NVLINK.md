@@ -9,10 +9,13 @@ Protocol: `tinycoder_bench --model <part1> --gpu --n-prompts 512 --n-gen 128
 `llama-bench -m <part1> -p 512 -n 128 -t 36 -ngl 99 -r 1` on both cards (CUDA
 build `79513e8f`, all layers and experts on the GPUs). Three serial repetitions
 per arm, alternating arms, default environment, text gate PASS on the same
-tree and checkpoint before the row was written.
+tree and checkpoint before the row was written. The three interleaved pairs
+measured TinyCoder pp512 245.7 / 245.0 / 244.4 and tg128 19.77 / 19.57 / 19.80;
+llama.cpp pp512 2343 / 2108 / 2361 and tg128 90.55 / 90.60 / 90.33. The table
+reports the means (spread: TinyCoder ±0.65 / ±0.12, llama.cpp ±126.5 / ±0.14).
 
 ## GPU Comparison (TinyCoder vs llama.cpp)
 
 | Model | File size | GPU mode TinyCoder | **TinyCoder pp512** | **TinyCoder tg128** | Baseline engine | **Baseline pp512** | **Baseline tg128** |
 |---|---|---|---|---|---|---|---|
-| Qwen4-35B-A3B `UD-IQ4_XS` (2-part split), part 1 | 29.8 GB | 2-card expert split (`TINYCODER_GPUS=2`, NVLink); batched prefill single-card | 159.6 | 11.76 | llama.cpp (2 cards, `-ngl 99`) | **2206.7** | **90.76** |
+| Qwen4-35B-A3B `UD-IQ4_XS` (2-part split), part 1 | 29.8 GB | 2-card expert split (`TINYCODER_GPUS=2`, NVLink); batched prefill split, grouped int8 MoE for expert groups >= 8 tokens, per-expert path for smaller groups | 245.0 | 19.71 | llama.cpp (2 cards, `-ngl 99`) | **2270.9** | **90.49** |

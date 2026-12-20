@@ -123,6 +123,22 @@ __global__ void tcInt8Moe_Q80_x32(
         const int ncols_dst, const int stride_row_x, const int ncols_y,
         const int stride_col_dst, const int n_experts,
         const int stride_channel_x, const int ncols_max);
+__global__ void tcInt8Moe_Q4K_x32(
+        const unsigned long long x_addr, const int *__restrict__ y,
+        const int32_t *__restrict__ ids_dst,
+        const int32_t *__restrict__ expert_bounds,
+        float *__restrict__ dst, const int ncols_x, const int nrows_x,
+        const int ncols_dst, const int stride_row_x, const int ncols_y,
+        const int stride_col_dst, const int n_experts,
+        const int stride_channel_x, const int ncols_max);
+__global__ void tcInt8Moe_IQ4XS_x32(
+        const unsigned long long x_addr, const int *__restrict__ y,
+        const int32_t *__restrict__ ids_dst,
+        const int32_t *__restrict__ expert_bounds,
+        float *__restrict__ dst, const int ncols_x, const int nrows_x,
+        const int ncols_dst, const int stride_row_x, const int ncols_y,
+        const int stride_col_dst, const int n_experts,
+        const int stride_channel_x, const int ncols_max);
 
 __global__ void int8GemmStreamKIQ2STile32(const char *, const int *, float *, float *, int, int, int, int, int, int, int);
 __global__ void int8GemmStreamKIQ2STile64(const char *, const int *, float *, float *, int, int, int, int, int, int, int);
@@ -1693,46 +1709,101 @@ namespace tinycoder::gpu {
                      uint32_t nExperts, uint32_t rowsPerExpert, uint32_t cols,
                      uint32_t mTotal, uint32_t maxExpertRows, void *stream) {
         if (!int8GemmAvailable()) return false;
-        if (type != kTypeQ8_0_ || !g_q8GemmEnabled) return false;
+        if (type != kTypeQ8_0_ && type != kTypeQ4K_ &&
+            type != kTypeIQ4XS_)
+            return false;
+        if (type == kTypeQ8_0_ && !g_q8GemmEnabled) return false;
         if (nExperts == 0 || rowsPerExpert == 0 || cols == 0 || mTotal == 0 ||
             maxExpertRows == 0)
             return false;
-        // Stream-k bookkeeping requires whole k-tiles (8 * 32 values).
+        // Whole k-tiles only: the Q8_0 / IQ4_XS / Q4_K loaders process
+        // 256-value weight blocks, so the grouped path requires the same
+        // columns multiple as the dense stream-k kernels.
         if ((cols & 255u) != 0u) return false;
         const Int8Ctx &c = ctx();
         const uint32_t tileX = 32;
         const uint32_t tileY = c.cc >= 750 ? 128u : 64u;
+        const uint32_t qk = type == kTypeQ8_0_ ? 32u : 256u;
         const uint32_t yRowBytes = (cols / 128u) * 144u;
         // Extra rows cover the MoE token-tile overread at the last expert.
         const size_t yBytes = static_cast<size_t>(mTotal) * yRowBytes +
                               static_cast<size_t>(128) * 144u;
         if (!ensure(g_yq, g_yqBytes, yBytes)) return false;
         cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
-        int8QuantizeQ8D4(x, xRowIds, g_yq, type, static_cast<int64_t>(cols),
-                         static_cast<int64_t>(cols), 0, 0,
-                         static_cast<int64_t>(cols),
-                         static_cast<int64_t>(mTotal), 1, 1,
-                         static_cast<void *>(s));
+        if (type == kTypeQ4K_) {
+            int8QuantizeQ8Ds4(x, xRowIds, g_yq, type,
+                              static_cast<int64_t>(cols),
+                              static_cast<int64_t>(cols), 0, 0,
+                              static_cast<int64_t>(cols),
+                              static_cast<int64_t>(mTotal), 1, 1,
+                              static_cast<void *>(s));
+        } else {
+            int8QuantizeQ8D4(x, xRowIds, g_yq, type,
+                             static_cast<int64_t>(cols),
+                             static_cast<int64_t>(cols), 0, 0,
+                             static_cast<int64_t>(cols),
+                             static_cast<int64_t>(mTotal), 1, 1,
+                             static_cast<void *>(s));
+        }
         if (cudaGetLastError() != cudaSuccess) return false;
-        const size_t smem = gemmSmemBytes(tileX, kTypeQ8_0_);
-        if (cudaFuncSetAttribute(tcInt8Moe_Q80_x32,
-                                 cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                 static_cast<int>(smem)) != cudaSuccess)
-            return false;
+        const size_t smem = gemmSmemBytes(tileX, type);
         const uint32_t ntx = (maxExpertRows + tileX - 1u) / tileX;
         const uint32_t nty = (rowsPerExpert + tileY - 1u) / tileY;
         const uint32_t gridBlocks = nExperts * ntx * nty;
-        const int blocksPerRow = static_cast<int>(cols / 32u);
+        const int blocksPerRow = static_cast<int>(cols / qk);
         const int strideChannelX =
                 static_cast<int>(rowsPerExpert * blocksPerRow);
-        tcInt8Moe_Q80_x32<<<dim3(gridBlocks, 1, 1), dim3(32, 8, 1), smem, s>>>(
-                reinterpret_cast<unsigned long long>(w),
-                reinterpret_cast<const int *>(g_yq), idsDst, expertBounds, out,
-                static_cast<int>(cols), static_cast<int>(rowsPerExpert),
-                static_cast<int>(mTotal), blocksPerRow,
-                static_cast<int>(mTotal), static_cast<int>(rowsPerExpert),
-                static_cast<int>(nExperts), strideChannelX,
-                static_cast<int>(maxExpertRows));
+        const dim3 grid(gridBlocks, 1, 1);
+        const dim3 block(32, 8, 1);
+        if (type == kTypeQ4K_) {
+            if (cudaFuncSetAttribute(
+                        tcInt8Moe_Q4K_x32,
+                        cudaFuncAttributeMaxDynamicSharedMemorySize,
+                        static_cast<int>(smem)) != cudaSuccess)
+                return false;
+            tcInt8Moe_Q4K_x32<<<grid, block, smem, s>>>(
+                    reinterpret_cast<unsigned long long>(w),
+                    reinterpret_cast<const int *>(g_yq), idsDst, expertBounds,
+                    out, static_cast<int>(cols),
+                    static_cast<int>(rowsPerExpert),
+                    static_cast<int>(mTotal), blocksPerRow,
+                    static_cast<int>(mTotal),
+                    static_cast<int>(rowsPerExpert),
+                    static_cast<int>(nExperts), strideChannelX,
+                    static_cast<int>(maxExpertRows));
+        } else if (type == kTypeIQ4XS_) {
+            if (cudaFuncSetAttribute(
+                        tcInt8Moe_IQ4XS_x32,
+                        cudaFuncAttributeMaxDynamicSharedMemorySize,
+                        static_cast<int>(smem)) != cudaSuccess)
+                return false;
+            tcInt8Moe_IQ4XS_x32<<<grid, block, smem, s>>>(
+                    reinterpret_cast<unsigned long long>(w),
+                    reinterpret_cast<const int *>(g_yq), idsDst, expertBounds,
+                    out, static_cast<int>(cols),
+                    static_cast<int>(rowsPerExpert),
+                    static_cast<int>(mTotal), blocksPerRow,
+                    static_cast<int>(mTotal),
+                    static_cast<int>(rowsPerExpert),
+                    static_cast<int>(nExperts), strideChannelX,
+                    static_cast<int>(maxExpertRows));
+        } else {
+            if (cudaFuncSetAttribute(
+                        tcInt8Moe_Q80_x32,
+                        cudaFuncAttributeMaxDynamicSharedMemorySize,
+                        static_cast<int>(smem)) != cudaSuccess)
+                return false;
+            tcInt8Moe_Q80_x32<<<grid, block, smem, s>>>(
+                    reinterpret_cast<unsigned long long>(w),
+                    reinterpret_cast<const int *>(g_yq), idsDst, expertBounds,
+                    out, static_cast<int>(cols),
+                    static_cast<int>(rowsPerExpert),
+                    static_cast<int>(mTotal), blocksPerRow,
+                    static_cast<int>(mTotal),
+                    static_cast<int>(rowsPerExpert),
+                    static_cast<int>(nExperts), strideChannelX,
+                    static_cast<int>(maxExpertRows));
+        }
         return cudaGetLastError() == cudaSuccess;
     }
 

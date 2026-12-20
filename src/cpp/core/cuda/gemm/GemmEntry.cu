@@ -311,5 +311,10 @@ DEFINE_QUANT_GATHER(Q8_1_LAYOUT_D2S6, d2s6)
 DEFINE_INT8_MOE(TC_TYPE_Q8_0, Q80, 32)
 DEFINE_INT8_MOE(TC_TYPE_Q8_0, Q80, 64)
 DEFINE_INT8_MOE(TC_TYPE_Q8_0, Q80, 128)
+// Qwen4 expert weights: IQ4_XS gate/up and Q4_K down.  The token tile is 32
+// (the prefill experts average ~20 routed tokens), matching the Q8_0 MoE
+// kernel; the same int8MatmulImpl MoE path handles the other quant types.
+DEFINE_INT8_MOE(TC_TYPE_Q4_K, Q4K, 32)
+DEFINE_INT8_MOE(TC_TYPE_IQ4_XS, IQ4XS, 32)
 
 #endif// USE_CUDA

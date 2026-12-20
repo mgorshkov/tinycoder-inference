@@ -80,6 +80,20 @@ namespace tinycoder::gpu {
             }
         }
 
+        // The same SwiGLU reduction when the gate and up results came from
+        // two separate resident weight matrices instead of one contiguous
+        // [gate|up] slice; elementwise over m*ff so no stride assumption.
+        __global__ void kQwen4SiluMulGateUp2(const float *__restrict__ g,
+                                             const float *__restrict__ u,
+                                             float *__restrict__ out,
+                                             uint32_t n) {
+            for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n;
+                 i += blockDim.x * gridDim.x) {
+                const float gv = g[i];
+                out[i] = (gv / (1.0f + expf(-gv))) * u[i];
+            }
+        }
+
         // Gather the activation rows routed to one expert from the
         // device-resident hc_mix output into the expert's contiguous x buffer,
         // so the expert path does not copy m x hidden floats to the host and
@@ -112,6 +126,27 @@ namespace tinycoder::gpu {
             float *dst = acc + static_cast<size_t>(tok[i]) * hidden;
             for (uint32_t j = threadIdx.x; j < hidden; j += blockDim.x) {
                 dst[j] += w * src[j];
+            }
+        }
+
+        // The grouped MoE writes the down result for (token, rank) at row
+        // token*K + rank; fold the K ranks into the token accumulator in rank
+        // order.  Rows not written by this card were zeroed, so the same
+        // kernel works for either half of the expert split.
+        __global__ void kQwen4MoeWeightedSum(const float *__restrict__ down,
+                                             const float *__restrict__ wgt,
+                                             float *__restrict__ acc,
+                                             uint32_t nTok, uint32_t K,
+                                             uint32_t hidden) {
+            const uint32_t ti = blockIdx.x;
+            if (ti >= nTok) return;
+            for (uint32_t j = threadIdx.x; j < hidden; j += blockDim.x) {
+                float s = 0.0f;
+                for (uint32_t r = 0; r < K; ++r) {
+                    s += wgt[static_cast<size_t>(ti) * K + r] *
+                         down[static_cast<size_t>(ti * K + r) * hidden + j];
+                }
+                acc[static_cast<size_t>(ti) * hidden + j] += s;
             }
         }
 
@@ -230,6 +265,17 @@ namespace tinycoder::gpu {
                     e = cudaSuccess;
                 }
             }
+        }
+        const bool needPinW = !resident;
+        const bool needPinX = devX == nullptr;
+        if (streamPinBusy_ && (needPinW || needPinX)) {
+            const cudaError_t we = cudaEventSynchronize(streamPinEvt_);
+            if (we != cudaSuccess) {
+                errMsg = std::string("gemmGrouped: pin fence: ") +
+                         cudaGetErrorString(we);
+                return false;
+            }
+            streamPinBusy_ = false;
         }
         if (!resident) {
             // Weight slice: device scratch + pinned staging.
@@ -352,6 +398,24 @@ namespace tinycoder::gpu {
         if (e != cudaSuccess) {
             errMsg = std::string("gemmGrouped: upload: ") + cudaGetErrorString(e);
             return false;
+        }
+        if (needPinW || needPinX) {
+            if (streamPinEvt_ == nullptr) {
+                const cudaError_t ee = cudaEventCreateWithFlags(
+                        &streamPinEvt_, cudaEventDisableTiming);
+                if (ee != cudaSuccess) {
+                    errMsg = std::string("gemmGrouped: pin event create: ") +
+                             cudaGetErrorString(ee);
+                    return false;
+                }
+            }
+            const cudaError_t ee = cudaEventRecord(streamPinEvt_, g_stream);
+            if (ee != cudaSuccess) {
+                errMsg = std::string("gemmGrouped: pin event record: ") +
+                         cudaGetErrorString(ee);
+                return false;
+            }
+            streamPinBusy_ = true;
         }
         const auto ggT1 = std::chrono::steady_clock::now();
         // TINYCODER_QWEN4_GEMM_GEMV skips the batched kernel and runs the
@@ -534,7 +598,7 @@ namespace tinycoder::gpu {
                      cudaGetErrorString(e);
             return false;
         }
-        for (uint32_t s = 0; s < 2; ++s) {
+        for (uint32_t s = 0; s < kQwen4MoeSlots; ++s) {
             moeCopyDoneRec_[s] = false;
             moeKernelDoneRec_[s] = false;
         }
@@ -552,7 +616,9 @@ namespace tinycoder::gpu {
                                   uint32_t downCols, uint32_t hidden, uint32_t m,
                                   const float *hostX, const float *devMix,
                                   const uint32_t *tokIdx,
-                                  const float *tokWeight, std::string &errMsg) {
+                                  const float *tokWeight, uint32_t gateRows,
+                                  uint32_t upRows, uint32_t downRows,
+                                  bool allowResident, std::string &errMsg) {
         if (gateW == nullptr || upW == nullptr || downW == nullptr ||
             (hostX == nullptr && devMix == nullptr) || tokIdx == nullptr ||
             tokWeight == nullptr ||
@@ -580,6 +646,60 @@ namespace tinycoder::gpu {
         const uint64_t gBpr = (static_cast<uint64_t>(gateCols) + gbs - 1) / gbs;
         const uint64_t dBpr = (static_cast<uint64_t>(downCols) + dbs - 1) / dbs;
 
+        // Resident expert weights: the token-major decode path
+        // (qwen4MoeDecode) caches each card's full gate/up/down matrices in
+        // streamCache_ and fills expert slices on demand.  Reuse the same
+        // entries (identical keys) here instead of re-staging every expert
+        // slice from the host on each call -- that upload is 8.3 GB of PCIe
+        // traffic for a 512-token prefill.  Cards whose cache budget cannot
+        // hold the matrices fall back to the staging path below.
+        ensureStreamCacheBudget();
+        auto resolveFull = [&](const uint8_t *hostW, uint32_t type,
+                               uint32_t totalRows, uint32_t rowBytes,
+                               uint32_t sliceRows,
+                               uint32_t colsIn) -> StreamCacheEntry * {
+            if (totalRows == 0 || sliceRows == 0 || rowBytes == 0 ||
+                colsIn == 0 || (totalRows % sliceRows) != 0) {
+                return nullptr;
+            }
+            const uint64_t fullBytes =
+                    static_cast<uint64_t>(totalRows) * rowBytes;
+            const uint64_t key =
+                    streamCacheKey(hostW, type, 0, totalRows, colsIn);
+            auto it = streamCache_.find(key);
+            if (it != streamCache_.end() && it->second.bytes >= fullBytes) {
+                it->second.lastUse = ++streamClock_;
+                return &it->second;
+            }
+            if (streamCacheBytes_ + fullBytes > streamCacheBudget_) {
+                return nullptr;
+            }
+            void *dev = nullptr;
+            if (cudaMalloc(&dev, fullBytes) != cudaSuccess) return nullptr;
+            StreamCacheEntry ent;
+            ent.dev = dev;
+            ent.bytes = fullBytes;
+            ent.lastUse = ++streamClock_;
+            const uint32_t totalSlices = totalRows / sliceRows;
+            ent.valid.assign((totalSlices + 63u) / 64u, 0ull);
+            auto ins = streamCache_.emplace(key, std::move(ent));
+            streamCacheBytes_ += fullBytes;
+            return &ins.first->second;
+        };
+        StreamCacheEntry *gEnt = nullptr;
+        StreamCacheEntry *uEnt = nullptr;
+        StreamCacheEntry *dEnt = nullptr;
+        if (allowResident) {
+            gEnt = resolveFull(gateW, gateType, gateRows, gateRowBytes, ff,
+                               gateCols);
+            uEnt = resolveFull(upW, gateType, upRows, gateRowBytes, ff,
+                               gateCols);
+            dEnt = resolveFull(downW, downType, downRows, downRowBytes, hidden,
+                               downCols);
+        }
+        const bool resident = gEnt != nullptr && uEnt != nullptr &&
+                              dEnt != nullptr;
+
         const bool prof = std::getenv("TINYCODER_QWEN4_GPU_PROF") != nullptr;
         // thread_local: TINYCODER_GPUS=2 runs the peer's experts on a second
         // thread, and two threads accumulating into one counter would report
@@ -589,7 +709,7 @@ namespace tinycoder::gpu {
         static thread_local uint64_t mdCalls = 0;
 
         const uint32_t slot = moeSlot_;
-        moeSlot_ ^= 1u;
+        moeSlot_ = (moeSlot_ + 1u) % kQwen4MoeSlots;
         if (moeCopyDoneEvt_[slot] == nullptr) {
             cudaError_t ce = cudaEventCreateWithFlags(
                     &moeCopyDoneEvt_[slot], cudaEventDisableTiming);
@@ -731,9 +851,44 @@ namespace tinycoder::gpu {
         const size_t eDownOff =
                 static_cast<size_t>(expertIdx) * static_cast<size_t>(hidden) *
                 downRowBytes;
-        std::memcpy(pin + offGate, gateW + eGateOff, gateSliceBytes);
-        std::memcpy(pin + offUp, upW + eGateOff, gateSliceBytes);
-        std::memcpy(pin + offDown, downW + eDownOff, downBytes);
+        // A resident miss reuses the same pinned weight regions as the
+        // staging path and queues its H2D on the copy stream before the copy
+        // event, so the kernels (and the next reuse of this slot) stay
+        // correctly ordered without a host synchronize.
+        auto residentSlice = [&](StreamCacheEntry *ent, const uint8_t *hostW,
+                                 uint32_t sliceRows, uint32_t rowBytes,
+                                 uint64_t pinOff) -> bool {
+            if (ent == nullptr) return false;
+            const uint64_t sliceBytes =
+                    static_cast<uint64_t>(sliceRows) * rowBytes;
+            if (ent->valid[expertIdx >> 6u] &
+                (1ull << (expertIdx & 63u))) {
+                return true;
+            }
+            const uint64_t off = static_cast<uint64_t>(expertIdx) * sliceBytes;
+            std::memcpy(pin + pinOff, hostW + off, sliceBytes);
+            cudaError_t ce = cudaMemcpyAsync(
+                    static_cast<uint8_t *>(ent->dev) + off, pin + pinOff,
+                    sliceBytes, cudaMemcpyHostToDevice, moeCopyStream_);
+            if (ce != cudaSuccess) {
+                errMsg = std::string("qwen4MoeExpert: resident slice: ") +
+                         cudaGetErrorString(ce);
+                return false;
+            }
+            ent->valid[expertIdx >> 6u] |= (1ull << (expertIdx & 63u));
+            return true;
+        };
+        if (resident) {
+            if (!residentSlice(gEnt, gateW, ff, gateRowBytes, offGate) ||
+                !residentSlice(uEnt, upW, ff, gateRowBytes, offUp) ||
+                !residentSlice(dEnt, downW, hidden, downRowBytes, offDown)) {
+                return false;
+            }
+        } else {
+            std::memcpy(pin + offGate, gateW + eGateOff, gateSliceBytes);
+            std::memcpy(pin + offUp, upW + eGateOff, gateSliceBytes);
+            std::memcpy(pin + offDown, downW + eDownOff, downBytes);
+        }
         if (!useDevMix) std::memcpy(pin + offX, hostX, xBytes);
         std::memcpy(pin + offTok, tokIdx, idxBytes);
         std::memcpy(pin + offWgt, tokWeight, wgtBytes);
@@ -751,8 +906,12 @@ namespace tinycoder::gpu {
             }
             moeKernelDoneRec_[slot] = false;
         }
-        ce = cudaMemcpyAsync(moeStageDev_[slot], pin, stageBytes,
-                             cudaMemcpyHostToDevice, moeCopyStream_);
+        const uint64_t uploadOff =
+                resident ? (useDevMix ? offTok : offX) : 0ull;
+        ce = cudaMemcpyAsync(
+                static_cast<uint8_t *>(moeStageDev_[slot]) + uploadOff,
+                pin + uploadOff, stageBytes - uploadOff,
+                cudaMemcpyHostToDevice, moeCopyStream_);
         if (ce != cudaSuccess) {
             errMsg = std::string("qwen4MoeExpert: upload: ") +
                      cudaGetErrorString(ce);
@@ -828,33 +987,68 @@ namespace tinycoder::gpu {
             xDev = reinterpret_cast<const float *>(stDev + offX);
         }
 
-        // Gate+up as ONE grouped GEMM over the contiguous [gate|up] slice.
-        if (!runGemm(gateType, stDev + offGate, xDev, guOutDev, 2u * ff,
-                     hidden, gateRowBytes, gBpr)) {
-            errMsg = "qwen4MoeExpert: gate+up GEMM launch failed";
-            return false;
-        }
-        dim3 siluGrid((ff + 255u) / 256u, m);
-        kQwen4SiluMulGateUp<<<siluGrid, 256, 0, g_stream>>>(
-                guOutDev, gateUpActDev, ff);
-        cudaError_t ke = cudaGetLastError();
-        if (ke != cudaSuccess) {
-            errMsg = std::string("qwen4MoeExpert: silu kernel: ") +
-                     cudaGetErrorString(ke);
-            return false;
-        }
-        if (!runGemm(downType, stDev + offDown, gateUpActDev, dOutDev, hidden,
-                     ff, downRowBytes, dBpr)) {
-            errMsg = "qwen4MoeExpert: down GEMM launch failed";
-            return false;
+        if (resident) {
+            const uint8_t *gSliceDev =
+                    static_cast<const uint8_t *>(gEnt->dev) +
+                    static_cast<uint64_t>(expertIdx) * gateSliceBytes;
+            const uint8_t *uSliceDev =
+                    static_cast<const uint8_t *>(uEnt->dev) +
+                    static_cast<uint64_t>(expertIdx) * gateSliceBytes;
+            const uint8_t *dSliceDev =
+                    static_cast<const uint8_t *>(dEnt->dev) +
+                    static_cast<uint64_t>(expertIdx) * downBytes;
+            float *upOutDev = guOutDev + static_cast<size_t>(m) * ff;
+            if (!runGemm(gateType, gSliceDev, xDev, guOutDev, ff, hidden,
+                         gateRowBytes, gBpr) ||
+                !runGemm(gateType, uSliceDev, xDev, upOutDev, ff, hidden,
+                         gateRowBytes, gBpr)) {
+                errMsg = "qwen4MoeExpert: gate/up GEMM launch failed";
+                return false;
+            }
+            const uint32_t actN = m * ff;
+            dim3 siluGrid((actN + 255u) / 256u);
+            kQwen4SiluMulGateUp2<<<siluGrid, 256, 0, g_stream>>>(
+                    guOutDev, upOutDev, gateUpActDev, actN);
+            cudaError_t ke = cudaGetLastError();
+            if (ke != cudaSuccess) {
+                errMsg = std::string("qwen4MoeExpert: silu kernel: ") +
+                         cudaGetErrorString(ke);
+                return false;
+            }
+            if (!runGemm(downType, dSliceDev, gateUpActDev, dOutDev, hidden,
+                         ff, downRowBytes, dBpr)) {
+                errMsg = "qwen4MoeExpert: down GEMM launch failed";
+                return false;
+            }
+        } else {
+            // Gate+up as ONE grouped GEMM over the contiguous [gate|up] slice.
+            if (!runGemm(gateType, stDev + offGate, xDev, guOutDev, 2u * ff,
+                         hidden, gateRowBytes, gBpr)) {
+                errMsg = "qwen4MoeExpert: gate+up GEMM launch failed";
+                return false;
+            }
+            dim3 siluGrid((ff + 255u) / 256u, m);
+            kQwen4SiluMulGateUp<<<siluGrid, 256, 0, g_stream>>>(
+                    guOutDev, gateUpActDev, ff);
+            cudaError_t ke = cudaGetLastError();
+            if (ke != cudaSuccess) {
+                errMsg = std::string("qwen4MoeExpert: silu kernel: ") +
+                         cudaGetErrorString(ke);
+                return false;
+            }
+            if (!runGemm(downType, stDev + offDown, gateUpActDev, dOutDev,
+                         hidden, ff, downRowBytes, dBpr)) {
+                errMsg = "qwen4MoeExpert: down GEMM launch failed";
+                return false;
+            }
         }
         kQwen4MoeScatterAdd<<<m, 256, 0, g_stream>>>(
                 dOutDev, tokDev, wgtDev, static_cast<float *>(moeAccDev_),
                 hidden);
-        ke = cudaGetLastError();
-        if (ke != cudaSuccess) {
+        cudaError_t ke2 = cudaGetLastError();
+        if (ke2 != cudaSuccess) {
             errMsg = std::string("qwen4MoeExpert: scatter kernel: ") +
-                     cudaGetErrorString(ke);
+                     cudaGetErrorString(ke2);
             return false;
         }
         ce = cudaEventRecord(moeKernelDoneEvt_[slot], g_stream);
@@ -885,6 +1079,280 @@ namespace tinycoder::gpu {
         return true;
     }
 
+
+    int GPUModel::qwen4MoeGrouped(
+            uint32_t gateType, const uint8_t *gateW, uint32_t gateRowBytes,
+            uint32_t upType, const uint8_t *upW, uint32_t upRowBytes,
+            uint32_t downType, const uint8_t *downW, uint32_t downRowBytes,
+            uint32_t nExperts, uint32_t ff, uint32_t hidden,
+            const int32_t *hostTok, const int32_t *hostDst,
+            const int32_t *hostBounds, const float *hostWgt, uint32_t mTotal,
+            uint32_t maxRows, uint32_t nTok, uint32_t K, const float *mixDev,
+            std::string &errMsg) {
+        if (gateW == nullptr || upW == nullptr || downW == nullptr ||
+            hostTok == nullptr || hostDst == nullptr || hostBounds == nullptr ||
+            hostWgt == nullptr || mixDev == nullptr || nExperts == 0 ||
+            ff == 0 || hidden == 0 || mTotal == 0 || maxRows == 0 ||
+            nTok == 0 || K == 0 || gateRowBytes == 0 || upRowBytes == 0 ||
+            downRowBytes == 0) {
+            errMsg = "qwen4MoeGrouped: null buffer or empty shape";
+            return -1;
+        }
+        if (moeAccDev_ == nullptr || moeAccTok_ != nTok || moeAccH_ != hidden) {
+            errMsg = "qwen4MoeGrouped: accumulator not reset";
+            return -1;
+        }
+        if (g_stream == nullptr) {
+            errMsg = "qwen4MoeGrouped: stream not created";
+            return -1;
+        }
+        if (gateType != kTypeIQ4XS || upType != kTypeIQ4XS ||
+            downType != kTypeQ4K || (ff % 256u) != 0u ||
+            (hidden % 256u) != 0u) {
+            // Not this grouped kernel's shape/type set: let the caller keep
+            // the per-expert path.
+            return 1;
+        }
+
+        // The resident cache entries use the same (base, type, rows, cols)
+        // keys as qwen4MoeDecode, so the token path and this prefill path
+        // share one device copy of every expert matrix.
+        ensureStreamCacheBudget();
+        auto resolveFull = [&](const uint8_t *hostW, uint32_t type,
+                               uint32_t totalRows, uint32_t rowBytes,
+                               uint32_t sliceRows,
+                               uint32_t colsIn) -> StreamCacheEntry * {
+            if (totalRows == 0 || sliceRows == 0 || rowBytes == 0 ||
+                colsIn == 0 || (totalRows % sliceRows) != 0) {
+                return nullptr;
+            }
+            const uint64_t fullBytes =
+                    static_cast<uint64_t>(totalRows) * rowBytes;
+            const uint64_t key =
+                    streamCacheKey(hostW, type, 0, totalRows, colsIn);
+            auto it = streamCache_.find(key);
+            if (it != streamCache_.end() && it->second.bytes >= fullBytes) {
+                it->second.lastUse = ++streamClock_;
+                return &it->second;
+            }
+            if (streamCacheBytes_ + fullBytes > streamCacheBudget_) {
+                return nullptr;
+            }
+            void *dev = nullptr;
+            if (cudaMalloc(&dev, fullBytes) != cudaSuccess) return nullptr;
+            StreamCacheEntry ent;
+            ent.dev = dev;
+            ent.bytes = fullBytes;
+            ent.lastUse = ++streamClock_;
+            const uint32_t totalSlices = totalRows / sliceRows;
+            ent.valid.assign((totalSlices + 63u) / 64u, 0ull);
+            auto ins = streamCache_.emplace(key, std::move(ent));
+            streamCacheBytes_ += fullBytes;
+            return &ins.first->second;
+        };
+        const uint32_t gateRows = nExperts * ff;
+        const uint32_t upRows = nExperts * ff;
+        const uint32_t downRows = nExperts * hidden;
+        StreamCacheEntry *gEnt = resolveFull(gateW, gateType, gateRows,
+                                             gateRowBytes, ff, hidden);
+        StreamCacheEntry *uEnt = resolveFull(upW, upType, upRows, upRowBytes,
+                                             ff, hidden);
+        StreamCacheEntry *dEnt = resolveFull(downW, downType, downRows,
+                                             downRowBytes, hidden, ff);
+        if (gEnt == nullptr || uEnt == nullptr || dEnt == nullptr) {
+            return 1;
+        }
+        auto ensureFull = [&](StreamCacheEntry *ent, const uint8_t *hostW,
+                              uint32_t totalRows, uint32_t sliceRows,
+                              uint32_t rowBytes) -> bool {
+            const uint32_t totalSlices = totalRows / sliceRows;
+            bool allValid = true;
+            for (uint32_t s = 0; s < totalSlices; ++s) {
+                if (!(ent->valid[s >> 6u] & (1ull << (s & 63u)))) {
+                    allValid = false;
+                    break;
+                }
+            }
+            if (allValid) return true;
+            const uint64_t fullBytes =
+                    static_cast<uint64_t>(totalRows) * rowBytes;
+            cudaError_t ce = cudaMemcpy(ent->dev, hostW, fullBytes,
+                                        cudaMemcpyHostToDevice);
+            if (ce != cudaSuccess) {
+                errMsg = std::string("qwen4MoeGrouped: resident upload: ") +
+                         cudaGetErrorString(ce);
+                return false;
+            }
+            for (uint32_t s = 0; s < totalSlices; ++s) {
+                ent->valid[s >> 6u] |= (1ull << (s & 63u));
+            }
+            return true;
+        };
+        if (!ensureFull(gEnt, gateW, gateRows, ff, gateRowBytes) ||
+            !ensureFull(uEnt, upW, upRows, ff, upRowBytes) ||
+            !ensureFull(dEnt, downW, downRows, hidden, downRowBytes)) {
+            return -1;
+        }
+
+        auto ensureDev = [&](auto *&p, uint64_t &cap, uint64_t need) -> bool {
+            if (p != nullptr && cap >= need) return true;
+            if (cudaStreamSynchronize(g_stream) != cudaSuccess) return false;
+            if (p != nullptr) cudaFree(p);
+            p = nullptr;
+            cap = 0;
+            if (cudaMalloc(reinterpret_cast<void **>(&p), need) !=
+                cudaSuccess) {
+                return false;
+            }
+            cap = need;
+            return true;
+        };
+        const uint64_t idxBytes = static_cast<uint64_t>(mTotal) * sizeof(int32_t);
+        const uint64_t boundsBytes =
+                static_cast<uint64_t>(nExperts + 1u) * sizeof(int32_t);
+        const uint64_t wgtBytes =
+                static_cast<uint64_t>(nTok) * K * sizeof(float);
+        const uint64_t guBytes =
+                static_cast<uint64_t>(mTotal) * ff * sizeof(float);
+        const uint64_t downBytes =
+                static_cast<uint64_t>(nTok) * K * hidden * sizeof(float);
+        if (!ensureDev(q4gTokDev_, q4gTokCap_, idxBytes) ||
+            !ensureDev(q4gDstDev_, q4gDstCap_, idxBytes) ||
+            !ensureDev(q4gBoundsDev_, q4gBoundsCap_, boundsBytes) ||
+            !ensureDev(q4gWgtDev_, q4gWgtCap_, wgtBytes) ||
+            !ensureDev(q4gIdDev_, q4gIdCap_, idxBytes) ||
+            !ensureDev(q4gGuA_, q4gGuACap_, guBytes) ||
+            !ensureDev(q4gGuB_, q4gGuBCap_, guBytes) ||
+            !ensureDev(q4gAct_, q4gActCap_, guBytes) ||
+            !ensureDev(q4gDown_, q4gDownCap_, downBytes)) {
+            errMsg = "qwen4MoeGrouped: scratch allocation failed";
+            return -1;
+        }
+        if (q4gIdCap_ > q4gIdInitialized_) {
+            const uint32_t n = static_cast<uint32_t>(q4gIdCap_ / sizeof(int32_t));
+            std::vector<int32_t> ids(n);
+            for (uint32_t i = 0; i < n; ++i) ids[i] = static_cast<int32_t>(i);
+            cudaError_t ce = cudaMemcpy(q4gIdDev_, ids.data(),
+                                        q4gIdCap_, cudaMemcpyHostToDevice);
+            if (ce != cudaSuccess) {
+                errMsg = std::string("qwen4MoeGrouped: identity init: ") +
+                         cudaGetErrorString(ce);
+                return -1;
+            }
+            q4gIdInitialized_ = q4gIdCap_;
+        }
+
+        // Fenced pinned staging for the four small routing arrays.
+        auto align16 = [](uint64_t v) { return (v + 15ull) & ~15ull; };
+        const uint64_t offTok = 0;
+        const uint64_t offDst = align16(offTok + idxBytes);
+        const uint64_t offBounds = align16(offDst + idxBytes);
+        const uint64_t offWgt = align16(offBounds + boundsBytes);
+        const uint64_t routeBytes = align16(offWgt + wgtBytes);
+        if (q4gRoutePinCap_ < routeBytes) {
+            if (q4gRouteEvt_ != nullptr && q4gRouteBusy_) {
+                cudaEventSynchronize(q4gRouteEvt_);
+                q4gRouteBusy_ = false;
+            }
+            if (q4gRoutePin_ != nullptr) cudaFreeHost(q4gRoutePin_);
+            q4gRoutePin_ = nullptr;
+            q4gRoutePinCap_ = 0;
+            cudaError_t ce = cudaHostAlloc(&q4gRoutePin_, routeBytes,
+                                           cudaHostAllocDefault);
+            if (ce != cudaSuccess) {
+                errMsg = std::string("qwen4MoeGrouped: cudaHostAlloc: ") +
+                         cudaGetErrorString(ce);
+                return -1;
+            }
+            q4gRoutePinCap_ = routeBytes;
+        }
+        if (q4gRouteEvt_ == nullptr) {
+            cudaError_t ce = cudaEventCreateWithFlags(&q4gRouteEvt_,
+                                                      cudaEventDisableTiming);
+            if (ce != cudaSuccess) {
+                errMsg = std::string("qwen4MoeGrouped: cudaEventCreate: ") +
+                         cudaGetErrorString(ce);
+                return -1;
+            }
+        }
+        if (q4gRouteBusy_) {
+            cudaError_t ce = cudaEventSynchronize(q4gRouteEvt_);
+            if (ce != cudaSuccess) {
+                errMsg = std::string("qwen4MoeGrouped: route fence: ") +
+                         cudaGetErrorString(ce);
+                return -1;
+            }
+            q4gRouteBusy_ = false;
+        }
+        uint8_t *pin = static_cast<uint8_t *>(q4gRoutePin_);
+        std::memcpy(pin + offTok, hostTok, idxBytes);
+        std::memcpy(pin + offDst, hostDst, idxBytes);
+        std::memcpy(pin + offBounds, hostBounds, boundsBytes);
+        std::memcpy(pin + offWgt, hostWgt, wgtBytes);
+        cudaError_t ce = cudaMemcpyAsync(q4gTokDev_, pin + offTok, idxBytes,
+                                         cudaMemcpyHostToDevice, g_stream);
+        if (ce == cudaSuccess)
+            ce = cudaMemcpyAsync(q4gDstDev_, pin + offDst, idxBytes,
+                                 cudaMemcpyHostToDevice, g_stream);
+        if (ce == cudaSuccess)
+            ce = cudaMemcpyAsync(q4gBoundsDev_, pin + offBounds, boundsBytes,
+                                 cudaMemcpyHostToDevice, g_stream);
+        if (ce == cudaSuccess)
+            ce = cudaMemcpyAsync(q4gWgtDev_, pin + offWgt, wgtBytes,
+                                 cudaMemcpyHostToDevice, g_stream);
+        if (ce == cudaSuccess) ce = cudaEventRecord(q4gRouteEvt_, g_stream);
+        if (ce != cudaSuccess) {
+            errMsg = std::string("qwen4MoeGrouped: route upload: ") +
+                     cudaGetErrorString(ce);
+            return -1;
+        }
+        q4gRouteBusy_ = true;
+
+        if (!int8GemmMoE(gateType, gEnt->dev, mixDev, q4gTokDev_, q4gIdDev_,
+                         q4gBoundsDev_, q4gGuA_, nExperts, ff, hidden, mTotal,
+                         maxRows, g_stream)) {
+            errMsg = "qwen4MoeGrouped: gate grouped GEMM failed";
+            return -1;
+        }
+        if (!int8GemmMoE(upType, uEnt->dev, mixDev, q4gTokDev_, q4gIdDev_,
+                         q4gBoundsDev_, q4gGuB_, nExperts, ff, hidden, mTotal,
+                         maxRows, g_stream)) {
+            errMsg = "qwen4MoeGrouped: up grouped GEMM failed";
+            return -1;
+        }
+        const uint32_t n = mTotal * ff;
+        kQwen4SiluMulGateUp2<<<(n + 255u) / 256u, 256, 0, g_stream>>>(
+                q4gGuA_, q4gGuB_, q4gAct_, n);
+        cudaError_t ke = cudaGetLastError();
+        if (ke != cudaSuccess) {
+            errMsg = std::string("qwen4MoeGrouped: silu: ") +
+                     cudaGetErrorString(ke);
+            return -1;
+        }
+        ce = cudaMemsetAsync(q4gDown_, 0, downBytes, g_stream);
+        if (ce != cudaSuccess) {
+            errMsg = std::string("qwen4MoeGrouped: down zero: ") +
+                     cudaGetErrorString(ce);
+            return -1;
+        }
+        if (!int8GemmMoE(downType, dEnt->dev, q4gAct_, nullptr, q4gDstDev_,
+                         q4gBoundsDev_, q4gDown_, nExperts, hidden, ff, mTotal,
+                         maxRows, g_stream)) {
+            errMsg = "qwen4MoeGrouped: down grouped GEMM failed";
+            return -1;
+        }
+        kQwen4MoeWeightedSum<<<nTok, 256, 0, g_stream>>>(
+                q4gDown_, q4gWgtDev_, static_cast<float *>(moeAccDev_), nTok,
+                K, hidden);
+        ke = cudaGetLastError();
+        if (ke != cudaSuccess) {
+            errMsg = std::string("qwen4MoeGrouped: weighted sum: ") +
+                     cudaGetErrorString(ke);
+            return -1;
+        }
+        return 0;
+    }
+
     bool GPUModel::qwen4MoeAccDownload(float *hostAcc, uint32_t nTok,
                                        uint32_t hidden, std::string &errMsg) {
         if (hostAcc == nullptr || moeAccDev_ == nullptr || nTok == 0 ||
@@ -912,7 +1380,7 @@ namespace tinycoder::gpu {
             return false;
         }
         std::memcpy(hostAcc, moeAccPin_, accBytes);
-        for (uint32_t s = 0; s < 2; ++s) {
+        for (uint32_t s = 0; s < kQwen4MoeSlots; ++s) {
             moeCopyDoneRec_[s] = false;
             moeKernelDoneRec_[s] = false;
         }
@@ -972,7 +1440,7 @@ namespace tinycoder::gpu {
         q4DecDownCap_ = 0;
         q4DecAccCap_ = 0;
         q4DecAccPinCap_ = 0;
-        for (uint32_t s = 0; s < 2; ++s) {
+        for (uint32_t s = 0; s < kQwen4MoeSlots; ++s) {
             if (moePin_[s]) cudaFreeHost(moePin_[s]);
             moePin_[s] = nullptr;
             moePinCap_[s] = 0;
@@ -988,6 +1456,39 @@ namespace tinycoder::gpu {
         }
         if (moeCopyStream_) cudaStreamDestroy(moeCopyStream_);
         moeCopyStream_ = nullptr;
+        // qwen4exp grouped-MoE buffers and the fenced routing pin.
+        if (q4gRouteEvt_ != nullptr) {
+            if (q4gRouteBusy_) cudaEventSynchronize(q4gRouteEvt_);
+            cudaEventDestroy(q4gRouteEvt_);
+            q4gRouteEvt_ = nullptr;
+            q4gRouteBusy_ = false;
+        }
+        auto freeQ4g = [](auto *&p) {
+            if (p != nullptr) cudaFree(p);
+            p = nullptr;
+        };
+        freeQ4g(q4gTokDev_);
+        freeQ4g(q4gDstDev_);
+        freeQ4g(q4gBoundsDev_);
+        freeQ4g(q4gWgtDev_);
+        freeQ4g(q4gIdDev_);
+        freeQ4g(q4gGuA_);
+        freeQ4g(q4gGuB_);
+        freeQ4g(q4gAct_);
+        freeQ4g(q4gDown_);
+        if (q4gRoutePin_ != nullptr) cudaFreeHost(q4gRoutePin_);
+        q4gRoutePin_ = nullptr;
+        q4gTokCap_ = 0;
+        q4gDstCap_ = 0;
+        q4gBoundsCap_ = 0;
+        q4gWgtCap_ = 0;
+        q4gIdCap_ = 0;
+        q4gIdInitialized_ = 0;
+        q4gRoutePinCap_ = 0;
+        q4gGuACap_ = 0;
+        q4gGuBCap_ = 0;
+        q4gActCap_ = 0;
+        q4gDownCap_ = 0;
         if (moeActDev_) cudaFree(moeActDev_);
         if (moeAccDev_) cudaFree(moeAccDev_);
         if (moeAccPin_) cudaFreeHost(moeAccPin_);

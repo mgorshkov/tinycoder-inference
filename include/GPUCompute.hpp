@@ -588,7 +588,26 @@ namespace tinycoder::gpu {
                             uint32_t downRowBytes, uint32_t downCols,
                             uint32_t hidden, uint32_t m, const float *hostX,
                             const float *devMix, const uint32_t *tokIdx,
-                            const float *tokWeight, std::string &errMsg);
+                            const float *tokWeight, uint32_t gateRows,
+                            uint32_t upRows, uint32_t downRows,
+                            bool allowResident, std::string &errMsg);
+
+        /// @brief Run every routed expert of one layer as a single grouped
+        /// int8 MoE pass from the resident whole-matrix cache (qwen4exp
+        /// prefill).  Returns 0 on success, 1 when the resident full matrices
+        /// do not fit (caller keeps the per-expert loop) and -1 on a CUDA
+        /// failure.
+        int qwen4MoeGrouped(uint32_t gateType, const uint8_t *gateW,
+                            uint32_t gateRowBytes, uint32_t upType,
+                            const uint8_t *upW, uint32_t upRowBytes,
+                            uint32_t downType, const uint8_t *downW,
+                            uint32_t downRowBytes, uint32_t nExperts,
+                            uint32_t ff, uint32_t hidden,
+                            const int32_t *hostTok, const int32_t *hostDst,
+                            const int32_t *hostBounds, const float *hostWgt,
+                            uint32_t mTotal, uint32_t maxRows, uint32_t nTok,
+                            uint32_t K, const float *mixDev,
+                            std::string &errMsg);
 
         /// @brief Device pointer to the hc_mix output from the last
         /// qwen4HcMixBatchDev call (nullptr when the device front is off or
@@ -1405,6 +1424,12 @@ namespace tinycoder::gpu {
         uint64_t streamPinXCap_ = 0;
         float *streamPinO_ = nullptr;
         uint64_t streamPinOCap_ = 0;
+        // The pinned weight/activation staging above is overwritten on the
+        // host by the next streamed gemmGrouped call; this event fences the
+        // in-flight H2D read before that reuse (a streamed call used to race
+        // when the resident budget was too small to hold every dense matrix).
+        cudaEvent_t streamPinEvt_ = nullptr;
+        bool streamPinBusy_ = false;
         // Expert-indexed gathered GEMV scratch: device expert-id table and
         // Q8_1 activation buffer (the full-matrix fast path of gemvGathered).
         int *streamRowIdxDev_ = nullptr;
@@ -1434,20 +1459,22 @@ namespace tinycoder::gpu {
         // Batched grouped-GEMM (qwen4exp layer-major prefill MoE) Q8_K scratch.
         uint8_t *q8kBatch_ = nullptr;
         uint64_t q8kBatchBytes_ = 0;
-        // qwen4exp fused batched-MoE device path: double-buffered pinned and
-        // device staging slots so H2D of expert e+1 (on moeCopyStream_) overlaps
-        // expert e's kernels (on g_stream); activation scratch and the device
-        // accumulator stay on g_stream; pinned download mirror for the end of
-        // the layer.
-        void *moePin_[2] = {nullptr, nullptr};
-        uint64_t moePinCap_[2] = {0, 0};
-        void *moeStageDev_[2] = {nullptr, nullptr};
-        uint64_t moeStageDevCap_[2] = {0, 0};
+        // qwen4exp fused batched-MoE device path: pinned and device staging
+        // slots so H2D of expert e+1 (on moeCopyStream_) overlaps expert e's
+        // kernels (on g_stream); activation scratch and the device accumulator
+        // stay on g_stream; pinned download mirror for the end of the layer.
+        // Eight slots let the host run several experts ahead of the GPU
+        // instead of stalling on the copy event every second expert.
+        static constexpr uint32_t kQwen4MoeSlots = 8;
+        void *moePin_[kQwen4MoeSlots] = {};
+        uint64_t moePinCap_[kQwen4MoeSlots] = {};
+        void *moeStageDev_[kQwen4MoeSlots] = {};
+        uint64_t moeStageDevCap_[kQwen4MoeSlots] = {};
         cudaStream_t moeCopyStream_ = nullptr;
-        cudaEvent_t moeCopyDoneEvt_[2] = {nullptr, nullptr};
-        bool moeCopyDoneRec_[2] = {false, false};
-        cudaEvent_t moeKernelDoneEvt_[2] = {nullptr, nullptr};
-        bool moeKernelDoneRec_[2] = {false, false};
+        cudaEvent_t moeCopyDoneEvt_[kQwen4MoeSlots] = {};
+        bool moeCopyDoneRec_[kQwen4MoeSlots] = {};
+        cudaEvent_t moeKernelDoneEvt_[kQwen4MoeSlots] = {};
+        bool moeKernelDoneRec_[kQwen4MoeSlots] = {};
         void *moeActDev_ = nullptr;
         uint64_t moeActDevCap_ = 0;
         void *moeAccDev_ = nullptr;
@@ -1457,6 +1484,33 @@ namespace tinycoder::gpu {
         uint32_t moeSlot_ = 0;
         uint32_t moeAccTok_ = 0;
         uint32_t moeAccH_ = 0;
+        // qwen4exp grouped-MoE path: per-layer routing arrays, identity ids and
+        // the expert-sorted gate/up/activation/down outputs.  q4gRoutePin_ is
+        // fenced by q4gRouteEvt_ so the next layer cannot overwrite a routing
+        // upload that is still in flight.
+        int32_t *q4gTokDev_ = nullptr;
+        uint64_t q4gTokCap_ = 0;
+        int32_t *q4gDstDev_ = nullptr;
+        uint64_t q4gDstCap_ = 0;
+        int32_t *q4gBoundsDev_ = nullptr;
+        uint64_t q4gBoundsCap_ = 0;
+        float *q4gWgtDev_ = nullptr;
+        uint64_t q4gWgtCap_ = 0;
+        int32_t *q4gIdDev_ = nullptr;
+        uint64_t q4gIdCap_ = 0;
+        uint64_t q4gIdInitialized_ = 0;
+        void *q4gRoutePin_ = nullptr;
+        uint64_t q4gRoutePinCap_ = 0;
+        cudaEvent_t q4gRouteEvt_ = nullptr;
+        bool q4gRouteBusy_ = false;
+        float *q4gGuA_ = nullptr;
+        uint64_t q4gGuACap_ = 0;
+        float *q4gGuB_ = nullptr;
+        uint64_t q4gGuBCap_ = 0;
+        float *q4gAct_ = nullptr;
+        uint64_t q4gActCap_ = 0;
+        float *q4gDown_ = nullptr;
+        uint64_t q4gDownCap_ = 0;
         // qwen4exp batched-prefill device front: device-resident residual
         // streams, the hc_mix intermediates and the hc_combine scratch, plus
         // pinned staging for the only remaining host traffic.
