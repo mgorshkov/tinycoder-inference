@@ -999,13 +999,19 @@ __global__ void kQ35NormBetaAlpha(
     }
 }
 
-// Batched F32 projection: one block per (row, token) running the SAME
-// per-thread strided dot + warp/shared reduction as kQ35F32Gemv, so
+// Batched F32 projection: one block per (R-row, T-token) tile running the
+// SAME per-thread strided dot + warp/shared reduction as kQ35F32Gemv, so
 // every element is bit-identical to the per-token decode GEMV.  The
 // ssm_alpha/ssm_beta matrices feed the GDN decay/beta, where any
 // reassociation propagates into the recurrent state and breaks the
 // batch-vs-sequential contract (measured maxDiff 7.9 when prefill used
-// cuBLAS Sgemm instead).
+// cuBLAS Sgemm instead).  The launch sites MUST tile the grid with these
+// two constants: the pre-tiling geometry was one block per (row, 8 tokens),
+// and launching that old grid after the 2D tiling silently left the tokens
+// past the first 4*ceil(seqLen/8) with stale output (the Qwen4 batched
+// prefill router and shared-expert gate then routed on zero logits).
+static constexpr uint32_t kQ35F32GemmBatchRows = 4u;
+static constexpr uint32_t kQ35F32GemmBatchTokens = 4u;
 __global__ void kQ35F32GemmBatch(const float *__restrict__ x,
                                  const float *__restrict__ w,
                                  float *__restrict__ out, uint32_t rows,
@@ -1018,8 +1024,8 @@ __global__ void kQ35F32GemmBatch(const float *__restrict__ x,
     // and each activation row once for R rows, while keeping the exact
     // per-element dot and warp/shared reduction order of the 1-row kernel
     // (same strided index map, same (x+y)+(z+w), same 8-warp sum).
-    constexpr uint32_t R = 4u;
-    constexpr uint32_t T = 4u;
+    constexpr uint32_t R = kQ35F32GemmBatchRows;
+    constexpr uint32_t T = kQ35F32GemmBatchTokens;
     const uint32_t row0 = blockIdx.x * R;
     const uint32_t s0 = blockIdx.y * T;
     if (row0 >= rows || s0 >= seqLen) return;

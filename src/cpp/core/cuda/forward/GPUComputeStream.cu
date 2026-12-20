@@ -373,7 +373,11 @@ namespace tinycoder::gpu {
                                     : static_cast<const float *>(streamX_);
         bool ok = false;
         if (!ggRowGemv && ggmlType == 0u) {
-            const dim3 fgrid(rows, (m + 7u) / 8u);
+            const dim3 fgrid(
+                    (rows + kQ35F32GemmBatchRows - 1u) /
+                            kQ35F32GemmBatchRows,
+                    (m + kQ35F32GemmBatchTokens - 1u) /
+                            kQ35F32GemmBatchTokens);
             kQ35F32GemmBatch<<<fgrid, 256, 0, g_stream>>>(
                     xDev,
                     static_cast<const float *>(wDev),
