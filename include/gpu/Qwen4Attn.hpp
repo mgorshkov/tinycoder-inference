@@ -27,7 +27,13 @@
 #include <cstdint>
 #include <string>
 
+namespace tinycoder {
+    struct QuantizedMatrix;
+}
+
 namespace tinycoder::gpu {
+
+    class GPUModel;
 
     /// @brief qwen4exp full-attention batch prefill on the device.
     ///
@@ -46,6 +52,30 @@ namespace tinycoder::gpu {
                           const float *hostQ, const float *hostKCache,
                           const float *hostVCache, float *hostOut,
                           std::string &errMsg);
+
+
+    /// @brief Full device attention for one batch layer: Q/K/V projections via
+    /// the model's resident weight cache into device scratch, Q/K RMSNorm +
+    /// MRoPE + KV-cache store with the qwen35 kernels, and the grouped-query
+    /// attention with the output gate.  The host KV cache is updated from the
+    /// device cache for the token decode path.  Returns false so the caller can
+    /// keep its host projections/attention path.
+    bool qwen4AttnFull(GPUModel *gpu, uint32_t nTok, uint32_t nHeads,
+                       uint32_t nKVHeads, uint32_t headDim, uint32_t nDims,
+                       float theta, uint32_t maxSeq, uint32_t slot,
+                       uint32_t nSlots, uint32_t pos0,
+                       const QuantizedMatrix *qW, const QuantizedMatrix *kW,
+                       const QuantizedMatrix *vW, const float *mixDev,
+                       const float *qNorm, const float *kNorm,
+                       float *hostKCache, float *hostVCache,
+                       std::string &errMsg);
+
+    /// @brief Device pointer to the most recent full-device attention output.
+    const float *qwen4AttnOutDev();
+
+    /// @brief Invalidate the device K/V rows for one slot (a host-path prefill
+    /// or a context rewind means the next full-device call must re-upload them).
+    void qwen4AttnInvalidateKv(uint32_t slot);
 
     /// @brief Release the calling thread's qwen4 attention device buffers.
     void qwen4AttnRelease();
