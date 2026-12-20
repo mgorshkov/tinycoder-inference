@@ -150,9 +150,9 @@ namespace tinycoder::gpu {
         }
 
         // The bands live in one pure function so they can be unit-tested: the
-        // 20-24 GB band exists because a 22 GB card used to cap at 7 GiB and
-        // leave half of itself idle, while the 10-20 GB band must keep its
-        // 7 GiB or the 11 GB reference rows move.
+        // 20-22.5 GiB band exists because a 22 GB card (21999 MiB reported)
+        // used to cap at 7 GiB and leave half of itself idle, while the
+        // 10-20 GiB band must keep its 7 GiB or the 11 GB reference rows move.
         streamCacheBudget_ = qwen4ResidentCacheBudget(
                 static_cast<uint64_t>(totalBytes),
                 static_cast<uint64_t>(freeBytes));
@@ -575,8 +575,12 @@ namespace tinycoder::gpu {
         const uint64_t dBpr = (static_cast<uint64_t>(downCols) + dbs - 1) / dbs;
 
         const bool prof = std::getenv("TINYCODER_QWEN4_GPU_PROF") != nullptr;
-        static double mdStageMs = 0.0, mdEnqMs = 0.0, mdWaitMs = 0.0;
-        static uint64_t mdCalls = 0;
+        // thread_local: TINYCODER_GPUS=2 runs the peer's experts on a second
+        // thread, and two threads accumulating into one counter would report
+        // a mixture of both cards (and race on the plain reads/writes).
+        static thread_local double mdStageMs = 0.0, mdEnqMs = 0.0,
+                                   mdWaitMs = 0.0;
+        static thread_local uint64_t mdCalls = 0;
 
         const uint32_t slot = moeSlot_;
         moeSlot_ ^= 1u;

@@ -7,6 +7,15 @@ Build: Release, sm_75, `TINYCODER_GPUS=2` opt-in.
 Protocol: `tinycoder_bench --model <part1> --gpu --n-prompts 512 --n-gen 128
 --reps 1 --threads 36`, default environment unless stated.
 
+**The split does not run under the canonical default.** Qwen4 defaults to
+speculative decoding (`Model::speculativeDefaultEnabled()` is true for
+`ARCH_QWEN4EXP`, `src/cpp/core/ModelLoad.cpp:2724`), so the default decode is a
+draft token plus a batch verification, and the verification batch takes the
+batched prefill path, outside `moeFfn()` where the split lives. Every EP
+measurement here was taken with `TINYCODER_SPEC=0`; until the batched path is
+split too, the two-card gain requires that environment variable and is not a
+default-path result.
+
 ## Status: no row is published
 
 The Qwen4 text gate fails on this tree. `scripts/text_gate.sh qwen4` returns
@@ -25,14 +34,24 @@ thread, joins, and sums the two host partials. The dense front stays on card 0.
 Decode path only; the batched prefill path and the gathered expert fallback
 stay single-card. `TINYCODER_GPUS=1` (or unset) is the original path.
 
+The peer card uploads no dense front: its experts are cached on demand in its
+resident cache as the split calls reach them, so the design document's
+"replicated front" line does not describe the implementation -- the peer holds
+only what the expert calls have pulled in.
+
 ## Diagnostics (not benchmark results)
 
 Measured with the gate failing, so these are engineering diagnostics only and
 must not be quoted as rows:
 
-- Expert stage per decode token: MoE stage wall 68.2 ms -> 21.8 ms (the 27
-  gathered calls at 1.64 ms disappear once each card holds half the experts;
-  40 fused calls at ~20 ms). Concurrent halves, join wait ~0.
+- Expert stage: MoE stage wall 68.2 ms -> 21.8 ms in the profiled run (the 27
+  gathered calls at 1.64 ms disappear once each card holds half the experts).
+  This is not a steady-state per-token figure: the profile's `shown` counter
+  counts split calls, not tokens, and a token is 41 layers, so the calls it
+  reports early (41-44) are the last layer of token 1 plus the first three of
+  token 2, not layers 41-44 of one token. What it does show is that the two
+  halves overlap -- the join wait is ~0, i.e. card 1's expert work hides behind
+  card 0's.
 - Whole-model check of the split sum against the single-card full-matrix
   result: maxAbsDiff 2.98e-08, rms 3.25e-09 (gate in
   `scripts/qwen4_two_card_parity.sh` at 1e-4).
@@ -43,9 +62,12 @@ must not be quoted as rows:
 ## Why it cannot be published yet
 
 - The Qwen4 chat path at HEAD does not answer the gate question; the single-card
-  path is also nondeterministic across two identical processes (arm1a != arm1b),
-  which is why `scripts/qwen4_two_card_parity.sh` skips the token diff and gates
-  on the cross-card full-result check instead.
+  path is also nondeterministic across two identical processes (arm1a != arm1b).
+  **End-to-end token equivalence is therefore unproven.** The script gates on a
+  one-layer full-result check instead (`maxAbsDiff 2.98e-08`, threshold 1e-4):
+  that catches a wrong expert row offset or a missed id rebase, but it is not a
+  token-level result. The token gate is still in the script and re-engages
+  automatically once the pre-existing nondeterminism is fixed.
 - Both are pre-existing. Fixing them is a separate task; the split is ready for
   measurement the moment the gate is green.
 
@@ -60,3 +82,28 @@ TINYCODER_GPUS=2 TINYCODER_SPEC=0 TINYCODER_QWEN4_GPU_PROF=1 \
   build-release/benchmarks/tinycoder_bench --model <part1> --gpu \
   --prompt-text "..." --n-gen 8 --reps 1 --threads 36
 ```
+
+## Review corrections (2026-12-20)
+
+The whole-branch review found no Critical and three Important issues. This
+section records how each was resolved above, plus the code minors fixed in the
+same commit.
+
+- Important: the split is bypassed under the canonical default (speculative
+  decoding is default-on for `ARCH_QWEN4EXP`), so every EP number needs
+  `TINYCODER_SPEC=0` until the batched verification path is split too. See the
+  note under Protocol.
+- Important: end-to-end token parity is unproven because the single-card path is
+  nondeterministic across processes; the parity script gates on the one-layer
+  full-result check, and its token gate re-engages automatically. See "Why it
+  cannot be published yet".
+- Important: the profile's `shown` counter counts split calls, not tokens, so
+  the early calls are early token-2 layers, not one token's late layers. The
+  "steady state" reading is withdrawn; only the overlap (join wait ~0) is kept.
+  See "Diagnostics".
+- Minor: `mdStageMs` / `mdEnqMs` / `mdWaitMs` / `mdCalls` are now `thread_local`
+  so the two worker threads cannot race under `TINYCODER_QWEN4_GPU_PROF`.
+- Minor: the stale "20-24 GB band" comment now says 20-22.5 GiB, matching the
+  code and the 21999 MiB these cards report.
+- Minor: the peer uploads no dense front; experts are cached on demand. See
+  "What the two-card split does".
