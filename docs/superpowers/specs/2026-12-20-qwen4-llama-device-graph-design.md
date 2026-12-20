@@ -141,6 +141,15 @@ model load still uploads the card-half whole expert matrices (the cold profile's
 expert-gemm is ~3.5 s), while the row is the warm repetition.  The
 default-environment 3-run row is the authoritative number.
 
+After the token-device GDN stage the next decode breakdown is: two-card MoE
+13.4 ms wall (9.6 ms device, ~3.4 ms host/join and per-token partial-sum
+combine), hcMix 6.5 ms CPU (80 N=1 `qwen4HcMixBatchDev` calls, each with a
+residual upload plus mix/inject D2H sync), 164 remaining `gemvStream` calls
+12.1 ms, PLE 0.42 ms, attention host loop 0.16 ms, head 0.08 ms.  The MoE host
+combine is coupled to the layer split (a per-card layer split removes the peer
+partial-sum join); the 164 `gemvStream` calls are what a CUDA-graph replay must
+capture; the hcMix CPU is the upload/sync of the two N=1 mixers per layer.
+
 The token decode's hc_mix now uses the batch's device front: the token loop
 initializes the N=1 residual front, uploads the residual, runs the device hc_mix
 (RMSNorm, down, SiLU, up, gated mean) and downloads mix/inject.  The 8-token
