@@ -64,6 +64,11 @@ namespace tinycoder::gpu {
         return e[0] != '0';
     }
 
+    // Public wrapper over the fragment's ensureCuda(): the caller (ModelGPU)
+    // cannot see the internal header, but every thread that drives a GPUModel
+    // must create its own stream/handle after cudaSetDevice.
+    bool ensureThreadCuda() { return ensureCuda(); }
+
     bool GPUModel::ensureScratch(uint32_t seqLen, std::string &errMsg) {
         if (scratchAlloc_ && scratch_.seqCap >= seqLen) return true;
         // The CUDA decode graph froze pointers INTO the old scratch buffers
@@ -519,6 +524,18 @@ namespace tinycoder::gpu {
                                    const PrismGPUConfig &prism,
                                    std::string &errMsg,
                                    const Exl3LinearInfo *lmHeadExl3) {
+        // A thread that never created its own stream would pass every launch a
+        // null stream -- the legacy default stream -- which orders kernels
+        // across devices instead of failing.  Refuse that state at the API
+        // boundary; the message names the call the caller forgot.
+        if (g_stream == nullptr) {
+            errMsg = "GPU upload on a thread with no CUDA stream: call cudaSetDevice() then ensureThreadCuda()";
+            return false;
+        }
+        if (g_cublas == nullptr) {
+            errMsg = "GPU upload on a thread with no cuBLAS handle: call cudaSetDevice() then ensureThreadCuda()";
+            return false;
+        }
         // The Q8_0 int8-MMA path used to be blamed for an illegal access on
         // Ornith-9B-Q8_0; the cause was a 32-row ssm_alpha tensor and the
         // dense kernels' missing partial-tile row clamp (see int8Gemm, which

@@ -145,6 +145,32 @@ if(ENABLE_CUDA)
         CXX_STANDARD_REQUIRED ON
     )
 
+    # ---- Two-card smoke: per-thread CUDA state (diagnostic; not a gtest) ----
+    # Includes GPUComputeInternal.hpp to reach the shared inline g_stream /
+    # g_cublas and the TU-local ensureCuda(), so the .cpp is compiled as CUDA
+    # (kernel definitions in that header).  That pulls the whole kernel set
+    # into the binary (~32 MB, about a minute of build time); do not
+    # "simplify" it to plain C++, which cannot compile the __global__ code.
+    # Exit 0 only when two threads each
+    # own a stream, a cuBLAS handle and a device allocation on their own card;
+    # exit 2 when fewer than two GPUs are visible.
+    set_source_files_properties(two_card_smoke.cpp PROPERTIES LANGUAGE CUDA)
+    add_executable(two_card_smoke
+        two_card_smoke.cpp
+    )
+    target_link_libraries(two_card_smoke
+        PRIVATE
+        tinycoder_core
+        CUDA::cudart
+        CUDA::cublas
+    )
+    set_target_properties(two_card_smoke PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CUDA_STANDARD 20
+        CUDA_STANDARD_REQUIRED ON
+    )
+
     # ---- Q2_0 int8 MMQ parity + microbench (Inkling expert down) ----------
     # Runs the standalone kernel on the real checkpoint's Q2_0 down tensor,
     # checks it against an fp64 dot over the dequantized rows (2e-3, the Q8_1
