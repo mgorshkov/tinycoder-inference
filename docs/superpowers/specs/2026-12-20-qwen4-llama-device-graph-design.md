@@ -141,6 +141,13 @@ model load still uploads the card-half whole expert matrices (the cold profile's
 expert-gemm is ~3.5 s), while the row is the warm repetition.  The
 default-environment 3-run row is the authoritative number.
 
+The next PLE target is the key/value `bmm` (36.2 ms): the qwen4 `ple_key.weight`
+/ `ple_value.weight` per-layer matrices go through the batch `bmm` /
+`gemmGrouped` path over the prompt, and that is now the largest single PLE
+part (the tail+conv is 23.5 ms host work).  The 10.6 ms residual download and
+3.1 ms residual upload are the device-front host round trip at the one PLE
+layer; the PLE table itself stays host until the layer split.
+
 The PLE sub-timers (warm 512-token prefill) are: residual download 10.6 ms,
 table gather 0.6 ms, key/value `bmm` 36.2 ms, tail+conv 23.5 ms, residual
 upload 3.1 ms (total 74.0 ms).  The gather is already negligible; the next PLE
