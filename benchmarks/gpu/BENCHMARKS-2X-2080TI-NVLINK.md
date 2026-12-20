@@ -27,6 +27,16 @@ the Dec 16 single-card binary built before this work. Per the repository rule
 (a throughput number only exists when the text gate passes on the same tree and
 checkpoint), no pp512/tg128 row is recorded here until that gate is green.
 
+**The failure is localized (2026-12-20) to the layer-major batched prefill
+path.** The GPU batched path produces NaN logits on this checkpoint; the
+token-major GPU path (`TINYCODER_QWEN4_BATCH=0`) and the CPU path
+(`TINYCODER_QWEN4_GPU=0`) both answer the gate correctly. Running the gate
+with `TINYCODER_QWEN4_BATCH=0` passes: "Paris is the capital of France **Paris**".
+That is a diagnostic workaround with slower prefill, not a default: the fix
+belongs in `ModelForwardQwen4Batch.hpp`, which is also over the 2,000-line rule
+(2,033 lines) after the small-batch split and needs a section split when it is
+fixed.
+
 ## What the two-card split does (TINYCODER_GPUS=2)
 
 Routed experts are split by id at E/2: card 0 owns [0, E/2), card 1 owns
@@ -65,7 +75,22 @@ must not be quoted as rows:
   is meaningful. Still not a row: the text gate fails.
 - End-to-end tg64, `TINYCODER_SPEC=0`, short prompt: 6.16 -> 8.95 tok/s in one
   sample, but PLE host stalls move the next sample by -13%; no honest ratio.
-- Prefill: flat (decode-only split), as expected.
+- Prefill: flat, as expected (prefill stays single-card; only the small
+  verification batches split).
+- Gate localization (`tiny_logits_probe`, "What is the capital of France?"):
+  default GPU batched path top1 `id=8 logit=nan`; token-major GPU
+  (`TINYCODER_QWEN4_BATCH=0`) top1 `id=271 logit=19.23`; CPU
+  (`TINYCODER_QWEN4_GPU=0`) top1 `id=271 logit=19.16`. Batch with
+  `TINYCODER_QWEN4_FRONT_DEV=0` is finite but wrong (`id=12006, 3.72`), and
+  with `TINYCODER_QWEN4_GDN_DEV=0` finite but wrong (`id=9444, 21.96`). The
+  batch path's token-0 mixer input (host front, host GDN) already differs from
+  the token-major value by up to 45; its PLE projections go through
+  `bmm`/`launchQGemm` where the token path uses `gemv`.
+- `int8_gemm_parity` on this checkpoint: 30 verified, 18 skipped, 0 outside
+  tolerance (Q8_0/Q5_K/Q6_K at m=8/64/128). The 9B text gate with
+  `TINYCODER_INT8_GEMM=0` passes (integer QGemm fine for Q4_K); the parity
+  tool does not exercise the integer QGemm at m<8, which the batch PLE
+  projections hit.
 
 ## Why it cannot be published yet
 
@@ -76,8 +101,11 @@ must not be quoted as rows:
   that catches a wrong expert row offset or a missed id rebase, but it is not a
   token-level result. The token gate is still in the script and re-engages
   automatically once the pre-existing nondeterminism is fixed.
-- Both are pre-existing. Fixing them is a separate task; the split is ready for
-  measurement the moment the gate is green.
+- Both are pre-existing. The gate failure is localized to the batched prefill
+  path (see "Status"); the token-major path is the working reference. Fixing
+  the batch path is a separate task and the gate turns green with
+  `TINYCODER_QWEN4_BATCH=0` in the meantime. The split is unaffected: it is
+  gated off for batched sizes > 8, which is the size the gate prompt uses.
 
 ## Reproduce
 
