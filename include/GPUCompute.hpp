@@ -608,6 +608,19 @@ namespace tinycoder::gpu {
                             uint32_t mTotal, uint32_t maxRows, uint32_t nTok,
                             uint32_t K, const float *mixDev,
                             std::string &errMsg);
+        /// @brief Exact grouped Q8_K pass for groups below the int8 floor
+        /// (returns 0 on success, 1 to keep the per-expert loop, -1 on error).
+        int qwen4MoeGroupedExact(uint32_t gateType, const uint8_t *gateW,
+                                 uint32_t gateRowBytes, uint32_t upType,
+                                 const uint8_t *upW, uint32_t upRowBytes,
+                                 uint32_t downType, const uint8_t *downW,
+                                 uint32_t downRowBytes, uint32_t nExperts,
+                                 uint32_t ff, uint32_t hidden,
+                                 const int32_t *hostTok, const int32_t *hostDst,
+                                 const int32_t *hostBounds, const float *hostWgt,
+                                 uint32_t mTotal, uint32_t maxRows,
+                                 uint32_t nTok, uint32_t K,
+                                 const float *mixDev, std::string &errMsg);
 
         /// @brief Device pointer to the hc_mix output from the last
         /// qwen4HcMixBatchDev call (nullptr when the device front is off or
@@ -1511,6 +1524,10 @@ namespace tinycoder::gpu {
         uint64_t q4gActCap_ = 0;
         float *q4gDown_ = nullptr;
         uint64_t q4gDownCap_ = 0;
+        int32_t *q4gTailOffDev_ = nullptr;
+        uint64_t q4gTailOffCap_ = 0;
+        int32_t *q4gTailListDev_ = nullptr;
+        uint64_t q4gTailListCap_ = 0;
         // qwen4exp batched-prefill device front: device-resident residual
         // streams, the hc_mix intermediates and the hc_combine scratch, plus
         // pinned staging for the only remaining host traffic.
