@@ -30,6 +30,7 @@ set(TINYCODER_TEST_SOURCES
     ModelTest.cpp
     DequantizeTest.cpp
     ContextPlanTest.cpp
+    BudgetPolicyTest.cpp
     EXL3Test.cpp
     ReferenceCompareTest.cpp
     ThreadPoolReentrancyTest.cpp
