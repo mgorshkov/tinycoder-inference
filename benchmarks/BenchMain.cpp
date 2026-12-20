@@ -47,6 +47,7 @@
 
 #include "Model.hpp"
 #include "ModelConfig.hpp"
+#include "PhysicsCheck.hpp"
 #include "SpeculativeDecode.hpp"
 #include "ThreadPool.hpp"
 #include "gpu/GpuCaps.hpp"
@@ -186,6 +187,10 @@ namespace {
     struct RepResult {
         double ms = 0.0;   // decode loop wall time (excludes prefill)
         int32_t tokens = 0;// generated tokens this rep
+        // false when the forward refused or produced no logits: the rep timed
+        // nothing, and a row built from it would be a number with no work
+        // behind it (the 19 GB OOM printed pp512 2752.7 tok/s this way).
+        bool ok = true;
     };
 
     // TINYCODER_TOKEN_TIMES=1: per-token decode timing. One summary line answers
@@ -249,7 +254,7 @@ namespace {
                     model.contextFull() ? "prompt does not fit the window"
                                         : "no logits produced",
                     (int) prompt.size());
-            return RepResult{0.0, 0};// an empty rep: no tokens, nothing timed
+            return RepResult{0.0, 0, false};// refused: no tokens, nothing timed
         }
 
         // Decode loop — THE measured region.
@@ -496,15 +501,12 @@ namespace {
     /// skipped work (the 2 184 tok/s issue-16 run was 19x the card's roof); this
     /// can.  Returns 2 for impossible, 1 for above-a-ceiling, 0 for ok.
     int physicsVerdict(const char *what, double implied, int ceiling, bool hardTwice) {
-        if (ceiling <= 0) return 0;
-        const double pct = 100.0 * implied / ceiling;
-        const bool impossible = hardTwice ? implied > 2.0 * ceiling : implied > ceiling;
-        const bool warn = !impossible && implied > ceiling;
+        const int verdict = tinycoder::bench::benchPhysicsVerdict(implied, ceiling, hardTwice);
+        const double pct = ceiling > 0 ? 100.0 * implied / ceiling : 0.0;
         std::printf("[bench] physics: %s implied %.1f of %d (%0.0f%%) %s\n", what,
                     implied, ceiling, pct,
-                    impossible ? "IMPOSSIBLE" : (warn ? "WARN" : "ok"));
-        if (impossible) return 2;
-        return warn ? 1 : 0;
+                    verdict == 2 ? "IMPOSSIBLE" : (verdict == 1 ? "WARN" : "ok"));
+        return verdict;
     }
 
     void printUsage(const char *argv0) {
@@ -745,15 +747,28 @@ int main(int argc, char **argv) {
     // matches the COLD numbers the question tests used to report — the exact
     // mismatch ([bench-parity] below reconciles the two harnesses).
     double coldTg = 0.0, coldPp = 0.0;
+    bool rowOk = true;
     {
         double prefillMs = 0.0;
         auto r = runOneRep(model, prompt, opt.nGen, prefillMs, vocab, "cold");
-        coldTg = r.tokens / (r.ms / 1000.0);
-        coldPp = opt.nPrompts / (prefillMs / 1000.0);
-        std::fprintf(stderr,
-                     "  warmup (COLD): %d tg tok in %.1f ms (%.1f tg tok/s); "
-                     "prefill %d tok in %.1f ms (%.1f pp tok/s)\n",
-                     r.tokens, r.ms, coldTg, opt.nPrompts, prefillMs, coldPp);
+        rowOk = r.ok;
+        if (r.ok) {
+            coldTg = r.tokens / (r.ms / 1000.0);
+            coldPp = opt.nPrompts / (prefillMs / 1000.0);
+            std::fprintf(stderr,
+                         "  warmup (COLD): %d tg tok in %.1f ms (%.1f tg tok/s); "
+                         "prefill %d tok in %.1f ms (%.1f pp tok/s)\n",
+                         r.tokens, r.ms, coldTg, opt.nPrompts, prefillMs, coldPp);
+        } else {
+            // The prefill timer ran while the forward was refused: reporting
+            // nPrompts/prefillMs here is the 2752 tok/s fake.  Say nothing
+            // was timed and fail below, before any row is printed.
+            std::fprintf(stderr, "  warmup (COLD): forward refused, nothing timed\n");
+        }
+    }
+    if (!rowOk) {
+        std::fprintf(stderr, "[bench] row FAILED: forward refused\n");
+        return 1;
     }
 
     // Which path produced the warmup?  A CUDA build falls back to the CPU on a
@@ -787,6 +802,12 @@ int main(int argc, char **argv) {
         char repLabel[32];
         std::snprintf(repLabel, sizeof(repLabel), "rep %d", r + 1);
         auto res = runOneRep(model, prompt, opt.nGen, prefillMs, vocab, repLabel);
+        if (!res.ok) {
+            rowOk = false;
+            std::fprintf(stderr, "  rep %d: forward refused, nothing timed\n",
+                         r + 1);
+            continue;
+        }
         prefillMsVec.push_back(prefillMs);
         double rate = res.tokens / (res.ms / 1000.0);
         double ppRate = opt.nPrompts / (prefillMs / 1000.0);
@@ -798,6 +819,13 @@ int main(int argc, char **argv) {
                      "in %.1f ms (%.1f pp tok/s)\n",
                      r + 1, res.tokens, res.ms, rate, opt.nPrompts, prefillMs,
                      ppRate);
+    }
+
+    if (!rowOk) {
+        // One refused rep is enough: the row has no complete forward behind
+        // it, and a partial average of the other reps would hide that.
+        std::fprintf(stderr, "[bench] row FAILED: forward refused\n");
+        return 1;
     }
 
     // ---- Aggregate (mean ± stdev over reps) ----
