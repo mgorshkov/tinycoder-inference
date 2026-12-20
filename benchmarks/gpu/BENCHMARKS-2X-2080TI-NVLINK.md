@@ -7,17 +7,15 @@ Build: Release, sm_75, `TINYCODER_GPUS=2` opt-in.
 Protocol: `tinycoder_bench --model <part1> --gpu --n-prompts 512 --n-gen 128
 --reps 1 --threads 36`, default environment unless stated.
 
-**The split only partly runs under the canonical default.** Qwen4 defaults to
+**The split runs on some default-path steps and not others.** Qwen4 defaults to
 speculative decoding (`Model::speculativeDefaultEnabled()` is true for
 `ARCH_QWEN4EXP`, `src/cpp/core/ModelLoad.cpp:2724`). On steps where no draft is
 found the next token goes through `forward({nextToken})` (one token), which
-takes the token-major path and does run the split; on drafted steps the
-verification batch goes through the batched prefill path, outside `moeFfn()`
-where the split lives, and bypasses it. Every EP measurement here was taken
-with `TINYCODER_SPEC=0`; until the batched verification path is split too, the
-two-card gain is not a default-path result and requires that environment
-variable to be measured cleanly.
-default-path result.
+takes the token-major path and runs the split. Drafted steps go through the
+batched verification path, which splits when N <= 8 (the default cap) and
+bypasses the split above that. Prefill (N > 8) is single-card either way: the
+batched expert path stages every expert from host per call, so splitting it
+regressed pp512 by ~17% and was gated off by batch size.
 
 ## Status: no row is published
 
@@ -34,8 +32,10 @@ checkpoint), no pp512/tg128 row is recorded here until that gate is green.
 Routed experts are split by id at E/2: card 0 owns [0, E/2), card 1 owns
 [E/2, E). Each layer posts card 1's half, runs card 0's half on the calling
 thread, joins, and sums the two host partials. The dense front stays on card 0.
-Decode path only; the batched prefill path and the gathered expert fallback
-stay single-card. `TINYCODER_GPUS=1` (or unset) is the original path.
+Small verification batches (N <= 8, `TINYCODER_QWEN4_BATCH_SPLIT_MAX`, 0
+disables) split the same way on the batched path; prefill and the gathered
+expert fallback stay single-card. `TINYCODER_GPUS=1` (or unset) is the original
+path.
 
 The peer card uploads no dense front: its experts are cached on demand in its
 resident cache as the split calls reach them, so the design document's
@@ -57,7 +57,12 @@ must not be quoted as rows:
   card 0's.
 - Whole-model check of the split sum against the single-card full-matrix
   result: maxAbsDiff 2.98e-08, rms 3.25e-09 (gate in
-  `scripts/qwen4_two_card_parity.sh` at 1e-4).
+  `scripts/qwen4_two_card_parity.sh` at 1e-4); the batched arm checks every
+  8th layer, all <= 5.96e-08.
+- Default environment (speculative decoding on), canonical protocol, same
+  session: GPUS=1 tg128 2.26 / pp512 116.2, GPUS=2 tg128 4.74 / pp512 116.2.
+  The box drifts by 25-30% between sessions, so only this paired comparison
+  is meaningful. Still not a row: the text gate fails.
 - End-to-end tg64, `TINYCODER_SPEC=0`, short prompt: 6.16 -> 8.95 tok/s in one
   sample, but PLE host stalls move the next sample by -13%; no honest ratio.
 - Prefill: flat (decode-only split), as expected.
