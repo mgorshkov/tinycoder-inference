@@ -141,6 +141,13 @@ model load still uploads the card-half whole expert matrices (the cold profile's
 expert-gemm is ~3.5 s), while the row is the warm repetition.  The
 default-environment 3-run row is the authoritative number.
 
+The PLE key/value weights are loaded as **BF16** (`ModelLoad.cpp`: they stay
+BF16 so the token GEMV uses `kQGemvBF16`; converting to F32 would spend 134 MB
+per matrix).  The batched prefill's 36.2 ms `bmm` therefore runs the BF16 path
+rather than the int8/fp32 batched GEMM; the next PLE lever is a batched BF16
+GEMM or a Q8_0/F32 copy of the two matrices for the premfill alone, with the
+token GEMV keeping the BF16 copy.
+
 The next PLE target is the key/value `bmm` (36.2 ms): the qwen4 `ple_key.weight`
 / `ple_value.weight` per-layer matrices go through the batch `bmm` /
 `gemmGrouped` path over the prompt, and that is now the largest single PLE
