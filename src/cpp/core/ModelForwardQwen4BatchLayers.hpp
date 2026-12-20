@@ -82,15 +82,12 @@ for (uint32_t layer = 0; layer + 1 < nLayer; ++layer) {
             const uint32_t pleValueRows = w.qwen4PleValue.rows;
             std::vector<float> pleEmbAll(
                     N * static_cast<size_t>(pleWidth), 0.0f);
-            for (size_t ti = 0; ti < N; ++ti) {
-                pleEmbedding(static_cast<int64_t>(kvCache_.pos + ti),
-                             tokens[ti]);
-                std::memcpy(
+            ThreadPool::current().parallelFor(0, nTok, [&](uint32_t ti) {
+                pleEmbeddingInto(
+                        static_cast<int64_t>(kvCache_.pos + ti), tokens[ti],
                         pleEmbAll.data() +
-                                ti * static_cast<size_t>(pleWidth),
-                        pleEmb.data(),
-                        static_cast<size_t>(pleWidth) * sizeof(float));
-            }
+                                static_cast<size_t>(ti) * pleWidth);
+            });
             std::vector<float> pleKeyAll(
                     N * static_cast<size_t>(pleKeyRows), 0.0f);
             std::vector<float> pleValueAll(
