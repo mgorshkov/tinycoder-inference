@@ -82,10 +82,19 @@ must not be quoted as rows:
   (`TINYCODER_QWEN4_BATCH=0`) top1 `id=271 logit=19.23`; CPU
   (`TINYCODER_QWEN4_GPU=0`) top1 `id=271 logit=19.16`. Batch with
   `TINYCODER_QWEN4_FRONT_DEV=0` is finite but wrong (`id=12006, 3.72`), and
-  with `TINYCODER_QWEN4_GDN_DEV=0` finite but wrong (`id=9444, 21.96`). The
-  batch path's token-0 mixer input (host front, host GDN) already differs from
-  the token-major value by up to 45; its PLE projections go through
-  `bmm`/`launchQGemm` where the token path uses `gemv`.
+  with `TINYCODER_QWEN4_GDN_DEV=0` finite but wrong (`id=9444, 21.96`). A
+  clean dump comparison (`--n-gen 0` so the decode step cannot overwrite the
+  files) shows the batched prefill's layer-0 token-0 `mix_xn` matching the
+  token-major value to 1.9e-6 and `mix_loinj` matching exactly, but `mix_gate`
+  differing by 1.4% rms and `mix_mix` by 3.2% rms: the first divergence is the
+  hc-mix up projection (Q6_K 8192x256, `bmm`/`launchQGemm` into the K256
+  kernel) where the token path uses `gemvStream`. That difference then
+  amplifies over the 40 trunk layers. The batched PLE key/value (BF16) also
+  go through the batched BF16 GEMM.
+- llama.cpp baseline on the same box and checkpoint (CUDA build `79513e8f`,
+  both cards via `-ngl 99`, `-p 512 -n 128 -t 36 -r 1`, 56.38 B params,
+  29.83 GiB): pp512 511.14, tg128 43.75. Not a TinyCoder row; recorded for
+  comparison once the gate is green.
 - `int8_gemm_parity` on this checkpoint: 30 verified, 18 skipped, 0 outside
   tolerance (Q8_0/Q5_K/Q6_K at m=8/64/128). The 9B text gate with
   `TINYCODER_INT8_GEMM=0` passes (integer QGemm fine for Q4_K); the parity
