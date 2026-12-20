@@ -1,0 +1,216 @@
+/*
+ ⚡ TinyCoder AI
+
+ Copyright (c) 2026 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
+
+ Permission is hereby granted, free of charge, to any person obtaining a copy
+ of this software and associated documentation files (the "Software"), to deal
+ in the Software without restriction, including without limitation the rights
+ to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ copies of the Software, and to permit persons to whom the Software is
+ furnished to do so, subject to the following conditions:
+
+ The above copyright notice and this permission notice shall be included in all
+ copies or substantial portions of the Software.
+
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ SOFTWARE.
+*/
+
+// GPUComputeQwen4Attn.cu -- qwen4exp full-attention batch prefill on the device.
+//
+// The prefill front keeps the host KV cache as the source of truth (the token
+// decode path still reads it), uploads the rows needed by this prompt to a
+// device mirror, and runs the existing qwen35 grouped-query prefill attention
+// kernel (headDim 256, GQA) over them.  Q is the host normed/RoPE'd compact Q;
+// the caller applies the sigmoid output gate after this returns the ungated
+// attention output.  Any other head width returns false so the caller keeps the
+// host attention loop.
+
+#include "gpu/Qwen4Attn.hpp"
+
+#ifdef USE_CUDA
+
+#include "GPUComputeInternal.hpp"
+
+#include <cuda_runtime.h>
+
+#include <cmath>
+#include <cstdlib>
+#include <string>
+
+namespace tinycoder::gpu {
+    namespace {
+        constexpr uint32_t kQ4AttnHd = 256u;
+
+        struct Q4AttnState {
+            float *k = nullptr;
+            float *v = nullptr;
+            uint64_t kvBytes = 0;
+            float *q = nullptr;
+            uint64_t qBytes = 0;
+            float *out = nullptr;
+            uint64_t outBytes = 0;
+            uint32_t nSlots = 0;
+            uint32_t maxSeq = 0;
+            uint32_t nKV = 0;
+            uint32_t hd = 0;
+        };
+
+        Q4AttnState &q4AttnState() {
+            thread_local Q4AttnState s;
+            return s;
+        }
+
+        bool ensureBuffer(float *&p, uint64_t &cap, uint64_t need) {
+            if (p != nullptr && cap >= need) return true;
+            if (cudaStreamSynchronize(g_stream) != cudaSuccess) return false;
+            if (p != nullptr) cudaFree(p);
+            p = nullptr;
+            cap = 0;
+            if (cudaMalloc(reinterpret_cast<void **>(&p), need) !=
+                cudaSuccess) {
+                return false;
+            }
+            cap = need;
+            return true;
+        }
+
+    }// namespace
+
+    bool qwen4AttnPrefill(uint32_t nTok, uint32_t nHeads, uint32_t nKVHeads,
+                          uint32_t headDim, uint32_t slot, uint32_t nSlots,
+                          uint32_t maxSeq, uint32_t pos0, const float *hostQ,
+                          const float *hostKCache, const float *hostVCache,
+                          float *hostOut, std::string &errMsg) {
+        if (nTok == 0u || nHeads == 0u || nKVHeads == 0u || nSlots == 0u ||
+            headDim != kQ4AttnHd || hostQ == nullptr ||
+            hostKCache == nullptr || hostVCache == nullptr ||
+            hostOut == nullptr || slot >= nSlots || maxSeq < pos0 + nTok ||
+            (nHeads % nKVHeads) != 0u) {
+            errMsg = "qwen4AttnPrefill: unsupported geometry or range";
+            return false;
+        }
+        const uint32_t group = nHeads / nKVHeads;
+        if (group == 0u || group > 32u) {
+            errMsg = "qwen4AttnPrefill: unsupported head group";
+            return false;
+        }
+        const uint64_t qNeed =
+                static_cast<uint64_t>(nTok) * nHeads * headDim * sizeof(float);
+        const uint64_t rowFloats =
+                static_cast<uint64_t>(nKVHeads) * headDim;
+        const uint64_t kvNeed = static_cast<uint64_t>(nSlots) * maxSeq *
+                                rowFloats * sizeof(float);
+        Q4AttnState &st = q4AttnState();
+        if (st.nSlots != nSlots || st.maxSeq != maxSeq ||
+            st.nKV != nKVHeads || st.hd != headDim) {
+            if (g_stream != nullptr) cudaStreamSynchronize(g_stream);
+            if (st.k != nullptr) cudaFree(st.k);
+            if (st.v != nullptr) cudaFree(st.v);
+            st.k = nullptr;
+            st.v = nullptr;
+            st.kvBytes = 0;
+            st.nSlots = nSlots;
+            st.maxSeq = maxSeq;
+            st.nKV = nKVHeads;
+            st.hd = headDim;
+        }
+        if (st.k == nullptr || st.v == nullptr || st.kvBytes < kvNeed) {
+            if (g_stream != nullptr) cudaStreamSynchronize(g_stream);
+            if (st.k != nullptr) cudaFree(st.k);
+            if (st.v != nullptr) cudaFree(st.v);
+            st.k = nullptr;
+            st.v = nullptr;
+            st.kvBytes = 0;
+            if (cudaMalloc(reinterpret_cast<void **>(&st.k), kvNeed) !=
+                cudaSuccess) {
+                errMsg = "qwen4AttnPrefill: K cache allocation failed";
+                return false;
+            }
+            if (cudaMalloc(reinterpret_cast<void **>(&st.v), kvNeed) !=
+                cudaSuccess) {
+                cudaFree(st.k);
+                st.k = nullptr;
+                errMsg = "qwen4AttnPrefill: V cache allocation failed";
+                return false;
+            }
+            st.kvBytes = kvNeed;
+        }
+        if (!ensureBuffer(st.q, st.qBytes, qNeed) ||
+            !ensureBuffer(st.out, st.outBytes, qNeed)) {
+            errMsg = "qwen4AttnPrefill: scratch allocation failed";
+            return false;
+        }
+
+        const uint64_t rows = static_cast<uint64_t>(pos0) + nTok;
+        const uint64_t slotOff =
+                static_cast<uint64_t>(slot) * maxSeq * rowFloats;
+        const uint64_t rowBytes = rows * rowFloats * sizeof(float);
+        cudaError_t ce = cudaMemcpyAsync(st.q, hostQ, qNeed,
+                                         cudaMemcpyHostToDevice, g_stream);
+        if (ce == cudaSuccess) {
+            ce = cudaMemcpyAsync(st.k + slotOff, hostKCache, rowBytes,
+                                 cudaMemcpyHostToDevice, g_stream);
+        }
+        if (ce == cudaSuccess) {
+            ce = cudaMemcpyAsync(st.v + slotOff, hostVCache, rowBytes,
+                                 cudaMemcpyHostToDevice, g_stream);
+        }
+        if (ce != cudaSuccess) {
+            errMsg = std::string("qwen4AttnPrefill: upload: ") +
+                     cudaGetErrorString(ce);
+            return false;
+        }
+
+        uint32_t tq = 2u;
+        if (const char *e = std::getenv("TINYCODER_QWEN4_ATTN_TQ")) {
+            const int v = std::atoi(e);
+            if (v >= 1 && v <= 4) tq = static_cast<uint32_t>(v);
+        }
+        if (group * tq > 32u) tq = 32u / group;
+        if (tq == 0u) tq = 1u;
+        // The qwen35 kernel reads the qGate pointer as the interleaved
+        // [q|gate] projection; nullptr skips the gate and the caller applies
+        // it on the host from the already-available host qg buffer.
+        const uint32_t gridX = (nTok + tq - 1u) / tq;
+        kQ35PrefillAttnSharedKVGroupMQ<kQ4AttnHd>
+                <<<dim3(gridX, nKVHeads), dim3(32u, group * tq), 0, g_stream>>>(
+                        st.q, st.k + slotOff, st.v + slotOff, nullptr, st.out,
+                        nTok, nHeads, nKVHeads, pos0, nullptr,
+                        1.0f / std::sqrt(static_cast<float>(headDim)), tq);
+        ce = cudaGetLastError();
+        if (ce != cudaSuccess) {
+            errMsg = std::string("qwen4AttnPrefill: launch: ") +
+                     cudaGetErrorString(ce);
+            return false;
+        }
+        ce = cudaMemcpyAsync(hostOut, st.out, qNeed, cudaMemcpyDeviceToHost,
+                             g_stream);
+        if (ce == cudaSuccess) ce = cudaStreamSynchronize(g_stream);
+        if (ce != cudaSuccess) {
+            errMsg = std::string("qwen4AttnPrefill: download: ") +
+                     cudaGetErrorString(ce);
+            return false;
+        }
+        return true;
+    }
+
+    void qwen4AttnRelease() {
+        Q4AttnState &st = q4AttnState();
+        if (g_stream != nullptr) cudaStreamSynchronize(g_stream);
+        if (st.k != nullptr) cudaFree(st.k);
+        if (st.v != nullptr) cudaFree(st.v);
+        if (st.q != nullptr) cudaFree(st.q);
+        if (st.out != nullptr) cudaFree(st.out);
+        st = Q4AttnState{};
+    }
+
+}// namespace tinycoder::gpu
+
+#endif// USE_CUDA

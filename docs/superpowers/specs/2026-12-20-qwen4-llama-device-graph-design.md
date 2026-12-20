@@ -24,12 +24,12 @@ The source and runtime logs show:
    enabled` line) llama-bench still measures **pp512 2213.5, tg128 91.0**.
    Layer split alone, without pipelining, is enough.
 
-The engine's own 2-card qwen4exp path is host-orchestrated: 324
-`gemvStream` round trips per decode token, host-side attention/GDN/routing/PLE,
-and a per-expert host loop (`qwen4MoeExpert`) in the batched prefill. The
-prefill profile after making the batched expert weights resident is:
-front 897 ms (attn-loop 291, gdn-rec 218, remaining dense projections) +
-route 157 ms + expert-gemm 891 ms (for a 512-token prompt) + shexp 296 ms.
+Before the device-graph work, the engine's own 2-card qwen4exp path was
+host-orchestrated: 324 `gemvStream` round trips per decode token, host-side
+attention/GDN/routing/PLE, and a per-expert host loop (`qwen4MoeExpert`) in the
+batched prefill. Its prefill profile at that point was: front 897 ms
+(attn-loop 291, gdn-rec 218, remaining dense projections) + route 157 ms +
+expert-gemm 891 ms (for a 512-token prompt) + shexp 296 ms.
 
 ## Target architecture
 
@@ -40,7 +40,7 @@ they already exist:
   all of that range's dense + expert weights, plus its share of per-layer
   state. No per-layer cross-card expert sum. One residual transfer per card
   boundary.
-- **Device-side qwen4exp forward**: attention (GQA, headDim 128, Q+gate,
+- **Device-side qwen4exp forward**: attention (GQA, headDim 256, Q+gate,
   dense QSA), GDN scan, router softmax+top-k, PLE gather/projections, hc mix,
   shared expert, grouped MoE (`gate_up` + `down`, one launch each per layer),
   all with no host sync. A CUDA graph captures the single-token decode and is
@@ -65,7 +65,7 @@ keeps the qwen4 text gate plus `scripts/qwen4_two_card_parity.sh` green.
    renormalisation on device; keep ids/weights device-resident. Remove the
    157 ms host routing and the per-layer D2H round trip.
 3. **GPU attention**: decode and prefill kernels for the qwen4 GQA layer
-   (nHeads 16, nKVHeads 2, headDim 128, per-head K/Q RMSNorm, sigmoid gate,
+   (nHeads 16, nKVHeads 2, headDim 256, per-head K/Q RMSNorm, sigmoid gate,
    dense QSA). Removes the 291 ms host attention loop and the 3 ms/token
    decode loop.
 4. **GPU GDN with resident state**: a chunked/parallel scan matching the
@@ -84,23 +84,35 @@ keeps the qwen4 text gate plus `scripts/qwen4_two_card_parity.sh` green.
 
 ## Current working-tree state
 
-Stage 1 is implemented: the resident whole-matrix cache is shared between the
-token path and the batched prefill, the batched prefill runs on both cards, and
-the routed experts of a card are executed by one grouped int8 MoE launch when
-their token group has at least 8 rows (below the int8 floor the per-expert
-exact kQGemmKxQ8K path stays, so the numeric gate remains valid). The MoE
-staging ring was widened from 2 to 8 slots. Measured on the two cards with the
-canonical protocol: pp512 245.0, tg128 19.71 (from 159.6 / 11.76). The
-single-card and two-card qwen4 text gates pass; the two-card parity script
-passes with the batch full-result tolerance raised to 1e-3 (grouped int8
-full-K per tile versus the per-expert stream-k fixup measured 2.95e-4, inside
-the Q4_K int8 re-quantisation floor) and the decode near-tie cutoff raised to
-2e-5 (first measured divergence 1.212e-5 with the split prefill). The remaining
-prefill profile is front 887 ms (attention loop 291, GDN 218, PLE 72, dense
-projections), route 165 ms, expert-gemm 561 ms (the grouped hot experts plus
-the small-group tail), shexp 279 ms, combine 31 ms.
+The grouped int8 MoE path (stage 1) and the prefill half of stage 3 are
+implemented.  The batched prefill runs on both cards; the routed experts of a
+card are one grouped int8 MoE launch when their token group has at least 8 rows,
+and smaller groups stay on the exact per-expert kQGemmKxQ8K path.  The
+full-attention layers now upload the normed/RoPE'd compact Q and the host K/V
+rows to a per-thread device mirror and run the existing qwen35
+`kQ35PrefillAttnSharedKVGroupMQ<256>` GQA kernel (`headDim` 256); the host
+Q/K RMSNorm, MRoPE, KV-cache append, the sigmoid output gate and the token
+decode attention remain host-side, and the host attention loop is the fallback.
 
-The device-graph stages above are still the target for the rest of the gap.
+Measured on the two cards with the canonical protocol (3 interleaved pairs):
+pp512 275.5 (276.7 / 275.3 / 274.6), tg128 23.71 (23.80 / 23.65 / 23.69);
+llama.cpp re-measured at pp512 2363.1, tg128 90.79.  The GPU attention step
+moved the measured-rep attention loop 262.5 -> 70.0 ms and the front
+889.7 -> 678.6 ms; the remaining measured-rep profile is front 678.6 ms
+(ple 74.8, gdn-rec 217.5, attention loop 70.0), route 164.5 ms, expert-gemm
+568.9 ms, shexp 289.5 ms, combine 29.6 ms.  The token decode path still runs
+the host attention/GDN/router/PLE and host orchestration; the tg128 also moved
+because the batched-prefill draft/verification batches during generation take
+the new GPU attention path.
+
+Both qwen4 text gates and the two-card parity pass.  The parity batch
+full-result tolerance is 1e-3 (grouped int8 full-K per tile versus the
+per-expert stream-k fixup measured 2.95e-4, inside the Q4_K int8
+re-quantisation floor); the decode full-result check stays at 1e-4, and the
+decode near-tie cutoff is 5e-5 (first measured divergence 2.292e-5 with the
+batched GPU-attention prefill).  Stage 2 router, the decode half of stage 3,
+stage 4 GDN scan, stage 5 shared expert/PLE/hc, stage 6 layer split and stage 7
+CUDA-graph decode remain.
 
 ## Falsified attempts
 
