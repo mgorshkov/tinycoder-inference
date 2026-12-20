@@ -365,6 +365,10 @@ namespace tinycoder {
         [[maybe_unused]] uint64_t bgGemmCalls = 0;
 #ifdef USE_CUDA
         bool gpuFailed = false;
+        // Token decode's N=1 device front: lets hcMix use the batch's device
+        // hc_mix path (residual upload, device RMSNorm/down/up/gated mean,
+        // host mix/inject download) instead of the two host GEMVs.
+        bool tokenDevFront = false;
 #endif
 
         auto hcMix = [&](const float *x, const tinycoder::Array<float> &normW,
@@ -372,6 +376,43 @@ namespace tinycoder {
                          float *outMix, float *outInject) {
             const auto profT0 = std::chrono::steady_clock::now();
             const double profG0 = gpuMsTotal + gpuMsGathered;
+#ifdef USE_CUDA
+            if (tokenDevFront && dumpMixTag == nullptr && qw4Dump.empty()) {
+                auto rowBytesOf = [](const QuantizedMatrix &m) {
+                    const uint32_t bs = ggmlBlockSize(m.type);
+                    const uint32_t ts = ggmlTypeSize(m.type);
+                    const uint64_t bpr =
+                            (static_cast<uint64_t>(m.cols) + bs - 1) / bs;
+                    return static_cast<uint32_t>(bpr * ts);
+                };
+                std::string herr;
+                if (qwen4GpuModel()->qwen4FrontResUpload(x, herr) &&
+                    qwen4GpuModel()->qwen4HcMixBatchDev(
+                            1, hc, H, hcLR, normW.data(), down.type,
+                            down.data.data(), rowBytesOf(down), down.rows,
+                            down.cols, up.type, up.data.data(),
+                            rowBytesOf(up), up.rows, up.cols, outMix,
+                            outInject, nullptr, nullptr, nullptr, herr)) {
+                    if (gpuProf) {
+                        dHcMixWallMs +=
+                                std::chrono::duration<double, std::milli>(
+                                        std::chrono::steady_clock::now() -
+                                        profT0)
+                                        .count();
+                        dHcMixGpuMs += (gpuMsTotal + gpuMsGathered) - profG0;
+                    }
+                    return;
+                }
+                static bool reportedHcDev = false;
+                if (!reportedHcDev) {
+                    reportedHcDev = true;
+                    std::fprintf(stderr,
+                                 "[qwen4] token device hcMix unavailable, "
+                                 "using host path: %s\n",
+                                 herr.c_str());
+                }
+            }
+#endif
             // Per-stream RMSNorm with the [n_embd, hc] gamma.
             for (uint32_t s = 0; s < hc; ++s) {
                 qw4StreamNorm(x + static_cast<size_t>(s) * H,
@@ -1786,6 +1827,25 @@ namespace tinycoder {
                     std::memcpy(res.data() + static_cast<size_t>(s) * H,
                                 embRow.data(), H * sizeof(float));
                 }
+#ifdef USE_CUDA
+                tokenDevFront = false;
+                if (useGpu && qw4Dump.empty()) {
+                    std::string ferr;
+                    if (qwen4GpuModel()->qwen4FrontResInit(
+                                1, hc, H, hcLR, res.data(), ferr)) {
+                        tokenDevFront = true;
+                    } else {
+                        static bool reportedTokenFront = false;
+                        if (!reportedTokenFront) {
+                            reportedTokenFront = true;
+                            std::fprintf(stderr,
+                                         "[qwen4] token device front init "
+                                         "failed, using host hcMix: %s\n",
+                                         ferr.c_str());
+                        }
+                    }
+                }
+#endif
                 if (!qw4Dump.empty()) {
                     std::memcpy(qw4DumpInit.data() + ti * hcDim, res.data(),
                                 hcDim * sizeof(float));
