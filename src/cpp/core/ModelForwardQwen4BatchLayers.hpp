@@ -33,8 +33,9 @@
  * so the Ctx/Fns bindings and helper lambdas remain in scope.
  */
 
-const bool gdnStateResident = gdnDev && nTok <= 64u;
-if (gdnStateResident) {
+const bool gdnStateResident = gdnDev;
+const bool gdnShortBatch = gdnStateResident && nTok <= 64u;
+if (gdnShortBatch) {
     for (uint32_t l = 0; l + 1 < nLayer; ++l) {
         if (!c.qwen4Recurrent(l)) continue;
         std::string sErr;
@@ -371,23 +372,31 @@ for (uint32_t layer = 0; layer + 1 < nLayer; ++layer) {
                 const auto fGdnT =
                         std::chrono::steady_clock::now();
                 float *gatedDev = nullptr;
-                bool gdnCallOk = false;
-                if (gdnStateResident) {
-                    float *devGdnState = nullptr;
-                    const float *devGdnConvIn = nullptr;
-                    float *devGdnConvOut = nullptr;
-                    float *gdnPin = nullptr;
-                    if (!gpu::qwen4GdnStatePointers(
-                                layer, devGdnState, devGdnConvIn,
-                                devGdnConvOut, gerr) ||
-                        !gpu::qwen4GdnStatePin(layer, gdnPin, gerr)) {
-                        std::fprintf(stderr,
-                                     "[qwen4] device GDN state lookup "
-                                     "failed: %s\n",
-                                     gerr.c_str());
-                        return false;
-                    }
-                    gdnCallOk = qwen4GpuModel()->qwen4GdnFrontDev(
+                if (!gdnShortBatch &&
+                    !gpu::qwen4GdnStateUpload(
+                            layer, gdnState.data(), convState.data(), nTok,
+                            nVHeads, headV, convChannels, convKernel,
+                            gerr)) {
+                    std::fprintf(stderr, "[qwen4] GDN state upload failed: "
+                                         "%s\n",
+                                 gerr.c_str());
+                    return false;
+                }
+                float *devGdnState = nullptr;
+                const float *devGdnConvIn = nullptr;
+                float *devGdnConvOut = nullptr;
+                float *gdnPin = nullptr;
+                if (!gpu::qwen4GdnStatePointers(layer, devGdnState,
+                                                devGdnConvIn, devGdnConvOut,
+                                                gerr) ||
+                    !gpu::qwen4GdnStatePin(layer, gdnPin, gerr)) {
+                    std::fprintf(stderr,
+                                 "[qwen4] device GDN state lookup failed: "
+                                 "%s\n",
+                                 gerr.c_str());
+                    return false;
+                }
+                if (!qwen4GpuModel()->qwen4GdnFrontDev(
                             nTok, nVHeads, nKHeads, headV,
                             convChannels, convKernel, qkvDevPtr,
                             static_cast<uint32_t>(qkvDim + valueDim),
@@ -396,28 +405,14 @@ for (uint32_t layer = 0; layer + 1 < nLayer; ++layer) {
                             nullptr, nullptr, betaAll.data(),
                             gateVAll.data(), nullptr, w.ssmNorm.data(), eps,
                             devGdnState, devGdnConvIn, devGdnConvOut, gdnPin,
-                            gatedDev, gerr);
-                    if (gdnCallOk) gpu::qwen4GdnStateCommit(layer);
-                } else {
-                    gdnCallOk = qwen4GpuModel()->qwen4GdnFrontDev(
-                            nTok, nVHeads, nKHeads, headV,
-                            convChannels, convKernel, qkvDevPtr,
-                            static_cast<uint32_t>(qkvDim + valueDim),
-                            reinterpret_cast<const float *>(
-                                    w.ssmConv1d.data.data()),
-                            convState.data(), convState.data(),
-                            betaAll.data(), gateVAll.data(),
-                            gdnState.data(), w.ssmNorm.data(), eps,
-                            nullptr, nullptr, nullptr, nullptr, gatedDev,
-                            gerr);
-                }
-                if (!gdnCallOk) {
+                            gatedDev, gerr)) {
                     std::fprintf(stderr,
                                  "[qwen4] device GDN front failed: "
                                  "%s\n",
                                  gerr.c_str());
                     return false;
                 }
+                gpu::qwen4GdnStateCommit(layer);
                 if (gpuProf) {
                     fGdnRecMs +=
                             std::chrono::duration<double, std::milli>(
