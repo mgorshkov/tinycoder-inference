@@ -52,7 +52,7 @@ kernel to a 2D 4-row x 4-token tile but both launch sites kept the old
 1-row/8-token grid, so the batched prefill computed only `4 * ceil(N/8)` tokens'
 router/shared-expert logits and the rest stayed stale zeros. Qwen4 batched
 prefill then routed the later prompt tokens to arbitrary experts; on the
-device-front path the divergence amplified to NaN logits. Fixed in `de1b432`.
+device-front path the divergence amplified to NaN logits. Fixed in `1d2174c`.
 
 `scripts/text_gate.sh qwen4` now PASSes with the default environment and with
 `TINYCODER_SPEC=0`; the 9B gate still passes; `tinycoder_test` reports 0 failed.
