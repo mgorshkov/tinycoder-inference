@@ -88,9 +88,15 @@ The prefill full-attention stage (stage 3) is now implemented on the device.
 The grouped int8 MoE path (stage 1), the device-fused shared expert (part of
 stage 5) and the device router logits/select plus host CSR (part of stage 2) are
 implemented.  The batched prefill runs on both cards; the routed experts of a
-card are one grouped int8 MoE launch when their token group has at least 8 rows,
-and smaller groups stay on the exact per-expert kQGemmKxQ8K path (grouping the
-small groups into the int8 path fails the text gate; see Falsified attempts).
+card run as one grouped int8 MoE pass for groups with at least 8 tokens and one
+grouped exact Q8_K pass for the smaller groups, over the card's resident whole
+matrices.  The exact pass gathers the small groups' activations, quantizes them
+to Q8_K, runs the same per-block dot as the per-expert kQGemmKxQ8K kernel, and
+scatters the tail rows in a per-token list ordered by expert so its addition
+order matches the per-expert loop bit-for-bit; the per-expert loop remains only
+as the fallback when the full matrices do not fit or the type/shape is not
+covered.  Grouping the small groups into the int8 path fails the text gate (see
+Falsified attempts).
 
 For each full-attention layer the batched prefill now projects Q/K/V on the
 device with the model's resident weight cache (`gemmGrouped` devOut), runs the
@@ -112,15 +118,17 @@ removing a large per-prompt scratch and a reallocation race that the split
 prefill exposed.
 
 Measured on the two cards with the canonical protocol (3 interleaved pairs):
-pp512 343.6 (345.0 / 343.0 / 342.9), tg128 25.34 (25.37 / 25.30 / 25.34);
-llama.cpp re-measured at pp512 2331.4 (2283 / 2363 / 2349), tg128 90.64
-(90.71 / 90.79 / 90.43).  The current diagnostic measured-rep profile is front
-466.7 ms (ple 70.4, gdn-rec 214.0, attention loop 41.5), route 141.6 ms,
-expert-gemm 533.2 ms (4149 calls, 129 us/call), shexp 171.8 ms, combine 27.4 ms;
-the full-attention device path moved the attention section from host Q/K/V
-downloads, host normalization/RoPE/gate and a full-cache mirror upload (front
-677.7 ms, attention loop 69.6 ms) to 41.5 ms including the QKV projections, and
-the incremental mirror upload also moved tg128.  The default-environment 3-run
+pp512 367.3 (369.2 / 366.7 / 366.1), tg128 26.33 (26.18 / 26.45 / 26.35);
+llama.cpp re-measured at pp512 2315.9 (2354 / 2357 / 2237), tg128 90.60
+(90.83 / 90.36 / 90.62).  The current diagnostic warm profile is front 472.7 ms
+(ple 75.3, gdn-rec 214.7, attention loop 41.5), route 141.6 ms, expert-gemm
+445.0 ms, shexp 175.8 ms, combine 27.1 ms, total 1262.1 ms; the 120 "expert-gemm
+calls" the profiler still reports are the shared-expert GEMMs, which share
+the counter, not the routed MoE (the per-expert routed loop is gone from the
+measured path).  The exact grouped Q8_K tail moved expert-gemm 533.2 -> 445.0
+ms and the row +6.9% pp / +3.9% tg; the first prefill after model load still
+uploads the card-half whole expert matrices (the cold profile's expert-gemm is
+~3.5 s), while the row is the warm repetition.  The default-environment 3-run
 row is the authoritative number.
 
 Both qwen4 text gates and the two-card parity pass.  The parity batch full-result
@@ -153,6 +161,6 @@ stage 7 CUDA-graph decode remain.
 - Grouping the small expert groups into the grouped int8 MoE (the threshold
   lowered from 8 to 1): the 2-card text gate failed 3/4; the for-loop question
   went into a long internal-reasoning/tool-use completion and did not emit the
-  loop.  The small groups stay on the exact per-expert kQGemmKxQ8K path; a
-  grouped exact Q8_K tail kernel is the gate-preserving way to remove the
-  533 ms per-expert loop.
+  loop.  The small groups stayed on the exact per-expert kQGemmKxQ8K path;
+  the grouped exact Q8_K tail now replaces that loop while keeping the text
+  gate.

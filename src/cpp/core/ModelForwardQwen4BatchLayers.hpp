@@ -944,51 +944,84 @@ for (uint32_t layer = 0; layer + 1 < nLayer; ++layer) {
                 const bool canGroup = devMix != nullptr;
                 std::vector<int32_t> grpTokLo, grpDstLo, grpBoundsLo;
                 std::vector<int32_t> grpTokHi, grpDstHi, grpBoundsHi;
+                std::vector<int32_t> tailTokLo, tailDstLo, tailBoundsLo;
+                std::vector<int32_t> tailTokHi, tailDstHi, tailBoundsHi;
                 uint32_t grpTotalLo = 0, grpMaxLo = 0;
                 uint32_t grpTotalHi = 0, grpMaxHi = 0;
+                uint32_t tailTotalLo = 0, tailMaxLo = 0;
+                uint32_t tailTotalHi = 0, tailMaxHi = 0;
                 constexpr uint32_t kGroupMinRows = 8u;
                 auto buildCard = [&](uint32_t first, uint32_t nExp,
                                      std::vector<int32_t> &tok,
                                      std::vector<int32_t> &dst,
                                      std::vector<int32_t> &bounds,
-                                     uint32_t &mTotal,
-                                     uint32_t &maxRows) {
+                                     uint32_t &mTotal, uint32_t &maxRows,
+                                     std::vector<int32_t> &tailTok,
+                                     std::vector<int32_t> &tailDst,
+                                     std::vector<int32_t> &tailBounds,
+                                     uint32_t &tailTotal,
+                                     uint32_t &tailMax) {
                     bounds.assign(nExp + 1u, 0);
+                    tailBounds.assign(nExp + 1u, 0);
                     maxRows = 0;
+                    tailMax = 0;
                     for (uint32_t e = 0; e < nExp; ++e) {
                         const uint32_t c = start[first + e + 1] -
                                            start[first + e];
-                        // Below the int8 floor the per-expert path uses
-                        // the exact kQGemmKxQ8K kernel; keep those groups
-                        // on it so the grouped int8 result agrees with the
-                        // single-card reference numerically.
+                        // Groups at or above 8 tokens use the grouped int8
+                        // kernel; smaller groups use the exact grouped Q8_K
+                        // kernel so both stay on the same math as their
+                        // per-expert references.
                         const uint32_t use = c >= kGroupMinRows ? c : 0u;
+                        const uint32_t useTail =
+                                (c > 0u && c < kGroupMinRows) ? c : 0u;
                         bounds[e + 1] = bounds[e] +
                                         static_cast<int32_t>(use);
+                        tailBounds[e + 1] =
+                                tailBounds[e] +
+                                static_cast<int32_t>(useTail);
                         if (use > maxRows) maxRows = use;
+                        if (useTail > tailMax) tailMax = useTail;
                     }
                     mTotal = static_cast<uint32_t>(bounds[nExp]);
+                    tailTotal = static_cast<uint32_t>(tailBounds[nExp]);
                     tok.resize(mTotal);
                     dst.resize(mTotal);
-                    uint32_t out = 0;
+                    tailTok.resize(tailTotal);
+                    tailDst.resize(tailTotal);
+                    uint32_t out = 0, outTail = 0;
                     for (uint32_t e = 0; e < nExp; ++e) {
                         const uint32_t b = start[first + e];
                         const uint32_t en = start[first + e + 1];
-                        if (en - b < kGroupMinRows) continue;
-                        for (uint32_t i = b; i < en; ++i) {
-                            const uint32_t ti = items[i].first;
-                            const uint32_t r = items[i].second;
-                            tok[out] = static_cast<int32_t>(ti);
-                            dst[out] = static_cast<int32_t>(ti * K + r);
-                            ++out;
+                        if (en - b >= kGroupMinRows) {
+                            for (uint32_t i = b; i < en; ++i) {
+                                const uint32_t ti = items[i].first;
+                                const uint32_t r = items[i].second;
+                                tok[out] = static_cast<int32_t>(ti);
+                                dst[out] =
+                                        static_cast<int32_t>(ti * K + r);
+                                ++out;
+                            }
+                        } else if (en > b) {
+                            for (uint32_t i = b; i < en; ++i) {
+                                const uint32_t ti = items[i].first;
+                                const uint32_t r = items[i].second;
+                                tailTok[outTail] = static_cast<int32_t>(ti);
+                                tailDst[outTail] =
+                                        static_cast<int32_t>(ti * K + r);
+                                ++outTail;
+                            }
                         }
                     }
                 };
                 if (canGroup) {
                     buildCard(0, epHalf, grpTokLo, grpDstLo, grpBoundsLo,
-                              grpTotalLo, grpMaxLo);
+                              grpTotalLo, grpMaxLo, tailTokLo, tailDstLo,
+                              tailBoundsLo, tailTotalLo, tailMaxLo);
                     buildCard(epHalf, E - epHalf, grpTokHi, grpDstHi,
-                              grpBoundsHi, grpTotalHi, grpMaxHi);
+                              grpBoundsHi, grpTotalHi, grpMaxHi, tailTokHi,
+                              tailDstHi, tailBoundsHi, tailTotalHi,
+                              tailMaxHi);
                 }
                 const uint8_t *gateBase = w.ffnGateExps.data.data();
                 const uint8_t *upBase = w.ffnUpExps.data.data();
@@ -1083,11 +1116,39 @@ for (uint32_t layer = 0; layer + 1 < nLayer; ++layer) {
                                 return;
                             }
                         }
+                        bool hiTailGrouped = false;
+                        if (canGroup && (q4GroupMode & 2)) {
+                            if (tailTotalHi > 0) {
+                                const int gs = peer->qwen4MoeGroupedExact(
+                                        w.ffnGateExps.type,
+                                        gateBase + gateOff, gateRowBytes,
+                                        w.ffnUpExps.type, upBase + upOff,
+                                        upRowBytes, w.ffnDownExpsMoe.type,
+                                        downBase + downOff, downRowBytes,
+                                        E - epHalf, FF, H,
+                                        tailTokHi.data(), tailDstHi.data(),
+                                        tailBoundsHi.data(), tokWeight.data(),
+                                        tailTotalHi, tailMaxHi,
+                                        static_cast<uint32_t>(N), K,
+                                        mixDevDst, hiErr);
+                                if (gs == 0) {
+                                    hiTailGrouped = true;
+                                } else if (gs < 0) {
+                                    hiOk = false;
+                                    return;
+                                }
+                            } else {
+                                hiTailGrouped = true;
+                            }
+                        }
                         for (uint32_t e = epHalf; e < E; ++e) {
                             const uint32_t b = start[e], en = start[e + 1];
                             const uint32_t m = en - b;
                             if (m == 0) continue;
                             if (hiGroupLarge && m >= kGroupMinRows) {
+                                continue;
+                            }
+                            if (hiTailGrouped && m < kGroupMinRows) {
                                 continue;
                             }
                             for (uint32_t i = 0; i < m; ++i) {
@@ -1148,11 +1209,37 @@ for (uint32_t layer = 0; layer + 1 < nLayer; ++layer) {
                         loOk = false;
                     }
                 }
+                bool loTailGrouped = false;
+                if (loOk && canGroup && (q4GroupMode & 1)) {
+                    if (tailTotalLo > 0) {
+                        const int gs =
+                                qwen4GpuModel()->qwen4MoeGroupedExact(
+                                        w.ffnGateExps.type, gateBase,
+                                        gateRowBytes, w.ffnUpExps.type, upBase,
+                                        upRowBytes, w.ffnDownExpsMoe.type,
+                                        downBase, downRowBytes, epHalf, FF, H,
+                                        tailTokLo.data(), tailDstLo.data(),
+                                        tailBoundsLo.data(), tokWeight.data(),
+                                        tailTotalLo, tailMaxLo,
+                                        static_cast<uint32_t>(N), K, devMix,
+                                        loErr);
+                        if (gs == 0) {
+                            loTailGrouped = true;
+                        } else if (gs < 0) {
+                            loOk = false;
+                        }
+                    } else {
+                        loTailGrouped = true;
+                    }
+                }
                 for (uint32_t e = 0; e < epHalf && loOk; ++e) {
                     const uint32_t b = start[e], en = start[e + 1];
                     const uint32_t m = en - b;
                     if (m == 0) continue;
                     if (loGroupLarge && m >= kGroupMinRows) {
+                        continue;
+                    }
+                    if (loTailGrouped && m < kGroupMinRows) {
                         continue;
                     }
                     for (uint32_t i = 0; i < m; ++i) {

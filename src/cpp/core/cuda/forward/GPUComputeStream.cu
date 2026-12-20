@@ -1489,6 +1489,8 @@ namespace tinycoder::gpu {
         freeQ4g(q4gGuB_);
         freeQ4g(q4gAct_);
         freeQ4g(q4gDown_);
+        freeQ4g(q4gTailOffDev_);
+        freeQ4g(q4gTailListDev_);
         if (q4gRoutePin_ != nullptr) cudaFreeHost(q4gRoutePin_);
         q4gRoutePin_ = nullptr;
         q4gTokCap_ = 0;
@@ -1502,6 +1504,8 @@ namespace tinycoder::gpu {
         q4gGuBCap_ = 0;
         q4gActCap_ = 0;
         q4gDownCap_ = 0;
+        q4gTailOffCap_ = 0;
+        q4gTailListCap_ = 0;
         if (moeActDev_) cudaFree(moeActDev_);
         if (moeAccDev_) cudaFree(moeAccDev_);
         if (moeAccPin_) cudaFreeHost(moeAccPin_);
