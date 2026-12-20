@@ -141,6 +141,16 @@ model load still uploads the card-half whole expert matrices (the cold profile's
 expert-gemm is ~3.5 s), while the row is the warm repetition.  The
 default-environment 3-run row is the authoritative number.
 
+The token decode's hc_mix now uses the batch's device front: the token loop
+initializes the N=1 residual front, uploads the residual, runs the device hc_mix
+(RMSNorm, down, SiLU, up, gated mean) and downloads mix/inject.  The 8-token
+diagnostic profile moved hcMix wall 9.64 -> 6.6 ms and `gemvStream` 20.3 ->
+12.2 ms (324 -> 164 calls); the hcMix CPU line now holds the residual upload and
+the mix/inject D2H sync (1.46 -> 6.5 ms), so the wall's 3 ms is the net.  The
+canonical row moved tg128 30.38 -> 30.69; pp512 is the unchanged batch path
+(current 375.2 mean inside the 376.2 row's spread; llama.cpp re-measured at
+2177.5 / 90.68).
+
 The qwen4 token-decode profile (8-token diagnostic run,
 `TINYCODER_QWEN4_GPU_PROF=1`; default environment): 324 `gemvStream` calls in
 20.3 ms (63 us/call), moe-decode 40 calls in 9.6 ms, hcMix wall 9.64 ms
