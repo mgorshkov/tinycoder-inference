@@ -37,7 +37,7 @@ namespace tinycoder::gpu {
                              const float *hostConv, uint32_t nTok,
                              uint32_t nVHeads, uint32_t headV,
                              uint32_t convChannels, uint32_t convKernel,
-                             std::string &errMsg);
+                             bool skipIfCurrent, std::string &errMsg);
 
     /// @brief Device pointers for one layer's state and current/next conv
     /// history.  The caller commits after the layer's GDN front to swap them.

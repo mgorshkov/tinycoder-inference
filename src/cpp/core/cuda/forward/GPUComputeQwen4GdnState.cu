@@ -61,6 +61,7 @@ namespace tinycoder::gpu {
             float *hostState = nullptr;
             float *hostConv = nullptr;
             bool pendingDownload = false;
+            bool deviceCurrent = false;
         };
 
         std::unordered_map<uint32_t, GdnLayerState> &gdnStateCache() {
@@ -132,7 +133,7 @@ namespace tinycoder::gpu {
                              const float *hostConv, uint32_t nTok,
                              uint32_t nVHeads, uint32_t headV,
                              uint32_t convChannels, uint32_t convKernel,
-                             std::string &errMsg) {
+                             bool skipIfCurrent, std::string &errMsg) {
         if (hostState == nullptr || hostConv == nullptr || nTok == 0u ||
             nVHeads == 0u || headV == 0u || convChannels == 0u ||
             convKernel < 2u || g_stream == nullptr) {
@@ -141,6 +142,15 @@ namespace tinycoder::gpu {
         }
         auto &cache = gdnStateCache();
         GdnLayerState &l = cache[layer];
+        // The token decode can make the device state current without updating
+        // the host mirror; the batch then reuses that device state instead of
+        // overwriting it with the stale host copy.
+        if (skipIfCurrent && l.deviceCurrent && l.stateDev != nullptr &&
+            l.nVHeads == nVHeads && l.headV == headV &&
+            l.convChannels == convChannels && l.convKernel == convKernel &&
+            l.nTok == nTok) {
+            return true;
+        }
         if (l.nVHeads != nVHeads || l.headV != headV ||
             l.convChannels != convChannels || l.convKernel != convKernel ||
             l.stateDev == nullptr) {
@@ -170,6 +180,7 @@ namespace tinycoder::gpu {
         }
         l.nTok = nTok;
         l.pendingDownload = false;
+        l.deviceCurrent = true;
         l.hostState = nullptr;
         l.hostConv = nullptr;
         l.convIn = 0;
