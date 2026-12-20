@@ -7,13 +7,16 @@ Build: Release, sm_75, `TINYCODER_GPUS=2` opt-in.
 Protocol: `tinycoder_bench --model <part1> --gpu --n-prompts 512 --n-gen 128
 --reps 1 --threads 36`, default environment unless stated.
 
-**The split does not run under the canonical default.** Qwen4 defaults to
+**The split only partly runs under the canonical default.** Qwen4 defaults to
 speculative decoding (`Model::speculativeDefaultEnabled()` is true for
-`ARCH_QWEN4EXP`, `src/cpp/core/ModelLoad.cpp:2724`), so the default decode is a
-draft token plus a batch verification, and the verification batch takes the
-batched prefill path, outside `moeFfn()` where the split lives. Every EP
-measurement here was taken with `TINYCODER_SPEC=0`; until the batched path is
-split too, the two-card gain requires that environment variable and is not a
+`ARCH_QWEN4EXP`, `src/cpp/core/ModelLoad.cpp:2724`). On steps where no draft is
+found the next token goes through `forward({nextToken})` (one token), which
+takes the token-major path and does run the split; on drafted steps the
+verification batch goes through the batched prefill path, outside `moeFfn()`
+where the split lives, and bypasses it. Every EP measurement here was taken
+with `TINYCODER_SPEC=0`; until the batched verification path is split too, the
+two-card gain is not a default-path result and requires that environment
+variable to be measured cleanly.
 default-path result.
 
 ## Status: no row is published
@@ -47,9 +50,9 @@ must not be quoted as rows:
 - Expert stage: MoE stage wall 68.2 ms -> 21.8 ms in the profiled run (the 27
   gathered calls at 1.64 ms disappear once each card holds half the experts).
   This is not a steady-state per-token figure: the profile's `shown` counter
-  counts split calls, not tokens, and a token is 41 layers, so the calls it
-  reports early (41-44) are the last layer of token 1 plus the first three of
-  token 2, not layers 41-44 of one token. What it does show is that the two
+  counts split calls, not tokens, and the decode loop runs 40 layers per token
+  (41 blocks minus the MTP block), so the calls it reports early (41-44) are
+  token 2's first four layers, not layers 41-44 of one token. What it does show is that the two
   halves overlap -- the join wait is ~0, i.e. card 1's expert work hides behind
   card 0's.
 - Whole-model check of the split sum against the single-card full-matrix
@@ -89,10 +92,10 @@ The whole-branch review found no Critical and three Important issues. This
 section records how each was resolved above, plus the code minors fixed in the
 same commit.
 
-- Important: the split is bypassed under the canonical default (speculative
-  decoding is default-on for `ARCH_QWEN4EXP`), so every EP number needs
-  `TINYCODER_SPEC=0` until the batched verification path is split too. See the
-  note under Protocol.
+- Important: under the canonical default (speculative decoding default-on for
+  `ARCH_QWEN4EXP`) the split runs only on no-draft steps; drafted verification
+  batches take the batched path and bypass it, so every EP number here needs
+  `TINYCODER_SPEC=0` until that path is split too. See the note under Protocol.
 - Important: end-to-end token parity is unproven because the single-card path is
   nondeterministic across processes; the parity script gates on the one-layer
   full-result check, and its token gate re-engages automatically. See "Why it
