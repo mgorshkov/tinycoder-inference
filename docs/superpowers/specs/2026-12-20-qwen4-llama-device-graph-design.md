@@ -84,35 +84,41 @@ keeps the qwen4 text gate plus `scripts/qwen4_two_card_parity.sh` green.
 
 ## Current working-tree state
 
-The grouped int8 MoE path (stage 1) and the prefill half of stage 3 are
-implemented.  The batched prefill runs on both cards; the routed experts of a
-card are one grouped int8 MoE launch when their token group has at least 8 rows,
-and smaller groups stay on the exact per-expert kQGemmKxQ8K path.  The
-full-attention layers now upload the normed/RoPE'd compact Q and the host K/V
-rows to a per-thread device mirror and run the existing qwen35
-`kQ35PrefillAttnSharedKVGroupMQ<256>` GQA kernel (`headDim` 256); the host
-Q/K RMSNorm, MRoPE, KV-cache append, the sigmoid output gate and the token
-decode attention remain host-side, and the host attention loop is the fallback.
+The grouped int8 MoE path (stage 1), the prefill half of stage 3, and the
+device-fused shared expert (part of stage 5) are implemented.  The batched
+prefill runs on both cards; the routed experts of a card are one grouped int8
+MoE launch when their token group has at least 8 rows, and smaller groups stay
+on the exact per-expert kQGemmKxQ8K path.  The full-attention layers upload the
+normed/RoPE'd compact Q and the host K/V rows to a per-thread device mirror and
+run the existing qwen35 `kQ35PrefillAttnSharedKVGroupMQ<256>` GQA kernel
+(`headDim` 256); the host Q/K RMSNorm, MRoPE, KV-cache append, the sigmoid
+output gate and the token decode attention remain host-side, and the host
+attention loop is the fallback.  The shared expert now writes gate/up to device
+scratch with `gemmGrouped`'s `devOut`, runs `kSiluMul` on the device, reads that
+device product in the down projection, and downloads only the down result for
+the host add; this removed the host 10.5M-exp SiLU.  The single-card
+`deviceAccum` shared expert still uses its host SiLU and `qwen4ShexpDownDev`.
 
 Measured on the two cards with the canonical protocol (3 interleaved pairs):
-pp512 275.5 (276.7 / 275.3 / 274.6), tg128 23.71 (23.80 / 23.65 / 23.69);
-llama.cpp re-measured at pp512 2363.1, tg128 90.79.  The GPU attention step
-moved the measured-rep attention loop 262.5 -> 70.0 ms and the front
-889.7 -> 678.6 ms; the remaining measured-rep profile is front 678.6 ms
-(ple 74.8, gdn-rec 217.5, attention loop 70.0), route 164.5 ms, expert-gemm
-568.9 ms, shexp 289.5 ms, combine 29.6 ms.  The token decode path still runs
-the host attention/GDN/router/PLE and host orchestration; the tg128 also moved
-because the batched-prefill draft/verification batches during generation take
-the new GPU attention path.
+pp512 293.9 (293.6 / 295.3 / 292.8), tg128 24.38 (24.39 / 24.43 / 24.31);
+llama.cpp re-measured at pp512 2326.5, tg128 90.55.  The shared-expert profile
+fell 289.5 -> 182.3 ms (the host add is now parallelized).  The current
+diagnostic measured-rep profile is front
+676.9 ms (ple 74.8, gdn-rec 217.5, attention loop 69.6), route 156.6 ms,
+expert-gemm 549.7 ms, shexp 182.3 ms, combine 29.9 ms; the default-environment
+3-run row is the authoritative number.  The token decode path still runs host
+attention/GDN/router/PLE and host orchestration; the tg128 also moved because
+the batched-prefill draft/verification batches during generation take the new
+GPU-attention and fused-shared-expert paths.
 
 Both qwen4 text gates and the two-card parity pass.  The parity batch
-full-result tolerance is 1e-3 (grouped int8 full-K per tile versus the
-per-expert stream-k fixup measured 2.95e-4, inside the Q4_K int8
+full-result tolerance is 1e-3 (the current checks reach 1.18e-4; grouped int8
+full-K per tile versus the per-expert stream-k fixup stays inside the Q4_K int8
 re-quantisation floor); the decode full-result check stays at 1e-4, and the
-decode near-tie cutoff is 5e-5 (first measured divergence 2.292e-5 with the
-batched GPU-attention prefill).  Stage 2 router, the decode half of stage 3,
-stage 4 GDN scan, stage 5 shared expert/PLE/hc, stage 6 layer split and stage 7
-CUDA-graph decode remain.
+decode near-tie cutoff is 5e-5 (first measured divergence 8.009e-6 at layer 10
+with the current batched prefill).  Stage 2 router, the decode half of stage 3,
+stage 4 GDN scan, the rest of stage 5 (PLE/hc and the single-card shared-expert
+device path), stage 6 layer split and stage 7 CUDA-graph decode remain.
 
 ## Falsified attempts
 
