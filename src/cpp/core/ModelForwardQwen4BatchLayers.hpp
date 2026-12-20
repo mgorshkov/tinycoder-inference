@@ -964,59 +964,88 @@ for (uint32_t layer = 0; layer + 1 < nLayer; ++layer) {
     const uint32_t FF = c.expertFeedForwardLength;
 
     const auto bgT1 = std::chrono::steady_clock::now();
-    // Router logits for the whole prompt in one call; the
-    // softmax / top-k / renormalise below is the token-major code
-    // on the same per-token row.
-    if (!bmmDev(w.ffnGateInpMoe, mixAll.data(), mixDevPtr,
-                routerLogitsAll.data(), nTok, gerr)) {
-        std::fprintf(stderr, "[qwen4] batched router failed: %s\n",
-                     gerr.c_str());
-        gpuFailed = true;
-        break;
+    // Device router: logits, softmax, top-k and renormalisation run on the
+    // device; only the selected ids/weights (and the logits when the route-gap
+    // diagnostic is enabled) cross to the host for the CSR build.
+    const bool routeGapDebug =
+            std::getenv("TINYCODER_QWEN4_ROUTE_GAP") != nullptr;
+    bool routeGpu = false;
+    if (devFront && mixDevPtr != nullptr && w.ffnGateInpMoe.type == 0u &&
+        w.ffnGateInpMoe.rows == E && w.ffnGateInpMoe.cols == H &&
+        E <= 256u) {
+        std::string rerr;
+        routeGpu = gpu::qwen4MoeRouter(
+                nTok, H, E, K, mixDevPtr,
+                reinterpret_cast<const float *>(
+                        w.ffnGateInpMoe.data.data()),
+                tokExpert.data(), tokWeight.data(),
+                routeGapDebug ? routerLogitsAll.data() : nullptr, rerr);
+        if (!routeGpu) {
+            static bool reportedRouter = false;
+            if (!reportedRouter) {
+                reportedRouter = true;
+                std::fprintf(stderr,
+                             "[qwen4] GPU router unavailable, using CPU "
+                             "route: %s\n",
+                             rerr.c_str());
+            }
+        }
     }
-    ThreadPool::current().parallelFor(
-            0, static_cast<uint32_t>(N), [&](uint32_t ti) {
-                thread_local std::vector<float> probs;
-                thread_local std::vector<
-                        std::pair<float, uint32_t>>
-                        scored;
-                if (probs.size() < E) {
-                    probs.resize(E);
-                    scored.resize(E);
-                }
-                const float *routerRow =
-                        routerLogitsAll.data() +
-                        static_cast<size_t>(ti) * E;
-                float mx = -std::numeric_limits<float>::infinity();
-                for (uint32_t e = 0; e < E; ++e)
-                    mx = std::max(mx, routerRow[e]);
-                double sum = 0.0;
-                for (uint32_t e = 0; e < E; ++e) {
-                    probs[e] = std::exp(routerRow[e] - mx);
-                    sum += probs[e];
-                }
-                const float invSum =
-                        static_cast<float>(1.0 / sum);
-                for (uint32_t e = 0; e < E; ++e)
-                    probs[e] *= invSum;
-                for (uint32_t e = 0; e < E; ++e)
-                    scored[e] = {probs[e], e};
-                std::partial_sort(scored.begin(),
-                                  scored.begin() + K, scored.end(),
-                                  [](const auto &a, const auto &b) {
-                                      return a.first > b.first;
-                                  });
-                double wsum = 0.0;
-                for (uint32_t r = 0; r < K; ++r)
-                    wsum += scored[r].first;
-                const float invW = static_cast<float>(
-                        1.0 / std::max(wsum, 6.103515625e-05));
-                for (uint32_t r = 0; r < K; ++r) {
-                    tokExpert[ti * K + r] = scored[r].second;
-                    tokWeight[ti * K + r] =
-                            scored[r].first * invW;
-                }
-            });
+    if (!routeGpu) {
+        // Router logits for the whole prompt in one call; the
+        // softmax / top-k / renormalise below is the token-major code
+        // on the same per-token row.
+        if (!bmmDev(w.ffnGateInpMoe, mixAll.data(), mixDevPtr,
+                    routerLogitsAll.data(), nTok, gerr)) {
+            std::fprintf(stderr, "[qwen4] batched router failed: %s\n",
+                         gerr.c_str());
+            gpuFailed = true;
+            break;
+        }
+        ThreadPool::current().parallelFor(
+                0, static_cast<uint32_t>(N), [&](uint32_t ti) {
+                    thread_local std::vector<float> probs;
+                    thread_local std::vector<
+                            std::pair<float, uint32_t>>
+                            scored;
+                    if (probs.size() < E) {
+                        probs.resize(E);
+                        scored.resize(E);
+                    }
+                    const float *routerRow =
+                            routerLogitsAll.data() +
+                            static_cast<size_t>(ti) * E;
+                    float mx = -std::numeric_limits<float>::infinity();
+                    for (uint32_t e = 0; e < E; ++e)
+                        mx = std::max(mx, routerRow[e]);
+                    double sum = 0.0;
+                    for (uint32_t e = 0; e < E; ++e) {
+                        probs[e] = std::exp(routerRow[e] - mx);
+                        sum += probs[e];
+                    }
+                    const float invSum =
+                            static_cast<float>(1.0 / sum);
+                    for (uint32_t e = 0; e < E; ++e)
+                        probs[e] *= invSum;
+                    for (uint32_t e = 0; e < E; ++e)
+                        scored[e] = {probs[e], e};
+                    std::partial_sort(scored.begin(),
+                                      scored.begin() + K, scored.end(),
+                                      [](const auto &a, const auto &b) {
+                                          return a.first > b.first;
+                                      });
+                    double wsum = 0.0;
+                    for (uint32_t r = 0; r < K; ++r)
+                        wsum += scored[r].first;
+                    const float invW = static_cast<float>(
+                            1.0 / std::max(wsum, 6.103515625e-05));
+                    for (uint32_t r = 0; r < K; ++r) {
+                        tokExpert[ti * K + r] = scored[r].second;
+                        tokWeight[ti * K + r] =
+                                scored[r].first * invW;
+                    }
+                });
+    }
     std::fill(moeAccAll.begin(), moeAccAll.end(), 0.0f);
 
     // CSR: expert -> the (token, rank) items routed to it.
