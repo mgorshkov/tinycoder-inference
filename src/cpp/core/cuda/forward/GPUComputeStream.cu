@@ -43,6 +43,7 @@
 #include "GPUComputeInternal.hpp"
 #include "gpu/Qwen4Attn.hpp"
 #include "gpu/Qwen4Shexp.hpp"
+#include "gpu/Qwen4Router.hpp"
 #include "gpu/Qwen4Budget.hpp"
 
 #include <cublasLt.h>
@@ -373,9 +374,14 @@ namespace tinycoder::gpu {
                                           : static_cast<float *>(streamO_);
 
         // Q8_K activation scratch for launchQGemm, one block-row per token.
+        // F32 uses kQ35F32GemmBatch and never touches this buffer; allocating
+        // it for F32 would size it by cols (blockSize 1) and, more importantly,
+        // could free an earlier Q8_K buffer while a stream kernel still reads
+        // it.
         const uint64_t q8kNeed =
                 static_cast<uint64_t>(m) * blocksPerRow * kQ8K_STRIDE;
-        if (q8kBatch_ == nullptr || q8kBatchBytes_ < q8kNeed) {
+        if (ggmlType != 0u &&
+            (q8kBatch_ == nullptr || q8kBatchBytes_ < q8kNeed)) {
             if (q8kBatch_) cudaFree(q8kBatch_);
             q8kBatch_ = nullptr;
             q8kBatchBytes_ = 0;
@@ -1394,6 +1400,7 @@ namespace tinycoder::gpu {
         // buffer in the attention TU; release this thread's copy with the model.
         qwen4AttnRelease();
         qwen4ShexpRelease();
+        qwen4RouterRelease();
         for (auto &kv: streamCache_) {
             if (kv.second.dev) cudaFree(kv.second.dev);
         }

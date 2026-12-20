@@ -1,0 +1,197 @@
+/*
+ ⚡ TinyCoder AI
+
+ Copyright (c) 2026 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
+
+ Permission is hereby granted, free of charge, to any person obtaining a copy
+ of this software and associated documentation files (the "Software"), to deal
+ in the Software without restriction, including without limitation the rights
+ to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ copies of the Software, and to permit persons to whom the Software is
+ furnished to do so, subject to the following conditions:
+
+ The above copyright notice and this permission notice shall be included in all
+ copies or substantial portions of the Software.
+
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ SOFTWARE.
+*/
+
+// GPUComputeQwen4Router.cu -- qwen4exp batched-prefill router on the device.
+//
+// The batch path used to run the F32 router GEMM on the GPU, download every
+// logit row, and do softmax/top-k/renormalisation on the CPU.  The qwen35
+// router kernels already do the same selection on the device; this wrapper
+// caches the per-layer F32 router weight and downloads only the top-k ids and
+// weights (and the logits when the route-gap diagnostic asks for them) for the
+// host CSR build.
+
+#include "gpu/Qwen4Router.hpp"
+
+#ifdef USE_CUDA
+
+#include "GPUComputeInternal.hpp"
+
+#include <cuda_runtime.h>
+
+#include <string>
+#include <vector>
+
+namespace tinycoder::gpu {
+    namespace {
+        struct RouterWeight {
+            const float *host = nullptr;
+            float *dev = nullptr;
+            uint64_t bytes = 0;
+        };
+
+        struct Q4RouterState {
+            float *logits = nullptr;
+            uint64_t logitsBytes = 0;
+            int32_t *idx = nullptr;
+            uint64_t idxBytes = 0;
+            float *wgt = nullptr;
+            uint64_t wgtBytes = 0;
+            std::vector<RouterWeight> weights;
+        };
+
+        Q4RouterState &q4RouterState() {
+            thread_local Q4RouterState s;
+            return s;
+        }
+
+        template<typename T>
+        bool ensureRouterBuffer(T *&p, uint64_t &cap, uint64_t need) {
+            if (p != nullptr && cap >= need) return true;
+            if (g_stream != nullptr) cudaStreamSynchronize(g_stream);
+            if (p != nullptr) cudaFree(p);
+            p = nullptr;
+            cap = 0;
+            if (cudaMalloc(reinterpret_cast<void **>(&p), need) !=
+                cudaSuccess) {
+                return false;
+            }
+            cap = need;
+            return true;
+        }
+
+    }// namespace
+
+    bool qwen4MoeRouter(uint32_t nTok, uint32_t hidden, uint32_t nExp,
+                        uint32_t k, const float *mixDev,
+                        const float *routerW, uint32_t *hostIdx,
+                        float *hostWgt, float *hostLogits,
+                        std::string &errMsg) {
+        if (nTok == 0u || hidden == 0u || nExp == 0u || k == 0u ||
+            k > nExp || nExp > 256u || mixDev == nullptr ||
+            routerW == nullptr || hostIdx == nullptr || hostWgt == nullptr) {
+            errMsg = "qwen4MoeRouter: unsupported geometry or null buffer";
+            return false;
+        }
+        const uint64_t nLog = static_cast<uint64_t>(nTok) * nExp;
+        if (nLog > 0xffffffffull) {
+            errMsg = "qwen4MoeRouter: logit count overflow";
+            return false;
+        }
+        const uint64_t logitsNeed = nLog * sizeof(float);
+        const uint64_t idxNeed =
+                static_cast<uint64_t>(nTok) * k * sizeof(int32_t);
+        const uint64_t wgtNeed =
+                static_cast<uint64_t>(nTok) * k * sizeof(float);
+        Q4RouterState &st = q4RouterState();
+        if (!ensureRouterBuffer(st.logits, st.logitsBytes, logitsNeed) ||
+            !ensureRouterBuffer(st.idx, st.idxBytes, idxNeed) ||
+            !ensureRouterBuffer(st.wgt, st.wgtBytes, wgtNeed)) {
+            errMsg = "qwen4MoeRouter: scratch allocation failed";
+            return false;
+        }
+        RouterWeight *rw = nullptr;
+        for (auto &e: st.weights) {
+            if (e.host == routerW) {
+                rw = &e;
+                break;
+            }
+        }
+        const uint64_t wBytes =
+                static_cast<uint64_t>(nExp) * hidden * sizeof(float);
+        if (rw != nullptr && rw->bytes != wBytes) {
+            if (g_stream != nullptr) cudaStreamSynchronize(g_stream);
+            if (rw->dev != nullptr) cudaFree(rw->dev);
+            rw->dev = nullptr;
+            rw->bytes = 0;
+        }
+        if (rw == nullptr) {
+            st.weights.push_back(RouterWeight{routerW, nullptr, 0});
+            rw = &st.weights.back();
+        }
+        if (rw->dev == nullptr) {
+            if (cudaMalloc(reinterpret_cast<void **>(&rw->dev), wBytes) !=
+                cudaSuccess) {
+                errMsg = "qwen4MoeRouter: router weight allocation failed";
+                return false;
+            }
+            cudaError_t ce = cudaMemcpyAsync(rw->dev, routerW, wBytes,
+                                             cudaMemcpyHostToDevice, g_stream);
+            if (ce != cudaSuccess) {
+                errMsg = std::string("qwen4MoeRouter: weight upload: ") +
+                         cudaGetErrorString(ce);
+                return false;
+            }
+            rw->bytes = wBytes;
+        }
+        const uint32_t nLogU = static_cast<uint32_t>(nLog);
+        kQ35MoeRouterLogits<<<(nLogU + 7u) / 8u, 256, 0, g_stream>>>(
+                mixDev, rw->dev, st.logits, hidden, nExp, nLogU);
+        cudaError_t ce = cudaGetLastError();
+        if (ce != cudaSuccess) {
+            errMsg = std::string("qwen4MoeRouter: logits launch: ") +
+                     cudaGetErrorString(ce);
+            return false;
+        }
+        kQ35MoeRouterSelect<<<nTok, 32u, nExp * sizeof(float), g_stream>>>(
+                st.logits, st.idx, st.wgt, nExp, k);
+        ce = cudaGetLastError();
+        if (ce != cudaSuccess) {
+            errMsg = std::string("qwen4MoeRouter: select launch: ") +
+                     cudaGetErrorString(ce);
+            return false;
+        }
+        ce = cudaMemcpyAsync(hostIdx, st.idx, idxNeed,
+                             cudaMemcpyDeviceToHost, g_stream);
+        if (ce == cudaSuccess) {
+            ce = cudaMemcpyAsync(hostWgt, st.wgt, wgtNeed,
+                                 cudaMemcpyDeviceToHost, g_stream);
+        }
+        if (ce == cudaSuccess && hostLogits != nullptr) {
+            ce = cudaMemcpyAsync(hostLogits, st.logits, logitsNeed,
+                                 cudaMemcpyDeviceToHost, g_stream);
+        }
+        if (ce == cudaSuccess) ce = cudaStreamSynchronize(g_stream);
+        if (ce != cudaSuccess) {
+            errMsg = std::string("qwen4MoeRouter: download: ") +
+                     cudaGetErrorString(ce);
+            return false;
+        }
+        return true;
+    }
+
+    void qwen4RouterRelease() {
+        Q4RouterState &st = q4RouterState();
+        if (g_stream != nullptr) cudaStreamSynchronize(g_stream);
+        if (st.logits != nullptr) cudaFree(st.logits);
+        if (st.idx != nullptr) cudaFree(st.idx);
+        if (st.wgt != nullptr) cudaFree(st.wgt);
+        for (auto &e: st.weights) {
+            if (e.dev != nullptr) cudaFree(e.dev);
+        }
+        st = Q4RouterState{};
+    }
+
+}// namespace tinycoder::gpu
+
+#endif// USE_CUDA

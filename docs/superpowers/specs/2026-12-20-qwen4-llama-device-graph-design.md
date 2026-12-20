@@ -98,25 +98,32 @@ scratch with `gemmGrouped`'s `devOut`, runs `kSiluMul` on the device, reads that
 device product in the down projection, and downloads only the down result for
 the host add; this removed the host 10.5M-exp SiLU.  The single-card
 `deviceAccum` shared expert still uses its host SiLU and `qwen4ShexpDownDev`.
+The batched prefill router now runs the qwen35 logits/select kernels on the
+device; only the top-k ids/weights (and the logits when the route-gap
+diagnostic is enabled) cross to the host for the CSR build.  `gemmGrouped` no
+longer allocates the Q8_K scratch for F32 matrices (the F32 path never read
+it), removing a large per-prompt scratch and a reallocation race that the split
+prefill exposed.
 
 Measured on the two cards with the canonical protocol (3 interleaved pairs):
-pp512 293.9 (293.6 / 295.3 / 292.8), tg128 24.38 (24.39 / 24.43 / 24.31);
-llama.cpp re-measured at pp512 2326.5, tg128 90.55.  The shared-expert profile
-fell 289.5 -> 182.3 ms (the host add is now parallelized).  The current
-diagnostic measured-rep profile is front
-676.9 ms (ple 74.8, gdn-rec 217.5, attention loop 69.6), route 156.6 ms,
-expert-gemm 549.7 ms, shexp 182.3 ms, combine 29.9 ms; the default-environment
-3-run row is the authoritative number.  The token decode path still runs host
-attention/GDN/router/PLE and host orchestration; the tg128 also moved because
-the batched-prefill draft/verification batches during generation take the new
-GPU-attention and fused-shared-expert paths.
+pp512 296.9 (296.4 / 297.6 / 296.6), tg128 24.39 (24.42 / 24.30 / 24.44);
+llama.cpp re-measured at pp512 2329.8, tg128 90.53.  The shared-expert profile
+fell 289.5 -> 170.5 ms (parallel host add and the F32 scratch fix); the device
+router moved the route 156.6 -> 142.6 ms.  The current diagnostic measured-rep
+profile is front 677.7 ms (ple 74.8, gdn-rec 217.5, attention loop 69.6),
+route 142.6 ms, expert-gemm 549.9 ms, shexp 170.5 ms, combine 30.5 ms; the
+default-environment 3-run row is the authoritative number.  The token decode
+path still runs host attention/GDN/router/PLE and host orchestration; the
+tg128 also moved because the batched-prefill draft/verification batches during
+generation take the new GPU-attention and fused-shared-expert paths.
 
 Both qwen4 text gates and the two-card parity pass.  The parity batch
-full-result tolerance is 1e-3 (the current checks reach 1.18e-4; grouped int8
+full-result tolerance is 1e-3 (the current checks reach 2.36e-5; grouped int8
 full-K per tile versus the per-expert stream-k fixup stays inside the Q4_K int8
 re-quantisation floor); the decode full-result check stays at 1e-4, and the
-decode near-tie cutoff is 5e-5 (first measured divergence 8.009e-6 at layer 10
-with the current batched prefill).  Stage 2 router, the decode half of stage 3,
+decode near-tie cutoff is 5e-5 (first measured divergence 4.209e-6 at layer 8
+with the current batched prefill).  The rest of stage 2 (device CSR and the
+decode router), the decode half of stage 3,
 stage 4 GDN scan, the rest of stage 5 (PLE/hc and the single-card shared-expert
 device path), stage 6 layer split and stage 7 CUDA-graph decode remain.
 
@@ -130,3 +137,10 @@ device path), stage 6 layer split and stage 7 CUDA-graph decode remain.
   profiled run).
 - Load-time prefetch of GGUF part 2 (the PLE table): 73.8 s load, tg128
   unchanged (11.76). Revert; the PLE stalls were not the decode bottleneck.
+- Router via the F32 GEMM written to device logits plus the same select: the
+  route measured 140.0 ms against 142.6 ms (noise-level), and its logits order
+  flipped a decode near-tie to 5.13e-5, above the 5e-5 parity cutoff.  Reverted
+  to the qwen35 warp-dot logits/select, which passes the current gates.  The
+  detour exposed the F32 `gemmGrouped` Q8_K scratch allocation (sized by
+  blockSize=1 for F32 and able to free a buffer a stream kernel still read),
+  now fixed.
