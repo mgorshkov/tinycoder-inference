@@ -1314,12 +1314,38 @@ namespace tinycoder::gpu {
         const uint32_t decN = nTok * nVHeads;
         kQwen4GdnDecay<<<(decN + 255u) / 256u, 256, 0, g_stream>>>(
                 dDecayLog, dDecayExp, decN);
-        const uint32_t nBlkPerHead = (headV + 3u) / 4u;
-        const uint32_t recGrid = nVHeads * nBlkPerHead;
         const float gdnScale = 1.0f / std::sqrt(static_cast<float>(headV));
-        kQwen4GdnRecurrence<<<recGrid, 128, 0, g_stream>>>(
-                dQ, dK, dV, dBeta, dDecayExp, dState, dRecOut, nVHeads,
-                headV, nTok, gdnScale);
+        // qwen35 shared-memory row scan: fp32 reference-order dot, 32 rows
+        // per block, state resident in shared memory.  It needs the same
+        // headV/headK=128 geometry as the qwen35 GDN; other shapes keep the
+        // exact double-double qwen4 recurrence.
+        if (headV == 128u) {
+            static const bool q4GdnSmemOk = [] {
+                cudaError_t e = cudaFuncSetAttribute(
+                        kQ35GdnScanSmem<128, 32>,
+                        cudaFuncAttributeMaxDynamicSharedMemorySize,
+                        static_cast<int>(128u * 32u * sizeof(float)));
+                if (e != cudaSuccess) (void) cudaGetLastError();
+                return e == cudaSuccess;
+            }();
+            if (q4GdnSmemOk) {
+                kQ35GdnScanSmem<128, 32>
+                        <<<nVHeads * 4u, 32, 128u * 32u * sizeof(float),
+                           g_stream>>>(
+                                dQ, dK, dV, dBeta, dDecayLog, dState, dRecOut,
+                                nVHeads, nVHeads * headV, nTok, gdnScale);
+            } else {
+                kQ35GdnScanExact<128><<<nVHeads * 32u, 128, 0, g_stream>>>(
+                        dQ, dK, dV, dBeta, dDecayLog, dState, dRecOut,
+                        nVHeads, nVHeads * headV, nTok, gdnScale);
+            }
+        } else {
+            const uint32_t nBlkPerHead = (headV + 3u) / 4u;
+            const uint32_t recGrid = nVHeads * nBlkPerHead;
+            kQwen4GdnRecurrence<<<recGrid, 128, 0, g_stream>>>(
+                    dQ, dK, dV, dBeta, dDecayExp, dState, dRecOut, nVHeads,
+                    headV, nTok, gdnScale);
+        }
         kQwen4GdnNormGate<<<decN, 128, 0, g_stream>>>(
                 dRecOut, qkvzDev, dNorm, dGated, nTok, nVHeads, headV,
                 qkvzStride, convChannels, 1e-6f);
