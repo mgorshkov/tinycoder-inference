@@ -141,6 +141,11 @@ model load still uploads the card-half whole expert matrices (the cold profile's
 expert-gemm is ~3.5 s), while the row is the warm repetition.  The
 default-environment 3-run row is the authoritative number.
 
+The PLE sub-timers (warm 512-token prefill) are: residual download 10.6 ms,
+table gather 0.6 ms, key/value `bmm` 36.2 ms, tail+conv 23.5 ms, residual
+upload 3.1 ms (total 74.0 ms).  The gather is already negligible; the next PLE
+levers are the key/value batched projection and the host tail/conv.
+
 After that parallel gather the PLE's 73.5 ms is therefore not the gather:
 the remaining time is the key/value `bmm` device projection over the prompt
 (512 tokens), the parallel gate/norm tail and the sequential dilated conv

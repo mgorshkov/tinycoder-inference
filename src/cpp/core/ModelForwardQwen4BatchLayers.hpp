@@ -64,6 +64,7 @@ for (uint32_t layer = 0; layer + 1 < nLayer; ++layer) {
     const bool frontOk = [&]() -> bool {
         if (layer == c.pleLayer) {
             const auto fPleT = std::chrono::steady_clock::now();
+            const auto pleTResD0 = fPleT;
             if (devFront &&
                 !qwen4GpuModel()->qwen4FrontResDownload(
                         resAll.data(), gerr)) {
@@ -73,6 +74,7 @@ for (uint32_t layer = 0; layer + 1 < nLayer; ++layer) {
                              gerr.c_str());
                 return false;
             }
+            const auto pleTResD1 = std::chrono::steady_clock::now();
             // Batch the PLE key/value projections over the prompt:
             // the n-gram gather is independent per token (the
             // history is pre-appended), so gather all N rows, run
@@ -88,6 +90,7 @@ for (uint32_t layer = 0; layer + 1 < nLayer; ++layer) {
                         pleEmbAll.data() +
                                 static_cast<size_t>(ti) * pleWidth);
             });
+            const auto pleTEmb = std::chrono::steady_clock::now();
             std::vector<float> pleKeyAll(
                     N * static_cast<size_t>(pleKeyRows), 0.0f);
             std::vector<float> pleValueAll(
@@ -102,6 +105,7 @@ for (uint32_t layer = 0; layer + 1 < nLayer; ++layer) {
                              gerr.c_str());
                 return false;
             }
+            const auto pleTBmm = std::chrono::steady_clock::now();
             // Parallelize the PLE per-token tail: the key/query
             // norms, gate and gated-value conv-norm are independent
             // per token; the dilated conv taps only earlier tokens
@@ -303,6 +307,7 @@ for (uint32_t layer = 0; layer + 1 < nLayer; ++layer) {
                                         sizeof(float));
                 }
             }
+            const auto pleTTail = std::chrono::steady_clock::now();
             if (devFront &&
                 !qwen4GpuModel()->qwen4FrontResUpload(
                         resAll.data(), gerr)) {
@@ -312,11 +317,22 @@ for (uint32_t layer = 0; layer + 1 < nLayer; ++layer) {
                              gerr.c_str());
                 return false;
             }
+            const auto pleTResU = std::chrono::steady_clock::now();
             if (gpuProf) {
                 fPleMs += std::chrono::duration<double, std::milli>(
-                                  std::chrono::steady_clock::now() -
-                                  fPleT)
+                                  pleTResU - fPleT)
                                   .count();
+                auto pleMs = [](auto a, auto b) {
+                    return std::chrono::duration<double, std::milli>(b - a).count();
+                };
+                std::fprintf(stderr,
+                             "[qwen4] PLE parts: resD %.1f gather %.1f "
+                             "bmm %.1f tail+conv %.1f resU %.1f\n",
+                             pleMs(pleTResD0, pleTResD1),
+                             pleMs(pleTResD1, pleTEmb),
+                             pleMs(pleTEmb, pleTBmm),
+                             pleMs(pleTBmm, pleTTail),
+                             pleMs(pleTTail, pleTResU));
             }
         }
         dumpMixTag = (layer == 0) ? "batch" : nullptr;
