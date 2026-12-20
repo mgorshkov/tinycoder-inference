@@ -141,18 +141,37 @@ model load still uploads the card-half whole expert matrices (the cold profile's
 expert-gemm is ~3.5 s), while the row is the warm repetition.  The
 default-environment 3-run row is the authoritative number.
 
+The qwen4 token-decode profile (8-token diagnostic run,
+`TINYCODER_QWEN4_GPU_PROF=1`; default environment): 324 `gemvStream` calls in
+20.3 ms (63 us/call), moe-decode 40 calls in 9.6 ms, hcMix wall 9.64 ms
+(8.2 ms GPU, 1.46 ms CPU), GDN recurrence 4.37 ms, PLE 0.46 ms, attention host
+loop 0.13 ms, head 0.02 ms, MoE wall 13.33 ms.  The llama.cpp decode is
+11.05 ms/token.  The attention host loop is 0.13 ms/token, not the 3 ms/token
+the staged plan's stage 3 assumed; the decode's remaining cost is the per-call
+`gemvStream` path (the 324 calls, hcMix and the two-card MoE included) and the
+two-card expert split, not the host attention.  The next decode levers are the
+hcMix device path, the two-card MoE/layer split and the CUDA-graph replay; the
+attention decode half is not the priority.
+
 Both qwen4 text gates and the two-card parity pass.  The parity batch full-result
 tolerance is 1e-3 (the current checks reach 5.23e-5; grouped int8 full-K per
 tile versus the per-expert stream-k fixup stays inside the Q4_K int8
 re-quantisation floor); the decode full-result check stays at 1e-4 (currently
 2.98e-8), and the decode arms' token ids now agree exactly (no near-tie SKIP;
-the cutoff remains 5e-5).  The rest of stage 2 (device CSR and the decode
-router), the decode half of stage 3, the token-decode GDN scan, the rest of
-stage 5 (PLE/hc and the two-card shared-expert device combine), stage 6 layer
-split and stage 7 CUDA-graph decode remain.
+the cutoff remains 5e-5).  The device CSR/decode router, the token-decode
+GDN scan, the rest of stage 5 (PLE/hc and the two-card shared-expert device
+combine), stage 6 layer split and stage 7 CUDA-graph decode remain; the
+decode's next local targets are the hcMix device path and the two-card MoE, not
+the host attention (0.13 ms/token).
 
 ## Falsified attempts
 
+- The staged plan's assumption that the decode host attention loop is 3 ms/token:
+  the token-decode profile measures it at 0.13 ms/token, while the 324
+  `gemvStream` calls are 20.3 ms (63 us/call), the hcMix wall 9.64 ms, the MoE
+  wall 13.33 ms, the GDN recurrence 4.37 ms, the PLE 0.46 ms and the head
+  0.02 ms.  The decode half of the attention stage is not the lever; the hcMix,
+  the two-card MoE and the per-call GEMV/CUDA-graph path are.
 - Pipeline parallelism as the 2-card win: measured neutral in llama.cpp
   (2213.5/91.0 with it off vs 2206.7/90.76 on).
 - Routing decode through the batched path (`useBatch` for N=1): the device
