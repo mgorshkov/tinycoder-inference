@@ -62,6 +62,8 @@
 #include <vector>
 
 namespace tinycoder::gpu {
+
+    cudaStream_t currentStream() { return g_stream; }
     namespace {
         // qwen4exp batched-MoE device path: reduce the fused [gate|up] grouped
         // GEMM output [m][2*ff] to the SwiGLU activation [m][ff] on device.

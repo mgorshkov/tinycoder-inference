@@ -283,3 +283,22 @@ git commit -m "bench: Qwen4 two-card expert-split row on 2x2080 Ti NVLink"
 - Task 4 is the only task whose failure mode is silent (wrong expert rows). The parity script compares greedy tokens, and Step 4 requires the `ep: split` line so a run that silently stayed single-card cannot pass.
 - The 19 GB OOM is covered by Task 1's headroom and Task 2's refusal gate.
 - Prefill is out of scope for Stage 1 by the design doc; Task 5's file says so.
+
+### Task 6: Expert split on the batched path (prefill and speculative verification)
+
+**Why:** the split lives in the token-major `moeFfn`, which runs only on single-token steps. Qwen4 defaults to speculative decoding for `ARCH_QWEN4EXP`: drafted verification batches go through the layer-major batched path (`ModelForwardQwen4Batch.hpp`) and bypass the split entirely, and pp512 does too. Under the default environment the two-card feature currently gains nothing.
+
+**Files:**
+- Modify: `src/cpp/core/ModelForwardQwen4Batch.hpp` (the `devExperts` expert loop, around the `qwen4MoeExpert` calls)
+- Modify: `src/cpp/core/Qwen4Peer.hpp/.cpp` if a second accumulator needs an explicit peer entry point
+- Test: extend `scripts/qwen4_two_card_parity.sh` with a prefill/batch arm that runs the same prompt with TINYCODER_GPUS=1 and =2 and compares the prefill logits (tolerance 1e-4)
+
+**Interfaces:**
+- Consumes: `Qwen4Peer::instance()` with `post()/join()`/`model()`, `GPUModel::qwen4MoeAccReset/Download`, `qwen4MoeExpert`, and the per-card expert split at E/2 from Task 4.
+- Produces: batched expert loop run on both cards when `TINYCODER_GPUS=2` and the peer is ready; the two device accumulators are downloaded and summed on the host before the shared-expert/combine stage; split mode falls back to the existing host-accumulator path (`deviceAccum=false`) for that stage.
+
+**Steps:**
+- [ ] Extend the parity script with a prefill arm (first; it must fail today because the batched path is single-card).
+- [ ] Implement: post card 1's half of the expert loop (ids >= E/2 rebased), run card 0's half inline, join, download both accumulators, sum into the host accumulator, force the host path for shexp/combine.
+- [ ] Verify: parity script PASS, text gate unchanged (still failing pre-existing), profile shows batched expert calls on both cards, pp512 moves.
+- [ ] Commit one line.

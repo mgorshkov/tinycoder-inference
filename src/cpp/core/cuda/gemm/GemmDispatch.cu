@@ -284,10 +284,14 @@ namespace tinycoder::gpu {
             return r;
         }
 
-        void *g_yq = nullptr;
-        size_t g_yqBytes = 0;
-        void *g_fixup = nullptr;
-        size_t g_fixupBytes = 0;
+        // thread_local: TINYCODER_GPUS=2 runs int8 work on card 1 from its own
+        // thread, and a process-global scratch buffer belongs to whichever
+        // device first allocated it (card 0).  One buffer per thread keeps each
+        // card's kernel reading its own device memory.
+        thread_local void *g_yq = nullptr;
+        thread_local size_t g_yqBytes = 0;
+        thread_local void *g_fixup = nullptr;
+        thread_local size_t g_fixupBytes = 0;
 
         bool ensure(void *&p, size_t &cap, size_t need) {
             if (cap >= need) return true;
@@ -1223,8 +1227,9 @@ namespace tinycoder::gpu {
     }
 
     namespace {
-        void *g_mvq = nullptr;
-        size_t g_mvqBytes = 0;
+        // thread_local for the same reason as g_yq above.
+        thread_local void *g_mvq = nullptr;
+        thread_local size_t g_mvqBytes = 0;
     }// namespace
 
     void int8GemvReserve(uint32_t cols, uint32_t seqLen) {
