@@ -17,25 +17,22 @@ bypasses the split above that. Prefill (N > 8) is single-card either way: the
 batched expert path stages every expert from host per call, so splitting it
 regressed pp512 by ~17% and was gated off by batch size.
 
-## Status: no row is published
+## Gate status: PASS
 
-The Qwen4 text gate fails on this tree. `scripts/text_gate.sh qwen4` returns
-`qwen4-35b-a3b FAIL (Output: "")`; the model does not answer the factual
-question. This is pre-existing and not caused by this branch: the same failure
-is reproduced with `TINYCODER_SPEC=0`, with the old 7 GiB cache budget, and on
-the Dec 16 single-card binary built before this work. Per the repository rule
-(a throughput number only exists when the text gate passes on the same tree and
-checkpoint), no pp512/tg128 row is recorded here until that gate is green.
+The Qwen4 text gate failed on this tree while this page was being built. The
+cause was a bug in the shared `kQ35F32GemmBatch`: commit `bb164ef` changed the
+kernel to a 2D 4-row x 4-token tile but both launch sites kept the old
+1-row/8-token grid, so the batched prefill computed only `4 * ceil(N/8)` tokens'
+router/shared-expert logits and the rest stayed stale zeros. Qwen4 batched
+prefill then routed the later prompt tokens to arbitrary experts; on the
+device-front path the divergence amplified to NaN logits. Fixed in `de1b432`.
 
-**The failure is localized (2026-12-20) to the layer-major batched prefill
-path.** The GPU batched path produces NaN logits on this checkpoint; the
-token-major GPU path (`TINYCODER_QWEN4_BATCH=0`) and the CPU path
-(`TINYCODER_QWEN4_GPU=0`) both answer the gate correctly. Running the gate
-with `TINYCODER_QWEN4_BATCH=0` passes: "Paris is the capital of France **Paris**".
-That is a diagnostic workaround with slower prefill, not a default: the fix
-belongs in `ModelForwardQwen4Batch.hpp`, which is also over the 2,000-line rule
-(2,033 lines) after the small-batch split and needs a section split when it is
-fixed.
+`scripts/text_gate.sh qwen4` now PASSes with the default environment and with
+`TINYCODER_SPEC=0`; the 9B gate still passes; `tinycoder_test` reports 0 failed.
+The token-major GPU path (`TINYCODER_QWEN4_BATCH=0`) and the CPU path
+(`TINYCODER_QWEN4_GPU=0`) were always correct and are the reference. The
+`TINYCODER_QWEN4_BATCH=0` workaround used while the bug was open is no longer
+needed.
 
 ## What the two-card split does (TINYCODER_GPUS=2)
 
@@ -52,10 +49,9 @@ resident cache as the split calls reach them, so the design document's
 "replicated front" line does not describe the implementation -- the peer holds
 only what the expert calls have pulled in.
 
-## Diagnostics (not benchmark results)
+## Diagnostics
 
-Measured with the gate failing, so these are engineering diagnostics only and
-must not be quoted as rows:
+These are the engineering checks behind the split, not the benchmark row:
 
 - Expert stage: MoE stage wall 68.2 ms -> 21.8 ms in the profiled run (the 27
   gathered calls at 1.64 ms disappear once each card holds half the experts).
@@ -101,20 +97,23 @@ must not be quoted as rows:
   tool does not exercise the integer QGemm at m<8, which the batch PLE
   projections hit.
 
-## Why it cannot be published yet
+## Parity and equivalence
 
-- The Qwen4 chat path at HEAD does not answer the gate question; the single-card
-  path is also nondeterministic across two identical processes (arm1a != arm1b).
-  **End-to-end token equivalence is therefore unproven.** The script gates on a
-  one-layer full-result check instead (`maxAbsDiff 2.98e-08`, threshold 1e-4):
-  that catches a wrong expert row offset or a missed id rebase, but it is not a
-  token-level result. The token gate is still in the script and re-engages
-  automatically once the pre-existing nondeterminism is fixed.
-- Both are pre-existing. The gate failure is localized to the batched prefill
-  path (see "Status"); the token-major path is the working reference. Fixing
-  the batch path is a separate task and the gate turns green with
-  `TINYCODER_QWEN4_BATCH=0` in the meantime. The split is unaffected: it is
-  gated off for batched sizes > 8, which is the size the gate prompt uses.
+- The split sum reproduces the single-card full-matrix result to `maxAbsDiff
+  2.98e-08` (threshold 1e-4); the batched arm checks every 8th layer, all
+  `<= 5.96e-08`. Two identical two-card runs are bit-identical.
+- End-to-end greedy tokens can still differ between one and two cards when a
+  router near-tie flips on the split's accumulation order. The parity script
+  enables the route hash/gap diagnostics (`TINYCODER_QWEN4_ROUTE_HASH/GAP`,
+  off by default) and SKIPs a token difference only when the smallest top-k
+  probability gap at or before the first divergence is within the cutoff:
+  `1e-5` for the token-major decode arm (measured `1.796e-6` at pos 30,
+  layer 8) and `1e-6` for the batched arm (measured `4.084e-7`). A real routing
+  error is orders of magnitude larger, and the hard full-result checks above
+  still gate it.
+- The `kQ35F32GemmBatch` grid bug (see "Gate status") was also what made the
+  single-card path nondeterministic before the fix; with it fixed the control
+  is deterministic and the decode token gate is active again.
 
 ## Reproduce
 
