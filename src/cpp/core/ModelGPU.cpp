@@ -220,6 +220,14 @@ namespace tinycoder {
                 err = "GPU disabled (opt out with TINYCODER_GPU=0)";
                 return false;
             }
+            // upload()/forward() refuse a thread with no CUDA state, so create
+            // this thread's stream and handle on the device it has selected
+            // before touching the GPUModel.  A worker thread must call
+            // cudaSetDevice() first; without it this initialises on device 0.
+            if (!tinycoder::gpu::ensureThreadCuda()) {
+                err = "GPU: CUDA runtime initialisation failed on this thread";
+                return false;
+            }
             const ModelConfig &cfg = m.config_;
             const auto &layers = m.layers_;
             const auto &emb = m.quantizedEmbeddings_;

@@ -1899,6 +1899,18 @@ namespace tinycoder::gpu {
     /// disables the offload engine, forcing the CPU path).
     bool gpuEnabled();
 
+    /// @brief Create this thread's CUDA stream and cuBLAS handle on the device
+    ///        it has selected with `cudaSetDevice`.
+    ///
+    /// The stream and handle are `thread_local` (GPUComputeInternal.hpp), so a
+    /// thread that never calls this has a null stream.  `GPUModel::upload` and
+    /// `GPUModel::forward` refuse that state: a null stream is the legacy
+    /// default stream, which silently orders kernels across devices instead of
+    /// failing.  Call this once per thread, after its `cudaSetDevice`, before
+    /// any GPUModel call.  Returns false when the CUDA runtime cannot be
+    /// initialised on this thread.
+    bool ensureThreadCuda();
+
 }// namespace tinycoder::gpu
 
 #endif// USE_CUDA

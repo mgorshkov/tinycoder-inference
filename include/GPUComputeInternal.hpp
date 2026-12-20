@@ -113,18 +113,21 @@
 //   * The order below is load-bearing: helpers are used by the kernels after them.
 namespace tinycoder::gpu {
     // ---- Cross-translation-unit GPU state ----
-    // The CUDA stream / cuBLAS handle / init flag are SINGLE shared instances
-    // (inline variables, external linkage) because the kernel + driver code is
-    // now split across several translation units that all include this header.
-    // A per-TU copy would give each TU a different stream and break kernel
-    // ordering between them.
-    inline cudaStream_t g_stream = nullptr;
-    inline cublasHandle_t g_cublas = nullptr;
+    // The CUDA stream / cuBLAS handle / init flag are inline variables, so all
+    // translation units share one instance and the kernel + driver code keeps
+    // a single ordering.  They are also thread_local: a thread owns the stream
+    // and handle for the device it selected with cudaSetDevice(), which is what
+    // lets two cards run in one process (a shared stream would be invalid on
+    // the other device -- unit_tests/two_card_smoke is the gate for that).
+    // A per-TU copy would still be wrong: each TU must see the same stream as
+    // the thread it runs on.
+    inline thread_local cudaStream_t g_stream = nullptr;
+    inline thread_local cublasHandle_t g_cublas = nullptr;
     // Secondary non-blocking stream (copy-engine only).  The CPU-expert
     // hybrid handoff (forwardQwen35MoePrefix) uses it for the norm D2H + FFN
     // H2D copies so they OVERLAP the GPU's g_stream compute.
-    inline cudaStream_t g_stream2 = nullptr;
-    inline std::once_flag g_cudaInit;
+    inline thread_local cudaStream_t g_stream2 = nullptr;
+    inline thread_local std::once_flag g_cudaInit;
     // TINYCODER_GPU_VERBOSE=1: per-stage stream syncs + print (debug aid).
     inline const bool g_verbose = [] {
         const char *e = std::getenv("TINYCODER_GPU_VERBOSE");

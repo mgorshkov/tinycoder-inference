@@ -124,6 +124,18 @@ namespace tinycoder::gpu {
     }// namespace
     bool GPUModel::forward(const std::vector<int32_t> &tokens, bool computeAllLogits,
                            float *logitsOut, std::string &errMsg) {
+        // forward() never initialises CUDA state (upload does), so a null
+        // stream here means this thread skipped cudaSetDevice/ensureThreadCuda.
+        // Refuse instead of launching on the legacy default stream, which is a
+        // cross-device ordering race rather than a launch error.
+        if (g_stream == nullptr) {
+            errMsg = "GPU forward on a thread with no CUDA stream: call cudaSetDevice() then ensureThreadCuda()";
+            return false;
+        }
+        if (g_cublas == nullptr) {
+            errMsg = "GPU forward on a thread with no cuBLAS handle: call cudaSetDevice() then ensureThreadCuda()";
+            return false;
+        }
         if (!allocated_) {
             errMsg = "GPU model not uploaded";
             return false;
