@@ -88,7 +88,8 @@ namespace tinycoder {
                kqScale, logits, nGroups, nHeads, nKHeads, nKVHeads, nLayer, nVHeads, pleDil,
                pleEmb, pleHist, pleKernel, pleWidth, qkvDim, qw4Dump, qw4DumpHead,
                qw4DumpInit, res, v, valueDim, vocab] = ctx;
-        auto &[dumpF32, dumpMix, hcCombineInto, mm, bmmDev, bmm, pleEmbedding, gdnHeadStep] = fns;
+        auto &[dumpF32, dumpMix, hcCombineInto, mm, bmmDev, bmm, pleEmbedding,
+               pleEmbeddingInto, gdnHeadStep] = fns;
 
         const size_t N = tokens.size();
         for (size_t ti = 0; ti < N; ++ti) {

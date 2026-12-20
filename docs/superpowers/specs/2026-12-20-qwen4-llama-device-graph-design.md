@@ -141,6 +141,13 @@ model load still uploads the card-half whole expert matrices (the cold profile's
 expert-gemm is ~3.5 s), while the row is the warm repetition.  The
 default-environment 3-run row is the authoritative number.
 
+The batch PLE's 11.5 GB table gather now runs parallel over the prompt tokens
+(`pleEmbeddingInto` writes straight into each token's `pleEmbAll` row); the
+profile PLE moved only 75.0 -> 73.5 ms, so the gather is not the dominant part
+of that timer (the key/value projections, the parallel gate/norm tail and the
+sequential conv window remain).  The row's pp mean is 375.7 (inside the 376.2
+spread) and tg128 32.46; llama.cpp re-measured at 2211.6 / 90.78.
+
 The prefill's 75 ms PLE block is per-token and sequential: `pleBlock` calls
 `pleEmbedding` (the 11.5 GB host per-layer table gather/dequant for the n-gram
 heads) and `pleBlockRest` (host stream norms, the key/query gate, the dilated

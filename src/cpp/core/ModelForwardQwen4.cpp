@@ -1306,7 +1306,7 @@ namespace tinycoder {
         };
 
         // ---- PLE n-gram gather -------------------------------------------
-        auto pleEmbedding = [&](int64_t pos, int32_t tok) {
+        auto pleEmbeddingInto = [&](int64_t pos, int32_t tok, float *dst) {
             const uint32_t nGram = c.pleNgramSize;
             const int32_t eos = static_cast<int32_t>(c.pleEosTokenId);
             int64_t ctx[8] = {0, 0, 0, 0, 0, 0, 0, 0};
@@ -1323,7 +1323,7 @@ namespace tinycoder {
                 ctx[s] = cut ? eos : prev;
             }
 
-            std::fill(pleEmb.begin(), pleEmb.end(), 0.0f);
+            std::fill(dst, dst + pleWidth, 0.0f);
             for (uint32_t n = 2; n <= nGram; ++n) {
                 uint64_t mixed = static_cast<uint64_t>(ctx[0]) *
                                  c.pleLayerMultipliers[0];
@@ -1338,9 +1338,12 @@ namespace tinycoder {
                             mixed % c.pleHeadVocabSizes[hIdx] +
                             c.pleHeadOffsets[hIdx];
                     qw4DequantRow(qwen4PerLayerTokEmbd, static_cast<uint32_t>(row),
-                                  pleEmb.data() + static_cast<size_t>(hIdx) * pleHeadDim);
+                                  dst + static_cast<size_t>(hIdx) * pleHeadDim);
                 }
             }
+        };
+        auto pleEmbedding = [&](int64_t pos, int32_t tok) {
+            pleEmbeddingInto(pos, tok, pleEmb.data());
         };
 
         tinycoder::Array<float> logits(tinycoder::Shape{
@@ -1862,7 +1865,7 @@ namespace tinycoder {
                                 qw4DumpHead, qw4DumpInit, res, v, valueDim, vocab),
                         std::forward_as_tuple(
                                 dumpF32, dumpMix, hcCombineInto, mm, bmmDev, bmm, pleEmbedding,
-                                gdnHeadStep))) {
+                                pleEmbeddingInto, gdnHeadStep))) {
                 return tinycoder::Array<float>{};
             }
         }
