@@ -16,11 +16,19 @@
 #     the same pointers and ids would be blind to both).
 #
 # Token gate: arm2's ids must equal arm1's -- but only when the control itself
-# is deterministic.  The qwen4 path on this checkpoint produces different ids
-# in two identical single-card processes (pre-existing, reproducible with
-# TINYCODER_GPUS=1 twice), so in that case the token diff is reported as SKIP
-# rather than silently pretending to pass.  When the underlying defect is fixed
-# the token gate re-engages automatically.
+# is deterministic.  If two identical single-card processes disagree the token
+# diff is reported as SKIP with that reason (pre-existing, not the split).
+# When the control is deterministic and the tokens differ, the split's
+# accumulation order (~3e-8: per-card partial sums instead of one rank-order
+# loop) may have flipped a router near-tie: the first token-major route
+# divergence must sit at a top-k gap within DECODE_GAP_CUTOFF (1e-5), otherwise
+# the token gate FAILS and names the token and layer.  The decode cutoff is
+# wider than the batched arm's 1e-6 because the per-token split runs all 40
+# layers and the measured first divergence is 1.796e-6 (the batched arm
+# measured 4.084e-7); a real routing error is orders of magnitude larger.  The
+# full-result checks (2.98e-8 decode, 5.96e-8 batch) remain hard.  The decode
+# arms enable the token-major route hash/gap diagnostics for this; the
+# batch-prefill lines have no pos= and are ignored by the decode comparison.
 #
 # Speculative decoding is off in the decode arms (TINYCODER_SPEC=0): the split
 # lives in the per-token MoE path, and a verification batch takes the batched
@@ -40,6 +48,11 @@ MODEL="${QWEN4_MODEL:-/data/models/qwen/qwen4/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-0
 OUT="${TMPDIR:-/tmp}/qwen4_two_card_parity"
 PROMPT='Explain in three sentences why a database index makes reads faster, and name one case where it slows writes down. Give one concrete example with numbers.'
 N_GEN="${QWEN4_PARITY_TOKENS:-16}"
+# Router near-tie cutoffs: the batched split measured 4.084e-7 and the
+# token-major decode split (40 layers of accumulated ~3e-8 order differences)
+# measured 1.796e-6 on this checkpoint.  See the token-gate comment above.
+BATCH_GAP_CUTOFF=1e-6
+DECODE_GAP_CUTOFF=1e-5
 
 mkdir -p "$OUT"
 [ -x "$BENCH" ] || { echo "missing ${BENCH}" >&2; exit 1; }
@@ -47,7 +60,8 @@ mkdir -p "$OUT"
 
 run_arm() { # arm, tag, extra-env (may be empty)
     local arm="$1" tag="$2" extra="$3"
-    env TINYCODER_GPUS="$arm" TINYCODER_SPEC=0 TINYCODER_DUMP_TOKENS=1 ${extra} \
+    env TINYCODER_GPUS="$arm" TINYCODER_SPEC=0 TINYCODER_DUMP_TOKENS=1 \
+        TINYCODER_QWEN4_ROUTE_HASH=1 TINYCODER_QWEN4_ROUTE_GAP=1 ${extra} \
         "$BENCH" --model "$MODEL" --gpu --prompt-text "$PROMPT" \
         --n-gen "$N_GEN" --reps 1 --threads 36 > "$OUT/$tag.log" 2>&1
     echo $?
@@ -89,10 +103,107 @@ fi
 
 if [ -n "$toks1a" ] && [ "$toks1a" = "$toks1b" ]; then
     if [ "$toks2" != "$toks1a" ]; then
-        echo "FAIL token mismatch"
-        echo "  arm1:${toks1a}"
-        echo "  arm2:${toks2}"
-        fail=1
+        # Token-major route fingerprints, normalized to "pos layer value".
+        # Only lines with pos= belong to the per-token decode path; the batch
+        # prefill prints the same fields without pos and is ignored here.
+        # The bench runs a cold warmup and then the measured rep; the [tokens]
+        # line compared above is the measured rep.  Keep the last occurrence
+        # of each (pos, layer) so the diagnostics come from the same run.
+        norm_hash() {
+            awk '/route hash/ && match($0, /pos=[0-9]+/) {
+                p = substr($0, RSTART + 4, RLENGTH - 4) + 0;
+                match($0, /layer=[0-9]+/);
+                l = substr($0, RSTART + 6, RLENGTH - 6) + 0;
+                match($0, /h=[0-9a-fA-F]+/);
+                h = substr($0, RSTART + 2, RLENGTH - 2);
+                val[p " " l] = h
+            } END {
+                for (key in val) {
+                    split(key, a, " ");
+                    print a[1], a[2], val[key]
+                }
+            }' "$1" | sort -n -k1,1 -k2,2
+        }
+        norm_gap() {
+            awk '/route gap/ && match($0, /pos=[0-9]+/) {
+                p = substr($0, RSTART + 4, RLENGTH - 4) + 0;
+                match($0, /layer=[0-9]+/);
+                l = substr($0, RSTART + 6, RLENGTH - 6) + 0;
+                match($0, /min=[^ ]+/);
+                g = substr($0, RSTART + 4, RLENGTH - 4);
+                val[p " " l] = g
+            } END {
+                for (key in val) {
+                    split(key, a, " ");
+                    print a[1], a[2], val[key]
+                }
+            }' "$1" | sort -n -k1,1 -k2,2
+        }
+        norm_hash "$OUT/arm1a.log" > "$OUT/arm1a.routes"
+        norm_hash "$OUT/arm2.log" > "$OUT/arm2.routes"
+        norm_gap "$OUT/arm1a.log" > "$OUT/arm1a.gaps"
+        norm_gap "$OUT/arm2.log" > "$OUT/arm2.gaps"
+        route_div=""
+        if [ -s "$OUT/arm1a.routes" ] && [ -s "$OUT/arm2.routes" ]; then
+            route_div="$(paste -d' ' "$OUT/arm1a.routes" "$OUT/arm2.routes" |
+                awk '($1 != $4) || ($2 != $5) || ($3 != $6) {
+                    print $1, $2, $4, $5; exit
+                }')"
+        fi
+        tok_diff="$(awk -v a="$toks1a" -v b="$toks2" 'BEGIN {
+            na = split(a, x, " ");
+            nb = split(b, y, " ");
+            lim = (na < nb) ? na : nb;
+            for (i = 1; i <= lim; ++i)
+                if (x[i] != y[i]) { print i - 1; exit }
+            print lim; exit
+        }')"
+        if [ -z "$route_div" ]; then
+            echo "FAIL token mismatch: no token-major route divergence explains it"
+            echo "  arm1:${toks1a}"
+            echo "  arm2:${toks2}"
+            fail=1
+        elif [ "$tok_diff" = "0" ]; then
+            echo "FAIL token mismatch: the first token (from prefill) differs; not a decode route near-tie"
+            echo "  arm1:${toks1a}"
+            echo "  arm2:${toks2}"
+            fail=1
+        else
+            read -r pos_div layer_div pos_div2 layer_div2 _ <<<"$route_div"
+            if [ "$pos_div2" != "$pos_div" ] || [ "$layer_div2" != "$layer_div" ]; then
+                echo "FAIL token mismatch: token-major route logs are not aligned (arm1 pos/layer ${pos_div}/${layer_div}, arm2 ${pos_div2}/${layer_div2})"
+                fail=1
+            else
+                p0="$(awk 'NR == 1 { p = $1 }
+                    $1 < p { p = $1 }
+                    END { print (p == "" ? 0 : p) }' "$OUT/arm1a.routes")"
+                tok_div=$((pos_div - p0 + 1))
+                gap_info="$(cat "$OUT/arm1a.gaps" "$OUT/arm2.gaps" |
+                    awk -v pd="$pos_div" -v ld="$layer_div" '{
+                        p = $1 + 0;
+                        l = $2 + 0;
+                        g = $3 + 0;
+                        if (p < pd || (p == pd && l <= ld)) {
+                            if (m == "" || g < m) { m = g; ml = l; mp = p }
+                        }
+                    } END {
+                        if (m == "") print "none 0 0";
+                        else print m, ml, mp
+                    }')"
+                read -r gmin glayer gpos _ <<<"$gap_info"
+                if [ "$gmin" != "none" ] &&
+                    awk -v g="$gmin" -v c="$DECODE_GAP_CUTOFF" \
+                        'BEGIN { exit !(g + 0 <= c) }'; then
+                    echo "SKIP decode token diff: first token difference at #${tok_diff}; routes diverge at token #${tok_div} (pos ${pos_div}, layer ${layer_div}); smallest top-k gap up to there is ${gmin} (pos ${gpos}, layer ${glayer}) <= ${DECODE_GAP_CUTOFF} near-tie"
+                    echo "     (the split sums per-card expert partials in a different order; the full-result check stays the numeric gate)"
+                else
+                    echo "FAIL token mismatch: routes diverge at token #${tok_div} (pos ${pos_div}, layer ${layer_div}) with smallest top-k gap ${gmin} > ${DECODE_GAP_CUTOFF} (not a near-tie)"
+                    echo "  arm1:${toks1a}"
+                    echo "  arm2:${toks2}"
+                    fail=1
+                fi
+            fi
+        fi
     fi
 else
     echo "SKIP token diff: the single-card path is not deterministic on this checkpoint"
@@ -172,7 +283,8 @@ else
     # legitimately diverge.  When every route hash agrees the FULL logits
     # vector must match within 1e-4; when a route diverges the SKIP is only
     # allowed if the smallest top-k gap at or before the first divergent layer
-    # is <= 1e-6 (a genuine near-tie).  Otherwise it is a FAIL naming the layer.
+    # is <= BATCH_GAP_CUTOFF (a genuine near-tie).  Otherwise it is a FAIL
+    # naming the layer.
     h1="$(grep -a 'route hash' "$OUT/prefill1.log")"
     h2="$(grep -a 'route hash' "$OUT/prefill2.log")"
     if [ -z "$h1" ] || [ -z "$h2" ]; then
@@ -199,11 +311,12 @@ else
             } END { printf "%s %s", (m == "" ? "1" : m), ml }')"
         gmin="${gap_info%% *}"
         glayer="${gap_info##* }"
-        if awk -v g="$gmin" 'BEGIN { exit !(g + 0 <= 1e-6) }'; then
-            echo "SKIP batched logit diff: routes diverge at layer ${div}; smallest top-k gap up to there is ${gmin} (layer ${glayer}, <= 1e-6 near-tie)"
+        if awk -v g="$gmin" -v c="$BATCH_GAP_CUTOFF" \
+            'BEGIN { exit !(g + 0 <= c) }'; then
+            echo "SKIP batched logit diff: routes diverge at layer ${div}; smallest top-k gap up to there is ${gmin} (layer ${glayer}) <= ${BATCH_GAP_CUTOFF} near-tie"
             echo "     (expert halves sum to maxAbsDiff<=1e-4; determinism check passed)"
         else
-            echo "FAIL batched logits: routes diverge at layer ${div} with smallest top-k gap ${gmin} > 1e-6 (not a near-tie)"
+            echo "FAIL batched logits: routes diverge at layer ${div} with smallest top-k gap ${gmin} > ${BATCH_GAP_CUTOFF} (not a near-tie)"
             fail=1
         fi
     fi

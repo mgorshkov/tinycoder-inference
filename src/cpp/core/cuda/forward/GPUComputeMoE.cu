@@ -2772,8 +2772,12 @@ namespace tinycoder::gpu {
                     gemmF32Cublas(m, x, y, seqLen, f32Err)) {
                     return true;
                 }
-                kQ35F32GemmBatch<<<dim3(nRows, (seqLen + 7u) / 8u), 256, 0,
-                                   g_stream>>>(
+                kQ35F32GemmBatch<<<dim3(
+                                           (nRows + kQ35F32GemmBatchRows - 1u) /
+                                                   kQ35F32GemmBatchRows,
+                                           (seqLen + kQ35F32GemmBatchTokens - 1u) /
+                                                   kQ35F32GemmBatchTokens),
+                                   256, 0, g_stream>>>(
                         x, reinterpret_cast<const float *>(m.q), y, nRows, nCols,
                         seqLen);
                 cudaError_t pe = cudaGetLastError();

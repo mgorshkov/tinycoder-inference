@@ -719,7 +719,8 @@ namespace tinycoder {
         // Read only by the fused MoE decode call, which exists under USE_CUDA.
         (void) qw4RowBytes;
 #endif
-        auto moeFfn = [&](const LayerWeights &lw, const float *x, float *out) {
+        auto moeFfn = [&](const LayerWeights &lw, const float *x, float *out,
+                          uint32_t layer, size_t pos) {
             const auto profT0 = std::chrono::steady_clock::now();
             const double profG0 =
                     gpuMsTotal + gpuMsGathered + gpuMsMoeDecode;
@@ -820,6 +821,49 @@ namespace tinycoder {
                               [](const auto &a, const auto &b) {
                                   return a.first > b.first;
                               });
+            // Debug (TINYCODER_QWEN4_ROUTE_HASH / _GAP): the same per-layer
+            // router fingerprint the batched prefill prints, keyed by the
+            // token position, so the parity script can tell a route near-tie
+            // from a routing defect on the single-token decode path.  Both
+            // switches are off by default and do not change the computation.
+            static const bool qw4RouteHash =
+                    std::getenv("TINYCODER_QWEN4_ROUTE_HASH") != nullptr;
+            static const bool qw4RouteGap =
+                    std::getenv("TINYCODER_QWEN4_ROUTE_GAP") != nullptr;
+            if (qw4RouteHash) {
+                // Order-insensitive over the selected set: the split adds the
+                // card partials in a different order, so a rank swap inside
+                // the top-k is not a routing change.  Summing a splitmix64 of
+                // each id makes a set change (the one that matters at the
+                // K-th/K+1-th boundary) and ignores a reorder.
+                uint64_t h = 0;
+                for (uint32_t r = 0; r < K; ++r) {
+                    uint64_t v =
+                            static_cast<uint64_t>(moeScored[r].second) +
+                            0x9E3779B97F4A7C15ull;
+                    v = (v ^ (v >> 30)) * 0xBF58476D1CE4E5B9ull;
+                    v = (v ^ (v >> 27)) * 0x94D049BB133111EBull;
+                    v ^= v >> 31;
+                    h += v;
+                }
+                std::fprintf(stderr,
+                             "[qwen4] route hash layer=%u pos=%zu h=%016llx\n",
+                             static_cast<unsigned>(layer), pos,
+                             static_cast<unsigned long long>(h));
+            }
+            if (qw4RouteGap) {
+                // The K-th probability (`moeScored[K-1]`) minus the largest
+                // of the remaining ones, i.e. the K-th vs (K+1)-th gap.
+                float next = 0.0f;
+                for (uint32_t e = K; e < E; ++e)
+                    next = std::max(next, moeScored[e].first);
+                const double gap =
+                        static_cast<double>(moeScored[K - 1u].first) -
+                        static_cast<double>(next);
+                std::fprintf(stderr,
+                             "[qwen4] route gap layer=%u pos=%zu min=%.3e\n",
+                             static_cast<unsigned>(layer), pos, gap);
+            }
             double wsum = 0.0;
             for (uint32_t r = 0; r < K; ++r) wsum += moeScored[r].first;
             const float invW = static_cast<float>(
@@ -1758,7 +1802,7 @@ namespace tinycoder {
                     TokenCtx tc{res.data(), mix.data(), inject.data(),
                                 blockOut.data(), pos, tok, ti};
                     runFront(layer, tc);
-                    moeFfn(w, mix.data(), ffnOut.data());
+                    moeFfn(w, mix.data(), ffnOut.data(), layer, pos);
                     if (qw4Trace && (layer < 3 || layer == nLayer - 2)) {
                         std::fprintf(stderr, "[qw4] L%u moe rms=%.6f\n", layer, l2(ffnOut.data(), ffnOut.size()));
                     }
