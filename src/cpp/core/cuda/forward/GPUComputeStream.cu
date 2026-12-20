@@ -41,6 +41,7 @@
 
 #include "EXL3Kernels.hpp"
 #include "GPUComputeInternal.hpp"
+#include "gpu/Qwen4Budget.hpp"
 
 #include <cublasLt.h>
 #include <cublas_v2.h>
@@ -148,36 +149,13 @@ namespace tinycoder::gpu {
             return;
         }
 
-        const uint64_t total = static_cast<uint64_t>(totalBytes);
-        const uint64_t freeB = static_cast<uint64_t>(freeBytes);
-
-        // Adaptive cache budget based on total VRAM:
-        // - >= 24 GB: use dynamic allocation (free VRAM minus headroom)
-        // - 10-24 GB: use 7 GiB (current behavior for 2080 Ti etc.)
-        // - 8-10 GB: use 4 GiB (optimized for 5060, matches user's CACHE=4000)
-        // - < 8 GB: use 3 GiB (very constrained)
-
-        const uint64_t gib = 1024ull * 1024ull * 1024ull;
-
-        if (total >= 24ull * gib) {
-            // Large cards (>24 GB): dynamic allocation
-            const uint64_t headroom = 2560ull * 1024ull * 1024ull;
-            const uint64_t avail = freeB > headroom ? freeB - headroom : 0;
-            const uint64_t cap = total > 4096ull * 1024ull * 1024ull
-                                         ? total - 4096ull * 1024ull * 1024ull
-                                         : 0;
-            streamCacheBudget_ = std::min(avail, cap);
-        } else if (total >= 10ull * gib) {
-            // Mid-range cards (10-24 GB): 7 GiB budget
-            streamCacheBudget_ = 7168ull * 1024ull * 1024ull;
-        } else if (total >= 8ull * gib) {
-            // 8 GB cards (5060): 4 GiB budget to leave room for activations/KV
-            // User-reported CACHE=4000 outperforms the default 7 GiB on this card
-            streamCacheBudget_ = 4096ull * 1024ull * 1024ull;
-        } else {
-            // Very constrained (<8 GB): conservative 3 GiB
-            streamCacheBudget_ = 3072ull * 1024ull * 1024ull;
-        }
+        // The bands live in one pure function so they can be unit-tested: the
+        // 20-24 GB band exists because a 22 GB card used to cap at 7 GiB and
+        // leave half of itself idle, while the 10-20 GB band must keep its
+        // 7 GiB or the 11 GB reference rows move.
+        streamCacheBudget_ = qwen4ResidentCacheBudget(
+                static_cast<uint64_t>(totalBytes),
+                static_cast<uint64_t>(freeBytes));
     }
 
 
