@@ -178,3 +178,12 @@ CUDA-graph decode remain.
   1262.1 -> 1227.8 ms and the row only 367.3 -> 369.2 pp / 26.33 -> 26.35 tg.
   The fp32 state is kept (llama-style semantics and the decode direction), but
   the GDN state-resident path is the lever, not the recurrence kernel.
+- Porting llama.cpp's Turing `gated_delta_net.cu` warp/column GDN recurrence
+  into the qwen4 GDN front: the 7-token logits probe kept the same top-1
+  (id 271) but moved its logit 18.9426 -> 19.1367; the 2-card text gate failed
+  0/4 with the "!!!!" degenerate output, and the single-card gate aborted with
+  host `malloc(): corrupted top size`.  The reduction-order/head-layout change
+  is not compatible with the qwen4's knife-edge text gate; reverted to the
+  qwen35 shared-memory fp32 scan.  The llama Turing kernel is not a drop-in for
+  the engine's qwen4 GDN without its prologue/q/k normalization and the same
+  arithmetic order; the qwen35 scan remains the gate-approved GDN.
