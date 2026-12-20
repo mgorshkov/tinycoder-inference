@@ -640,1342 +640,1062 @@ for (uint32_t layer = 0; layer + 1 < nLayer; ++layer) {
                 }
             }
         } else {
-            // ---- full attention with the Q+gated projection ----
-            const size_t qgStride =
-                    static_cast<size_t>(nHeads) * 2 * headDim;
-            if (!bmmDev(w.attnQ, mixAll.data(), mixDevPtr,
-                        qgAll.data(), nTok, gerr) ||
-                !bmmDev(w.attnK, mixAll.data(), mixDevPtr,
-                        kAll.data(), nTok, gerr) ||
-                !bmmDev(w.attnV, mixAll.data(), mixDevPtr,
-                        vAll.data(), nTok, gerr)) {
-                std::fprintf(stderr,
-                             "[qwen4] batched attention projection "
-                             "failed: %s\n",
-                             gerr.c_str());
-                return false;
-            }
-            // Q is compacted out of the interleaved [q | gate]
-            // rows so the whole prompt's RoPE is one call.
-            ThreadPool::current().parallelFor(0, nTok, [&](uint32_t ti) {
-                const float *qgRow =
-                        qgAll.data() +
-                        static_cast<size_t>(ti) * qgStride;
-                float *qDst = qAll.data() +
-                              static_cast<size_t>(ti) * nHeads *
-                                      headDim;
-                for (uint32_t h = 0; h < nHeads; ++h) {
-                    rmsNormSIMD(
-                            qgRow + static_cast<size_t>(h) * 2 *
-                                            headDim,
-                            qDst + static_cast<size_t>(h) *
-                                            headDim,
-                            w.attnQNorm.data(), headDim);
-                }
-                float *kDst = kAll.data() +
-                              static_cast<size_t>(ti) * nKVHeads *
-                                      headDim;
-                for (uint32_t h = 0; h < nKVHeads; ++h) {
-                    rmsNormSIMD(kDst + static_cast<size_t>(h) *
-                                                headDim,
-                                kDst + static_cast<size_t>(h) *
-                                                headDim,
-                                w.attnKNorm.data(), headDim);
-                }
-            });
-            const uint32_t pos0 = static_cast<uint32_t>(kvCache_.pos);
-            if (config_.headDim == headDim) {
-                applyMRoPE(qAll.data(), kAll.data(), nTok, nTok,
-                           nHeads, nKVHeads, pos0);
-            } else {
-                for (uint32_t ti = 0; ti < nTok; ++ti) {
-                    applyMRoPE(qAll.data() +
-                                       static_cast<size_t>(ti) *
-                                               nHeads * headDim,
-                               kAll.data() +
-                                       static_cast<size_t>(ti) *
-                                               nKVHeads * headDim,
-                               1, 1, nHeads, nKVHeads,
-                               pos0 + ti);
-                }
-            }
-            const uint32_t maxSeq = c.maxSeqLen;
-            const uint32_t kvSlot = hostKvSlot(layer);
-            float *kCache = kvCache_.k.data() +
-                            static_cast<size_t>(kvSlot) *
-                                    maxSeq * nKVHeads * headDim;
-            float *vCache = kvCache_.v.data() +
-                            static_cast<size_t>(kvSlot) *
-                                    maxSeq * nKVHeads * headDim;
-            std::memcpy(kCache + static_cast<size_t>(pos0) *
-                                         nKVHeads * headDim,
-                        kAll.data(),
-                        static_cast<size_t>(nTok) * nKVHeads *
-                                headDim * sizeof(float));
-            std::memcpy(vCache + static_cast<size_t>(pos0) *
-                                         nKVHeads * headDim,
-                        vAll.data(),
-                        static_cast<size_t>(nTok) * nKVHeads *
-                                headDim * sizeof(float));
+#include "ModelForwardQwen4BatchAttn.hpp"
 
-            const auto fAttnT = std::chrono::steady_clock::now();
-            // Full-attention prefill on the device: upload the normed/RoPE'd
-            // compact Q and the host K/V rows for this layer, run the
-            // grouped-query attention kernel and return the ungated output.
-            // The host loop below stays as the fallback (and for debug dumps).
-            bool attnGpu = false;
-            if (devFront && qw4Dump.empty() && headDim == 256u &&
-                q4AttnSlots > 0u) {
-                std::string aerr;
-                attnGpu = gpu::qwen4AttnPrefill(
-                        nTok, nHeads, nKVHeads, headDim, kvSlot, q4AttnSlots,
-                        maxSeq, pos0, qAll.data(), kCache, vCache,
-                        attnOutAll.data(), aerr);
-                if (!attnGpu) {
-                    static bool reportedAttn = false;
-                    if (!reportedAttn) {
-                        reportedAttn = true;
-                        std::fprintf(stderr,
-                                     "[qwen4] GPU attention unavailable, "
-                                     "using host loop: %s\n",
-                                     aerr.c_str());
-                    }
-                }
-            }
-            if (attnGpu) {
-                ThreadPool::current().parallelFor(
-                        0, nTok * nHeads, [&](uint32_t task) {
-                            const uint32_t ti = task / nHeads;
-                            const uint32_t qHead = task % nHeads;
-                            float *out =
-                                    attnOutAll.data() +
-                                    (static_cast<size_t>(ti) * nHeads +
-                                     qHead) *
-                                            headDim;
-                            const float *gate =
-                                    qgAll.data() +
-                                    (static_cast<size_t>(ti) * nHeads +
-                                     qHead) *
-                                            2 * headDim +
-                                    headDim;
-                            for (uint32_t d = 0; d < headDim; ++d)
-                                out[d] *= qw4Sigmoid(gate[d]);
-                        });
-            } else {
-                // Group the query heads that share a KV head: the K/V
-                // row is read once per token per KV group and reused
-                // across the nGroups query heads (8 on qwen4exp),
-                // cutting the KV-cache read traffic 8x while keeping
-                // each head's score/softmax/accumulate order identical
-                // to attnHeadStep.
-                const float attnLog2E = 1.4426950408889634f;
-                ThreadPool::current().parallelFor(
-                        0, nTok * nKVHeads, [&](uint32_t task) {
-                            const uint32_t ti = task / nKVHeads;
-                            const uint32_t g = task % nKVHeads;
-                            const uint32_t cacheLen = pos0 + ti + 1;
-                            float mArr[32], lArr[32], pArr[32],
-                                    scoreArr[32];
-                            for (uint32_t h = 0; h < nGroups; ++h) {
-                                const uint32_t qHead =
-                                        g * nGroups + h;
-                                float *acc =
-                                        attnAccAll.data() +
-                                        (static_cast<size_t>(ti) *
-                                                 nHeads +
-                                         qHead) *
-                                                headDim;
-                                for (uint32_t d = 0; d < headDim; ++d)
-                                    acc[d] = 0.0f;
-                                mArr[h] =
-                                        -std::numeric_limits<float>::
-                                                infinity();
-                                lArr[h] = 0.0f;
-                            }
-                            for (uint32_t cs = 0; cs < cacheLen;
-                                 ++cs) {
-                                const float *kPtr =
-                                        kCache +
-                                        (static_cast<size_t>(cs) *
-                                                 nKVHeads +
-                                         g) *
-                                                headDim;
-                                for (uint32_t h = 0; h < nGroups;
-                                     ++h) {
-                                    const uint32_t qHead =
-                                            g * nGroups + h;
-                                    const float *qPtr =
-                                            qAll.data() +
-                                            (static_cast<size_t>(ti) *
-                                                     nHeads +
-                                             qHead) *
-                                                    headDim;
-                                    scoreArr[h] =
-                                            dotProductFMA(
-                                                    qPtr, kPtr,
-                                                    headDim) *
-                                            kqScale;
-                                }
-                                for (uint32_t h = 0; h < nGroups;
-                                     ++h) {
-                                    const uint32_t qHead =
-                                            g * nGroups + h;
-                                    float *acc =
-                                            attnAccAll.data() +
-                                            (static_cast<size_t>(ti) *
-                                                     nHeads +
-                                             qHead) *
-                                                    headDim;
-                                    const float score = scoreArr[h];
-                                    float m = mArr[h];
-                                    if (score > m) {
-                                        const float mNew = score;
-                                        const float a = std::exp2f(
-                                                (m - mNew) *
-                                                attnLog2E);
-                                        for (uint32_t d = 0;
-                                             d < headDim; ++d)
-                                            acc[d] *= a;
-                                        lArr[h] *= a;
-                                        m = mNew;
-                                        mArr[h] = mNew;
-                                    }
-                                    const float p = std::exp2f(
-                                            (score - m) * attnLog2E);
-                                    lArr[h] += p;
-                                    pArr[h] = p;
-                                }
-                                const float *vPtr =
-                                        vCache +
-                                        (static_cast<size_t>(cs) *
-                                                 nKVHeads +
-                                         g) *
-                                                headDim;
-                                for (uint32_t h = 0; h < nGroups;
-                                     ++h) {
-                                    const uint32_t qHead =
-                                            g * nGroups + h;
-                                    float *acc =
-                                            attnAccAll.data() +
-                                            (static_cast<size_t>(ti) *
-                                                     nHeads +
-                                             qHead) *
-                                                    headDim;
-                                    accumulateFMA(acc, vPtr, pArr[h],
-                                                  headDim);
-                                }
-                            }
-                            for (uint32_t h = 0; h < nGroups; ++h) {
-                                const uint32_t qHead = g * nGroups + h;
-                                const float *acc =
-                                        attnAccAll.data() +
-                                        (static_cast<size_t>(ti) *
-                                                 nHeads +
-                                         qHead) *
-                                                headDim;
-                                float *out =
-                                        attnOutAll.data() +
-                                        (static_cast<size_t>(ti) *
-                                                 nHeads +
-                                         qHead) *
-                                                headDim;
-                                const float inv = 1.0f / lArr[h];
-                                for (uint32_t d = 0; d < headDim; ++d)
-                                    out[d] = acc[d] * inv;
-                                const float *gate =
-                                        qgAll.data() +
-                                        static_cast<size_t>(ti) *
-                                                qgStride +
-                                        static_cast<size_t>(qHead) * 2 *
-                                                headDim +
-                                        headDim;
-                                for (uint32_t d = 0; d < headDim; ++d)
-                                    out[d] *= qw4Sigmoid(gate[d]);
-                            }
-                        });
-            }
-            if (gpuProf) {
-                fAttnLoopMs +=
-                        std::chrono::duration<double, std::milli>(
-                                std::chrono::steady_clock::now() -
-                                fAttnT)
-                                .count();
-            }
-            if (devFront && qw4Dump.empty()) {
-                if (!bmmDevOut(w.attnO, attnOutAll.data(), nullptr,
-                               qwen4GpuModel()
-                                       ->qwen4FrontBlockDevPtr(),
-                               nTok, gerr)) {
+            if (devFront) {
+                if (!qwen4GpuModel()->qwen4FrontCombine(
+                            nTok, hc, H,
+                            blockOnDevice ? nullptr : blockOutAll.data(),
+                            gerr)) {
                     std::fprintf(stderr,
-                                 "[qwen4] batched attn_output failed: "
+                                 "[qwen4] device front combine failed: "
                                  "%s\n",
                                  gerr.c_str());
                     return false;
                 }
-                blockOnDevice = true;
-            } else if (!bmm(w.attnO, attnOutAll.data(),
-                            blockOutAll.data(), nTok, gerr)) {
+            } else {
+                ThreadPool::current().parallelFor(
+                        0, nTok, [&](uint32_t ti) {
+                            hcCombineInto(resAll.data() + ti * hcDim,
+                                          blockOutAll.data() + ti * H,
+                                          injectAll.data() + ti * hc);
+                        });
+            }
+            if (!hcMixBatch(w.qwen4HcFfnNorm, w.qwen4HcFfnDown,
+                            w.qwen4HcFfnUp, gerr, false)) {
                 std::fprintf(stderr,
-                             "[qwen4] batched attn_output failed: "
-                             "%s\n",
+                             "[qwen4] batched FFN mixer failed: %s\n",
                              gerr.c_str());
                 return false;
+            }
+            return true;
+        }
+        ();
+        if (!frontOk) gpuFailed = true;
+        if (gpuProf) {
+            bgMsFront += std::chrono::duration<double, std::milli>(
+                                 std::chrono::steady_clock::now() - bgT0)
+                                 .count();
+        }
+        if (gpuFailed) break;
+
+        const uint32_t E = c.expertCount;
+        const uint32_t K = c.expertUsedCount;
+        const uint32_t FF = c.expertFeedForwardLength;
+
+        const auto bgT1 = std::chrono::steady_clock::now();
+        // Device router: logits, softmax, top-k and renormalisation run on the
+        // device; only the selected ids/weights (and the logits when the route-gap
+        // diagnostic is enabled) cross to the host for the CSR build.
+        const bool routeGapDebug =
+                std::getenv("TINYCODER_QWEN4_ROUTE_GAP") != nullptr;
+        bool routeGpu = false;
+        if (devFront && mixDevPtr != nullptr && w.ffnGateInpMoe.type == 0u &&
+            w.ffnGateInpMoe.rows == E && w.ffnGateInpMoe.cols == H &&
+            E <= 256u) {
+            std::string rerr;
+            routeGpu = gpu::qwen4MoeRouter(
+                    nTok, H, E, K, mixDevPtr,
+                    reinterpret_cast<const float *>(
+                            w.ffnGateInpMoe.data.data()),
+                    tokExpert.data(), tokWeight.data(),
+                    routeGapDebug ? routerLogitsAll.data() : nullptr, rerr);
+            if (!routeGpu) {
+                static bool reportedRouter = false;
+                if (!reportedRouter) {
+                    reportedRouter = true;
+                    std::fprintf(stderr,
+                                 "[qwen4] GPU router unavailable, using CPU "
+                                 "route: %s\n",
+                                 rerr.c_str());
+                }
             }
         }
-
-        if (devFront) {
-            if (!qwen4GpuModel()->qwen4FrontCombine(
-                        nTok, hc, H,
-                        blockOnDevice ? nullptr : blockOutAll.data(),
-                        gerr)) {
-                std::fprintf(stderr,
-                             "[qwen4] device front combine failed: "
-                             "%s\n",
+        if (!routeGpu) {
+            // Router logits for the whole prompt in one call; the
+            // softmax / top-k / renormalise below is the token-major code
+            // on the same per-token row.
+            if (!bmmDev(w.ffnGateInpMoe, mixAll.data(), mixDevPtr,
+                        routerLogitsAll.data(), nTok, gerr)) {
+                std::fprintf(stderr, "[qwen4] batched router failed: %s\n",
                              gerr.c_str());
-                return false;
+                gpuFailed = true;
+                break;
             }
-        } else {
             ThreadPool::current().parallelFor(
-                    0, nTok, [&](uint32_t ti) {
-                        hcCombineInto(resAll.data() + ti * hcDim,
-                                      blockOutAll.data() + ti * H,
-                                      injectAll.data() + ti * hc);
+                    0, static_cast<uint32_t>(N), [&](uint32_t ti) {
+                        thread_local std::vector<float> probs;
+                        thread_local std::vector<
+                                std::pair<float, uint32_t>>
+                                scored;
+                        if (probs.size() < E) {
+                            probs.resize(E);
+                            scored.resize(E);
+                        }
+                        const float *routerRow =
+                                routerLogitsAll.data() +
+                                static_cast<size_t>(ti) * E;
+                        float mx = -std::numeric_limits<float>::infinity();
+                        for (uint32_t e = 0; e < E; ++e)
+                            mx = std::max(mx, routerRow[e]);
+                        double sum = 0.0;
+                        for (uint32_t e = 0; e < E; ++e) {
+                            probs[e] = std::exp(routerRow[e] - mx);
+                            sum += probs[e];
+                        }
+                        const float invSum =
+                                static_cast<float>(1.0 / sum);
+                        for (uint32_t e = 0; e < E; ++e)
+                            probs[e] *= invSum;
+                        for (uint32_t e = 0; e < E; ++e)
+                            scored[e] = {probs[e], e};
+                        std::partial_sort(scored.begin(),
+                                          scored.begin() + K, scored.end(),
+                                          [](const auto &a, const auto &b) {
+                                              return a.first > b.first;
+                                          });
+                        double wsum = 0.0;
+                        for (uint32_t r = 0; r < K; ++r)
+                            wsum += scored[r].first;
+                        const float invW = static_cast<float>(
+                                1.0 / std::max(wsum, 6.103515625e-05));
+                        for (uint32_t r = 0; r < K; ++r) {
+                            tokExpert[ti * K + r] = scored[r].second;
+                            tokWeight[ti * K + r] =
+                                    scored[r].first * invW;
+                        }
                     });
         }
-        if (!hcMixBatch(w.qwen4HcFfnNorm, w.qwen4HcFfnDown,
-                        w.qwen4HcFfnUp, gerr, false)) {
-            std::fprintf(stderr,
-                         "[qwen4] batched FFN mixer failed: %s\n",
-                         gerr.c_str());
-            return false;
-        }
-        return true;
-    }();
-    if (!frontOk) gpuFailed = true;
-    if (gpuProf) {
-        bgMsFront += std::chrono::duration<double, std::milli>(
-                             std::chrono::steady_clock::now() - bgT0)
-                             .count();
-    }
-    if (gpuFailed) break;
+        std::fill(moeAccAll.begin(), moeAccAll.end(), 0.0f);
 
-    const uint32_t E = c.expertCount;
-    const uint32_t K = c.expertUsedCount;
-    const uint32_t FF = c.expertFeedForwardLength;
-
-    const auto bgT1 = std::chrono::steady_clock::now();
-    // Device router: logits, softmax, top-k and renormalisation run on the
-    // device; only the selected ids/weights (and the logits when the route-gap
-    // diagnostic is enabled) cross to the host for the CSR build.
-    const bool routeGapDebug =
-            std::getenv("TINYCODER_QWEN4_ROUTE_GAP") != nullptr;
-    bool routeGpu = false;
-    if (devFront && mixDevPtr != nullptr && w.ffnGateInpMoe.type == 0u &&
-        w.ffnGateInpMoe.rows == E && w.ffnGateInpMoe.cols == H &&
-        E <= 256u) {
-        std::string rerr;
-        routeGpu = gpu::qwen4MoeRouter(
-                nTok, H, E, K, mixDevPtr,
-                reinterpret_cast<const float *>(
-                        w.ffnGateInpMoe.data.data()),
-                tokExpert.data(), tokWeight.data(),
-                routeGapDebug ? routerLogitsAll.data() : nullptr, rerr);
-        if (!routeGpu) {
-            static bool reportedRouter = false;
-            if (!reportedRouter) {
-                reportedRouter = true;
-                std::fprintf(stderr,
-                             "[qwen4] GPU router unavailable, using CPU "
-                             "route: %s\n",
-                             rerr.c_str());
-            }
-        }
-    }
-    if (!routeGpu) {
-        // Router logits for the whole prompt in one call; the
-        // softmax / top-k / renormalise below is the token-major code
-        // on the same per-token row.
-        if (!bmmDev(w.ffnGateInpMoe, mixAll.data(), mixDevPtr,
-                    routerLogitsAll.data(), nTok, gerr)) {
-            std::fprintf(stderr, "[qwen4] batched router failed: %s\n",
-                         gerr.c_str());
-            gpuFailed = true;
-            break;
-        }
-        ThreadPool::current().parallelFor(
-                0, static_cast<uint32_t>(N), [&](uint32_t ti) {
-                    thread_local std::vector<float> probs;
-                    thread_local std::vector<
-                            std::pair<float, uint32_t>>
-                            scored;
-                    if (probs.size() < E) {
-                        probs.resize(E);
-                        scored.resize(E);
-                    }
-                    const float *routerRow =
-                            routerLogitsAll.data() +
-                            static_cast<size_t>(ti) * E;
-                    float mx = -std::numeric_limits<float>::infinity();
-                    for (uint32_t e = 0; e < E; ++e)
-                        mx = std::max(mx, routerRow[e]);
-                    double sum = 0.0;
-                    for (uint32_t e = 0; e < E; ++e) {
-                        probs[e] = std::exp(routerRow[e] - mx);
-                        sum += probs[e];
-                    }
-                    const float invSum =
-                            static_cast<float>(1.0 / sum);
-                    for (uint32_t e = 0; e < E; ++e)
-                        probs[e] *= invSum;
-                    for (uint32_t e = 0; e < E; ++e)
-                        scored[e] = {probs[e], e};
-                    std::partial_sort(scored.begin(),
-                                      scored.begin() + K, scored.end(),
-                                      [](const auto &a, const auto &b) {
-                                          return a.first > b.first;
-                                      });
-                    double wsum = 0.0;
-                    for (uint32_t r = 0; r < K; ++r)
-                        wsum += scored[r].first;
-                    const float invW = static_cast<float>(
-                            1.0 / std::max(wsum, 6.103515625e-05));
-                    for (uint32_t r = 0; r < K; ++r) {
-                        tokExpert[ti * K + r] = scored[r].second;
-                        tokWeight[ti * K + r] =
-                                scored[r].first * invW;
-                    }
-                });
-    }
-    std::fill(moeAccAll.begin(), moeAccAll.end(), 0.0f);
-
-    // CSR: expert -> the (token, rank) items routed to it.
-    std::vector<uint32_t> start(E + 1, 0);
-    for (size_t ti = 0; ti < N; ++ti) {
-        for (uint32_t r = 0; r < K; ++r) ++start[tokExpert[ti * K + r] + 1];
-    }
-    for (uint32_t e = 0; e < E; ++e) start[e + 1] += start[e];
-    std::vector<uint32_t> cursor(start.begin(), start.end());
-    std::vector<std::pair<uint32_t, uint32_t>> items(N * K);
-    for (size_t ti = 0; ti < N; ++ti) {
-        for (uint32_t r = 0; r < K; ++r) {
-            const uint32_t e = tokExpert[ti * K + r];
-            items[cursor[e]++] = {static_cast<uint32_t>(ti), r};
-        }
-    }
-    if (gpuProf) {
-        bgMsRoute += std::chrono::duration<double, std::milli>(
-                             std::chrono::steady_clock::now() - bgT1)
-                             .count();
-    }
-    if (std::getenv("TINYCODER_QWEN4_ROUTE_HASH") != nullptr) {
-        uint64_t h = 1469598103934665603ull;
-        for (size_t i = 0; i < tokExpert.size(); ++i) {
-            h ^= tokExpert[i];
-            h *= 1099511628211ull;
-        }
-        std::fprintf(stderr, "[qwen4] route hash layer=%u h=%016llx\n",
-                     static_cast<unsigned>(layer),
-                     static_cast<unsigned long long>(h));
-    }
-    if (std::getenv("TINYCODER_QWEN4_ROUTE_GAP") != nullptr) {
-        // How close was the K-th/K+1-th router decision anywhere in
-        // the prompt: a tiny gap at a layer that then diverges between
-        // two arms says the divergence is a near-tie flip, not a
-        // wrong expert.
-        double minGap = 1e30;
-        uint32_t minTok = 0;
+        // CSR: expert -> the (token, rank) items routed to it.
+        std::vector<uint32_t> start(E + 1, 0);
         for (size_t ti = 0; ti < N; ++ti) {
-            const float *row =
-                    routerLogitsAll.data() + ti * static_cast<size_t>(E);
-            float mx = -std::numeric_limits<float>::infinity();
-            for (uint32_t e = 0; e < E; ++e)
-                mx = std::max(mx, row[e]);
-            double sum = 0.0;
-            std::vector<float> p(static_cast<size_t>(E));
-            for (uint32_t e = 0; e < E; ++e) {
-                p[e] = std::exp(row[e] - mx);
-                sum += p[e];
-            }
-            for (uint32_t e = 0; e < E; ++e)
-                p[e] = static_cast<float>(p[e] / sum);
-            // K-th and (K+1)-th via partial sort (K is small).
-            std::partial_sort(p.begin(),
-                              p.begin() + static_cast<long>(K + 1),
-                              p.end(), std::greater<float>());
-            const double gap = static_cast<double>(p[K - 1]) -
-                               static_cast<double>(p[K]);
-            if (gap < minGap) {
-                minGap = gap;
-                minTok = static_cast<uint32_t>(ti);
+            for (uint32_t r = 0; r < K; ++r) ++start[tokExpert[ti * K + r] + 1];
+        }
+        for (uint32_t e = 0; e < E; ++e) start[e + 1] += start[e];
+        std::vector<uint32_t> cursor(start.begin(), start.end());
+        std::vector<std::pair<uint32_t, uint32_t>> items(N * K);
+        for (size_t ti = 0; ti < N; ++ti) {
+            for (uint32_t r = 0; r < K; ++r) {
+                const uint32_t e = tokExpert[ti * K + r];
+                items[cursor[e]++] = {static_cast<uint32_t>(ti), r};
             }
         }
-        std::fprintf(stderr,
-                     "[qwen4] route gap layer=%u min=%.3e tok=%u\n",
-                     static_cast<unsigned>(layer), minGap, minTok);
-    }
-
-    const uint32_t gbs = ggmlBlockSize(w.ffnGateExps.type);
-    const uint64_t gbpr =
-            (static_cast<uint64_t>(w.ffnGateExps.cols) + gbs - 1) / gbs;
-    const uint32_t gateRowBytes =
-            static_cast<uint32_t>(gbpr * ggmlTypeSize(w.ffnGateExps.type));
-    const uint32_t dbs = ggmlBlockSize(w.ffnDownExpsMoe.type);
-    const uint64_t dbpr =
-            (static_cast<uint64_t>(w.ffnDownExpsMoe.cols) + dbs - 1) / dbs;
-    const uint32_t downRowBytes =
-            static_cast<uint32_t>(dbpr * ggmlTypeSize(w.ffnDownExpsMoe.type));
-    const uint32_t ubs = ggmlBlockSize(w.ffnUpExps.type);
-    const uint64_t ubpr =
-            (static_cast<uint64_t>(w.ffnUpExps.cols) + ubs - 1) / ubs;
-    const uint32_t upRowBytes =
-            static_cast<uint32_t>(ubpr * ggmlTypeSize(w.ffnUpExps.type));
-    // Fused device expert path needs gate/up to be the same quant
-    // layout (concatenated as one [gate|up] weight slice) and the
-    // expert shapes to be the layer's [FF x H] / [H x FF] pair.
-    const bool devExperts =
-            w.ffnGateExps.type == w.ffnUpExps.type &&
-            w.ffnGateExps.cols == w.ffnUpExps.cols &&
-            w.ffnGateExps.cols == H && w.ffnDownExpsMoe.cols == FF &&
-            gateRowBytes == upRowBytes;
-    // Expert parallel (TINYCODER_GPUS=2): the batched expert loop is
-    // split at E/2 as well, so prefill and speculative verification
-    // batches run on both cards.  Card 0 owns experts [0, E/2), card 1
-    // owns [E/2, E); the two device accumulators are summed on the
-    // host, so the shared expert and the combine below take the
-    // host-accumulator path.  The single-card path is unchanged.
-    const uint32_t epHalf = E / 2u;
-    // The batched expert path reads expert weights from the same
-    // resident device cache as the token path, so splitting a batch
-    // across both cards now uses both caches and both sets of GEMMs
-    // for every batch size.  TINYCODER_QWEN4_BATCH_SPLIT_MAX=0
-    // disables the split.
-    static const uint32_t batchSplitMax = [] {
-        const char *e =
-                std::getenv("TINYCODER_QWEN4_BATCH_SPLIT_MAX");
-        if (e == nullptr || e[0] == '\0') return 1048576u;
-        const int v = std::atoi(e);
-        return v < 0 ? 0u : static_cast<uint32_t>(v);
-    }();
-    const bool splitExperts =
-            qwen4PeerEnabled() && N <= batchSplitMax &&
-            (E % 2u) == 0u && epHalf > 0u &&
-            w.ffnGateExps.rows == E * FF &&
-            w.ffnUpExps.rows == E * FF &&
-            w.ffnDownExpsMoe.rows == E * H;
-    // Keep the MoE accumulator on device through the shared expert
-    // and the FFN hc_combine: no acc D2H, no shexp down D2H, no
-    // combine block H2D.  A split accumulator is summed on the host,
-    // so the device path is not available there.
-    deviceAccum = devFront && qw4Dump.empty() && devExperts && !splitExperts;
-
-    const auto bgT2 = std::chrono::steady_clock::now();
-    if (devExperts) {
-        if (!qwen4GpuModel()->qwen4MoeAccReset(
-                    static_cast<uint32_t>(N), H, gerr)) {
+        if (gpuProf) {
+            bgMsRoute += std::chrono::duration<double, std::milli>(
+                                 std::chrono::steady_clock::now() - bgT1)
+                                 .count();
+        }
+        if (std::getenv("TINYCODER_QWEN4_ROUTE_HASH") != nullptr) {
+            uint64_t h = 1469598103934665603ull;
+            for (size_t i = 0; i < tokExpert.size(); ++i) {
+                h ^= tokExpert[i];
+                h *= 1099511628211ull;
+            }
+            std::fprintf(stderr, "[qwen4] route hash layer=%u h=%016llx\n",
+                         static_cast<unsigned>(layer),
+                         static_cast<unsigned long long>(h));
+        }
+        if (std::getenv("TINYCODER_QWEN4_ROUTE_GAP") != nullptr) {
+            // How close was the K-th/K+1-th router decision anywhere in
+            // the prompt: a tiny gap at a layer that then diverges between
+            // two arms says the divergence is a near-tie flip, not a
+            // wrong expert.
+            double minGap = 1e30;
+            uint32_t minTok = 0;
+            for (size_t ti = 0; ti < N; ++ti) {
+                const float *row =
+                        routerLogitsAll.data() + ti * static_cast<size_t>(E);
+                float mx = -std::numeric_limits<float>::infinity();
+                for (uint32_t e = 0; e < E; ++e)
+                    mx = std::max(mx, row[e]);
+                double sum = 0.0;
+                std::vector<float> p(static_cast<size_t>(E));
+                for (uint32_t e = 0; e < E; ++e) {
+                    p[e] = std::exp(row[e] - mx);
+                    sum += p[e];
+                }
+                for (uint32_t e = 0; e < E; ++e)
+                    p[e] = static_cast<float>(p[e] / sum);
+                // K-th and (K+1)-th via partial sort (K is small).
+                std::partial_sort(p.begin(),
+                                  p.begin() + static_cast<long>(K + 1),
+                                  p.end(), std::greater<float>());
+                const double gap = static_cast<double>(p[K - 1]) -
+                                   static_cast<double>(p[K]);
+                if (gap < minGap) {
+                    minGap = gap;
+                    minTok = static_cast<uint32_t>(ti);
+                }
+            }
             std::fprintf(stderr,
-                         "[qwen4] batched expert acc reset failed: "
-                         "%s\n",
-                         gerr.c_str());
-            gpuFailed = true;
+                         "[qwen4] route gap layer=%u min=%.3e tok=%u\n",
+                         static_cast<unsigned>(layer), minGap, minTok);
         }
-        std::vector<uint32_t> expertTok(N, 0);
-        std::vector<float> expertWgt(N, 0.0f);
-        const float *devMix =
-                devFront ? qwen4GpuModel()->qwen4HcMixDevPtr()
-                         : nullptr;
-        if (splitExperts) {
-            // Card 1's half of the batched expert loop: experts
-            // [epHalf, E), ids rebased by -epHalf and the three weight
-            // pointers moved to the same row base the token-major split
-            // uses.  With the device front on, the peer receives the
-            // activation from card 0's hc_mix buffer with a peer copy
-            // (cudaMemcpyPeerAsync, so NVLink carries it) and gathers
-            // its rows on device; with the host front both cards read
-            // mixAll.
-            bool hasHi = false;
-            for (uint32_t e = epHalf; e < E; ++e) {
-                if (start[e] != start[e + 1]) {
-                    hasHi = true;
-                    break;
-                }
+
+        const uint32_t gbs = ggmlBlockSize(w.ffnGateExps.type);
+        const uint64_t gbpr =
+                (static_cast<uint64_t>(w.ffnGateExps.cols) + gbs - 1) / gbs;
+        const uint32_t gateRowBytes =
+                static_cast<uint32_t>(gbpr * ggmlTypeSize(w.ffnGateExps.type));
+        const uint32_t dbs = ggmlBlockSize(w.ffnDownExpsMoe.type);
+        const uint64_t dbpr =
+                (static_cast<uint64_t>(w.ffnDownExpsMoe.cols) + dbs - 1) / dbs;
+        const uint32_t downRowBytes =
+                static_cast<uint32_t>(dbpr * ggmlTypeSize(w.ffnDownExpsMoe.type));
+        const uint32_t ubs = ggmlBlockSize(w.ffnUpExps.type);
+        const uint64_t ubpr =
+                (static_cast<uint64_t>(w.ffnUpExps.cols) + ubs - 1) / ubs;
+        const uint32_t upRowBytes =
+                static_cast<uint32_t>(ubpr * ggmlTypeSize(w.ffnUpExps.type));
+        // Fused device expert path needs gate/up to be the same quant
+        // layout (concatenated as one [gate|up] weight slice) and the
+        // expert shapes to be the layer's [FF x H] / [H x FF] pair.
+        const bool devExperts =
+                w.ffnGateExps.type == w.ffnUpExps.type &&
+                w.ffnGateExps.cols == w.ffnUpExps.cols &&
+                w.ffnGateExps.cols == H && w.ffnDownExpsMoe.cols == FF &&
+                gateRowBytes == upRowBytes;
+        // Expert parallel (TINYCODER_GPUS=2): the batched expert loop is
+        // split at E/2 as well, so prefill and speculative verification
+        // batches run on both cards.  Card 0 owns experts [0, E/2), card 1
+        // owns [E/2, E); the two device accumulators are summed on the
+        // host, so the shared expert and the combine below take the
+        // host-accumulator path.  The single-card path is unchanged.
+        const uint32_t epHalf = E / 2u;
+        // The batched expert path reads expert weights from the same
+        // resident device cache as the token path, so splitting a batch
+        // across both cards now uses both caches and both sets of GEMMs
+        // for every batch size.  TINYCODER_QWEN4_BATCH_SPLIT_MAX=0
+        // disables the split.
+        static const uint32_t batchSplitMax = [] {
+            const char *e =
+                    std::getenv("TINYCODER_QWEN4_BATCH_SPLIT_MAX");
+            if (e == nullptr || e[0] == '\0') return 1048576u;
+            const int v = std::atoi(e);
+            return v < 0 ? 0u : static_cast<uint32_t>(v);
+        }();
+        const bool splitExperts =
+                qwen4PeerEnabled() && N <= batchSplitMax &&
+                (E % 2u) == 0u && epHalf > 0u &&
+                w.ffnGateExps.rows == E * FF &&
+                w.ffnUpExps.rows == E * FF &&
+                w.ffnDownExpsMoe.rows == E * H;
+        // Keep the MoE accumulator on device through the shared expert
+        // and the FFN hc_combine: no acc D2H, no shexp down D2H, no
+        // combine block H2D.  A split accumulator is summed on the host,
+        // so the device path is not available there.
+        deviceAccum = devFront && qw4Dump.empty() && devExperts && !splitExperts;
+
+        const auto bgT2 = std::chrono::steady_clock::now();
+        if (devExperts) {
+            if (!qwen4GpuModel()->qwen4MoeAccReset(
+                        static_cast<uint32_t>(N), H, gerr)) {
+                std::fprintf(stderr,
+                             "[qwen4] batched expert acc reset failed: "
+                             "%s\n",
+                             gerr.c_str());
+                gpuFailed = true;
             }
-            std::vector<float> accLo(static_cast<size_t>(N) * H, 0.0f);
-            std::vector<float> accHi(static_cast<size_t>(N) * H, 0.0f);
-            std::string hiErr, loErr;
-            bool hiOk = true, loOk = true;
-            gpu::GPUModel *peer = Qwen4Peer::instance().model();
-            // The worker runs concurrently with card 0's loop, so it
-            // gets its own activation/token buffers.
-            std::vector<float> hiX(static_cast<size_t>(N) * H);
-            std::vector<uint32_t> hiTok(N, 0);
-            std::vector<float> hiWgt(N, 0.0f);
-            // Per-card CSR arrays for the grouped expert path.  The
-            // grouped kernel reads the resident full matrices and one
-            // launch covers every routed expert of the card.
-            // TINYCODER_QWEN4_GROUP: bit 0 = card 0 grouped, bit 1 =
-            // card 1 grouped (default both; 0 restores the per-expert
-            // loop, the control arm for bisects).
-            static const int q4GroupMode = [] {
-                const char *e =
-                        std::getenv("TINYCODER_QWEN4_GROUP");
-                if (e == nullptr || e[0] == '\0') return 3;
-                return std::atoi(e);
-            }();
-            const bool canGroup = devMix != nullptr;
-            std::vector<int32_t> grpTokLo, grpDstLo, grpBoundsLo;
-            std::vector<int32_t> grpTokHi, grpDstHi, grpBoundsHi;
-            uint32_t grpTotalLo = 0, grpMaxLo = 0;
-            uint32_t grpTotalHi = 0, grpMaxHi = 0;
-            constexpr uint32_t kGroupMinRows = 8u;
-            auto buildCard = [&](uint32_t first, uint32_t nExp,
-                                 std::vector<int32_t> &tok,
-                                 std::vector<int32_t> &dst,
-                                 std::vector<int32_t> &bounds,
-                                 uint32_t &mTotal,
-                                 uint32_t &maxRows) {
-                bounds.assign(nExp + 1u, 0);
-                maxRows = 0;
-                for (uint32_t e = 0; e < nExp; ++e) {
-                    const uint32_t c = start[first + e + 1] -
-                                       start[first + e];
-                    // Below the int8 floor the per-expert path uses
-                    // the exact kQGemmKxQ8K kernel; keep those groups
-                    // on it so the grouped int8 result agrees with the
-                    // single-card reference numerically.
-                    const uint32_t use = c >= kGroupMinRows ? c : 0u;
-                    bounds[e + 1] = bounds[e] +
-                                    static_cast<int32_t>(use);
-                    if (use > maxRows) maxRows = use;
-                }
-                mTotal = static_cast<uint32_t>(bounds[nExp]);
-                tok.resize(mTotal);
-                dst.resize(mTotal);
-                uint32_t out = 0;
-                for (uint32_t e = 0; e < nExp; ++e) {
-                    const uint32_t b = start[first + e];
-                    const uint32_t en = start[first + e + 1];
-                    if (en - b < kGroupMinRows) continue;
-                    for (uint32_t i = b; i < en; ++i) {
-                        const uint32_t ti = items[i].first;
-                        const uint32_t r = items[i].second;
-                        tok[out] = static_cast<int32_t>(ti);
-                        dst[out] = static_cast<int32_t>(ti * K + r);
-                        ++out;
+            std::vector<uint32_t> expertTok(N, 0);
+            std::vector<float> expertWgt(N, 0.0f);
+            const float *devMix =
+                    devFront ? qwen4GpuModel()->qwen4HcMixDevPtr()
+                             : nullptr;
+            if (splitExperts) {
+                // Card 1's half of the batched expert loop: experts
+                // [epHalf, E), ids rebased by -epHalf and the three weight
+                // pointers moved to the same row base the token-major split
+                // uses.  With the device front on, the peer receives the
+                // activation from card 0's hc_mix buffer with a peer copy
+                // (cudaMemcpyPeerAsync, so NVLink carries it) and gathers
+                // its rows on device; with the host front both cards read
+                // mixAll.
+                bool hasHi = false;
+                for (uint32_t e = epHalf; e < E; ++e) {
+                    if (start[e] != start[e + 1]) {
+                        hasHi = true;
+                        break;
                     }
                 }
-            };
-            if (canGroup) {
-                buildCard(0, epHalf, grpTokLo, grpDstLo, grpBoundsLo,
-                          grpTotalLo, grpMaxLo);
-                buildCard(epHalf, E - epHalf, grpTokHi, grpDstHi,
-                          grpBoundsHi, grpTotalHi, grpMaxHi);
-            }
-            const uint8_t *gateBase = w.ffnGateExps.data.data();
-            const uint8_t *upBase = w.ffnUpExps.data.data();
-            const uint8_t *downBase = w.ffnDownExpsMoe.data.data();
-            const uint64_t gateOff =
-                    static_cast<uint64_t>(epHalf) * FF * gateRowBytes;
-            const uint64_t upOff =
-                    static_cast<uint64_t>(epHalf) * FF * upRowBytes;
-            const uint64_t downOff =
-                    static_cast<uint64_t>(epHalf) * H * downRowBytes;
-            // Order the peer's copy after card 0's hc_mix kernel.
-            const float *mixDevSrc = devMix;
-            const uint64_t mixBytes =
-                    static_cast<uint64_t>(N) * H * sizeof(float);
-            cudaEvent_t mixEv = nullptr;
-            if (mixDevSrc != nullptr) {
-                static thread_local cudaEvent_t ev = nullptr;
-                if (ev == nullptr) {
-                    if (cudaEventCreateWithFlags(
-                                &ev, cudaEventDisableTiming) !=
-                        cudaSuccess) {
-                        ev = nullptr;
-                        hiOk = false;
-                        hiErr = "batch split: mix event create failed";
+                std::vector<float> accLo(static_cast<size_t>(N) * H, 0.0f);
+                std::vector<float> accHi(static_cast<size_t>(N) * H, 0.0f);
+                std::string hiErr, loErr;
+                bool hiOk = true, loOk = true;
+                gpu::GPUModel *peer = Qwen4Peer::instance().model();
+                // The worker runs concurrently with card 0's loop, so it
+                // gets its own activation/token buffers.
+                std::vector<float> hiX(static_cast<size_t>(N) * H);
+                std::vector<uint32_t> hiTok(N, 0);
+                std::vector<float> hiWgt(N, 0.0f);
+                // Per-card CSR arrays for the grouped expert path.  The
+                // grouped kernel reads the resident full matrices and one
+                // launch covers every routed expert of the card.
+                // TINYCODER_QWEN4_GROUP: bit 0 = card 0 grouped, bit 1 =
+                // card 1 grouped (default both; 0 restores the per-expert
+                // loop, the control arm for bisects).
+                static const int q4GroupMode = [] {
+                    const char *e =
+                            std::getenv("TINYCODER_QWEN4_GROUP");
+                    if (e == nullptr || e[0] == '\0') return 3;
+                    return std::atoi(e);
+                }();
+                const bool canGroup = devMix != nullptr;
+                std::vector<int32_t> grpTokLo, grpDstLo, grpBoundsLo;
+                std::vector<int32_t> grpTokHi, grpDstHi, grpBoundsHi;
+                uint32_t grpTotalLo = 0, grpMaxLo = 0;
+                uint32_t grpTotalHi = 0, grpMaxHi = 0;
+                constexpr uint32_t kGroupMinRows = 8u;
+                auto buildCard = [&](uint32_t first, uint32_t nExp,
+                                     std::vector<int32_t> &tok,
+                                     std::vector<int32_t> &dst,
+                                     std::vector<int32_t> &bounds,
+                                     uint32_t &mTotal,
+                                     uint32_t &maxRows) {
+                    bounds.assign(nExp + 1u, 0);
+                    maxRows = 0;
+                    for (uint32_t e = 0; e < nExp; ++e) {
+                        const uint32_t c = start[first + e + 1] -
+                                           start[first + e];
+                        // Below the int8 floor the per-expert path uses
+                        // the exact kQGemmKxQ8K kernel; keep those groups
+                        // on it so the grouped int8 result agrees with the
+                        // single-card reference numerically.
+                        const uint32_t use = c >= kGroupMinRows ? c : 0u;
+                        bounds[e + 1] = bounds[e] +
+                                        static_cast<int32_t>(use);
+                        if (use > maxRows) maxRows = use;
+                    }
+                    mTotal = static_cast<uint32_t>(bounds[nExp]);
+                    tok.resize(mTotal);
+                    dst.resize(mTotal);
+                    uint32_t out = 0;
+                    for (uint32_t e = 0; e < nExp; ++e) {
+                        const uint32_t b = start[first + e];
+                        const uint32_t en = start[first + e + 1];
+                        if (en - b < kGroupMinRows) continue;
+                        for (uint32_t i = b; i < en; ++i) {
+                            const uint32_t ti = items[i].first;
+                            const uint32_t r = items[i].second;
+                            tok[out] = static_cast<int32_t>(ti);
+                            dst[out] = static_cast<int32_t>(ti * K + r);
+                            ++out;
+                        }
+                    }
+                };
+                if (canGroup) {
+                    buildCard(0, epHalf, grpTokLo, grpDstLo, grpBoundsLo,
+                              grpTotalLo, grpMaxLo);
+                    buildCard(epHalf, E - epHalf, grpTokHi, grpDstHi,
+                              grpBoundsHi, grpTotalHi, grpMaxHi);
+                }
+                const uint8_t *gateBase = w.ffnGateExps.data.data();
+                const uint8_t *upBase = w.ffnUpExps.data.data();
+                const uint8_t *downBase = w.ffnDownExpsMoe.data.data();
+                const uint64_t gateOff =
+                        static_cast<uint64_t>(epHalf) * FF * gateRowBytes;
+                const uint64_t upOff =
+                        static_cast<uint64_t>(epHalf) * FF * upRowBytes;
+                const uint64_t downOff =
+                        static_cast<uint64_t>(epHalf) * H * downRowBytes;
+                // Order the peer's copy after card 0's hc_mix kernel.
+                const float *mixDevSrc = devMix;
+                const uint64_t mixBytes =
+                        static_cast<uint64_t>(N) * H * sizeof(float);
+                cudaEvent_t mixEv = nullptr;
+                if (mixDevSrc != nullptr) {
+                    static thread_local cudaEvent_t ev = nullptr;
+                    if (ev == nullptr) {
+                        if (cudaEventCreateWithFlags(
+                                    &ev, cudaEventDisableTiming) !=
+                            cudaSuccess) {
+                            ev = nullptr;
+                            hiOk = false;
+                            hiErr = "batch split: mix event create failed";
+                        }
+                    }
+                    if (ev != nullptr) {
+                        mixEv = ev;
+                        if (cudaEventRecord(mixEv, gpu::currentStream()) !=
+                            cudaSuccess) {
+                            hiOk = false;
+                            hiErr = "batch split: mix event record failed";
+                        }
                     }
                 }
-                if (ev != nullptr) {
-                    mixEv = ev;
-                    if (cudaEventRecord(mixEv, gpu::currentStream()) !=
-                        cudaSuccess) {
-                        hiOk = false;
-                        hiErr = "batch split: mix event record failed";
-                    }
-                }
-            }
-            static const bool epTiming =
-                    std::getenv("TINYCODER_QWEN4_EP_TIMING") != nullptr;
-            const auto tbPost = std::chrono::steady_clock::now();
-            bool hiPosted = false;
-            if (hasHi && hiOk) {
-                hiPosted = true;
-                Qwen4Peer::instance().post([&] {
-                    if (!peer->qwen4MoeAccReset(
-                                static_cast<uint32_t>(N), H, hiErr)) {
-                        hiOk = false;
-                        return;
-                    }
-                    float *mixDevDst = nullptr;
-                    if (mixDevSrc != nullptr) {
-                        static thread_local float *mixBuf = nullptr;
-                        static thread_local uint64_t mixBufBytes = 0;
-                        if (mixBufBytes < mixBytes) {
-                            if (mixBuf) cudaFree(mixBuf);
-                            mixBuf = nullptr;
-                            mixBufBytes = 0;
-                            if (cudaMalloc(&mixBuf, mixBytes) !=
-                                cudaSuccess) {
+                static const bool epTiming =
+                        std::getenv("TINYCODER_QWEN4_EP_TIMING") != nullptr;
+                const auto tbPost = std::chrono::steady_clock::now();
+                bool hiPosted = false;
+                if (hasHi && hiOk) {
+                    hiPosted = true;
+                    Qwen4Peer::instance().post([&] {
+                        if (!peer->qwen4MoeAccReset(
+                                    static_cast<uint32_t>(N), H, hiErr)) {
+                            hiOk = false;
+                            return;
+                        }
+                        float *mixDevDst = nullptr;
+                        if (mixDevSrc != nullptr) {
+                            static thread_local float *mixBuf = nullptr;
+                            static thread_local uint64_t mixBufBytes = 0;
+                            if (mixBufBytes < mixBytes) {
+                                if (mixBuf) cudaFree(mixBuf);
+                                mixBuf = nullptr;
+                                mixBufBytes = 0;
+                                if (cudaMalloc(&mixBuf, mixBytes) !=
+                                    cudaSuccess) {
+                                    hiOk = false;
+                                    return;
+                                }
+                                mixBufBytes = mixBytes;
+                            }
+                            if (cudaStreamWaitEvent(gpu::currentStream(), mixEv, 0) !=
+                                        cudaSuccess ||
+                                cudaMemcpyPeerAsync(mixBuf, 1, mixDevSrc, 0,
+                                                    mixBytes, gpu::currentStream()) !=
+                                        cudaSuccess) {
                                 hiOk = false;
                                 return;
                             }
-                            mixBufBytes = mixBytes;
+                            mixDevDst = mixBuf;
                         }
-                        if (cudaStreamWaitEvent(gpu::currentStream(), mixEv, 0) !=
-                                    cudaSuccess ||
-                            cudaMemcpyPeerAsync(mixBuf, 1, mixDevSrc, 0,
-                                                mixBytes, gpu::currentStream()) !=
-                                    cudaSuccess) {
-                            hiOk = false;
-                            return;
-                        }
-                        mixDevDst = mixBuf;
-                    }
-                    bool hiGroupLarge = false;
-                    if (canGroup && (q4GroupMode & 2) &&
-                        grpTotalHi > 0) {
-                        const int gs = peer->qwen4MoeGrouped(
-                                w.ffnGateExps.type,
-                                gateBase + gateOff, gateRowBytes,
-                                w.ffnUpExps.type, upBase + upOff,
-                                upRowBytes, w.ffnDownExpsMoe.type,
-                                downBase + downOff, downRowBytes,
-                                E - epHalf, FF, H,
-                                grpTokHi.data(), grpDstHi.data(),
-                                grpBoundsHi.data(), tokWeight.data(),
-                                grpTotalHi, grpMaxHi,
-                                static_cast<uint32_t>(N), K,
-                                mixDevDst, hiErr);
-                        if (gs == 0) {
-                            hiGroupLarge = true;
-                        } else if (gs < 0) {
-                            hiOk = false;
-                            return;
-                        }
-                    }
-                    for (uint32_t e = epHalf; e < E; ++e) {
-                        const uint32_t b = start[e], en = start[e + 1];
-                        const uint32_t m = en - b;
-                        if (m == 0) continue;
-                        if (hiGroupLarge && m >= kGroupMinRows) {
-                            continue;
-                        }
-                        for (uint32_t i = 0; i < m; ++i) {
-                            const uint32_t ti = items[b + i].first;
-                            const uint32_t r = items[b + i].second;
-                            hiTok[i] = ti;
-                            hiWgt[i] = tokWeight[ti * K + r];
-                            if (mixDevDst == nullptr) {
-                                std::memcpy(
-                                        hiX.data() +
-                                                static_cast<size_t>(i) * H,
-                                        mixAll.data() +
-                                                static_cast<size_t>(ti) * H,
-                                        H * sizeof(float));
+                        bool hiGroupLarge = false;
+                        if (canGroup && (q4GroupMode & 2) &&
+                            grpTotalHi > 0) {
+                            const int gs = peer->qwen4MoeGrouped(
+                                    w.ffnGateExps.type,
+                                    gateBase + gateOff, gateRowBytes,
+                                    w.ffnUpExps.type, upBase + upOff,
+                                    upRowBytes, w.ffnDownExpsMoe.type,
+                                    downBase + downOff, downRowBytes,
+                                    E - epHalf, FF, H,
+                                    grpTokHi.data(), grpDstHi.data(),
+                                    grpBoundsHi.data(), tokWeight.data(),
+                                    grpTotalHi, grpMaxHi,
+                                    static_cast<uint32_t>(N), K,
+                                    mixDevDst, hiErr);
+                            if (gs == 0) {
+                                hiGroupLarge = true;
+                            } else if (gs < 0) {
+                                hiOk = false;
+                                return;
                             }
                         }
-                        if (!peer->qwen4MoeExpert(
-                                    w.ffnGateExps.type,
-                                    gateBase + gateOff, upBase + upOff,
-                                    gateRowBytes, w.ffnGateExps.cols,
-                                    e - epHalf, FF,
-                                    w.ffnDownExpsMoe.type,
-                                    downBase + downOff, downRowBytes,
-                                    w.ffnDownExpsMoe.cols, H, m,
-                                    mixDevDst != nullptr ? nullptr
-                                                         : hiX.data(),
-                                    mixDevDst, hiTok.data(),
-                                    hiWgt.data(), (E - epHalf) * FF,
-                                    (E - epHalf) * FF,
-                                    (E - epHalf) * H, true, hiErr)) {
-                            hiOk = false;
-                            break;
-                        }
-                    }
-                    if (hiOk &&
-                        !peer->qwen4MoeAccDownload(
-                                accHi.data(), static_cast<uint32_t>(N),
-                                H, hiErr)) {
-                        hiOk = false;
-                    }
-                });
-            }
-            // Card 0's half runs while the peer works.
-            const auto tbLo0 = std::chrono::steady_clock::now();
-            bool loGroupLarge = false;
-            if (canGroup && (q4GroupMode & 1) && grpTotalLo > 0) {
-                const int gs = qwen4GpuModel()->qwen4MoeGrouped(
-                        w.ffnGateExps.type, gateBase, gateRowBytes,
-                        w.ffnUpExps.type, upBase, upRowBytes,
-                        w.ffnDownExpsMoe.type, downBase, downRowBytes,
-                        epHalf, FF, H, grpTokLo.data(),
-                        grpDstLo.data(), grpBoundsLo.data(),
-                        tokWeight.data(), grpTotalLo, grpMaxLo,
-                        static_cast<uint32_t>(N), K, devMix, loErr);
-                if (gs == 0) {
-                    loGroupLarge = true;
-                } else if (gs < 0) {
-                    loOk = false;
-                }
-            }
-            for (uint32_t e = 0; e < epHalf && loOk; ++e) {
-                const uint32_t b = start[e], en = start[e + 1];
-                const uint32_t m = en - b;
-                if (m == 0) continue;
-                if (loGroupLarge && m >= kGroupMinRows) {
-                    continue;
-                }
-                for (uint32_t i = 0; i < m; ++i) {
-                    const uint32_t ti = items[b + i].first;
-                    const uint32_t r = items[b + i].second;
-                    expertTok[i] = ti;
-                    expertWgt[i] = tokWeight[ti * K + r];
-                    if (devMix == nullptr) {
-                        std::memcpy(
-                                groupX.data() +
-                                        static_cast<size_t>(i) * H,
-                                mixAll.data() +
-                                        static_cast<size_t>(ti) * H,
-                                H * sizeof(float));
-                    }
-                }
-                if (!qwen4GpuModel()->qwen4MoeExpert(
-                            w.ffnGateExps.type,
-                            w.ffnGateExps.data.data(),
-                            w.ffnUpExps.data.data(), gateRowBytes,
-                            w.ffnGateExps.cols, e, FF,
-                            w.ffnDownExpsMoe.type,
-                            w.ffnDownExpsMoe.data.data(), downRowBytes,
-                            w.ffnDownExpsMoe.cols, H, m,
-                            devMix != nullptr ? nullptr : groupX.data(),
-                            devMix, expertTok.data(), expertWgt.data(),
-                            epHalf * FF, epHalf * FF, epHalf * H, true,
-                            loErr)) {
-                    loOk = false;
-                    break;
-                }
-                if (gpuProf) bgGemmCalls += 3;
-            }
-            const auto tbLo1 = std::chrono::steady_clock::now();
-            if (loOk && !qwen4GpuModel()->qwen4MoeAccDownload(
-                                accLo.data(), static_cast<uint32_t>(N), H,
-                                loErr)) {
-                loOk = false;
-            }
-            const auto tbDl0 = std::chrono::steady_clock::now();
-            if (hiPosted) {
-                try {
-                    Qwen4Peer::instance().join();
-                } catch (const std::exception &ex) {
-                    hiOk = false;
-                    hiErr = std::string("card 1 threw: ") + ex.what();
-                } catch (...) {
-                    hiOk = false;
-                    hiErr = "card 1 threw a non-standard exception";
-                }
-            }
-            const auto tbJoin = std::chrono::steady_clock::now();
-            if (epTiming) {
-                static int shown = 0;
-                if (++shown <= 4) {
-                    const auto ms = [](const auto &a, const auto &b) {
-                        return std::chrono::duration<double, std::milli>(
-                                       b - a)
-                                .count();
-                    };
-                    std::fprintf(stderr,
-                                 "[qwen4] ep: batch timing layer=%u "
-                                 "lo=%.3f dl=%.3f join_wait=%.3f "
-                                 "total=%.3f ms\n",
-                                 static_cast<unsigned>(layer),
-                                 ms(tbLo0, tbLo1), ms(tbLo1, tbDl0),
-                                 ms(tbDl0, tbJoin),
-                                 ms(tbPost, tbJoin));
-                }
-            }
-            if (!loOk || !hiOk) {
-                std::fprintf(stderr,
-                             "[qwen4] batched expert split failed: %s\n",
-                             (!loOk ? loErr : hiErr).c_str());
-                gpuFailed = true;
-            } else {
-                for (size_t i = 0;
-                     i < static_cast<size_t>(N) * H; ++i) {
-                    moeAccAll[i] = accLo[i] + accHi[i];
-                }
-                static bool reported = false;
-                if (!reported) {
-                    reported = true;
-                    std::fprintf(stderr,
-                                 "[qwen4] ep: batch split active on "
-                                 "2 devices\n");
-                }
-                // Debug check (TINYCODER_QWEN4_EP_CHECK=1): the split
-                // sum must equal the single-card loop over the full
-                // matrices with the original ids.  Once per process.
-                static const bool epCheck =
-                        std::getenv("TINYCODER_QWEN4_EP_CHECK") != nullptr;
-                if (epCheck && (layer % 8u) == 0u) {
-                    {
-                        std::vector<float> accRef(
-                                static_cast<size_t>(N) * H, 0.0f);
-                        std::vector<uint32_t> refTok(N, 0);
-                        std::vector<float> refWgt(N, 0.0f);
-                        std::string refErr;
-                        bool refOk = qwen4GpuModel()->qwen4MoeAccReset(
-                                static_cast<uint32_t>(N), H, refErr);
-                        for (uint32_t e = 0; e < E && refOk; ++e) {
-                            const uint32_t b = start[e],
-                                           en = start[e + 1];
+                        for (uint32_t e = epHalf; e < E; ++e) {
+                            const uint32_t b = start[e], en = start[e + 1];
                             const uint32_t m = en - b;
                             if (m == 0) continue;
+                            if (hiGroupLarge && m >= kGroupMinRows) {
+                                continue;
+                            }
                             for (uint32_t i = 0; i < m; ++i) {
-                                const uint32_t ti =
-                                        items[b + i].first;
-                                const uint32_t r =
-                                        items[b + i].second;
-                                refTok[i] = ti;
-                                refWgt[i] = tokWeight[ti * K + r];
-                                if (devMix == nullptr) {
+                                const uint32_t ti = items[b + i].first;
+                                const uint32_t r = items[b + i].second;
+                                hiTok[i] = ti;
+                                hiWgt[i] = tokWeight[ti * K + r];
+                                if (mixDevDst == nullptr) {
                                     std::memcpy(
-                                            groupX.data() +
-                                                    static_cast<size_t>(i) *
-                                                            H,
+                                            hiX.data() +
+                                                    static_cast<size_t>(i) * H,
                                             mixAll.data() +
-                                                    static_cast<size_t>(ti) *
-                                                            H,
+                                                    static_cast<size_t>(ti) * H,
                                             H * sizeof(float));
                                 }
                             }
-                            if (!qwen4GpuModel()->qwen4MoeExpert(
+                            if (!peer->qwen4MoeExpert(
                                         w.ffnGateExps.type,
-                                        w.ffnGateExps.data.data(),
-                                        w.ffnUpExps.data.data(),
-                                        gateRowBytes,
-                                        w.ffnGateExps.cols, e, FF,
+                                        gateBase + gateOff, upBase + upOff,
+                                        gateRowBytes, w.ffnGateExps.cols,
+                                        e - epHalf, FF,
                                         w.ffnDownExpsMoe.type,
-                                        w.ffnDownExpsMoe.data.data(),
-                                        downRowBytes,
+                                        downBase + downOff, downRowBytes,
                                         w.ffnDownExpsMoe.cols, H, m,
-                                        devMix != nullptr ? nullptr
-                                                          : groupX.data(),
-                                        devMix, refTok.data(),
-                                        refWgt.data(),
-                                        w.ffnGateExps.rows,
-                                        w.ffnUpExps.rows,
-                                        w.ffnDownExpsMoe.rows, false,
-                                        refErr)) {
-                                refOk = false;
+                                        mixDevDst != nullptr ? nullptr
+                                                             : hiX.data(),
+                                        mixDevDst, hiTok.data(),
+                                        hiWgt.data(), (E - epHalf) * FF,
+                                        (E - epHalf) * FF,
+                                        (E - epHalf) * H, true, hiErr)) {
+                                hiOk = false;
                                 break;
                             }
                         }
-                        if (refOk &&
-                            !qwen4GpuModel()->qwen4MoeAccDownload(
-                                    accRef.data(),
-                                    static_cast<uint32_t>(N), H,
-                                    refErr)) {
-                            refOk = false;
+                        if (hiOk &&
+                            !peer->qwen4MoeAccDownload(
+                                    accHi.data(), static_cast<uint32_t>(N),
+                                    H, hiErr)) {
+                            hiOk = false;
                         }
-                        if (refOk) {
-                            float maxAbs = 0.0f;
-                            for (size_t i = 0;
-                                 i < static_cast<size_t>(N) * H; ++i) {
-                                const float d =
-                                        std::fabs(moeAccAll[i] -
-                                                  accRef[i]);
-                                if (d > maxAbs) maxAbs = d;
-                            }
-                            std::fprintf(
-                                    stderr,
-                                    "[qwen4] ep: batch full-result "
-                                    "check layer=%u maxAbsDiff=%.3e\n",
-                                    static_cast<unsigned>(layer),
-                                    static_cast<double>(maxAbs));
-                            if (std::getenv(
-                                        "TINYCODER_QWEN4_ACC_DUMP") !=
-                                nullptr) {
-                                size_t mi = 0;
-                                float md = 0.0f;
-                                for (size_t i = 0; i <
-                                                   static_cast<size_t>(N) *
-                                                           H;
-                                     ++i) {
-                                    const float d = std::fabs(
-                                            moeAccAll[i] - accRef[i]);
-                                    if (d > md) {
-                                        md = d;
-                                        mi = i;
+                    });
+                }
+                // Card 0's half runs while the peer works.
+                const auto tbLo0 = std::chrono::steady_clock::now();
+                bool loGroupLarge = false;
+                if (canGroup && (q4GroupMode & 1) && grpTotalLo > 0) {
+                    const int gs = qwen4GpuModel()->qwen4MoeGrouped(
+                            w.ffnGateExps.type, gateBase, gateRowBytes,
+                            w.ffnUpExps.type, upBase, upRowBytes,
+                            w.ffnDownExpsMoe.type, downBase, downRowBytes,
+                            epHalf, FF, H, grpTokLo.data(),
+                            grpDstLo.data(), grpBoundsLo.data(),
+                            tokWeight.data(), grpTotalLo, grpMaxLo,
+                            static_cast<uint32_t>(N), K, devMix, loErr);
+                    if (gs == 0) {
+                        loGroupLarge = true;
+                    } else if (gs < 0) {
+                        loOk = false;
+                    }
+                }
+                for (uint32_t e = 0; e < epHalf && loOk; ++e) {
+                    const uint32_t b = start[e], en = start[e + 1];
+                    const uint32_t m = en - b;
+                    if (m == 0) continue;
+                    if (loGroupLarge && m >= kGroupMinRows) {
+                        continue;
+                    }
+                    for (uint32_t i = 0; i < m; ++i) {
+                        const uint32_t ti = items[b + i].first;
+                        const uint32_t r = items[b + i].second;
+                        expertTok[i] = ti;
+                        expertWgt[i] = tokWeight[ti * K + r];
+                        if (devMix == nullptr) {
+                            std::memcpy(
+                                    groupX.data() +
+                                            static_cast<size_t>(i) * H,
+                                    mixAll.data() +
+                                            static_cast<size_t>(ti) * H,
+                                    H * sizeof(float));
+                        }
+                    }
+                    if (!qwen4GpuModel()->qwen4MoeExpert(
+                                w.ffnGateExps.type,
+                                w.ffnGateExps.data.data(),
+                                w.ffnUpExps.data.data(), gateRowBytes,
+                                w.ffnGateExps.cols, e, FF,
+                                w.ffnDownExpsMoe.type,
+                                w.ffnDownExpsMoe.data.data(), downRowBytes,
+                                w.ffnDownExpsMoe.cols, H, m,
+                                devMix != nullptr ? nullptr : groupX.data(),
+                                devMix, expertTok.data(), expertWgt.data(),
+                                epHalf * FF, epHalf * FF, epHalf * H, true,
+                                loErr)) {
+                        loOk = false;
+                        break;
+                    }
+                    if (gpuProf) bgGemmCalls += 3;
+                }
+                const auto tbLo1 = std::chrono::steady_clock::now();
+                if (loOk && !qwen4GpuModel()->qwen4MoeAccDownload(
+                                    accLo.data(), static_cast<uint32_t>(N), H,
+                                    loErr)) {
+                    loOk = false;
+                }
+                const auto tbDl0 = std::chrono::steady_clock::now();
+                if (hiPosted) {
+                    try {
+                        Qwen4Peer::instance().join();
+                    } catch (const std::exception &ex) {
+                        hiOk = false;
+                        hiErr = std::string("card 1 threw: ") + ex.what();
+                    } catch (...) {
+                        hiOk = false;
+                        hiErr = "card 1 threw a non-standard exception";
+                    }
+                }
+                const auto tbJoin = std::chrono::steady_clock::now();
+                if (epTiming) {
+                    static int shown = 0;
+                    if (++shown <= 4) {
+                        const auto ms = [](const auto &a, const auto &b) {
+                            return std::chrono::duration<double, std::milli>(
+                                           b - a)
+                                    .count();
+                        };
+                        std::fprintf(stderr,
+                                     "[qwen4] ep: batch timing layer=%u "
+                                     "lo=%.3f dl=%.3f join_wait=%.3f "
+                                     "total=%.3f ms\n",
+                                     static_cast<unsigned>(layer),
+                                     ms(tbLo0, tbLo1), ms(tbLo1, tbDl0),
+                                     ms(tbDl0, tbJoin),
+                                     ms(tbPost, tbJoin));
+                    }
+                }
+                if (!loOk || !hiOk) {
+                    std::fprintf(stderr,
+                                 "[qwen4] batched expert split failed: %s\n",
+                                 (!loOk ? loErr : hiErr).c_str());
+                    gpuFailed = true;
+                } else {
+                    for (size_t i = 0;
+                         i < static_cast<size_t>(N) * H; ++i) {
+                        moeAccAll[i] = accLo[i] + accHi[i];
+                    }
+                    static bool reported = false;
+                    if (!reported) {
+                        reported = true;
+                        std::fprintf(stderr,
+                                     "[qwen4] ep: batch split active on "
+                                     "2 devices\n");
+                    }
+                    // Debug check (TINYCODER_QWEN4_EP_CHECK=1): the split
+                    // sum must equal the single-card loop over the full
+                    // matrices with the original ids.  Once per process.
+                    static const bool epCheck =
+                            std::getenv("TINYCODER_QWEN4_EP_CHECK") != nullptr;
+                    if (epCheck && (layer % 8u) == 0u) {
+                        {
+                            std::vector<float> accRef(
+                                    static_cast<size_t>(N) * H, 0.0f);
+                            std::vector<uint32_t> refTok(N, 0);
+                            std::vector<float> refWgt(N, 0.0f);
+                            std::string refErr;
+                            bool refOk = qwen4GpuModel()->qwen4MoeAccReset(
+                                    static_cast<uint32_t>(N), H, refErr);
+                            for (uint32_t e = 0; e < E && refOk; ++e) {
+                                const uint32_t b = start[e],
+                                               en = start[e + 1];
+                                const uint32_t m = en - b;
+                                if (m == 0) continue;
+                                for (uint32_t i = 0; i < m; ++i) {
+                                    const uint32_t ti =
+                                            items[b + i].first;
+                                    const uint32_t r =
+                                            items[b + i].second;
+                                    refTok[i] = ti;
+                                    refWgt[i] = tokWeight[ti * K + r];
+                                    if (devMix == nullptr) {
+                                        std::memcpy(
+                                                groupX.data() +
+                                                        static_cast<size_t>(i) *
+                                                                H,
+                                                mixAll.data() +
+                                                        static_cast<size_t>(ti) *
+                                                                H,
+                                                H * sizeof(float));
                                     }
+                                }
+                                if (!qwen4GpuModel()->qwen4MoeExpert(
+                                            w.ffnGateExps.type,
+                                            w.ffnGateExps.data.data(),
+                                            w.ffnUpExps.data.data(),
+                                            gateRowBytes,
+                                            w.ffnGateExps.cols, e, FF,
+                                            w.ffnDownExpsMoe.type,
+                                            w.ffnDownExpsMoe.data.data(),
+                                            downRowBytes,
+                                            w.ffnDownExpsMoe.cols, H, m,
+                                            devMix != nullptr ? nullptr
+                                                              : groupX.data(),
+                                            devMix, refTok.data(),
+                                            refWgt.data(),
+                                            w.ffnGateExps.rows,
+                                            w.ffnUpExps.rows,
+                                            w.ffnDownExpsMoe.rows, false,
+                                            refErr)) {
+                                    refOk = false;
+                                    break;
+                                }
+                            }
+                            if (refOk &&
+                                !qwen4GpuModel()->qwen4MoeAccDownload(
+                                        accRef.data(),
+                                        static_cast<uint32_t>(N), H,
+                                        refErr)) {
+                                refOk = false;
+                            }
+                            if (refOk) {
+                                float maxAbs = 0.0f;
+                                for (size_t i = 0;
+                                     i < static_cast<size_t>(N) * H; ++i) {
+                                    const float d =
+                                            std::fabs(moeAccAll[i] -
+                                                      accRef[i]);
+                                    if (d > maxAbs) maxAbs = d;
                                 }
                                 std::fprintf(
                                         stderr,
-                                        "[qwen4] ep: acc layer=%u "
-                                        "max tok=%zu col=%u "
-                                        "grouped=%.7f ref=%.7f\n",
+                                        "[qwen4] ep: batch full-result "
+                                        "check layer=%u maxAbsDiff=%.3e\n",
                                         static_cast<unsigned>(layer),
-                                        mi / H, static_cast<unsigned>(mi % H),
-                                        static_cast<double>(moeAccAll[mi]),
-                                        static_cast<double>(accRef[mi]));
+                                        static_cast<double>(maxAbs));
+                                if (std::getenv(
+                                            "TINYCODER_QWEN4_ACC_DUMP") !=
+                                    nullptr) {
+                                    size_t mi = 0;
+                                    float md = 0.0f;
+                                    for (size_t i = 0; i <
+                                                       static_cast<size_t>(N) *
+                                                               H;
+                                         ++i) {
+                                        const float d = std::fabs(
+                                                moeAccAll[i] - accRef[i]);
+                                        if (d > md) {
+                                            md = d;
+                                            mi = i;
+                                        }
+                                    }
+                                    std::fprintf(
+                                            stderr,
+                                            "[qwen4] ep: acc layer=%u "
+                                            "max tok=%zu col=%u "
+                                            "grouped=%.7f ref=%.7f\n",
+                                            static_cast<unsigned>(layer),
+                                            mi / H, static_cast<unsigned>(mi % H),
+                                            static_cast<double>(moeAccAll[mi]),
+                                            static_cast<double>(accRef[mi]));
+                                    std::fprintf(stderr,
+                                                 "[qwen4] ep: acc-prefix "
+                                                 "layer=%u g=",
+                                                 static_cast<unsigned>(layer));
+                                    for (size_t i = 0; i < 4; ++i)
+                                        std::fprintf(stderr, " %.7f",
+                                                     static_cast<double>(
+                                                             moeAccAll[i]));
+                                    std::fprintf(stderr, " r=");
+                                    for (size_t i = 0; i < 4; ++i)
+                                        std::fprintf(stderr, " %.7f",
+                                                     static_cast<double>(
+                                                             accRef[i]));
+                                    std::fprintf(stderr, "\n");
+                                }
+                            } else {
                                 std::fprintf(stderr,
-                                             "[qwen4] ep: acc-prefix "
-                                             "layer=%u g=",
-                                             static_cast<unsigned>(layer));
-                                for (size_t i = 0; i < 4; ++i)
-                                    std::fprintf(stderr, " %.7f",
-                                                 static_cast<double>(
-                                                         moeAccAll[i]));
-                                std::fprintf(stderr, " r=");
-                                for (size_t i = 0; i < 4; ++i)
-                                    std::fprintf(stderr, " %.7f",
-                                                 static_cast<double>(
-                                                         accRef[i]));
-                                std::fprintf(stderr, "\n");
+                                             "[qwen4] ep: batch reference "
+                                             "failed: %s\n",
+                                             refErr.c_str());
                             }
-                        } else {
-                            std::fprintf(stderr,
-                                         "[qwen4] ep: batch reference "
-                                         "failed: %s\n",
-                                         refErr.c_str());
                         }
                     }
                 }
+            } else {
+                // Single-card batched expert loop (unchanged).
+                for (uint32_t e = 0; e < E && !gpuFailed; ++e) {
+                    const uint32_t b = start[e], en = start[e + 1];
+                    const uint32_t m = en - b;
+                    if (m == 0) continue;
+                    for (uint32_t i = 0; i < m; ++i) {
+                        const uint32_t ti = items[b + i].first;
+                        const uint32_t r = items[b + i].second;
+                        expertTok[i] = ti;
+                        expertWgt[i] = tokWeight[ti * K + r];
+                        if (devMix == nullptr) {
+                            std::memcpy(
+                                    groupX.data() + static_cast<size_t>(i) * H,
+                                    mixAll.data() + static_cast<size_t>(ti) * H,
+                                    H * sizeof(float));
+                        }
+                    }
+                    if (!qwen4GpuModel()->qwen4MoeExpert(
+                                w.ffnGateExps.type,
+                                w.ffnGateExps.data.data(),
+                                w.ffnUpExps.data.data(), gateRowBytes,
+                                w.ffnGateExps.cols, e, FF,
+                                w.ffnDownExpsMoe.type,
+                                w.ffnDownExpsMoe.data.data(), downRowBytes,
+                                w.ffnDownExpsMoe.cols, H, m,
+                                devMix != nullptr ? nullptr : groupX.data(),
+                                devMix, expertTok.data(), expertWgt.data(),
+                                w.ffnGateExps.rows, w.ffnUpExps.rows,
+                                w.ffnDownExpsMoe.rows, false, gerr)) {
+                        std::fprintf(stderr,
+                                     "[qwen4] batched expert GEMM failed: "
+                                     "%s\n",
+                                     gerr.c_str());
+                        gpuFailed = true;
+                        break;
+                    }
+                    if (gpuProf) bgGemmCalls += 3;
+                }
+                if (!deviceAccum && !gpuFailed &&
+                    !qwen4GpuModel()->qwen4MoeAccDownload(
+                            moeAccAll.data(), static_cast<uint32_t>(N), H,
+                            gerr)) {
+                    std::fprintf(stderr,
+                                 "[qwen4] batched expert acc download "
+                                 "failed: %s\n",
+                                 gerr.c_str());
+                    gpuFailed = true;
+                }
             }
         } else {
-            // Single-card batched expert loop (unchanged).
             for (uint32_t e = 0; e < E && !gpuFailed; ++e) {
                 const uint32_t b = start[e], en = start[e + 1];
                 const uint32_t m = en - b;
                 if (m == 0) continue;
                 for (uint32_t i = 0; i < m; ++i) {
                     const uint32_t ti = items[b + i].first;
-                    const uint32_t r = items[b + i].second;
-                    expertTok[i] = ti;
-                    expertWgt[i] = tokWeight[ti * K + r];
-                    if (devMix == nullptr) {
-                        std::memcpy(
-                                groupX.data() + static_cast<size_t>(i) * H,
+                    std::memcpy(groupX.data() + static_cast<size_t>(i) * H,
                                 mixAll.data() + static_cast<size_t>(ti) * H,
                                 H * sizeof(float));
-                    }
                 }
-                if (!qwen4GpuModel()->qwen4MoeExpert(
-                            w.ffnGateExps.type,
-                            w.ffnGateExps.data.data(),
-                            w.ffnUpExps.data.data(), gateRowBytes,
-                            w.ffnGateExps.cols, e, FF,
-                            w.ffnDownExpsMoe.type,
-                            w.ffnDownExpsMoe.data.data(), downRowBytes,
-                            w.ffnDownExpsMoe.cols, H, m,
-                            devMix != nullptr ? nullptr : groupX.data(),
-                            devMix, expertTok.data(), expertWgt.data(),
-                            w.ffnGateExps.rows, w.ffnUpExps.rows,
-                            w.ffnDownExpsMoe.rows, false, gerr)) {
+                bool ok = qwen4GpuModel()->gemmGrouped(
+                        w.ffnGateExps.type, w.ffnGateExps.data.data(),
+                        gateRowBytes, e * FF, FF, w.ffnGateExps.cols, m,
+                        groupX.data(), groupG.data(), gerr);
+                ok = ok && qwen4GpuModel()->gemmGrouped(
+                                   w.ffnUpExps.type, w.ffnUpExps.data.data(),
+                                   gateRowBytes, e * FF, FF, w.ffnUpExps.cols, m,
+                                   groupX.data(), groupU.data(), gerr);
+                if (ok) {
+                    for (uint32_t i = 0; i < m; ++i) {
+                        for (uint32_t j = 0; j < FF; ++j) {
+                            const float g = groupG[static_cast<size_t>(i) * FF + j];
+                            groupG[static_cast<size_t>(i) * FF + j] =
+                                    (g / (1.0f + std::exp(-g))) *
+                                    groupU[static_cast<size_t>(i) * FF + j];
+                        }
+                    }
+                    ok = qwen4GpuModel()->gemmGrouped(
+                            w.ffnDownExpsMoe.type, w.ffnDownExpsMoe.data.data(),
+                            downRowBytes, e * H, H, w.ffnDownExpsMoe.cols, m,
+                            groupG.data(), groupD.data(), gerr);
+                }
+                if (!ok) {
                     std::fprintf(stderr,
-                                 "[qwen4] batched expert GEMM failed: "
-                                 "%s\n",
+                                 "[qwen4] batched expert GEMM failed: %s\n",
                                  gerr.c_str());
                     gpuFailed = true;
                     break;
                 }
+                for (uint32_t i = 0; i < m; ++i) {
+                    const uint32_t ti = items[b + i].first;
+                    const uint32_t r = items[b + i].second;
+                    const float rw = tokWeight[ti * K + r];
+                    const float *d = groupD.data() + static_cast<size_t>(i) * H;
+                    float *acc = moeAccAll.data() + static_cast<size_t>(ti) * H;
+                    for (uint32_t j = 0; j < H; ++j) acc[j] += rw * d[j];
+                }
                 if (gpuProf) bgGemmCalls += 3;
             }
-            if (!deviceAccum && !gpuFailed &&
-                !qwen4GpuModel()->qwen4MoeAccDownload(
-                        moeAccAll.data(), static_cast<uint32_t>(N), H,
-                        gerr)) {
-                std::fprintf(stderr,
-                             "[qwen4] batched expert acc download "
-                             "failed: %s\n",
-                             gerr.c_str());
-                gpuFailed = true;
-            }
         }
-    } else {
-        for (uint32_t e = 0; e < E && !gpuFailed; ++e) {
-            const uint32_t b = start[e], en = start[e + 1];
-            const uint32_t m = en - b;
-            if (m == 0) continue;
-            for (uint32_t i = 0; i < m; ++i) {
-                const uint32_t ti = items[b + i].first;
-                std::memcpy(groupX.data() + static_cast<size_t>(i) * H,
-                            mixAll.data() + static_cast<size_t>(ti) * H,
-                            H * sizeof(float));
+        if (gpuProf) {
+            bgMsGemm += std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - bgT2)
+                                .count();
+        }
+
+        // Shared expert: dense over all tokens, so no gather.
+        const auto bgT3 = std::chrono::steady_clock::now();
+        if (!gpuFailed && !w.ffnGateShexp.empty() &&
+            !w.ffnUpShexp.empty() && !w.ffnDownShexp.empty()) {
+            const uint32_t SFF = c.expertSharedFeedForwardLength;
+            const uint32_t sbs = ggmlBlockSize(w.ffnGateShexp.type);
+            const uint64_t sbpr =
+                    (static_cast<uint64_t>(w.ffnGateShexp.cols) + sbs - 1) / sbs;
+            const uint32_t sRowBytes = static_cast<uint32_t>(
+                    sbpr * ggmlTypeSize(w.ffnGateShexp.type));
+            if (!w.ffnGateInpShexp.empty()) {
+                if (!bmmDev(w.ffnGateInpShexp, mixAll.data(),
+                            mixDevPtr, moeShexpG.data(), nTok, gerr)) {
+                    std::fprintf(stderr,
+                                 "[qwen4] batched shexp gate failed: %s\n",
+                                 gerr.c_str());
+                    gpuFailed = true;
+                }
             }
-            bool ok = qwen4GpuModel()->gemmGrouped(
-                    w.ffnGateExps.type, w.ffnGateExps.data.data(),
-                    gateRowBytes, e * FF, FF, w.ffnGateExps.cols, m,
-                    groupX.data(), groupG.data(), gerr);
-            ok = ok && qwen4GpuModel()->gemmGrouped(
-                               w.ffnUpExps.type, w.ffnUpExps.data.data(),
-                               gateRowBytes, e * FF, FF, w.ffnUpExps.cols, m,
-                               groupX.data(), groupU.data(), gerr);
-            if (ok) {
-                for (uint32_t i = 0; i < m; ++i) {
-                    for (uint32_t j = 0; j < FF; ++j) {
-                        const float g = groupG[static_cast<size_t>(i) * FF + j];
-                        groupG[static_cast<size_t>(i) * FF + j] =
-                                (g / (1.0f + std::exp(-g))) *
-                                groupU[static_cast<size_t>(i) * FF + j];
+            const uint32_t dsb = ggmlBlockSize(w.ffnDownShexp.type);
+            const uint64_t dpr =
+                    (static_cast<uint64_t>(w.ffnDownShexp.cols) + dsb - 1) / dsb;
+            const uint32_t dRowBytes = static_cast<uint32_t>(
+                    dpr * ggmlTypeSize(w.ffnDownShexp.type));
+            bool ok = !gpuFailed;
+            if (ok && devFront && !deviceAccum) {
+                // Device-fused shared expert: gate/up to device scratch, device
+                // SiLU, down from the device product, one host download and add.
+                ok = gpu::qwen4ShexpBatch(
+                        qwen4GpuModel(), nTok, H, SFF,
+                        w.ffnGateShexp.type, w.ffnGateShexp.data.data(), sRowBytes,
+                        w.ffnUpShexp.type, w.ffnUpShexp.data.data(), sRowBytes,
+                        w.ffnDownShexp.type, w.ffnDownShexp.data.data(), dRowBytes,
+                        mixDevPtr, moeShexpG.data(), groupD.data(),
+                        moeAccAll.data(), gerr);
+            } else if (ok) {
+                ok = qwen4GpuModel()->gemmGrouped(
+                        w.ffnGateShexp.type, w.ffnGateShexp.data.data(), sRowBytes,
+                        0, SFF, w.ffnGateShexp.cols, static_cast<uint32_t>(N),
+                        mixAll.data(), groupG.data(), gerr, mixDevPtr);
+                ok = ok && qwen4GpuModel()->gemmGrouped(
+                                   w.ffnUpShexp.type, w.ffnUpShexp.data.data(),
+                                   sRowBytes, 0, SFF, w.ffnUpShexp.cols,
+                                   static_cast<uint32_t>(N), mixAll.data(),
+                                   groupU.data(), gerr, mixDevPtr);
+                if (ok) {
+                    ThreadPool::current().parallelFor(
+                            0, static_cast<uint32_t>(N),
+                            [&](uint32_t ti) {
+                                float *gRow = groupG.data() +
+                                              static_cast<size_t>(ti) * SFF;
+                                const float *uRow =
+                                        groupU.data() +
+                                        static_cast<size_t>(ti) * SFF;
+                                for (uint32_t j = 0; j < SFF; ++j) {
+                                    const float g = gRow[j];
+                                    gRow[j] = (g / (1.0f + std::exp(-g))) *
+                                              uRow[j];
+                                }
+                            });
+                    if (deviceAccum) {
+                        std::vector<float> sgHost(static_cast<size_t>(N));
+                        for (size_t ti = 0; ti < N; ++ti) {
+                            sgHost[ti] =
+                                    1.0f /
+                                    (1.0f + std::exp(-moeShexpG[ti]));
+                        }
+                        ok = qwen4GpuModel()->qwen4ShexpDownDev(
+                                static_cast<uint32_t>(N), H,
+                                w.ffnDownShexp.type,
+                                w.ffnDownShexp.data.data(), dRowBytes, H,
+                                w.ffnDownShexp.cols, groupG.data(),
+                                sgHost.data(), gerr);
+                    } else {
+                        ok = qwen4GpuModel()->gemmGrouped(
+                                w.ffnDownShexp.type,
+                                w.ffnDownShexp.data.data(), dRowBytes, 0,
+                                H, w.ffnDownShexp.cols,
+                                static_cast<uint32_t>(N), groupG.data(),
+                                groupD.data(), gerr);
+                        if (ok) {
+                            ThreadPool::current().parallelFor(
+                                    0, static_cast<uint32_t>(N),
+                                    [&](uint32_t ti) {
+                                        const float sg =
+                                                1.0f /
+                                                (1.0f +
+                                                 std::exp(-moeShexpG[ti]));
+                                        const float *d =
+                                                groupD.data() +
+                                                static_cast<size_t>(ti) * H;
+                                        float *acc =
+                                                moeAccAll.data() +
+                                                static_cast<size_t>(ti) * H;
+                                        for (uint32_t j = 0; j < H; ++j)
+                                            acc[j] += sg * d[j];
+                                    });
+                        }
                     }
                 }
-                ok = qwen4GpuModel()->gemmGrouped(
-                        w.ffnDownExpsMoe.type, w.ffnDownExpsMoe.data.data(),
-                        downRowBytes, e * H, H, w.ffnDownExpsMoe.cols, m,
-                        groupG.data(), groupD.data(), gerr);
             }
             if (!ok) {
                 std::fprintf(stderr,
-                             "[qwen4] batched expert GEMM failed: %s\n",
+                             "[qwen4] batched shared expert failed: %s\n",
                              gerr.c_str());
                 gpuFailed = true;
-                break;
-            }
-            for (uint32_t i = 0; i < m; ++i) {
-                const uint32_t ti = items[b + i].first;
-                const uint32_t r = items[b + i].second;
-                const float rw = tokWeight[ti * K + r];
-                const float *d = groupD.data() + static_cast<size_t>(i) * H;
-                float *acc = moeAccAll.data() + static_cast<size_t>(ti) * H;
-                for (uint32_t j = 0; j < H; ++j) acc[j] += rw * d[j];
             }
             if (gpuProf) bgGemmCalls += 3;
         }
-    }
-    if (gpuProf) {
-        bgMsGemm += std::chrono::duration<double, std::milli>(
-                            std::chrono::steady_clock::now() - bgT2)
-                            .count();
-    }
+        if (gpuProf) {
+            bgMsShexp += std::chrono::duration<double, std::milli>(
+                                 std::chrono::steady_clock::now() - bgT3)
+                                 .count();
+        }
+        if (gpuFailed) break;
 
-    // Shared expert: dense over all tokens, so no gather.
-    const auto bgT3 = std::chrono::steady_clock::now();
-    if (!gpuFailed && !w.ffnGateShexp.empty() &&
-        !w.ffnUpShexp.empty() && !w.ffnDownShexp.empty()) {
-        const uint32_t SFF = c.expertSharedFeedForwardLength;
-        const uint32_t sbs = ggmlBlockSize(w.ffnGateShexp.type);
-        const uint64_t sbpr =
-                (static_cast<uint64_t>(w.ffnGateShexp.cols) + sbs - 1) / sbs;
-        const uint32_t sRowBytes = static_cast<uint32_t>(
-                sbpr * ggmlTypeSize(w.ffnGateShexp.type));
-        if (!w.ffnGateInpShexp.empty()) {
-            if (!bmmDev(w.ffnGateInpShexp, mixAll.data(),
-                        mixDevPtr, moeShexpG.data(), nTok, gerr)) {
+        const auto bgT4 = std::chrono::steady_clock::now();
+        if (devFront) {
+            if (!qwen4GpuModel()->qwen4FrontCombine(
+                        nTok, hc, H,
+                        deviceAccum ? nullptr : moeAccAll.data(), gerr,
+                        deviceAccum
+                                ? qwen4GpuModel()->qwen4MoeAccDevPtr()
+                                : nullptr)) {
                 std::fprintf(stderr,
-                             "[qwen4] batched shexp gate failed: %s\n",
+                             "[qwen4] device front FFN combine failed: "
+                             "%s\n",
                              gerr.c_str());
                 gpuFailed = true;
-            }
-        }
-        const uint32_t dsb = ggmlBlockSize(w.ffnDownShexp.type);
-        const uint64_t dpr =
-                (static_cast<uint64_t>(w.ffnDownShexp.cols) + dsb - 1) / dsb;
-        const uint32_t dRowBytes = static_cast<uint32_t>(
-                dpr * ggmlTypeSize(w.ffnDownShexp.type));
-        bool ok = !gpuFailed;
-        if (ok && devFront && !deviceAccum) {
-            // Device-fused shared expert: gate/up to device scratch, device
-            // SiLU, down from the device product, one host download and add.
-            ok = gpu::qwen4ShexpBatch(
-                    qwen4GpuModel(), nTok, H, SFF,
-                    w.ffnGateShexp.type, w.ffnGateShexp.data.data(), sRowBytes,
-                    w.ffnUpShexp.type, w.ffnUpShexp.data.data(), sRowBytes,
-                    w.ffnDownShexp.type, w.ffnDownShexp.data.data(), dRowBytes,
-                    mixDevPtr, moeShexpG.data(), groupD.data(),
-                    moeAccAll.data(), gerr);
-        } else if (ok) {
-            ok = qwen4GpuModel()->gemmGrouped(
-                    w.ffnGateShexp.type, w.ffnGateShexp.data.data(), sRowBytes,
-                    0, SFF, w.ffnGateShexp.cols, static_cast<uint32_t>(N),
-                    mixAll.data(), groupG.data(), gerr, mixDevPtr);
-            ok = ok && qwen4GpuModel()->gemmGrouped(
-                               w.ffnUpShexp.type, w.ffnUpShexp.data.data(),
-                               sRowBytes, 0, SFF, w.ffnUpShexp.cols,
-                               static_cast<uint32_t>(N), mixAll.data(),
-                               groupU.data(), gerr, mixDevPtr);
-            if (ok) {
-                ThreadPool::current().parallelFor(
-                        0, static_cast<uint32_t>(N),
-                        [&](uint32_t ti) {
-                            float *gRow = groupG.data() +
-                                          static_cast<size_t>(ti) * SFF;
-                            const float *uRow =
-                                    groupU.data() +
-                                    static_cast<size_t>(ti) * SFF;
-                            for (uint32_t j = 0; j < SFF; ++j) {
-                                const float g = gRow[j];
-                                gRow[j] = (g / (1.0f + std::exp(-g))) *
-                                          uRow[j];
-                            }
-                        });
-                if (deviceAccum) {
-                    std::vector<float> sgHost(static_cast<size_t>(N));
-                    for (size_t ti = 0; ti < N; ++ti) {
-                        sgHost[ti] =
-                                1.0f /
-                                (1.0f + std::exp(-moeShexpG[ti]));
-                    }
-                    ok = qwen4GpuModel()->qwen4ShexpDownDev(
-                            static_cast<uint32_t>(N), H,
-                            w.ffnDownShexp.type,
-                            w.ffnDownShexp.data.data(), dRowBytes, H,
-                            w.ffnDownShexp.cols, groupG.data(),
-                            sgHost.data(), gerr);
+            } else if (!qw4Dump.empty()) {
+                if (!qwen4GpuModel()->qwen4FrontResDownload(
+                            resAll.data(), gerr)) {
+                    std::fprintf(stderr,
+                                 "[qwen4] device front res dump "
+                                 "download failed: %s\n",
+                                 gerr.c_str());
+                    gpuFailed = true;
                 } else {
-                    ok = qwen4GpuModel()->gemmGrouped(
-                            w.ffnDownShexp.type,
-                            w.ffnDownShexp.data.data(), dRowBytes, 0,
-                            H, w.ffnDownShexp.cols,
-                            static_cast<uint32_t>(N), groupG.data(),
-                            groupD.data(), gerr);
-                    if (ok) {
-                        ThreadPool::current().parallelFor(
-                                0, static_cast<uint32_t>(N),
-                                [&](uint32_t ti) {
-                                    const float sg =
-                                            1.0f /
-                                            (1.0f +
-                                             std::exp(-moeShexpG[ti]));
-                                    const float *d =
-                                            groupD.data() +
-                                            static_cast<size_t>(ti) * H;
-                                    float *acc =
-                                            moeAccAll.data() +
-                                            static_cast<size_t>(ti) * H;
-                                    for (uint32_t j = 0; j < H; ++j)
-                                        acc[j] += sg * d[j];
-                                });
+                    for (size_t ti = 0; ti < N; ++ti) {
+                        std::memcpy(qw4Dump[layer].data() + ti * hcDim,
+                                    resAll.data() + ti * hcDim,
+                                    hcDim * sizeof(float));
                     }
                 }
             }
-        }
-        if (!ok) {
-            std::fprintf(stderr,
-                         "[qwen4] batched shared expert failed: %s\n",
-                         gerr.c_str());
-            gpuFailed = true;
-        }
-        if (gpuProf) bgGemmCalls += 3;
-    }
-    if (gpuProf) {
-        bgMsShexp += std::chrono::duration<double, std::milli>(
-                             std::chrono::steady_clock::now() - bgT3)
-                             .count();
-    }
-    if (gpuFailed) break;
-
-    const auto bgT4 = std::chrono::steady_clock::now();
-    if (devFront) {
-        if (!qwen4GpuModel()->qwen4FrontCombine(
-                    nTok, hc, H,
-                    deviceAccum ? nullptr : moeAccAll.data(), gerr,
-                    deviceAccum
-                            ? qwen4GpuModel()->qwen4MoeAccDevPtr()
-                            : nullptr)) {
-            std::fprintf(stderr,
-                         "[qwen4] device front FFN combine failed: "
-                         "%s\n",
-                         gerr.c_str());
-            gpuFailed = true;
-        } else if (!qw4Dump.empty()) {
-            if (!qwen4GpuModel()->qwen4FrontResDownload(
-                        resAll.data(), gerr)) {
-                std::fprintf(stderr,
-                             "[qwen4] device front res dump "
-                             "download failed: %s\n",
-                             gerr.c_str());
-                gpuFailed = true;
-            } else {
-                for (size_t ti = 0; ti < N; ++ti) {
+        } else {
+            for (size_t ti = 0; ti < N; ++ti) {
+                std::memcpy(ffnOutAll.data() + ti * H,
+                            moeAccAll.data() + ti * H, H * sizeof(float));
+                hcCombineInto(resAll.data() + ti * hcDim,
+                              ffnOutAll.data() + ti * H,
+                              injectAll.data() + ti * hc);
+                if (!qw4Dump.empty()) {
                     std::memcpy(qw4Dump[layer].data() + ti * hcDim,
                                 resAll.data() + ti * hcDim,
                                 hcDim * sizeof(float));
                 }
             }
         }
-    } else {
-        for (size_t ti = 0; ti < N; ++ti) {
-            std::memcpy(ffnOutAll.data() + ti * H,
-                        moeAccAll.data() + ti * H, H * sizeof(float));
-            hcCombineInto(resAll.data() + ti * hcDim,
-                          ffnOutAll.data() + ti * H,
-                          injectAll.data() + ti * hc);
-            if (!qw4Dump.empty()) {
-                std::memcpy(qw4Dump[layer].data() + ti * hcDim,
-                            resAll.data() + ti * hcDim,
-                            hcDim * sizeof(float));
-            }
+        if (gpuProf) {
+            bgMsCombine += std::chrono::duration<double, std::milli>(
+                                   std::chrono::steady_clock::now() - bgT4)
+                                   .count();
         }
-    }
-    if (gpuProf) {
-        bgMsCombine += std::chrono::duration<double, std::milli>(
-                               std::chrono::steady_clock::now() - bgT4)
-                               .count();
-    }
-    if (gpuFailed) break;
-}// layer
+        if (gpuFailed) break;
+    }// layer
 
-if (!gpuFailed) {
-    if (mtpCaptureRequested_ && mtpHeadCandidate()) {
-        bool ok = true;
-        if (devFront) {
-            std::string derr;
-            if (!qwen4GpuModel()->qwen4FrontResDownload(resAll.data(), derr)) {
-                std::fprintf(stderr,
-                             "[qwen4] MTP hidden download failed: %s\n",
-                             derr.c_str());
-                ok = false;
-            }
-        }
-        if (ok) {
-            lastFwdHiddenWidth_ = hcDim;
-            lastFwdHidden_.assign(resAll.begin(),
-                                  resAll.begin() +
-                                          static_cast<std::ptrdiff_t>(N * hcDim));
-            lastFwdHiddenValid_ = true;
-        }
-    }
-    // Batch the output head mixer over the prompt too: the
-    // per-token hcMix ran two resident GEMVs per token.
-    std::string headErr;
-    if (!hcMixBatch(qwen4OutputHcNorm, qwen4OutputHcDown,
-                    qwen4OutputHcUp, headErr, true)) {
-        std::fprintf(stderr,
-                     "[qwen4] batched output mixer failed: %s\n",
-                     headErr.c_str());
-        gpuFailed = true;
-    }
     if (!gpuFailed) {
-        for (size_t ti = 0; ti < N; ++ti) {
-            const float *headMix = mixAll.data() + ti * H;
-            if (!qw4Dump.empty()) {
-                std::memcpy(qw4DumpHead.data() + ti * H, headMix,
-                            H * sizeof(float));
+        if (mtpCaptureRequested_ && mtpHeadCandidate()) {
+            bool ok = true;
+            if (devFront) {
+                std::string derr;
+                if (!qwen4GpuModel()->qwen4FrontResDownload(resAll.data(), derr)) {
+                    std::fprintf(stderr,
+                                 "[qwen4] MTP hidden download failed: %s\n",
+                                 derr.c_str());
+                    ok = false;
+                }
             }
-            const bool wantRow = computeAllLogits || ti + 1 == N;
-            if (wantRow) {
-                float *row =
-                        logits.data() +
-                        (computeAllLogits ? ti * vocab : size_t(0));
-                if (!lmHead_.empty()) {
-                    mm(lmHead_, headMix, row);
-                } else {
-                    for (uint32_t id = 0; id < vocab; ++id) {
-                        row[id] = quantizedEmbeddings_.dotRow(headMix, id);
+            if (ok) {
+                lastFwdHiddenWidth_ = hcDim;
+                lastFwdHidden_.assign(resAll.begin(),
+                                      resAll.begin() +
+                                              static_cast<std::ptrdiff_t>(N * hcDim));
+                lastFwdHiddenValid_ = true;
+            }
+        }
+        // Batch the output head mixer over the prompt too: the
+        // per-token hcMix ran two resident GEMVs per token.
+        std::string headErr;
+        if (!hcMixBatch(qwen4OutputHcNorm, qwen4OutputHcDown,
+                        qwen4OutputHcUp, headErr, true)) {
+            std::fprintf(stderr,
+                         "[qwen4] batched output mixer failed: %s\n",
+                         headErr.c_str());
+            gpuFailed = true;
+        }
+        if (!gpuFailed) {
+            for (size_t ti = 0; ti < N; ++ti) {
+                const float *headMix = mixAll.data() + ti * H;
+                if (!qw4Dump.empty()) {
+                    std::memcpy(qw4DumpHead.data() + ti * H, headMix,
+                                H * sizeof(float));
+                }
+                const bool wantRow = computeAllLogits || ti + 1 == N;
+                if (wantRow) {
+                    float *row =
+                            logits.data() +
+                            (computeAllLogits ? ti * vocab : size_t(0));
+                    if (!lmHead_.empty()) {
+                        mm(lmHead_, headMix, row);
+                    } else {
+                        for (uint32_t id = 0; id < vocab; ++id) {
+                            row[id] = quantizedEmbeddings_.dotRow(headMix, id);
+                        }
                     }
                 }
             }
         }
     }
-}
-return true;
+    return true;
 }
