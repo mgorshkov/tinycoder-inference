@@ -33,6 +33,22 @@
  * so the Ctx/Fns bindings and helper lambdas remain in scope.
  */
 
+const bool gdnStateResident = gdnDev && nTok <= 64u;
+if (gdnStateResident) {
+    for (uint32_t l = 0; l + 1 < nLayer; ++l) {
+        if (!c.qwen4Recurrent(l)) continue;
+        std::string sErr;
+        if (!gpu::qwen4GdnStateUpload(
+                    l, kvCache_.q35GdnState[l].data(),
+                    kvCache_.q35ConvState[l].data(), nTok, nVHeads, headV,
+                    convChannels, convKernel, sErr)) {
+            std::fprintf(stderr, "[qwen4] GDN state upload failed: %s\n",
+                         sErr.c_str());
+            return false;
+        }
+    }
+}
+
 for (uint32_t layer = 0; layer + 1 < nLayer; ++layer) {
     const LayerWeights &w = layers_[layer];
     bool blockOnDevice = false;
@@ -355,7 +371,35 @@ for (uint32_t layer = 0; layer + 1 < nLayer; ++layer) {
                 const auto fGdnT =
                         std::chrono::steady_clock::now();
                 float *gatedDev = nullptr;
-                if (!qwen4GpuModel()->qwen4GdnFrontDev(
+                bool gdnCallOk = false;
+                if (gdnStateResident) {
+                    float *devGdnState = nullptr;
+                    const float *devGdnConvIn = nullptr;
+                    float *devGdnConvOut = nullptr;
+                    float *gdnPin = nullptr;
+                    if (!gpu::qwen4GdnStatePointers(
+                                layer, devGdnState, devGdnConvIn,
+                                devGdnConvOut, gerr) ||
+                        !gpu::qwen4GdnStatePin(layer, gdnPin, gerr)) {
+                        std::fprintf(stderr,
+                                     "[qwen4] device GDN state lookup "
+                                     "failed: %s\n",
+                                     gerr.c_str());
+                        return false;
+                    }
+                    gdnCallOk = qwen4GpuModel()->qwen4GdnFrontDev(
+                            nTok, nVHeads, nKHeads, headV,
+                            convChannels, convKernel, qkvDevPtr,
+                            static_cast<uint32_t>(qkvDim + valueDim),
+                            reinterpret_cast<const float *>(
+                                    w.ssmConv1d.data.data()),
+                            nullptr, nullptr, betaAll.data(),
+                            gateVAll.data(), nullptr, w.ssmNorm.data(), eps,
+                            devGdnState, devGdnConvIn, devGdnConvOut, gdnPin,
+                            gatedDev, gerr);
+                    if (gdnCallOk) gpu::qwen4GdnStateCommit(layer);
+                } else {
+                    gdnCallOk = qwen4GpuModel()->qwen4GdnFrontDev(
                             nTok, nVHeads, nKHeads, headV,
                             convChannels, convKernel, qkvDevPtr,
                             static_cast<uint32_t>(qkvDim + valueDim),
@@ -364,7 +408,10 @@ for (uint32_t layer = 0; layer + 1 < nLayer; ++layer) {
                             convState.data(), convState.data(),
                             betaAll.data(), gateVAll.data(),
                             gdnState.data(), w.ssmNorm.data(), eps,
-                            gatedDev, gerr)) {
+                            nullptr, nullptr, nullptr, nullptr, gatedDev,
+                            gerr);
+                }
+                if (!gdnCallOk) {
                     std::fprintf(stderr,
                                  "[qwen4] device GDN front failed: "
                                  "%s\n",
@@ -1730,6 +1777,27 @@ for (uint32_t layer = 0; layer + 1 < nLayer; ++layer) {
         }
         if (gpuFailed) break;
     }// layer
+
+    if (gdnStateResident) {
+        for (uint32_t l = 0; l + 1 < nLayer; ++l) {
+            if (!c.qwen4Recurrent(l)) continue;
+            std::string dErr;
+            if (!gpu::qwen4GdnStateDownload(
+                        l, kvCache_.q35GdnState[l].data(),
+                        kvCache_.q35ConvState[l].data(), dErr)) {
+                std::fprintf(stderr,
+                             "[qwen4] GDN state download failed: %s\n",
+                             dErr.c_str());
+                return false;
+            }
+        }
+        std::string fErr;
+        if (!gpu::qwen4GdnStateFinish(fErr)) {
+            std::fprintf(stderr, "[qwen4] GDN state finish failed: %s\n",
+                         fErr.c_str());
+            return false;
+        }
+    }
 
     if (!gpuFailed) {
         if (mtpCaptureRequested_ && mtpHeadCandidate()) {

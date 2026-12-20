@@ -713,6 +713,8 @@ namespace tinycoder::gpu {
                               const float *hostConvState, float *hostConvStateOut,
                               const float *hostBeta, const float *hostDecay,
                               float *hostState, const float *hostNormW, float eps,
+                              float *devState, const float *devConvState,
+                              float *devConvStateOut, float *hostPin,
                               float *&gatedDevOut, std::string &errMsg);
 
         /// @brief qwen4exp batched-prefill GDN recurrence on device.

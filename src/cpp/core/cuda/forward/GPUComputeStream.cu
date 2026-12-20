@@ -42,6 +42,7 @@
 #include "EXL3Kernels.hpp"
 #include "GPUComputeInternal.hpp"
 #include "gpu/Qwen4Attn.hpp"
+#include "gpu/Qwen4GdnState.hpp"
 #include "gpu/Qwen4Shexp.hpp"
 #include "gpu/Qwen4Router.hpp"
 #include "gpu/Qwen4Budget.hpp"
@@ -1401,6 +1402,7 @@ namespace tinycoder::gpu {
         qwen4AttnRelease();
         qwen4ShexpRelease();
         qwen4RouterRelease();
+        qwen4GdnStateRelease();
         for (auto &kv: streamCache_) {
             if (kv.second.dev) cudaFree(kv.second.dev);
         }

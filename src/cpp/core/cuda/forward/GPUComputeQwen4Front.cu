@@ -1167,17 +1167,24 @@ namespace tinycoder::gpu {
             uint32_t qkvzStride, const float *hostConvW,
             const float *hostConvState, float *hostConvStateOut,
             const float *hostBeta, const float *hostDecay, float *hostState,
-            const float *hostNormW, float eps, float *&gatedDevOut,
-            std::string &errMsg) {
+            const float *hostNormW, float eps, float *devState,
+            const float *devConvState, float *devConvStateOut, float *hostPin,
+            float *&gatedDevOut, std::string &errMsg) {
         const uint64_t valueDim = static_cast<uint64_t>(nVHeads) * headV;
+        const bool devAcc = devState != nullptr &&
+                            devConvState != nullptr &&
+                            devConvStateOut != nullptr && hostPin != nullptr;
+        const bool hostAcc = hostConvState != nullptr &&
+                             hostConvStateOut != nullptr &&
+                             hostState != nullptr;
         if (nTok == 0 || nVHeads == 0 || nKHeads == 0 || headV == 0 ||
             headV > 128u || (headV & 3u) != 0u || convChannels == 0 ||
             convKernel == 0 || qkvzDev == nullptr || hostConvW == nullptr ||
-            hostConvState == nullptr || hostConvStateOut == nullptr ||
             hostBeta == nullptr || hostDecay == nullptr ||
-            hostState == nullptr || hostNormW == nullptr ||
-            g_stream == nullptr || qkvzStride < convChannels ||
-            convChannels != 2u * nKHeads * headV + nVHeads * headV) {
+            hostNormW == nullptr || g_stream == nullptr ||
+            qkvzStride < convChannels ||
+            convChannels != 2u * nKHeads * headV + nVHeads * headV ||
+            devAcc == hostAcc) {
             errMsg = "qwen4GdnFrontDev: null buffer or unsupported shape";
             return false;
         }
@@ -1244,8 +1251,10 @@ namespace tinycoder::gpu {
         };
         const uint64_t offPinOutState = align256(histBytes);
         const uint64_t pinOutTotal = align256(offPinOutState + stateBytes);
-        if (!ensurePin(q4GdnFrontPinIn_, q4GdnFrontPinInCap_, pinInTotal) ||
-            !ensurePin(q4GdnFrontPinOut_, q4GdnFrontPinOutCap_, pinOutTotal)) {
+        if (!devAcc &&
+            (!ensurePin(q4GdnFrontPinIn_, q4GdnFrontPinInCap_, pinInTotal) ||
+             !ensurePin(q4GdnFrontPinOut_, q4GdnFrontPinOutCap_,
+                        pinOutTotal))) {
             return false;
         }
         // Conv weight: resident on device, keyed by host pointer + shape.
@@ -1274,15 +1283,37 @@ namespace tinycoder::gpu {
             }
             q4ConvW_[convKey] = convWDev;
         }
-        uint8_t *pinIn = reinterpret_cast<uint8_t *>(q4GdnFrontPinIn_);
-        std::memcpy(pinIn + offBeta, hostBeta, betaBytes);
-        std::memcpy(pinIn + offDecay, hostDecay, betaBytes);
-        std::memcpy(pinIn + offHist, hostConvState, histBytes);
-        std::memcpy(pinIn + offNorm, hostNormW, normBytes);
-        std::memcpy(pinIn + offState, hostState, stateBytes);
         uint8_t *dev = reinterpret_cast<uint8_t *>(q4GdnFrontDev_);
-        cudaError_t ce = cudaMemcpyAsync(dev + offBeta, pinIn, pinInTotal,
-                                         cudaMemcpyHostToDevice, g_stream);
+        cudaError_t ce = cudaSuccess;
+        if (devAcc) {
+            float *hp = hostPin;
+            const uint32_t betaFloats = nTok * nVHeads;
+            std::memcpy(hp, hostBeta, betaBytes);
+            std::memcpy(hp + betaFloats, hostDecay, betaBytes);
+            std::memcpy(hp + 2u * betaFloats, hostNormW, normBytes);
+            ce = cudaMemcpyAsync(dev + offBeta, hp, betaBytes,
+                                 cudaMemcpyHostToDevice, g_stream);
+            if (ce == cudaSuccess) {
+                ce = cudaMemcpyAsync(dev + offDecay, hp + betaFloats,
+                                     betaBytes, cudaMemcpyHostToDevice,
+                                     g_stream);
+            }
+            if (ce == cudaSuccess) {
+                ce = cudaMemcpyAsync(dev + offNorm, hp + 2u * betaFloats,
+                                     normBytes, cudaMemcpyHostToDevice,
+                                     g_stream);
+            }
+        } else {
+            uint8_t *pinIn =
+                    reinterpret_cast<uint8_t *>(q4GdnFrontPinIn_);
+            std::memcpy(pinIn + offBeta, hostBeta, betaBytes);
+            std::memcpy(pinIn + offDecay, hostDecay, betaBytes);
+            std::memcpy(pinIn + offHist, hostConvState, histBytes);
+            std::memcpy(pinIn + offNorm, hostNormW, normBytes);
+            std::memcpy(pinIn + offState, hostState, stateBytes);
+            ce = cudaMemcpyAsync(dev + offBeta, pinIn, pinInTotal,
+                                 cudaMemcpyHostToDevice, g_stream);
+        }
         if (ce != cudaSuccess) {
             errMsg = std::string("qwen4GdnFrontDev: input upload: ") +
                      cudaGetErrorString(ce);
@@ -1290,9 +1321,12 @@ namespace tinycoder::gpu {
         }
         const float *dBeta = reinterpret_cast<const float *>(dev + offBeta);
         const float *dDecayLog = reinterpret_cast<const float *>(dev + offDecay);
-        const float *dHist = reinterpret_cast<const float *>(dev + offHist);
+        const float *dHist =
+                devAcc ? devConvState
+                       : reinterpret_cast<const float *>(dev + offHist);
         const float *dNorm = reinterpret_cast<const float *>(dev + offNorm);
-        float *dState = reinterpret_cast<float *>(dev + offState);
+        float *dState = devAcc ? devState
+                               : reinterpret_cast<float *>(dev + offState);
         float *dConvOut = reinterpret_cast<float *>(dev + offConvOut);
         float *dQ = reinterpret_cast<float *>(dev + offQ);
         float *dK = reinterpret_cast<float *>(dev + offK);
@@ -1355,10 +1389,7 @@ namespace tinycoder::gpu {
                      cudaGetErrorString(ce);
             return false;
         }
-        uint8_t *pinOut = reinterpret_cast<uint8_t *>(q4GdnFrontPinOut_);
-        ce = cudaMemcpyAsync(pinOut + offPinOutState, dState, stateBytes,
-                             cudaMemcpyDeviceToHost, g_stream);
-        if (ce == cudaSuccess) {
+        if (devAcc) {
             for (uint32_t r = 0; r < convHist; ++r) {
                 const uint32_t idx = nTok + r;
                 const float *srcDev =
@@ -1368,25 +1399,56 @@ namespace tinycoder::gpu {
                                 : qkvzDev +
                                           static_cast<size_t>(idx - convHist) *
                                                   qkvzStride;
-                ce = cudaMemcpyAsync(pinOut +
+                ce = cudaMemcpyAsync(devConvStateOut +
                                              static_cast<size_t>(r) *
-                                                     convChannels *
-                                                     sizeof(float),
+                                                     convChannels,
                                      srcDev,
                                      static_cast<size_t>(convChannels) *
                                              sizeof(float),
-                                     cudaMemcpyDeviceToHost, g_stream);
+                                     cudaMemcpyDeviceToDevice, g_stream);
                 if (ce != cudaSuccess) break;
             }
+            if (ce != cudaSuccess) {
+                errMsg = std::string(
+                                 "qwen4GdnFrontDev: conv history device copy: ") +
+                         cudaGetErrorString(ce);
+                return false;
+            }
+        } else {
+            uint8_t *pinOut =
+                    reinterpret_cast<uint8_t *>(q4GdnFrontPinOut_);
+            ce = cudaMemcpyAsync(pinOut + offPinOutState, dState, stateBytes,
+                                 cudaMemcpyDeviceToHost, g_stream);
+            if (ce == cudaSuccess) {
+                for (uint32_t r = 0; r < convHist; ++r) {
+                    const uint32_t idx = nTok + r;
+                    const float *srcDev =
+                            idx < convHist
+                                    ? dHist + static_cast<size_t>(idx) *
+                                                      convChannels
+                                    : qkvzDev +
+                                              static_cast<size_t>(idx - convHist) *
+                                                      qkvzStride;
+                    ce = cudaMemcpyAsync(pinOut +
+                                                 static_cast<size_t>(r) *
+                                                         convChannels *
+                                                         sizeof(float),
+                                         srcDev,
+                                         static_cast<size_t>(convChannels) *
+                                                 sizeof(float),
+                                         cudaMemcpyDeviceToHost, g_stream);
+                    if (ce != cudaSuccess) break;
+                }
+            }
+            if (ce == cudaSuccess) ce = cudaStreamSynchronize(g_stream);
+            if (ce != cudaSuccess) {
+                errMsg = std::string("qwen4GdnFrontDev: state download: ") +
+                         cudaGetErrorString(ce);
+                return false;
+            }
+            std::memcpy(hostState, pinOut + offPinOutState, stateBytes);
+            std::memcpy(hostConvStateOut, pinOut, histBytes);
         }
-        if (ce == cudaSuccess) ce = cudaStreamSynchronize(g_stream);
-        if (ce != cudaSuccess) {
-            errMsg = std::string("qwen4GdnFrontDev: state download: ") +
-                     cudaGetErrorString(ce);
-            return false;
-        }
-        std::memcpy(hostState, pinOut + offPinOutState, stateBytes);
-        std::memcpy(hostConvStateOut, pinOut, histBytes);
         gatedDevOut = dGated;
         return true;
     }

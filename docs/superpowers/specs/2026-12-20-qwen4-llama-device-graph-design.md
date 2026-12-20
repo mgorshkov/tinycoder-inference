@@ -117,36 +117,46 @@ allocates the Q8_K scratch for F32 matrices (the F32 path never read it),
 removing a large per-prompt scratch and a reallocation race that the split
 prefill exposed.  The qwen4 batch GDN recurrence now runs the qwen35
 shared-memory fp32 reference-order scan (`kQ35GdnScanSmem<128,32>`, with
-`kQ35GdnScanExact<128>` and the qwen4 double-double recurrence as fallbacks);
-the per-layer GDN state and conv-history D2H plus `cudaStreamSynchronize`, and
-the qwen4 host decode's double-double recurrence, are unchanged.
+`kQ35GdnScanExact<128>` and the qwen4 double-double recurrence as fallbacks).
+For batches of at most 64 tokens (the verification/draft batches) the batch GDN
+keeps each layer's state and conv history device-resident from one
+start-of-batch upload to one end-of-batch download, removing the per-layer
+state/conv D2H plus the per-layer `cudaStreamSynchronize`; long prompts keep
+the per-layer host-round-trip path because its start/end transfers lose 1.8% on
+pp512 (see Falsified attempts).  The qwen4 host decode's double-double GDN
+recurrence remains.
 
 Measured on the two cards with the canonical protocol (3 interleaved pairs):
-pp512 369.2 (373.8 / 367.3 / 366.6), tg128 26.35 (26.41 / 26.34 / 26.31);
-llama.cpp re-measured at pp512 2179.5 (2067 / 2355 / 2117), tg128 90.69
-(90.68 / 90.65 / 90.73).  The current diagnostic warm profile is front 464.0 ms
-(ple 76.0, gdn-rec 204.5, attention loop 41.5), route 141.9 ms, expert-gemm
-424.7 ms, shexp 170.7 ms, combine 26.5 ms, total 1227.8 ms; the 120 "expert-gemm
-calls" the profiler still reports are the shared-expert GEMMs, which share
-the counter, not the routed MoE (the per-expert routed loop is gone from the
-measured path).  The qwen35 fp32 GDN scan moved gdn-rec 214.7 -> 204.5 ms and
-the row only 367.3 -> 369.2 pp / 26.33 -> 26.35 tg; the per-layer state/conv
-D2H + sync, conv/norm/decay, and qwen4 host decode GDN still dominate that
-timer, so the expected large scan win did not materialize.  The first prefill
-after model load still uploads the card-half whole expert matrices (the cold
-profile's expert-gemm is ~3.5 s), while the row is the warm repetition.  The
-default-environment 3-run row is the authoritative number.
+the current row is pp512 367.0 (367.7 / 363.6 / 369.8), tg128 29.57 (29.43 /
+29.40 / 29.88); llama.cpp re-measured at pp512 2219.2 (2300.67 / 2239.26 /
+2117.60), tg128 90.45 (90.51 / 90.52 / 90.31).  The benchmark's pp512 cell keeps
+369.2 from the previous three-pair protocol (the 512-token prompt still takes
+the unchanged host GDN path and the current pp mean is inside that row's
+spread); the tg128 gain is the short-batch GDN state-resident.  The current
+diagnostic warm profile of the prompt path is still the host-GDN one: front
+464.0 ms (ple 76.0, gdn-rec 204.5, attention loop 41.5), route 141.9 ms,
+expert-gemm 424.7 ms, shexp 170.7 ms, combine 26.5 ms, total 1227.8 ms (the
+120 "expert-gemm calls" the profiler still reports are the shared-expert GEMMs,
+which share the counter, not the routed MoE).  The all-batch state-resident
+experiment moved that prompt profile total to 1135.8 ms (front 262.0, gdn-rec
+2.8 ms now the host enqueue, route 253.9 ms) but its 3-run pp512 fell to 362.4;
+with the <= 64-token threshold the prompt's pp is back on the host path and
+tg128 is 29.57.  The first prefill after model load still uploads the card-half
+whole expert matrices (the cold profile's expert-gemm is ~3.5 s), while the row
+is the warm repetition.  The default-environment 3-run row is the authoritative
+number.
 
 Both qwen4 text gates and the two-card parity pass.  The parity batch full-result
-tolerance is 1e-3 (the current checks reach 5.69e-5; grouped int8 full-K per
+tolerance is 1e-3 (the current checks reach 5.23e-5; grouped int8 full-K per
 tile versus the per-expert stream-k fixup stays inside the Q4_K int8
 re-quantisation floor); the decode full-result check stays at 1e-4 (currently
 2.98e-8), and the decode arms' token ids now agree exactly (no near-tie SKIP;
 the cutoff remains 5e-5).  The rest of stage 2 (device CSR and the decode
-router), the decode half of stage 3, the GDN state-resident path (the per-layer
-state/conv round trips and the decode GDN scan), the rest of stage 5 (PLE/hc
-and the single-card shared-expert device path), stage 6 layer split and stage 7
-CUDA-graph decode remain.
+router), the decode half of stage 3, the long-prompt GDN state-resident
+optimisation (the short-batch path is done; the 512-token prompt still round
+trips its state per layer) and the decode GDN scan, the rest of stage 5
+(PLE/hc and the single-card shared-expert device path), stage 6 layer split and
+stage 7 CUDA-graph decode remain.
 
 ## Falsified attempts
 
@@ -178,6 +188,18 @@ CUDA-graph decode remain.
   1262.1 -> 1227.8 ms and the row only 367.3 -> 369.2 pp / 26.33 -> 26.35 tg.
   The fp32 state is kept (llama-style semantics and the decode direction), but
   the GDN state-resident path is the lever, not the recurrence kernel.
+
+- Keeping the GDN state/conv device-resident across every batch prefill (the
+  prompt included): the 3-run row moved pp512 369.2 -> 362.4 and tg128 26.35
+  -> 29.40.  The short verification/draft batches gain from removing the
+  per-layer GDN state round trip and sync, but the 512-token prompt's
+  start-of-batch upload plus end-of-batch download lose 1.8% against the
+  per-layer overlapped round trips.  The prompt keeps the host GDN; the
+  state-resident is enabled for batches of at most 64 tokens (row pp512 369.2,
+  tg128 29.57).  The all-batch warm prompt profile total moved 1227.8 -> 1135.8
+  ms, but the timers shift (gdn-rec 204.5 -> 2.8 ms is now the host enqueue,
+  route 141.9 -> 253.9 ms), so that total is a prompt-path comparison, not a
+  row number.
 - Porting llama.cpp's Turing `gated_delta_net.cu` warp/column GDN recurrence
   into the qwen4 GDN front: the 7-token logits probe kept the same top-1
   (id 271) but moved its logit 18.9426 -> 19.1367; the 2-card text gate failed
