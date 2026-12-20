@@ -1747,74 +1747,85 @@ for (uint32_t layer = 0; layer + 1 < nLayer; ++layer) {
                 gpuFailed = true;
             }
         }
-        bool ok = !gpuFailed &&
-                  qwen4GpuModel()->gemmGrouped(
-                          w.ffnGateShexp.type, w.ffnGateShexp.data.data(), sRowBytes,
-                          0, SFF, w.ffnGateShexp.cols, static_cast<uint32_t>(N),
-                          mixAll.data(), groupG.data(), gerr, mixDevPtr);
-        ok = ok && qwen4GpuModel()->gemmGrouped(
-                           w.ffnUpShexp.type, w.ffnUpShexp.data.data(),
-                           sRowBytes, 0, SFF, w.ffnUpShexp.cols,
-                           static_cast<uint32_t>(N), mixAll.data(),
-                           groupU.data(), gerr, mixDevPtr);
-        if (ok) {
-            ThreadPool::current().parallelFor(
-                    0, static_cast<uint32_t>(N),
-                    [&](uint32_t ti) {
-                        float *gRow = groupG.data() +
-                                      static_cast<size_t>(ti) * SFF;
-                        const float *uRow =
-                                groupU.data() +
-                                static_cast<size_t>(ti) * SFF;
-                        for (uint32_t j = 0; j < SFF; ++j) {
-                            const float g = gRow[j];
-                            gRow[j] = (g / (1.0f + std::exp(-g))) *
-                                      uRow[j];
-                        }
-                    });
-            const uint32_t dsb = ggmlBlockSize(w.ffnDownShexp.type);
-            const uint64_t dpr =
-                    (static_cast<uint64_t>(w.ffnDownShexp.cols) + dsb - 1) /
-                    dsb;
-            const uint32_t dRowBytes = static_cast<uint32_t>(
-                    dpr * ggmlTypeSize(w.ffnDownShexp.type));
-            if (deviceAccum) {
-                std::vector<float> sgHost(static_cast<size_t>(N));
-                for (size_t ti = 0; ti < N; ++ti) {
-                    sgHost[ti] =
-                            1.0f /
-                            (1.0f + std::exp(-moeShexpG[ti]));
-                }
-                ok = qwen4GpuModel()->qwen4ShexpDownDev(
-                        static_cast<uint32_t>(N), H,
-                        w.ffnDownShexp.type,
-                        w.ffnDownShexp.data.data(), dRowBytes, H,
-                        w.ffnDownShexp.cols, groupG.data(),
-                        sgHost.data(), gerr);
-            } else {
-                ok = qwen4GpuModel()->gemmGrouped(
-                        w.ffnDownShexp.type,
-                        w.ffnDownShexp.data.data(), dRowBytes, 0,
-                        H, w.ffnDownShexp.cols,
-                        static_cast<uint32_t>(N), groupG.data(),
-                        groupD.data(), gerr);
-                if (ok) {
-                    ThreadPool::current().parallelFor(
-                            0, static_cast<uint32_t>(N),
-                            [&](uint32_t ti) {
-                                const float sg =
-                                        1.0f /
-                                        (1.0f +
-                                         std::exp(-moeShexpG[ti]));
-                                const float *d =
-                                        groupD.data() +
-                                        static_cast<size_t>(ti) * H;
-                                float *acc =
-                                        moeAccAll.data() +
-                                        static_cast<size_t>(ti) * H;
-                                for (uint32_t j = 0; j < H; ++j)
-                                    acc[j] += sg * d[j];
-                            });
+        const uint32_t dsb = ggmlBlockSize(w.ffnDownShexp.type);
+        const uint64_t dpr =
+                (static_cast<uint64_t>(w.ffnDownShexp.cols) + dsb - 1) / dsb;
+        const uint32_t dRowBytes = static_cast<uint32_t>(
+                dpr * ggmlTypeSize(w.ffnDownShexp.type));
+        bool ok = !gpuFailed;
+        if (ok && devFront && !deviceAccum) {
+            // Device-fused shared expert: gate/up to device scratch, device
+            // SiLU, down from the device product, one host download and add.
+            ok = gpu::qwen4ShexpBatch(
+                    qwen4GpuModel(), nTok, H, SFF,
+                    w.ffnGateShexp.type, w.ffnGateShexp.data.data(), sRowBytes,
+                    w.ffnUpShexp.type, w.ffnUpShexp.data.data(), sRowBytes,
+                    w.ffnDownShexp.type, w.ffnDownShexp.data.data(), dRowBytes,
+                    mixDevPtr, moeShexpG.data(), groupD.data(),
+                    moeAccAll.data(), gerr);
+        } else if (ok) {
+            ok = qwen4GpuModel()->gemmGrouped(
+                    w.ffnGateShexp.type, w.ffnGateShexp.data.data(), sRowBytes,
+                    0, SFF, w.ffnGateShexp.cols, static_cast<uint32_t>(N),
+                    mixAll.data(), groupG.data(), gerr, mixDevPtr);
+            ok = ok && qwen4GpuModel()->gemmGrouped(
+                               w.ffnUpShexp.type, w.ffnUpShexp.data.data(),
+                               sRowBytes, 0, SFF, w.ffnUpShexp.cols,
+                               static_cast<uint32_t>(N), mixAll.data(),
+                               groupU.data(), gerr, mixDevPtr);
+            if (ok) {
+                ThreadPool::current().parallelFor(
+                        0, static_cast<uint32_t>(N),
+                        [&](uint32_t ti) {
+                            float *gRow = groupG.data() +
+                                          static_cast<size_t>(ti) * SFF;
+                            const float *uRow =
+                                    groupU.data() +
+                                    static_cast<size_t>(ti) * SFF;
+                            for (uint32_t j = 0; j < SFF; ++j) {
+                                const float g = gRow[j];
+                                gRow[j] = (g / (1.0f + std::exp(-g))) *
+                                          uRow[j];
+                            }
+                        });
+                if (deviceAccum) {
+                    std::vector<float> sgHost(static_cast<size_t>(N));
+                    for (size_t ti = 0; ti < N; ++ti) {
+                        sgHost[ti] =
+                                1.0f /
+                                (1.0f + std::exp(-moeShexpG[ti]));
+                    }
+                    ok = qwen4GpuModel()->qwen4ShexpDownDev(
+                            static_cast<uint32_t>(N), H,
+                            w.ffnDownShexp.type,
+                            w.ffnDownShexp.data.data(), dRowBytes, H,
+                            w.ffnDownShexp.cols, groupG.data(),
+                            sgHost.data(), gerr);
+                } else {
+                    ok = qwen4GpuModel()->gemmGrouped(
+                            w.ffnDownShexp.type,
+                            w.ffnDownShexp.data.data(), dRowBytes, 0,
+                            H, w.ffnDownShexp.cols,
+                            static_cast<uint32_t>(N), groupG.data(),
+                            groupD.data(), gerr);
+                    if (ok) {
+                        ThreadPool::current().parallelFor(
+                                0, static_cast<uint32_t>(N),
+                                [&](uint32_t ti) {
+                                    const float sg =
+                                            1.0f /
+                                            (1.0f +
+                                             std::exp(-moeShexpG[ti]));
+                                    const float *d =
+                                            groupD.data() +
+                                            static_cast<size_t>(ti) * H;
+                                    float *acc =
+                                            moeAccAll.data() +
+                                            static_cast<size_t>(ti) * H;
+                                    for (uint32_t j = 0; j < H; ++j)
+                                        acc[j] += sg * d[j];
+                                });
+                    }
                 }
             }
         }

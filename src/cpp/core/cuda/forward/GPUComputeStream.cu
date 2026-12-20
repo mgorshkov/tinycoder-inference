@@ -42,6 +42,7 @@
 #include "EXL3Kernels.hpp"
 #include "GPUComputeInternal.hpp"
 #include "gpu/Qwen4Attn.hpp"
+#include "gpu/Qwen4Shexp.hpp"
 #include "gpu/Qwen4Budget.hpp"
 
 #include <cublasLt.h>
@@ -1392,6 +1393,7 @@ namespace tinycoder::gpu {
         // The qwen4 full-attention prefill device mirror is a thread-local
         // buffer in the attention TU; release this thread's copy with the model.
         qwen4AttnRelease();
+        qwen4ShexpRelease();
         for (auto &kv: streamCache_) {
             if (kv.second.dev) cudaFree(kv.second.dev);
         }
