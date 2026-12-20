@@ -141,6 +141,16 @@ model load still uploads the card-half whole expert matrices (the cold profile's
 expert-gemm is ~3.5 s), while the row is the warm repetition.  The
 default-environment 3-run row is the authoritative number.
 
+The prefill's 75 ms PLE block is per-token and sequential: `pleBlock` calls
+`pleEmbedding` (the 11.5 GB host per-layer table gather/dequant for the n-gram
+heads) and `pleBlockRest` (host stream norms, the key/query gate, the dilated
+conv over the history window and the residual add) in token order because the
+conv window advances token by token; only the key/value projections are the
+device `mmMulti`.  The next PLE prefill change is a batched table gather (the
+embedding rows are independent per token) followed by the sequential window
+work, not a device PLE table (the 11.5 GB host copy and the 22 GB/card budget
+tie that to the layer split).
+
 After the token-device GDN stage the next decode breakdown is: two-card MoE
 13.4 ms wall (9.6 ms device, ~3.4 ms host/join and per-token partial-sum
 combine), hcMix 6.5 ms CPU (80 N=1 `qwen4HcMixBatchDev` calls, each with a
