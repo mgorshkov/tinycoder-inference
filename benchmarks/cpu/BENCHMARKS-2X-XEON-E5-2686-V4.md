@@ -37,17 +37,3 @@ All tok/s. `pp16` is 16 prompt tokens; `tg1` is one decoded token.
 ---
 
 Back to the [README](../../README.md).
-
-### Measurement protocol note
-
-The Nemotron row and both GigaChat rows are a **median of five interleaved rounds**,
-this engine and llama.cpp alternating in one window on the same file.  That is the
-only comparison this box supports: the model lives on NFS (`10.1.31.4:/data`), and the
-same bytes on local NVMe measure up to 30% differently for *both* engines, so
-cross-store comparisons and single-shot numbers are meaningless.  The spread of the
-five rounds is in the range table above.
-
-An earlier revision of this file carried a 24-thread configuration that made both
-decodes appear to beat llama (Nemotron 15.2 against 11.9).  That was an NFS page-cache
-artefact: on a byte-identical local copy the same binary gives 8.6 at 24 threads and
-9.3 at 36, and llama is flat at ~11.9 either way.  Withdrawn.
