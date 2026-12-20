@@ -141,6 +141,13 @@ model load still uploads the card-half whole expert matrices (the cold profile's
 expert-gemm is ~3.5 s), while the row is the warm repetition.  The
 default-environment 3-run row is the authoritative number.
 
+After that parallel gather the PLE's 73.5 ms is therefore not the gather:
+the remaining time is the key/value `bmm` device projection over the prompt
+(512 tokens), the parallel gate/norm tail and the sequential dilated conv
+window.  The next PLE change has to reduce the key/value projection or that
+tail; moving the 11.5 GB PLE table to the device is tied to the layer split and
+the 22 GB/card budget.
+
 The batch PLE's 11.5 GB table gather now runs parallel over the prompt tokens
 (`pleEmbeddingInto` writes straight into each token's `pleEmbAll` row); the
 profile PLE moved only 75.0 -> 73.5 ms, so the gather is not the dominant part
