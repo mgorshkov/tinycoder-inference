@@ -151,6 +151,27 @@ canonical row moved tg128 30.38 -> 30.69; pp512 is the unchanged batch path
 (current 375.2 mean inside the 376.2 row's spread; llama.cpp re-measured at
 2177.5 / 90.68).
 
+Two remaining large stages have a measured/structural blocker each:
+
+- **Token-decode GDN device path.**  The GDN recurrence is 4.5 ms/token, but
+  the per-layer state+conv history is 60 MB (30 x (2 MB state + 96 KB conv)).
+  Uploading/downloading that per token to share the batch's device front would
+  cost more than the recurrence it replaces.  The device path therefore needs
+  the token decode and the verification batch to share one device-resident
+  state (`Qwen4GdnState`), with the token step reading/writing it in place and
+  the host copy synced only at speculative-decode boundaries; the batch's
+  `qwen4GdnStateUpload` must be skipped when the token path already made the
+  device state current, and forced from the host only after a host-side state
+  change.
+- **Layer split.**  The peer currently owns only a device-1 `GPUModel` matrix
+  cache and the expert split streams each layer's card-half through it.  A
+  layer split needs the peer to cache layers 22-41's front + full expert
+  matrices (and card 0 layers 0-21's), the batch/token layer loop to run a
+  layer's front and experts on its card, and one residual/NVLink transfer at
+  the 21/22 boundary.  The PLE table (11.5 GB host currently) and the 22 GB
+  per-card budget decide whether the PLE moves per layer; the llama.cpp layer
+  split fits its PLE per layer.
+
 The qwen4 token-decode profile (8-token diagnostic run,
 `TINYCODER_QWEN4_GPU_PROF=1`; default environment): 324 `gemvStream` calls in
 20.3 ms (63 us/call), moe-decode 40 calls in 9.6 ms, hcMix wall 9.64 ms
