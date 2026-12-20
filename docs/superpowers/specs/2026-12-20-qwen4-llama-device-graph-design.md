@@ -115,21 +115,27 @@ top-k ids/weights for the host CSR; the token decode attention, GDN, router,
 PLE and the rest of the host orchestration remain.  `gemmGrouped` no longer
 allocates the Q8_K scratch for F32 matrices (the F32 path never read it),
 removing a large per-prompt scratch and a reallocation race that the split
-prefill exposed.
+prefill exposed.  The qwen4 batch GDN recurrence now runs the qwen35
+shared-memory fp32 reference-order scan (`kQ35GdnScanSmem<128,32>`, with
+`kQ35GdnScanExact<128>` and the qwen4 double-double recurrence as fallbacks);
+the per-layer GDN state and conv-history D2H plus `cudaStreamSynchronize`, and
+the qwen4 host decode's double-double recurrence, are unchanged.
 
 Measured on the two cards with the canonical protocol (3 interleaved pairs):
-pp512 367.3 (369.2 / 366.7 / 366.1), tg128 26.33 (26.18 / 26.45 / 26.35);
-llama.cpp re-measured at pp512 2315.9 (2354 / 2357 / 2237), tg128 90.60
-(90.83 / 90.36 / 90.62).  The current diagnostic warm profile is front 472.7 ms
-(ple 75.3, gdn-rec 214.7, attention loop 41.5), route 141.6 ms, expert-gemm
-445.0 ms, shexp 175.8 ms, combine 27.1 ms, total 1262.1 ms; the 120 "expert-gemm
+pp512 369.2 (373.8 / 367.3 / 366.6), tg128 26.35 (26.41 / 26.34 / 26.31);
+llama.cpp re-measured at pp512 2179.5 (2067 / 2355 / 2117), tg128 90.69
+(90.68 / 90.65 / 90.73).  The current diagnostic warm profile is front 464.0 ms
+(ple 76.0, gdn-rec 204.5, attention loop 41.5), route 141.9 ms, expert-gemm
+424.7 ms, shexp 170.7 ms, combine 26.5 ms, total 1227.8 ms; the 120 "expert-gemm
 calls" the profiler still reports are the shared-expert GEMMs, which share
 the counter, not the routed MoE (the per-expert routed loop is gone from the
-measured path).  The exact grouped Q8_K tail moved expert-gemm 533.2 -> 445.0
-ms and the row +6.9% pp / +3.9% tg; the first prefill after model load still
-uploads the card-half whole expert matrices (the cold profile's expert-gemm is
-~3.5 s), while the row is the warm repetition.  The default-environment 3-run
-row is the authoritative number.
+measured path).  The qwen35 fp32 GDN scan moved gdn-rec 214.7 -> 204.5 ms and
+the row only 367.3 -> 369.2 pp / 26.33 -> 26.35 tg; the per-layer state/conv
+D2H + sync, conv/norm/decay, and qwen4 host decode GDN still dominate that
+timer, so the expected large scan win did not materialize.  The first prefill
+after model load still uploads the card-half whole expert matrices (the cold
+profile's expert-gemm is ~3.5 s), while the row is the warm repetition.  The
+default-environment 3-run row is the authoritative number.
 
 Both qwen4 text gates and the two-card parity pass.  The parity batch full-result
 tolerance is 1e-3 (the current checks reach 5.69e-5; grouped int8 full-K per
@@ -137,9 +143,10 @@ tile versus the per-expert stream-k fixup stays inside the Q4_K int8
 re-quantisation floor); the decode full-result check stays at 1e-4 (currently
 2.98e-8), and the decode arms' token ids now agree exactly (no near-tie SKIP;
 the cutoff remains 5e-5).  The rest of stage 2 (device CSR and the decode
-router), the decode half of stage 3, stage 4 GDN scan, the rest of stage 5
-(PLE/hc and the single-card shared-expert device path), stage 6 layer split and
-stage 7 CUDA-graph decode remain.
+router), the decode half of stage 3, the GDN state-resident path (the per-layer
+state/conv round trips and the decode GDN scan), the rest of stage 5 (PLE/hc
+and the single-card shared-expert device path), stage 6 layer split and stage 7
+CUDA-graph decode remain.
 
 ## Falsified attempts
 
@@ -164,3 +171,10 @@ stage 7 CUDA-graph decode remain.
   loop.  The small groups stayed on the exact per-expert kQGemmKxQ8K path;
   the grouped exact Q8_K tail now replaces that loop while keeping the text
   gate.
+- Expecting the qwen35 fp32 shared-memory GDN scan to remove most of the 214.7
+  ms qwen4 prefill GDN: the scan passes both text gates and parity but gdn-rec
+  only falls to 204.5 ms, because the per-layer state/conv D2H+sync and the
+  conv/norm/decay/host-beta work dominate that timer; the warm total moved
+  1262.1 -> 1227.8 ms and the row only 367.3 -> 369.2 pp / 26.33 -> 26.35 tg.
+  The fp32 state is kept (llama-style semantics and the decode direction), but
+  the GDN state-resident path is the lever, not the recurrence kernel.
