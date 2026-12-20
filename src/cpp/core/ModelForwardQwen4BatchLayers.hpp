@@ -42,7 +42,7 @@ if (gdnShortBatch) {
         if (!gpu::qwen4GdnStateUpload(
                     l, kvCache_.q35GdnState[l].data(),
                     kvCache_.q35ConvState[l].data(), nTok, nVHeads, headV,
-                    convChannels, convKernel, sErr)) {
+                    convChannels, convKernel, true, sErr)) {
             std::fprintf(stderr, "[qwen4] GDN state upload failed: %s\n",
                          sErr.c_str());
             return false;
@@ -375,7 +375,7 @@ for (uint32_t layer = 0; layer + 1 < nLayer; ++layer) {
                 if (!gdnShortBatch &&
                     !gpu::qwen4GdnStateUpload(
                             layer, gdnState.data(), convState.data(), nTok,
-                            nVHeads, headV, convChannels, convKernel,
+                            nVHeads, headV, convChannels, convKernel, true,
                             gerr)) {
                     std::fprintf(stderr, "[qwen4] GDN state upload failed: "
                                          "%s\n",

@@ -172,6 +172,16 @@ Two remaining large stages have a measured/structural blocker each:
   per-card budget decide whether the PLE moves per layer; the llama.cpp layer
   split fits its PLE per layer.
 
+The token decode's GDN now runs on the shared device state: the token loop
+uses the N=1 `qwen4GdnFrontDev` with the same `Qwen4GdnState` device state and
+conv history as the batch, and the batch's state upload is skipped when the
+token path already made that device state current (the host mirror is synced
+when the batch downloads at its end).  The decode profile's `gdn-rec` line is
+0.00 ms (the device scan is no longer the host recurrence; its cost is in the
+device path's upload/sync), hcMix stays 6.5 ms and the MoE 13.4 ms; the
+canonical row moved tg128 30.69 -> 32.34 and the pp512 mean stayed 375.9 inside
+the 376.2 row's spread (llama.cpp re-measured at 2271.5 / 90.67).
+
 The qwen4 token-decode profile (8-token diagnostic run,
 `TINYCODER_QWEN4_GPU_PROF=1`; default environment): 324 `gemvStream` calls in
 20.3 ms (63 us/call), moe-decode 40 calls in 9.6 ms, hcMix wall 9.64 ms

@@ -64,6 +64,7 @@
 #include "ThreadPool.hpp"
 
 #ifdef USE_CUDA
+#include "gpu/Qwen4GdnState.hpp"
 #include "GPUCompute.hpp"
 #include "Qwen4Peer.hpp"
 #include <cuda_runtime.h>
@@ -1586,120 +1587,182 @@ namespace tinycoder {
                     gateV[hv] = a * w.ssmABroadcast.data()[hv];
                 }
 
-                // conv over [history | qkv], silu
-                std::memcpy(convInput.data(), convState.data(),
-                            static_cast<size_t>(convKernel - 1) * convChannels *
-                                    sizeof(float));
-                std::memcpy(convInput.data() +
-                                    static_cast<size_t>(convKernel - 1) * convChannels,
-                            qkvz.data(), qkvDim * sizeof(float));
-                const float *convW = reinterpret_cast<const float *>(
-                        w.ssmConv1d.data.data());
-                for (uint32_t ch = 0; ch < convChannels; ++ch) {
-                    float acc = 0.0f;
-                    for (uint32_t k = 0; k < convKernel; ++k) {
-                        acc += convW[static_cast<size_t>(ch) * convKernel + k] *
-                               convInput[static_cast<size_t>(k) * convChannels + ch];
+                if (tokenDevFront) {
+                    std::string gerr;
+                    float *qkvzDev = qwen4GpuModel()->qwen4GdnQkvDev(
+                            1, qkvDim + valueDim, gerr);
+                    float *gatedDev = nullptr;
+                    bool gdnOk = qkvzDev != nullptr;
+                    cudaError_t ce = gdnOk
+                                             ? cudaMemcpyAsync(
+                                                       qkvzDev, qkvz.data(),
+                                                       static_cast<size_t>(qkvDim + valueDim) *
+                                                               sizeof(float),
+                                                       cudaMemcpyHostToDevice,
+                                                       gpu::currentStream())
+                                             : cudaErrorInvalidValue;
+                    if (ce == cudaSuccess &&
+                        !gpu::qwen4GdnStateUpload(
+                                layer, gdnState.data(), convState.data(), 1,
+                                nVHeads, headV, convChannels, convKernel,
+                                true, gerr)) {
+                        ce = cudaErrorInvalidValue;
                     }
-                    convOut[ch] = acc;
-                }
-                siluSIMD(convOut.data(), convChannels);
-                if (layer == 0 && tc.ti == 0) {
-                    dumpF32("conv_output_silu-0", convOut.data(), convChannels);
-                    dumpF32("beta_sigmoid-0", beta.data(), nVHeads);
-                }
-                std::memmove(convState.data(),
-                             convState.data() + convChannels,
-                             static_cast<size_t>(convKernel - 2) * convChannels *
-                                     sizeof(float));
-                std::memcpy(convState.data() +
-                                    static_cast<size_t>(convKernel - 2) * convChannels,
-                            qkvz.data(), qkvDim * sizeof(float));
-
-                const float *convQ = convOut.data();
-                const float *convK = convOut.data() + keyDim;
-                const float *convV = convOut.data() + 2 * keyDim;
-
-                // L2-norm per k-head, then pair value heads (grouped order:
-                // the qwen4exp converter does NOT reorder the V side).
-                for (uint32_t hv = 0; hv < nVHeads; ++hv) {
-                    // llama.cpp's gated-delta-net op pairs value head hv
-                    // with q/k head hv % nKHeads (the kernel's iq1 =
-                    // iv1 % neq1), while v/beta/alpha/A/dt/z/ssm_out stay in
-                    // the file's (grouped) order: the qwen4exp converter
-                    // does not permute the V side.  Using the grouped
-                    // pairing here produced the right magnitudes but the
-                    // wrong heads (final_output maxdiff 2.2 vs the
-                    // reference).
-                    const uint32_t hk = hv % nKHeads;
-                    const float *qSrc = convQ + static_cast<size_t>(hk) * headK;
-                    const float *kSrc = convK + static_cast<size_t>(hk) * headK;
-                    double sq = 0.0, sk = 0.0;
-                    for (uint32_t d = 0; d < headK; ++d) {
-                        sq += static_cast<double>(qSrc[d]) * qSrc[d];
-                        sk += static_cast<double>(kSrc[d]) * kSrc[d];
+                    float *devState = nullptr;
+                    const float *devConvIn = nullptr;
+                    float *devConvOut = nullptr;
+                    float *gdnPin = nullptr;
+                    if (ce == cudaSuccess &&
+                        (!gpu::qwen4GdnStatePointers(layer, devState,
+                                                     devConvIn, devConvOut,
+                                                     gerr) ||
+                         !gpu::qwen4GdnStatePin(layer, gdnPin, gerr) ||
+                         !qwen4GpuModel()->qwen4GdnFrontDev(
+                                 1, nVHeads, nKHeads, headV, convChannels,
+                                 convKernel, qkvzDev, qkvDim + valueDim,
+                                 reinterpret_cast<const float *>(
+                                         w.ssmConv1d.data.data()),
+                                 nullptr, nullptr, beta.data(), gateV.data(),
+                                 nullptr, w.ssmNorm.data(), eps, devState,
+                                 devConvIn, devConvOut, gdnPin, gatedDev,
+                                 gerr))) {
+                        ce = cudaErrorInvalidValue;
                     }
-                    const float iq = static_cast<float>(
-                            1.0 / std::sqrt(std::max(sq, static_cast<double>(eps))));
-                    const float ik = static_cast<float>(
-                            1.0 / std::sqrt(std::max(sk, static_cast<double>(eps))));
-                    float *qDst = qN.data() + static_cast<size_t>(hv) * headK;
-                    float *kDst = kN.data() + static_cast<size_t>(hv) * headK;
-                    for (uint32_t d = 0; d < headK; ++d) {
-                        qDst[d] = qSrc[d] * iq;
-                        kDst[d] = kSrc[d] * ik;
+                    if (ce == cudaSuccess) {
+                        gpu::qwen4GdnStateCommit(layer);
+                        ce = cudaMemcpyAsync(
+                                gdnGated.data(), gatedDev,
+                                static_cast<size_t>(dInner) * sizeof(float),
+                                cudaMemcpyDeviceToHost,
+                                gpu::currentStream());
+                        if (ce == cudaSuccess) {
+                            ce = cudaStreamSynchronize(gpu::currentStream());
+                        }
                     }
-                    std::memcpy(vN.data() + static_cast<size_t>(hv) * headV,
-                                convV + static_cast<size_t>(hv) * headV,
-                                headV * sizeof(float));
-                }
+                    if (ce != cudaSuccess) {
+                        std::fprintf(stderr,
+                                     "[qwen4] token device GDN failed: %s\n",
+                                     gerr.c_str());
+                        gpuFailed = true;
+                        return;
+                    }
+                    mm(w.ssmOut, gdnGated.data(), tc.blockOut);
+                } else {
+                    // conv over [history | qkv], silu
+                    std::memcpy(convInput.data(), convState.data(),
+                                static_cast<size_t>(convKernel - 1) * convChannels *
+                                        sizeof(float));
+                    std::memcpy(convInput.data() +
+                                        static_cast<size_t>(convKernel - 1) * convChannels,
+                                qkvz.data(), qkvDim * sizeof(float));
+                    const float *convW = reinterpret_cast<const float *>(
+                            w.ssmConv1d.data.data());
+                    for (uint32_t ch = 0; ch < convChannels; ++ch) {
+                        float acc = 0.0f;
+                        for (uint32_t k = 0; k < convKernel; ++k) {
+                            acc += convW[static_cast<size_t>(ch) * convKernel + k] *
+                                   convInput[static_cast<size_t>(k) * convChannels + ch];
+                        }
+                        convOut[ch] = acc;
+                    }
+                    siluSIMD(convOut.data(), convChannels);
+                    if (layer == 0 && tc.ti == 0) {
+                        dumpF32("conv_output_silu-0", convOut.data(), convChannels);
+                        dumpF32("beta_sigmoid-0", beta.data(), nVHeads);
+                    }
+                    std::memmove(convState.data(),
+                                 convState.data() + convChannels,
+                                 static_cast<size_t>(convKernel - 2) * convChannels *
+                                         sizeof(float));
+                    std::memcpy(convState.data() +
+                                        static_cast<size_t>(convKernel - 2) * convChannels,
+                                qkvz.data(), qkvDim * sizeof(float));
 
-                if (layer == 0 && tc.ti == 0) {
-                    dumpF32("q_conv_predelta-0", qN.data(), qN.size());
-                    dumpF32("k_conv_predelta-0", kN.data(), kN.size());
-                    dumpF32("v_conv_predelta-0", vN.data(), vN.size());
-                }
-                // gated delta net recurrence (state stored transposed:
-                // M[j*headV + i] = S[i][j])
-                const float scale = 1.0f / std::sqrt(static_cast<float>(headV));
-                const auto fGdnT = std::chrono::steady_clock::now();
-                // The nVHeads value heads are independent: each owns its state
-                // matrix, its q/k/v slices and its output slice, so one head per
-                // parallel task is race-free and bit-identical.  gdnOut now
-                // carries one headV slice per head (it used to be a single
-                // headV scratch reused across heads); the gated RMSNorm below
-                // overwrites every slice, so the result is unchanged.
-                ThreadPool::current().parallelForChunks(
-                        nVHeads, [&](uint32_t hv) {
-                            gdnHeadStep(
-                                    gdnState.data() + static_cast<size_t>(hv) *
-                                                              headV * headV,
-                                    qN.data() + static_cast<size_t>(hv) * headK,
-                                    kN.data() + static_cast<size_t>(hv) * headK,
-                                    vN.data() + static_cast<size_t>(hv) * headV,
-                                    z + static_cast<size_t>(hv) * headV, beta[hv],
-                                    std::exp(gateV[hv]), scale, w.ssmNorm.data(),
-                                    gdnOut.data() +
-                                            static_cast<size_t>(hv) * headV,
-                                    gdnNorm.data() +
-                                            static_cast<size_t>(hv) * headV,
-                                    gdnGated.data() +
-                                            static_cast<size_t>(hv) * headV);
-                        });
-                if (gpuProf) {
-                    fGdnRecMs += std::chrono::duration<double, std::milli>(
-                                         std::chrono::steady_clock::now() - fGdnT)
-                                         .count();
-                }
+                    const float *convQ = convOut.data();
+                    const float *convK = convOut.data() + keyDim;
+                    const float *convV = convOut.data() + 2 * keyDim;
 
-                // (the gated RMSNorm and the sigmoid(z) gate are inside
-                // gdnHeadStep)
-                if (layer == 0 && tc.ti == 0) {
-                    dumpF32("final_output-0", gdnGated.data(), dInner);
-                }
-                mm(w.ssmOut, gdnGated.data(), tc.blockOut);
-                if (layer == 0 && tc.ti == 0) {
-                    dumpF32("linear_attn_out-0", tc.blockOut, H);
+                    // L2-norm per k-head, then pair value heads (grouped order:
+                    // the qwen4exp converter does NOT reorder the V side).
+                    for (uint32_t hv = 0; hv < nVHeads; ++hv) {
+                        // llama.cpp's gated-delta-net op pairs value head hv
+                        // with q/k head hv % nKHeads (the kernel's iq1 =
+                        // iv1 % neq1), while v/beta/alpha/A/dt/z/ssm_out stay in
+                        // the file's (grouped) order: the qwen4exp converter
+                        // does not permute the V side.  Using the grouped
+                        // pairing here produced the right magnitudes but the
+                        // wrong heads (final_output maxdiff 2.2 vs the
+                        // reference).
+                        const uint32_t hk = hv % nKHeads;
+                        const float *qSrc = convQ + static_cast<size_t>(hk) * headK;
+                        const float *kSrc = convK + static_cast<size_t>(hk) * headK;
+                        double sq = 0.0, sk = 0.0;
+                        for (uint32_t d = 0; d < headK; ++d) {
+                            sq += static_cast<double>(qSrc[d]) * qSrc[d];
+                            sk += static_cast<double>(kSrc[d]) * kSrc[d];
+                        }
+                        const float iq = static_cast<float>(
+                                1.0 / std::sqrt(std::max(sq, static_cast<double>(eps))));
+                        const float ik = static_cast<float>(
+                                1.0 / std::sqrt(std::max(sk, static_cast<double>(eps))));
+                        float *qDst = qN.data() + static_cast<size_t>(hv) * headK;
+                        float *kDst = kN.data() + static_cast<size_t>(hv) * headK;
+                        for (uint32_t d = 0; d < headK; ++d) {
+                            qDst[d] = qSrc[d] * iq;
+                            kDst[d] = kSrc[d] * ik;
+                        }
+                        std::memcpy(vN.data() + static_cast<size_t>(hv) * headV,
+                                    convV + static_cast<size_t>(hv) * headV,
+                                    headV * sizeof(float));
+                    }
+
+                    if (layer == 0 && tc.ti == 0) {
+                        dumpF32("q_conv_predelta-0", qN.data(), qN.size());
+                        dumpF32("k_conv_predelta-0", kN.data(), kN.size());
+                        dumpF32("v_conv_predelta-0", vN.data(), vN.size());
+                    }
+                    // gated delta net recurrence (state stored transposed:
+                    // M[j*headV + i] = S[i][j])
+                    const float scale = 1.0f / std::sqrt(static_cast<float>(headV));
+                    const auto fGdnT = std::chrono::steady_clock::now();
+                    // The nVHeads value heads are independent: each owns its state
+                    // matrix, its q/k/v slices and its output slice, so one head per
+                    // parallel task is race-free and bit-identical.  gdnOut now
+                    // carries one headV slice per head (it used to be a single
+                    // headV scratch reused across heads); the gated RMSNorm below
+                    // overwrites every slice, so the result is unchanged.
+                    ThreadPool::current().parallelForChunks(
+                            nVHeads, [&](uint32_t hv) {
+                                gdnHeadStep(
+                                        gdnState.data() + static_cast<size_t>(hv) *
+                                                                  headV * headV,
+                                        qN.data() + static_cast<size_t>(hv) * headK,
+                                        kN.data() + static_cast<size_t>(hv) * headK,
+                                        vN.data() + static_cast<size_t>(hv) * headV,
+                                        z + static_cast<size_t>(hv) * headV, beta[hv],
+                                        std::exp(gateV[hv]), scale, w.ssmNorm.data(),
+                                        gdnOut.data() +
+                                                static_cast<size_t>(hv) * headV,
+                                        gdnNorm.data() +
+                                                static_cast<size_t>(hv) * headV,
+                                        gdnGated.data() +
+                                                static_cast<size_t>(hv) * headV);
+                            });
+                    if (gpuProf) {
+                        fGdnRecMs += std::chrono::duration<double, std::milli>(
+                                             std::chrono::steady_clock::now() - fGdnT)
+                                             .count();
+                    }
+
+                    // (the gated RMSNorm and the sigmoid(z) gate are inside
+                    // gdnHeadStep)
+                    if (layer == 0 && tc.ti == 0) {
+                        dumpF32("final_output-0", gdnGated.data(), dInner);
+                    }
+                    mm(w.ssmOut, gdnGated.data(), tc.blockOut);
+                    if (layer == 0 && tc.ti == 0) {
+                        dumpF32("linear_attn_out-0", tc.blockOut, H);
+                    }
                 }
             } else {
                 // ---- full attention with the Q+gated projection ----
