@@ -11,9 +11,8 @@ build `79513e8f`, all layers and experts on the GPUs). Three serial repetitions
 per arm, alternating arms, default environment, text gate PASS on the same
 tree and checkpoint before the row was written.
 
-## Results (Qwen4-35B-A3B IQ4_XS, both cards on PCIe 3.0 x16, NVLink link)
+## GPU Comparison (TinyCoder vs llama.cpp)
 
-| Metric | TinyCoder, 2 cards (`TINYCODER_GPUS=2`) | llama.cpp, 2 cards |
-|---|---|---|
-| pp512 | 159.6 (159.5-159.8) | **2206.7** (2144.8-2241.8) |
-| tg128 | 11.76 (11.71-11.82) | **90.76** (90.50-90.89) |
+| Model | File size | GPU mode TinyCoder | **TinyCoder pp512** | **TinyCoder tg128** | Baseline engine | **Baseline pp512** | **Baseline tg128** |
+|---|---|---|---|---|---|---|---|
+| Qwen4-35B-A3B `UD-IQ4_XS` (2-part split), part 1 | 29.8 GB | 2-card expert split (`TINYCODER_GPUS=2`, NVLink); batched prefill single-card | 159.6 | 11.76 | llama.cpp (2 cards, `-ngl 99`) | **2206.7** | **90.76** |
