@@ -54,6 +54,7 @@
 #ifdef USE_CUDA
 #include "GPUCompute.hpp"
 #include "Qwen4Peer.hpp"
+#include "gpu/Qwen4Attn.hpp"
 #include <cuda_runtime.h>
 #endif
 
@@ -134,6 +135,15 @@ namespace tinycoder {
         std::vector<float> attnOutAll(
                 N * static_cast<size_t>(nHeads) * headDim, 0.0f);
         const uint32_t nTok = static_cast<uint32_t>(N);
+        // Full-attention layers map to host K/V slots by layer/interval; the
+        // device attention mirror is sized to cover every slot.
+        uint32_t q4AttnSlots = 0u;
+        for (uint32_t l = 0; l + 1 < nLayer; ++l) {
+            if (!c.qwen4Recurrent(l)) {
+                const uint32_t s = hostKvSlot(l);
+                if (s + 1u > q4AttnSlots) q4AttnSlots = s + 1u;
+            }
+        }
         // Device-resident front: the residual streams, the hc_mix chain
         // and hc_combine stay on the GPU across layers.  Enabled by default;
         // TINYCODER_QWEN4_FRONT_DEV=0 restores the host-staged front for an

@@ -700,11 +700,12 @@ for (uint32_t layer = 0; layer + 1 < nLayer; ++layer) {
                 }
             }
             const uint32_t maxSeq = c.maxSeqLen;
+            const uint32_t kvSlot = hostKvSlot(layer);
             float *kCache = kvCache_.k.data() +
-                            static_cast<size_t>(hostKvSlot(layer)) *
+                            static_cast<size_t>(kvSlot) *
                                     maxSeq * nKVHeads * headDim;
             float *vCache = kvCache_.v.data() +
-                            static_cast<size_t>(hostKvSlot(layer)) *
+                            static_cast<size_t>(kvSlot) *
                                     maxSeq * nKVHeads * headDim;
             std::memcpy(kCache + static_cast<size_t>(pos0) *
                                          nKVHeads * headDim,
@@ -718,137 +719,181 @@ for (uint32_t layer = 0; layer + 1 < nLayer; ++layer) {
                                 headDim * sizeof(float));
 
             const auto fAttnT = std::chrono::steady_clock::now();
-            // Group the query heads that share a KV head: the K/V
-            // row is read once per token per KV group and reused
-            // across the nGroups query heads (8 on qwen4exp),
-            // cutting the KV-cache read traffic 8x while keeping
-            // each head's score/softmax/accumulate order identical
-            // to attnHeadStep.
-            const float attnLog2E = 1.4426950408889634f;
-            ThreadPool::current().parallelFor(
-                    0, nTok * nKVHeads, [&](uint32_t task) {
-                        const uint32_t ti = task / nKVHeads;
-                        const uint32_t g = task % nKVHeads;
-                        const uint32_t cacheLen = pos0 + ti + 1;
-                        float mArr[32], lArr[32], pArr[32],
-                                scoreArr[32];
-                        for (uint32_t h = 0; h < nGroups; ++h) {
-                            const uint32_t qHead =
-                                    g * nGroups + h;
-                            float *acc =
-                                    attnAccAll.data() +
-                                    (static_cast<size_t>(ti) *
-                                             nHeads +
-                                     qHead) *
-                                            headDim;
-                            for (uint32_t d = 0; d < headDim; ++d)
-                                acc[d] = 0.0f;
-                            mArr[h] =
-                                    -std::numeric_limits<float>::
-                                            infinity();
-                            lArr[h] = 0.0f;
-                        }
-                        for (uint32_t cs = 0; cs < cacheLen;
-                             ++cs) {
-                            const float *kPtr =
-                                    kCache +
-                                    (static_cast<size_t>(cs) *
-                                             nKVHeads +
-                                     g) *
-                                            headDim;
-                            for (uint32_t h = 0; h < nGroups;
-                                 ++h) {
-                                const uint32_t qHead =
-                                        g * nGroups + h;
-                                const float *qPtr =
-                                        qAll.data() +
-                                        (static_cast<size_t>(ti) *
-                                                 nHeads +
-                                         qHead) *
-                                                headDim;
-                                scoreArr[h] =
-                                        dotProductFMA(
-                                                qPtr, kPtr,
-                                                headDim) *
-                                        kqScale;
-                            }
-                            for (uint32_t h = 0; h < nGroups;
-                                 ++h) {
-                                const uint32_t qHead =
-                                        g * nGroups + h;
-                                float *acc =
-                                        attnAccAll.data() +
-                                        (static_cast<size_t>(ti) *
-                                                 nHeads +
-                                         qHead) *
-                                                headDim;
-                                const float score = scoreArr[h];
-                                float m = mArr[h];
-                                if (score > m) {
-                                    const float mNew = score;
-                                    const float a = std::exp2f(
-                                            (m - mNew) *
-                                            attnLog2E);
-                                    for (uint32_t d = 0;
-                                         d < headDim; ++d)
-                                        acc[d] *= a;
-                                    lArr[h] *= a;
-                                    m = mNew;
-                                    mArr[h] = mNew;
-                                }
-                                const float p = std::exp2f(
-                                        (score - m) * attnLog2E);
-                                lArr[h] += p;
-                                pArr[h] = p;
-                            }
-                            const float *vPtr =
-                                    vCache +
-                                    (static_cast<size_t>(cs) *
-                                             nKVHeads +
-                                     g) *
-                                            headDim;
-                            for (uint32_t h = 0; h < nGroups;
-                                 ++h) {
-                                const uint32_t qHead =
-                                        g * nGroups + h;
-                                float *acc =
-                                        attnAccAll.data() +
-                                        (static_cast<size_t>(ti) *
-                                                 nHeads +
-                                         qHead) *
-                                                headDim;
-                                accumulateFMA(acc, vPtr, pArr[h],
-                                              headDim);
-                            }
-                        }
-                        for (uint32_t h = 0; h < nGroups; ++h) {
-                            const uint32_t qHead = g * nGroups + h;
-                            const float *acc =
-                                    attnAccAll.data() +
-                                    (static_cast<size_t>(ti) *
-                                             nHeads +
-                                     qHead) *
-                                            headDim;
+            // Full-attention prefill on the device: upload the normed/RoPE'd
+            // compact Q and the host K/V rows for this layer, run the
+            // grouped-query attention kernel and return the ungated output.
+            // The host loop below stays as the fallback (and for debug dumps).
+            bool attnGpu = false;
+            if (devFront && qw4Dump.empty() && headDim == 256u &&
+                q4AttnSlots > 0u) {
+                std::string aerr;
+                attnGpu = gpu::qwen4AttnPrefill(
+                        nTok, nHeads, nKVHeads, headDim, kvSlot, q4AttnSlots,
+                        maxSeq, pos0, qAll.data(), kCache, vCache,
+                        attnOutAll.data(), aerr);
+                if (!attnGpu) {
+                    static bool reportedAttn = false;
+                    if (!reportedAttn) {
+                        reportedAttn = true;
+                        std::fprintf(stderr,
+                                     "[qwen4] GPU attention unavailable, "
+                                     "using host loop: %s\n",
+                                     aerr.c_str());
+                    }
+                }
+            }
+            if (attnGpu) {
+                ThreadPool::current().parallelFor(
+                        0, nTok * nHeads, [&](uint32_t task) {
+                            const uint32_t ti = task / nHeads;
+                            const uint32_t qHead = task % nHeads;
                             float *out =
                                     attnOutAll.data() +
-                                    (static_cast<size_t>(ti) *
-                                             nHeads +
+                                    (static_cast<size_t>(ti) * nHeads +
                                      qHead) *
                                             headDim;
-                            const float inv = 1.0f / lArr[h];
-                            for (uint32_t d = 0; d < headDim; ++d)
-                                out[d] = acc[d] * inv;
                             const float *gate =
                                     qgAll.data() +
-                                    static_cast<size_t>(ti) *
-                                            qgStride +
-                                    static_cast<size_t>(qHead) * 2 *
-                                            headDim +
+                                    (static_cast<size_t>(ti) * nHeads +
+                                     qHead) *
+                                            2 * headDim +
                                     headDim;
                             for (uint32_t d = 0; d < headDim; ++d)
                                 out[d] *= qw4Sigmoid(gate[d]);
-                        }
-                    });
+                        });
+            } else {
+                // Group the query heads that share a KV head: the K/V
+                // row is read once per token per KV group and reused
+                // across the nGroups query heads (8 on qwen4exp),
+                // cutting the KV-cache read traffic 8x while keeping
+                // each head's score/softmax/accumulate order identical
+                // to attnHeadStep.
+                const float attnLog2E = 1.4426950408889634f;
+                ThreadPool::current().parallelFor(
+                        0, nTok * nKVHeads, [&](uint32_t task) {
+                            const uint32_t ti = task / nKVHeads;
+                            const uint32_t g = task % nKVHeads;
+                            const uint32_t cacheLen = pos0 + ti + 1;
+                            float mArr[32], lArr[32], pArr[32],
+                                    scoreArr[32];
+                            for (uint32_t h = 0; h < nGroups; ++h) {
+                                const uint32_t qHead =
+                                        g * nGroups + h;
+                                float *acc =
+                                        attnAccAll.data() +
+                                        (static_cast<size_t>(ti) *
+                                                 nHeads +
+                                         qHead) *
+                                                headDim;
+                                for (uint32_t d = 0; d < headDim; ++d)
+                                    acc[d] = 0.0f;
+                                mArr[h] =
+                                        -std::numeric_limits<float>::
+                                                infinity();
+                                lArr[h] = 0.0f;
+                            }
+                            for (uint32_t cs = 0; cs < cacheLen;
+                                 ++cs) {
+                                const float *kPtr =
+                                        kCache +
+                                        (static_cast<size_t>(cs) *
+                                                 nKVHeads +
+                                         g) *
+                                                headDim;
+                                for (uint32_t h = 0; h < nGroups;
+                                     ++h) {
+                                    const uint32_t qHead =
+                                            g * nGroups + h;
+                                    const float *qPtr =
+                                            qAll.data() +
+                                            (static_cast<size_t>(ti) *
+                                                     nHeads +
+                                             qHead) *
+                                                    headDim;
+                                    scoreArr[h] =
+                                            dotProductFMA(
+                                                    qPtr, kPtr,
+                                                    headDim) *
+                                            kqScale;
+                                }
+                                for (uint32_t h = 0; h < nGroups;
+                                     ++h) {
+                                    const uint32_t qHead =
+                                            g * nGroups + h;
+                                    float *acc =
+                                            attnAccAll.data() +
+                                            (static_cast<size_t>(ti) *
+                                                     nHeads +
+                                             qHead) *
+                                                    headDim;
+                                    const float score = scoreArr[h];
+                                    float m = mArr[h];
+                                    if (score > m) {
+                                        const float mNew = score;
+                                        const float a = std::exp2f(
+                                                (m - mNew) *
+                                                attnLog2E);
+                                        for (uint32_t d = 0;
+                                             d < headDim; ++d)
+                                            acc[d] *= a;
+                                        lArr[h] *= a;
+                                        m = mNew;
+                                        mArr[h] = mNew;
+                                    }
+                                    const float p = std::exp2f(
+                                            (score - m) * attnLog2E);
+                                    lArr[h] += p;
+                                    pArr[h] = p;
+                                }
+                                const float *vPtr =
+                                        vCache +
+                                        (static_cast<size_t>(cs) *
+                                                 nKVHeads +
+                                         g) *
+                                                headDim;
+                                for (uint32_t h = 0; h < nGroups;
+                                     ++h) {
+                                    const uint32_t qHead =
+                                            g * nGroups + h;
+                                    float *acc =
+                                            attnAccAll.data() +
+                                            (static_cast<size_t>(ti) *
+                                                     nHeads +
+                                             qHead) *
+                                                    headDim;
+                                    accumulateFMA(acc, vPtr, pArr[h],
+                                                  headDim);
+                                }
+                            }
+                            for (uint32_t h = 0; h < nGroups; ++h) {
+                                const uint32_t qHead = g * nGroups + h;
+                                const float *acc =
+                                        attnAccAll.data() +
+                                        (static_cast<size_t>(ti) *
+                                                 nHeads +
+                                         qHead) *
+                                                headDim;
+                                float *out =
+                                        attnOutAll.data() +
+                                        (static_cast<size_t>(ti) *
+                                                 nHeads +
+                                         qHead) *
+                                                headDim;
+                                const float inv = 1.0f / lArr[h];
+                                for (uint32_t d = 0; d < headDim; ++d)
+                                    out[d] = acc[d] * inv;
+                                const float *gate =
+                                        qgAll.data() +
+                                        static_cast<size_t>(ti) *
+                                                qgStride +
+                                        static_cast<size_t>(qHead) * 2 *
+                                                headDim +
+                                        headDim;
+                                for (uint32_t d = 0; d < headDim; ++d)
+                                    out[d] *= qw4Sigmoid(gate[d]);
+                            }
+                        });
+            }
             if (gpuProf) {
                 fAttnLoopMs +=
                         std::chrono::duration<double, std::milli>(
