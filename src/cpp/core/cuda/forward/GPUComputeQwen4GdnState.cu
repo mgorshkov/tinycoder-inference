@@ -79,7 +79,7 @@ namespace tinycoder::gpu {
             l = GdnLayerState{};
         }
 
-        bool allocGdnLayer(GdnLayerState &l, uint32_t layer, uint32_t nTok,
+        bool allocGdnLayer(GdnLayerState &l, uint32_t layer,
                            uint32_t nVHeads, uint32_t headV,
                            uint32_t convChannels, uint32_t convKernel,
                            std::string &errMsg) {
@@ -89,9 +89,6 @@ namespace tinycoder::gpu {
                     sizeof(float);
             const uint64_t convBytes = static_cast<uint64_t>(convHist) *
                                        convChannels * sizeof(float);
-            const uint64_t betaBytes =
-                    (static_cast<uint64_t>(2u) * nTok * nVHeads + headV) *
-                    sizeof(float);
             if (g_stream != nullptr) cudaStreamSynchronize(g_stream);
             freeGdnLayer(l);
             cudaError_t ce = cudaMalloc(&l.stateDev, stateBytes);
@@ -109,10 +106,6 @@ namespace tinycoder::gpu {
                 ce = cudaHostAlloc(&l.convPin[1], convBytes,
                                    cudaHostAllocDefault);
             }
-            if (ce == cudaSuccess) {
-                ce = cudaHostAlloc(&l.betaPin, betaBytes,
-                                   cudaHostAllocDefault);
-            }
             if (ce != cudaSuccess) {
                 freeGdnLayer(l);
                 errMsg = std::string("qwen4GdnState: allocation for layer ") +
@@ -120,14 +113,14 @@ namespace tinycoder::gpu {
                          cudaGetErrorString(ce);
                 return false;
             }
-            l.nTok = nTok;
+            l.nTok = 0;
             l.nVHeads = nVHeads;
             l.headV = headV;
             l.convChannels = convChannels;
             l.convKernel = convKernel;
             l.stateBytes = stateBytes;
             l.convBytes = convBytes;
-            l.betaBytes = betaBytes;
+            l.betaBytes = 0;
             l.convIn = 0;
             l.pendingDownload = false;
             return true;
@@ -148,14 +141,34 @@ namespace tinycoder::gpu {
         }
         auto &cache = gdnStateCache();
         GdnLayerState &l = cache[layer];
-        if (l.nTok != nTok || l.nVHeads != nVHeads || l.headV != headV ||
+        if (l.nVHeads != nVHeads || l.headV != headV ||
             l.convChannels != convChannels || l.convKernel != convKernel ||
             l.stateDev == nullptr) {
-            if (!allocGdnLayer(l, layer, nTok, nVHeads, headV, convChannels,
+            if (!allocGdnLayer(l, layer, nVHeads, headV, convChannels,
                                convKernel, errMsg)) {
                 return false;
             }
         }
+        const uint64_t betaBytes =
+                (static_cast<uint64_t>(2u) * nTok * nVHeads + headV) *
+                sizeof(float);
+        if (l.betaPin == nullptr || l.betaBytes < betaBytes) {
+            if (l.betaPin != nullptr) {
+                if (g_stream != nullptr) cudaStreamSynchronize(g_stream);
+                cudaFreeHost(l.betaPin);
+                l.betaPin = nullptr;
+                l.betaBytes = 0;
+            }
+            cudaError_t ce = cudaHostAlloc(&l.betaPin, betaBytes,
+                                           cudaHostAllocDefault);
+            if (ce != cudaSuccess) {
+                errMsg = std::string("qwen4GdnStateUpload: beta pin: ") +
+                         cudaGetErrorString(ce);
+                return false;
+            }
+            l.betaBytes = betaBytes;
+        }
+        l.nTok = nTok;
         l.pendingDownload = false;
         l.hostState = nullptr;
         l.hostConv = nullptr;
