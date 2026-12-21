@@ -589,6 +589,19 @@ device weights) now; the experts' IQ4_XS is the separate MoE kernel gap.
 Next: wire the front `mm`/`mmMulti` to `int8Gemv` device outputs, then the
 attention/router/PLE device side, then the graph.
 
+## Round 55: device GEMV wiring needs the whole device chain
+
+`gemvStream` (GPUComputeStream.cu) already caches whole matrices on device in
+`streamCache_` (`wDev`, keyed by hostW/shape, budgeted by
+`ensureStreamCacheBudget`), so the front weights are resident.  `int8Gemv`
+wants the device weight plus device activation and output; the qwen4 `mm` passes
+host `x`/`out` (the hcMix `mix` is host).  The front's device path therefore
+needs: the activation from the device hcMix buffer (`q4MixDev_`), a
+`gemvDevice` that resolves the stream-cache `wDev` + `int8Gemv` into a device
+output, and the downstream attention/GDN/router host-to-device conversion
+before the graph can capture it.  This is the device-front chain, not a
+one-line `mm` swap.
+
 ## Falsified attempts
 
 The int8 prefill GEMM does support Q8_0 weights (`Int8Gemm.hpp`: Q4_K / Q5_K
