@@ -493,6 +493,14 @@ namespace tinycoder::gpu {
                         uint32_t rowStart, uint32_t rows, uint32_t cols,
                         const float *hostX, float *hostOut, std::string &errMsg);
 
+        /// @brief Whole-matrix GEMV with the activation and output on device:
+        /// `devX` (cols floats) and `devOut` (rows floats) are device pointers;
+        /// the weight resolves through the same stream cache as gemvStream.  Uses
+        /// the int8 tensor-core GEMV path (Q4_K/Q5_K/Q6_K/Q8_0).
+        bool gemvDevice(uint32_t ggmlType, const uint8_t *hostW,
+                        uint32_t rowBytes, uint32_t rows, uint32_t cols,
+                        const float *devX, float *devOut, std::string &errMsg);
+
         /// @brief One activation against several whole matrices sharing it
         /// (decode qwen4exp: QKV, qkv_gate+beta/alpha, router+shared-expert
         /// gate/up).  All resident matrices are resolved from the stream cache,

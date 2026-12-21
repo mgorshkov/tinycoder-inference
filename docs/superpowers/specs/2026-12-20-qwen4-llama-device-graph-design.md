@@ -602,6 +602,17 @@ output, and the downstream attention/GDN/router host-to-device conversion
 before the graph can capture it.  This is the device-front chain, not a
 one-line `mm` swap.
 
+## Round 57: GPUModel::gemvDevice added
+
+`gemvDevice` (GPUCompute.hpp / GPUComputeStream.cu) is the device-output
+counterpart of `gemvStream`: it resolves the whole matrix in `streamCache_`
+(the same key/budget) and calls `int8Gemv` with device activation/output.  The
+front's dense types (Q4_K/Q5_K/Q6_K/Q8_0) are in the int8 list, so the device
+GEMV itself is now available.  It is not yet wired into the qwen4 `mm`/
+`mmMulti`, which still use the host-output `gemvStream`; the next step is the
+front's device chain (activation from `q4MixDev_`, device outputs, then the
+attention/GDN/router device side).
+
 ## Falsified attempts
 
 The int8 prefill GEMM does support Q8_0 weights (`Int8Gemm.hpp`: Q4_K / Q5_K
