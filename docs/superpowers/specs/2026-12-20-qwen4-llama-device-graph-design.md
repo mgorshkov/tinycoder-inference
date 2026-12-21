@@ -668,6 +668,17 @@ through `int8GemvQ8` with the Q6_K `q6kInt8Enabled` gate, while `gemvDevice`
 calls `int8Gemv` directly.  Next: make `gemvDevice` take `gemvMulti`'s exact
 int8/Q6_K route (or mirror its Q6_K gate), then re-wire the GDN QKV.
 
+## Round 68: gemvDevice QKV output is numerically wrong
+
+Direct comparison of `gemvDevice`'s QKV output against the host `mmMulti` at
+the GDN point: **maxdiff 24.688 at index 3512** -- not rounding.  The
+activation matches (`q4MixDev_` == `tc.mix`, maxdiff 0), so the device QKV
+projection itself is wrong (shape/layout/weight resolution in the
+`gemvDevice` path, e.g. the QKVGate rows vs `qwen4GdnQkvDev` buffer or the
+`wDev` cache rowBytes/type).  GDN wiring/debug reverted.  Next: inspect
+`gemvDevice`'s rows/cols/rowBytes/wDev against `gemvMulti`'s same values for the
+QKVGate and fix the shape/weight resolution.
+
 ## Falsified attempts
 
 The int8 prefill GEMM does support Q8_0 weights (`Int8Gemm.hpp`: Q4_K / Q5_K
