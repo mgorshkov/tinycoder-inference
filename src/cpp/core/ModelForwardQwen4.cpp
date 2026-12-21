@@ -1602,9 +1602,42 @@ namespace tinycoder {
                 auto &convState = kvCache_.q35ConvState[layer];
                 auto &gdnState = kvCache_.q35GdnState[layer];
 
-                mmMulti(tc.mix,
-                        {{&w.qwen4AttnQKVGate, qkvz.data()},
-                         {&w.qwen4SsmBetaAlpha, betaAlpha.data()}});
+                float *qkvzDev = nullptr;
+                const float *gnMixDev =
+                        tokenDevFront
+                                ? qwen4GpuModel()->qwen4HcMixDevPtr()
+                                : nullptr;
+                if (gnMixDev != nullptr) {
+                    // The device hc_mix buffer is zero by the GDN point; feed
+                    // the host hc_mix output to the device QKV projection.
+                    cudaError_t xce = cudaMemcpyAsync(
+                            const_cast<float *>(gnMixDev), tc.mix,
+                            static_cast<size_t>(H) * sizeof(float),
+                            cudaMemcpyHostToDevice, gpu::currentStream());
+                    std::string qerr;
+                    qkvzDev = xce == cudaSuccess
+                                      ? qwen4GpuModel()->qwen4GdnQkvDev(
+                                                1, qkvDim + valueDim, qerr)
+                                      : nullptr;
+                    if (qkvzDev == nullptr ||
+                        !qwen4GpuModel()->gemvDevice(
+                                w.qwen4AttnQKVGate.type,
+                                w.qwen4AttnQKVGate.data.data(),
+                                qw4RowBytes(w.qwen4AttnQKVGate),
+                                w.qwen4AttnQKVGate.rows,
+                                w.qwen4AttnQKVGate.cols, gnMixDev, qkvzDev,
+                                qerr)) {
+                        qkvzDev = nullptr;
+                    }
+                }
+                if (qkvzDev != nullptr) {
+                    mmMulti(tc.mix,
+                            {{&w.qwen4SsmBetaAlpha, betaAlpha.data()}});
+                } else {
+                    mmMulti(tc.mix,
+                            {{&w.qwen4AttnQKVGate, qkvz.data()},
+                             {&w.qwen4SsmBetaAlpha, betaAlpha.data()}});
+                }
                 const float *z = qkvz.data() + qkvDim;
                 for (uint32_t hv = 0; hv < nVHeads; ++hv) {
                     beta[hv] = qw4Sigmoid(betaAlpha[hv]);
@@ -1615,18 +1648,24 @@ namespace tinycoder {
 
                 if (tokenDevFront) {
                     std::string gerr;
-                    float *qkvzDev = qwen4GpuModel()->qwen4GdnQkvDev(
-                            1, qkvDim + valueDim, gerr);
+                    float *gdnQkvDev = qkvzDev;
+                    if (gdnQkvDev == nullptr) {
+                        gdnQkvDev = qwen4GpuModel()->qwen4GdnQkvDev(
+                                1, qkvDim + valueDim, gerr);
+                    }
                     float *gatedDev = nullptr;
-                    bool gdnOk = qkvzDev != nullptr;
-                    cudaError_t ce = gdnOk
-                                             ? cudaMemcpyAsync(
-                                                       qkvzDev, qkvz.data(),
-                                                       static_cast<size_t>(qkvDim + valueDim) *
-                                                               sizeof(float),
-                                                       cudaMemcpyHostToDevice,
-                                                       gpu::currentStream())
-                                             : cudaErrorInvalidValue;
+                    bool gdnOk = gdnQkvDev != nullptr;
+                    cudaError_t ce = cudaSuccess;
+                    if (!gdnOk) {
+                        ce = cudaErrorInvalidValue;
+                    } else if (qkvzDev == nullptr) {
+                        ce = cudaMemcpyAsync(
+                                gdnQkvDev, qkvz.data(),
+                                static_cast<size_t>(qkvDim + valueDim) *
+                                        sizeof(float),
+                                cudaMemcpyHostToDevice,
+                                gpu::currentStream());
+                    }
                     if (ce == cudaSuccess &&
                         !gpu::qwen4GdnStateUpload(
                                 layer, gdnState.data(), convState.data(), 1,
@@ -1645,7 +1684,7 @@ namespace tinycoder {
                          !gpu::qwen4GdnStatePin(layer, gdnPin, gerr) ||
                          !qwen4GpuModel()->qwen4GdnFrontDev(
                                  1, nVHeads, nKHeads, headV, convChannels,
-                                 convKernel, qkvzDev, qkvDim + valueDim,
+                                 convKernel, gdnQkvDev, qkvDim + valueDim,
                                  reinterpret_cast<const float *>(
                                          w.ssmConv1d.data.data()),
                                  nullptr, nullptr, beta.data(), gateV.data(),

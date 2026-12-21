@@ -728,6 +728,17 @@ hcMix's device-mix lifetime/path (or `qwen4FrontResUpload` / the device-mix
 clear between hcMix and the GDN) must be fixed, or the GDN QKV must feed
 `gemvDevice` from the host `tc.mix` (H2D) instead of `q4MixDev_`.
 
+## Round 97: fixed -- GDN QKV fed from the host mix H2D
+
+Root cause confirmed and fixed: the device `q4MixDev_` is zero at the GDN
+point, so the device QKV was projecting a zero activation.  The GDN QKV now
+uploads the host `tc.mix` into `q4MixDev_` (H2D, H floats) before `gemvDevice`.
+Single-card and two-card text gates pass (4/4 each).  Row: default 388.0 /
+32.71 (vs 390.9 / 32.63 earlier; within noise), layer-split 402.8 / 27.47 (vs
+398.0 / 27.38); the GDN QKV's device path is now numerically correct and the
+H2D is cheap.  Deeper: the hcMix device mix (`q4MixDev_`) should persist to
+the GDN point instead of requiring the H2D; that lifetime is the next cleanup.
+
 ## Falsified attempts
 
 The int8 prefill GEMM does support Q8_0 weights (`Int8Gemm.hpp`: Q4_K / Q5_K
