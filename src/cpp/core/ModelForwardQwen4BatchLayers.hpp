@@ -50,7 +50,7 @@ if (gdnShortBatch) {
     }
 }
 
-for (uint32_t layer = 0; layer + 1 < nLayer; ++layer) {
+auto runLayer = [&](uint32_t layer) -> bool {
     const LayerWeights &w = layers_[layer];
     bool blockOnDevice = false;
     bool deviceAccum = false;
@@ -737,7 +737,7 @@ for (uint32_t layer = 0; layer + 1 < nLayer; ++layer) {
                                  std::chrono::steady_clock::now() - bgT0)
                                  .count();
         }
-        if (gpuFailed) break;
+        if (gpuFailed) return true;
 
         const uint32_t E = c.expertCount;
         const uint32_t K = c.expertUsedCount;
@@ -780,7 +780,7 @@ for (uint32_t layer = 0; layer + 1 < nLayer; ++layer) {
                 std::fprintf(stderr, "[qwen4] batched router failed: %s\n",
                              gerr.c_str());
                 gpuFailed = true;
-                break;
+                return true;
             }
             ThreadPool::current().parallelFor(
                     0, static_cast<uint32_t>(N), [&](uint32_t ti) {
@@ -1605,7 +1605,7 @@ for (uint32_t layer = 0; layer + 1 < nLayer; ++layer) {
                                  "[qwen4] batched expert GEMM failed: %s\n",
                                  gerr.c_str());
                     gpuFailed = true;
-                    break;
+                    return true;
                 }
                 for (uint32_t i = 0; i < m; ++i) {
                     const uint32_t ti = items[b + i].first;
@@ -1738,7 +1738,7 @@ for (uint32_t layer = 0; layer + 1 < nLayer; ++layer) {
                                  std::chrono::steady_clock::now() - bgT3)
                                  .count();
         }
-        if (gpuFailed) break;
+        if (gpuFailed) return true;
 
         const auto bgT4 = std::chrono::steady_clock::now();
         if (devFront) {
@@ -1788,8 +1788,13 @@ for (uint32_t layer = 0; layer + 1 < nLayer; ++layer) {
                                    std::chrono::steady_clock::now() - bgT4)
                                    .count();
         }
+        if (gpuFailed) return true;
+        return true;
+    };// runLayer
+    for (uint32_t layer = 0; layer + 1 < nLayer; ++layer) {
         if (gpuFailed) break;
-    }// layer
+        if (!runLayer(layer)) return false;
+    }
 
     if (gdnStateResident) {
         for (uint32_t l = 0; l + 1 < nLayer; ++l) {
