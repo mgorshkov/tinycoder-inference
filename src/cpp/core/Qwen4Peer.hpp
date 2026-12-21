@@ -85,6 +85,10 @@ namespace tinycoder {
     /// @brief True when the expert split is requested (TINYCODER_GPUS=2) and
     ///        both cards are present.
     bool qwen4PeerEnabled();
+
+    /// @brief Set the calling thread's qwen4 front GPUModel (the peer worker
+    /// sets its own card-1 model; the main thread keeps the card-0 singleton).
+    void qwen4SetGpuModel(gpu::GPUModel *model);
 }// namespace tinycoder
 
 #endif// USE_CUDA
