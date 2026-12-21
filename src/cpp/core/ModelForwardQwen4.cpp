@@ -377,6 +377,18 @@ namespace tinycoder {
         // hc_mix path (residual upload, device RMSNorm/down/up/gated mean,
         // host mix/inject download) instead of the two host GEMVs.
         bool tokenDevFront = false;
+        // Token decode layer split (A/B, TINYCODER_QWEN4_LAYER_SPLIT=1):
+        // card 0 runs layers 0-21, the peer thread runs 22-39 on its card-1
+        // model and its full expert set; the residual stays in the host `res`
+        // and each card's device front mirrors it per mixer.  The expert split
+        // is disabled in this mode.
+        static const bool tokenLayerSplitWanted = [] {
+            const char *e = std::getenv("TINYCODER_QWEN4_LAYER_SPLIT");
+            return e != nullptr && e[0] == '1';
+        }();
+        const bool tokenLayerSplit = tokenLayerSplitWanted &&
+                                     qwen4PeerEnabled() && nLayer > 23u;
+        const uint32_t tokenLayerSplitAt = 22u;
 #endif
 
         auto hcMix = [&](const float *x, const tinycoder::Array<float> &normW,
@@ -940,7 +952,8 @@ namespace tinycoder {
                 static bool epFellBack = false;
                 const bool splittable =
                         !epFellBack && (E % 2u) == 0u && half > 0u &&
-                        qwen4PeerEnabled() && lw.ffnGateExps.rows == E * FF &&
+                        qwen4PeerEnabled() && !tokenLayerSplit &&
+                        lw.ffnGateExps.rows == E * FF &&
                         lw.ffnUpExps.rows == E * FF &&
                         lw.ffnDownExpsMoe.rows == E * H;
                 const auto fT0 = std::chrono::steady_clock::now();
@@ -1929,6 +1942,7 @@ namespace tinycoder {
                 if (gpuFailed) break;
 #endif
                 for (uint32_t layer = 0; layer + 1 < nLayer; ++layer) {
+                    if (tokenLayerSplit && layer >= tokenLayerSplitAt) break;
                     const LayerWeights &w = layers_[layer];
 
                     // ---- PLE block (before the attention mixer) ----
@@ -1947,6 +1961,42 @@ namespace tinycoder {
                     if (!qw4Dump.empty()) {
                         std::memcpy(qw4Dump[layer].data() + ti * hcDim, res.data(),
                                     hcDim * sizeof(float));
+                    }
+                }
+                if (tokenLayerSplit) {
+                    if (!gpuFailed) {
+                        Qwen4Peer::instance().post([&] {
+                            if (tokenDevFront) {
+                                std::string ferr;
+                                if (!qwen4GpuModel()->qwen4FrontResInit(
+                                            1, hc, H, hcLR, res.data(),
+                                            ferr)) {
+                                    std::fprintf(stderr,
+                                                 "[qwen4] token layer-split peer "
+                                                 "front init failed: %s\n",
+                                                 ferr.c_str());
+                                    tokenDevFront = false;
+                                }
+                            }
+                            for (uint32_t l = tokenLayerSplitAt;
+                                 l + 1 < nLayer && !gpuFailed; ++l) {
+                                const LayerWeights &w = layers_[l];
+                                TokenCtx ptc{res.data(), mix.data(),
+                                             inject.data(), blockOut.data(),
+                                             pos, tok, ti};
+                                runFront(l, ptc);
+                                moeFfn(w, mix.data(), ffnOut.data(), l, pos);
+                                hcCombine(ffnOut.data(), inject.data());
+                                if (!qw4Dump.empty()) {
+                                    std::memcpy(
+                                            qw4Dump[l].data() +
+                                                    ti * hcDim,
+                                            res.data(),
+                                            hcDim * sizeof(float));
+                                }
+                            }
+                        });
+                        Qwen4Peer::instance().join();
                     }
                 }
                 // Native MTP drafter: the nextn head consumes the flat hc-stream

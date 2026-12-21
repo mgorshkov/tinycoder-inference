@@ -453,6 +453,22 @@ experts; the 22 GB card-1 cache thrashes.  The token decode needs the same
 layer ranges (0-21 card 0, 22-39 peer, full experts per layer) to recover the
 decode.  The default row stays 390.9 / 32.63.
 
+## Token layer split (same TINYCODER_QWEN4_LAYER_SPLIT=1)
+
+The token decode now splits too: card 0 runs layers 0-21; the peer thread
+runs 22-39 through `runFront`/`moeFfn`/`hcCombine` on its card-1 model, with
+its own card-1 front init and per-card GDN state.  The token's expert split is
+disabled in that mode, so each card uses its full expert set (the peer's 22-39
+full experts are the ones the batch layer split cached).  The residual stays in
+the host `res` and each card's device front mirrors it per mixer.
+
+Two-card env text gate: 4/4 PASS.  A/B: pp512 398.0 vs 390.9 default (+1.8%),
+tg128 26.94 vs 32.63 default (-17%).  The layer-split decode is no longer the
+12.84 cache thrash, but the sequential 0-21 -> 22-39 chain plus the per-token
+peer handoff is still slower than the expert split's parallel halves.  The
+default stays 390.9 / 32.63 until the decode's per-token overhead and kernels
+are addressed; the layer split now exists end-to-end.
+
 ## Falsified attempts
 
 The int8 prefill GEMM does support Q8_0 weights (`Int8Gemm.hpp`: Q4_K / Q5_K
