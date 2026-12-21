@@ -760,6 +760,17 @@ Added `DEFINE_INT8_MOE(TC_TYPE_IQ4_XS, IQ4XS, 64)` and launched the x64 kernel
 padding is NOT the bottleneck.  Reverted.  Next: the IQ4_XS dequant/staging in
 `load_tiles_iq4_xs`/the MoE tile loader (stage counters then ncu).
 
+## Lever 1 (round 101): Q4_K down is 96% of expert-gemm; IQ4_XS gate/up fast
+
+cudaEvent split inside int8GemmMoE (quantize vs kernel), 512-token prefill:
+`moe iq4xs: quant 12.5 ms, kernel 113.4 ms (240 calls)` for the two IQ4_XS
+gate/up GEMMs; total expert-gemm 3534.5 ms (120 calls).  So the Q4_K
+down GEMM is ~3408 ms -- **96% of expert-gemm**; the IQ4_XS gate/up is 3.5%.
+The down launch uses rowsPerExpert=hidden=2048, cols=ff=512 (cols/qk = 2
+Q4_K blocks per row, strideChannelX=4096), tileX=32, tileY=128, grid
+256 * ntx * 16.  Next: profile/tune tcInt8Moe_Q4K_x32 (small K=512 / 2
+blocks per row, 2048 rows) -- the real prefill lever.
+
 ## Falsified attempts
 
 The int8 prefill GEMM does support Q8_0 weights (`Int8Gemm.hpp`: Q4_K / Q5_K
