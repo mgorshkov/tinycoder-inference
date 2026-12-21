@@ -373,6 +373,20 @@ per-layer body's `qwen4GpuModel()` resolving to the peer's card-1 model.  This
 is the next implementation step; the thread-local front model from round 32 is
 its prerequisite.
 
+## Round 34: layer-split prefill vs decode trade-off
+
+The layer split's payoff differs by phase.  In the prefill the batched layer
+body can run a layer's full experts on its card, removing the per-layer expert
+split, the peer partial sums and the host combine (the current ~421 ms
+expert-gemm plus the host combine).  In the token decode the 40 layers are
+dependent and traverse the cards in sequence (0-21 then 22-39), whereas the
+current expert split runs both cards' expert halves of every layer in
+parallel; the layer split moves the per-token expert cost from the split's
+max(half) to the sum of the two layer ranges.  The decode's win therefore has
+to come from the CUDA graph and the per-card kernels, not from the layer split
+alone.  Plan: land the batched layer split first and measure pp; evaluate the
+token decode's layer range against the decode row before keeping it.
+
 ## Falsified attempts
 
 The int8 prefill GEMM does support Q8_0 weights (`Int8Gemm.hpp`: Q4_K / Q5_K
