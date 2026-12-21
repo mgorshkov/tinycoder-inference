@@ -691,6 +691,18 @@ rows vs the host `mmMulti`'s `GemvMultiDesc`).  GDN wiring reverted;
 rows/cols/rowBytes and the resolved `wDev`/cache key against `gemvMulti`'s
 values, and the `qwen4GdnQkvDev` buffer row count (`qkvDim + valueDim`).
 
+## Round 72: QKVGate shape matches; mismatch is inside the device GEMV
+
+One-shot prints for the QKVGate: `gemvDevice` type=13 (Q5_K), rows=12288,
+cols=2048, rowBytes=1408, hostW == the host `mmMulti`'s; the weight resolves
+from the same `streamCache_` key; the activation matches (maxdiff 0).  The
+dev-vs-host QKV maxdiff remains 24.688 at 3512.  So the shape/weight
+resolution is right and the wrong values come from inside the device GEMV
+path (`int8GemvQ8`/Q8_1 scratch or its stream/ordering vs the host
+`gemvMulti` group).  Debug reverted.  Next: compare the `int8GemvQ8` output
+for a single matrix against `gemvMulti`'s item output (same wDev/q81) in
+isolation, and check the Q5_K gate/quant layout.
+
 ## Falsified attempts
 
 The int8 prefill GEMM does support Q8_0 weights (`Int8Gemm.hpp`: Q4_K / Q5_K
