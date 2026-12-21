@@ -149,6 +149,7 @@ namespace {
         uint32_t maxShapes = 12;
         double tolerance = kDefaultTolerance;
         bool verbose = false;
+        bool bench = false;
     };
 
     struct Shape {
@@ -185,6 +186,8 @@ int main(int argc, char **argv) {
             opt.tolerance = std::atof(argv[++i]);
         } else if (std::strcmp(a, "--verbose") == 0) {
             opt.verbose = true;
+        } else if (std::strcmp(a, "--bench") == 0) {
+            opt.bench = true;
         } else if (a[0] != '-') {
             opt.model = a;
         } else {
@@ -360,6 +363,28 @@ int main(int argc, char **argv) {
                 continue;
             }
             if (!syncNoFault(s.name.c_str(), "int8Gemm")) return 1;
+            if (opt.bench) {
+                cudaEvent_t be0 = nullptr, be1 = nullptr;
+                cudaEventCreate(&be0);
+                cudaEventCreate(&be1);
+                cudaEventRecord(be0, nullptr);
+                for (int bit = 0; bit < 5; ++bit) {
+                    tinycoder::gpu::int8Gemm(
+                            static_cast<int>(s.type), wDev, xDev, outDev,
+                            opt.seqLen, s.rows, s.cols, s.blocksPerRow, nullptr);
+                }
+                cudaEventRecord(be1, nullptr);
+                cudaEventSynchronize(be1);
+                float bms = 0.0f;
+                cudaEventElapsedTime(&bms, be0, be1);
+                bms /= 5.0f;
+                const double flops = 2.0 * double(opt.seqLen) * s.rows * s.cols;
+                std::printf("[bench] %-24s rows=%-6u cols=%-5u m=%-4u %8.3f ms %8.1f GFLOP/s\n",
+                            s.name.c_str(), s.rows, s.cols, opt.seqLen, bms,
+                            flops / (bms * 1e6));
+                cudaEventDestroy(be0);
+                cudaEventDestroy(be1);
+            }
             std::vector<float> outHost(n);
             if (cudaMemcpy(outHost.data(), outDev, n * sizeof(float),
                            cudaMemcpyDeviceToHost) != cudaSuccess) {

@@ -794,6 +794,16 @@ grouped 3456.8 ms (120 calls), pp 401.4.  So grouped is the right path; the
 per-expert fallback is ~8.5% slower (more calls, less reuse).  The lever stays
 inside the grouped Q4_K kernel (small K=512 / gather), not the fallback.
 
+## Lever 1 (round 117): dense Q4_K is 18-30 TFLOPS; MoE down ~0.3 TFLOPS
+
+Added `--bench` to int8_gemm_parity (timed dense int8Gemm).  Qwen4 shapes:
+Q4_K ffn_down 524288x512: m=24 0.709 ms 18.2 TFLOPS, m=128 2.309 ms 29.8
+TFLOPS; IQ4_XS gate 131072x2048: 19.8/47.2 TFLOPS; Q5_K qkv 12.8 TFLOPS.
+The MoE down does 8.6 GFLOP in 28.7 ms (~0.3 TFLOPS) -> the ~60-100x gap is
+the MoE gather kernel (tcInt8Moe_Q4K_x64), not the Q4_K loader.  Next: reduce
+the gather kernel's per-block overhead (expert_bounds/ids_dst_shared) or a
+flattened expert-window layout that runs dense tiles.
+
 ## Falsified attempts
 
 The int8 prefill GEMM does support Q8_0 weights (`Int8Gemm.hpp`: Q4_K / Q5_K
