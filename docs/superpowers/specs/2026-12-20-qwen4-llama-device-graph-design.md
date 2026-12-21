@@ -786,6 +786,14 @@ tileY=64 for the Q4_K MoE: expert-gemm 3440.4 ms (-0.5% vs 3456.8) but pp
 (tileX=64 kept).  The MoE down's tileY is not the lever; next look at the K=512
 (2 Q4_K blocks/row) staging/loader or the down's buffer layout.
 
+## Lever 1 (round 111): grouped MoE faster than per-expert fallback
+
+Forced the Q4_K down off the grouped path (type gate) so the per-expert
+fallback ran: expert-gemm 3749.8 ms (3708 calls, 1011 us/call), pp 366.3 vs
+grouped 3456.8 ms (120 calls), pp 401.4.  So grouped is the right path; the
+per-expert fallback is ~8.5% slower (more calls, less reuse).  The lever stays
+inside the grouped Q4_K kernel (small K=512 / gather), not the fallback.
+
 ## Falsified attempts
 
 The int8 prefill GEMM does support Q8_0 weights (`Int8Gemm.hpp`: Q4_K / Q5_K
