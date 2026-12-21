@@ -165,6 +165,12 @@ Q8_0); its 18.8 ms for 21.5 GFLOP (~1.1 TFLOPS, against the 53.8 TFLOPS int8
 peak) is the small-m/two-projection dispatch and tile, not the weight format or
 path selection.
 
+The PLE's host tail+conv (13.1 ms) and its device-front residual download/upload
+(10.2 + 3.1 ms) are coupled: moving the PLE's stream norms, gate and conv
+window onto the device front would remove both the host tail and the residual
+round trip (~26 ms).  That is the next PLE stage after the Q8_0 key/value
+projection.
+
 After the Q8_0 copies the warm PLE breaks down as residual download 10.2 ms,
 table gather 0.6 ms, key/value Q8_0 bmm 18.8 ms, host tail+conv 13.1 ms and
 residual upload 3.1 ms.  The remaining PLE levers are the Q8_0 bmm (the two
