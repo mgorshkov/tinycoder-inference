@@ -751,6 +751,15 @@ gate/up rowsPerExpert=512, down rowsPerExpert=2048.  Effective ~296 GFLOP/s
 (0.5% of 53.8 TFLOPS peak) -> the lever is the tcInt8Moe_IQ4XS_x32 kernel
 utilization (tiny per-expert M tiles / dequant staging), not dispatch.
 
+## Lever 1 (round 102): tileX=64 IQ4_XS MoE is neutral -- not M-padding
+
+Added `DEFINE_INT8_MOE(TC_TYPE_IQ4_XS, IQ4XS, 64)` and launched the x64 kernel
+(tileX 64) in `int8GemmMoE`.  Result: single gate green; expert-gemm 3482.8 ms
+(120 calls, 29.0 ms/call) vs 3480.3 ms at tileX 32 -- no change; pp 388.3 vs
+390.9, tg 32.75 vs 32.71 (noise).  So the ~20-token average per expert / M
+padding is NOT the bottleneck.  Reverted.  Next: the IQ4_XS dequant/staging in
+`load_tiles_iq4_xs`/the MoE tile loader (stage counters then ncu).
+
 ## Falsified attempts
 
 The int8 prefill GEMM does support Q8_0 weights (`Int8Gemm.hpp`: Q4_K / Q5_K
