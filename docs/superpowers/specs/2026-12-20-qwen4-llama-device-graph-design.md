@@ -421,6 +421,25 @@ peer's card-1 front: its front weights are streamed rather than resident (the
 expert split only cached per-layer half-experts on card 1), and the peer's
 front kernels/cache need the 22-39 fronts/experts to stay on the card.
 
+## Round 38: layer-split A/B profile
+
+Warm profile (pp512, reps 2, env on vs default):
+- front 239.9 vs 230.7 ms, route 281.0 vs 253.5 ms, shexp 154.7 vs 164.9 ms,
+  combine 0.3 vs 25.1 ms, PLE ~45 vs ~46 ms, gdn-rec 42.6 vs 2.9 ms.
+- **expert-gemm 1638.5 vs 416.3 ms; 14,475 vs 120 calls.** The cause is the
+  `splitExperts=false` branch: it runs the per-expert loop, not the grouped
+  int8 MoE the two-card split uses.  The layer split should give the layer's
+  full expert set the grouped int8 GEMM on its own card; the expected
+  expert-gemm is then ~2x the split's half (~840 ms), not 4x.
+- The extra `gdn-rec` (2.9 -> 42.6 ms) is the peer's per-layer GDN state
+  upload (long batch) on card 1; the front total itself is unchanged.
+
+Next: route the layer split's full expert set through the grouped int8 MoE /
+exact tail on the layer's card (the `buildCard`/grouped path with E rather
+than the per-expert fallback); the layer split's remaining handicap against
+the expert split is then the 2x expert time (sequential layers vs the split's
+parallel halves), offset by the gone host combine.
+
 ## Falsified attempts
 
 The int8 prefill GEMM does support Q8_0 weights (`Int8Gemm.hpp`: Q4_K / Q5_K
