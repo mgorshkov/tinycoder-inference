@@ -358,6 +358,21 @@ with the BF16 PLE, and passed 3/3 under `CUDA_LAUNCH_BLOCKING=1`, so the Q8_0
 PLE is not the culprit; the race is in the two-card expert-split path and is
 expected to go away when the layer split retires it.
 
+## Round 33: layer-range refactor boundary
+
+The layer split's main constraint is shared mutable prompt state.  The batch
+prefill currently builds `resAll`, `qwen4Tokens_`, the PLE conv history and the
+KV slot once and then runs the 40-layer loop.  The 0-21/22-39 split must run
+that setup once on the main thread and run only the per-layer body on the peer
+thread (card 1), so the PLE/token history is not advanced twice and the KV
+slot stays single-owner.  The token decode has the same issue with its
+residual/KV per token.  The peer's layer body must therefore start from a
+handed-off residual (host `resAll` or a peer copy of the device front buffer)
+and return the residual after layer 39 for the head on card 0, with the
+per-layer body's `qwen4GpuModel()` resolving to the peer's card-1 model.  This
+is the next implementation step; the thread-local front model from round 32 is
+its prerequisite.
+
 ## Falsified attempts
 
 The int8 prefill GEMM does support Q8_0 weights (`Int8Gemm.hpp`: Q4_K / Q5_K
