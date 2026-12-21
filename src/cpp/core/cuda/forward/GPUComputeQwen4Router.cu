@@ -86,10 +86,16 @@ namespace tinycoder::gpu {
                         uint32_t k, const float *mixDev,
                         const float *routerW, uint32_t *hostIdx,
                         float *hostWgt, float *hostLogits,
-                        std::string &errMsg) {
+                        std::string &errMsg, const int32_t **devIdx,
+                        const float **devWgt) {
+        const bool keepDevice = devIdx != nullptr || devWgt != nullptr;
+        const bool wantIds = hostIdx != nullptr || hostWgt != nullptr;
+        const bool wantLogits = hostLogits != nullptr;
+        const bool wantHost = wantIds || wantLogits;
         if (nTok == 0u || hidden == 0u || nExp == 0u || k == 0u ||
             k > nExp || nExp > 256u || mixDev == nullptr ||
-            routerW == nullptr || hostIdx == nullptr || hostWgt == nullptr) {
+            routerW == nullptr || (!keepDevice && !wantHost) ||
+            (wantIds && (hostIdx == nullptr || hostWgt == nullptr))) {
             errMsg = "qwen4MoeRouter: unsupported geometry or null buffer";
             return false;
         }
@@ -161,13 +167,21 @@ namespace tinycoder::gpu {
                      cudaGetErrorString(ce);
             return false;
         }
-        ce = cudaMemcpyAsync(hostIdx, st.idx, idxNeed,
-                             cudaMemcpyDeviceToHost, g_stream);
-        if (ce == cudaSuccess) {
-            ce = cudaMemcpyAsync(hostWgt, st.wgt, wgtNeed,
-                                 cudaMemcpyDeviceToHost, g_stream);
+        if (keepDevice) {
+            if (devIdx != nullptr) *devIdx = st.idx;
+            if (devWgt != nullptr) *devWgt = st.wgt;
         }
-        if (ce == cudaSuccess && hostLogits != nullptr) {
+        if (!wantHost) return true;
+        ce = cudaSuccess;
+        if (wantIds) {
+            ce = cudaMemcpyAsync(hostIdx, st.idx, idxNeed,
+                                 cudaMemcpyDeviceToHost, g_stream);
+            if (ce == cudaSuccess) {
+                ce = cudaMemcpyAsync(hostWgt, st.wgt, wgtNeed,
+                                     cudaMemcpyDeviceToHost, g_stream);
+            }
+        }
+        if (ce == cudaSuccess && wantLogits) {
             ce = cudaMemcpyAsync(hostLogits, st.logits, logitsNeed,
                                  cudaMemcpyDeviceToHost, g_stream);
         }

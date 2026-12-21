@@ -27,106 +27,253 @@
 
 #ifdef USE_CUDA
 
+#include <cerrno>
+#include <cstdlib>
+#include <limits>
+
 namespace tinycoder {
+    Qwen4CardRequest qwen4ParseCardRequest(const char *value) {
+        if (value == nullptr || value[0] == '\0') return {true, 0u};
+        for (const char *p = value; *p != '\0'; ++p) {
+            if (*p < '0' || *p > '9') return {false, 0u};
+        }
+        errno = 0;
+        char *end = nullptr;
+        const unsigned long parsed = std::strtoul(value, &end, 10);
+        if (errno != 0 || end == value || *end != '\0' ||
+            parsed > std::numeric_limits<uint32_t>::max()) {
+            return {false, 0u};
+        }
+        return {true, static_cast<uint32_t>(parsed)};
+    }
+
+    Qwen4CardPlan qwen4ResolveCardPlan(const Qwen4CardRequest &request,
+                                       uint32_t devices) {
+        Qwen4CardPlan plan;
+        if (!request.valid || request.cards == 1u) return plan;
+        if (request.cards == 0u) {
+            if (devices > 1u) {
+                plan.usePeers = true;
+                plan.cards = devices;
+            }
+            return plan;
+        }
+        if (devices < request.cards) {
+            plan.insufficient = true;
+            return plan;
+        }
+        plan.usePeers = true;
+        plan.cards = request.cards;
+        return plan;
+    }
+
+    void Qwen4Peer::enablePeerAccess(uint32_t card, uint32_t cards) {
+        for (uint32_t other = 0u; other < cards; ++other) {
+            if (other == card) continue;
+            int can = 0;
+            if (cudaDeviceCanAccessPeer(&can, static_cast<int>(card),
+                                        static_cast<int>(other)) !=
+                        cudaSuccess ||
+                can == 0) {
+                p2p_.store(false);
+                continue;
+            }
+            cudaError_t e = cudaDeviceEnablePeerAccess(
+                    static_cast<int>(other), 0);
+            if (e == cudaErrorPeerAccessAlreadyEnabled) {
+                (void) cudaGetLastError();
+                e = cudaSuccess;
+            }
+            if (e != cudaSuccess) {
+                (void) cudaGetLastError();
+                p2p_.store(false);
+            }
+        }
+    }
+
+    cudaEvent_t Qwen4Peer::event(uint32_t card) const {
+        if (card == 0u) return mainEvent_;
+        if (card > workers_.size()) return nullptr;
+        return workers_[card - 1u]->event;
+    }
+
+    Qwen4SplitPolicy qwen4ResolveSplitPolicy(bool peerReady, uint32_t cards,
+                                             const char *layerSplitEnv,
+                                             const char *expertSplitEnv) {
+        Qwen4SplitPolicy policy;
+        if (!peerReady || cards <= 1u) return policy;
+        if (cards > 2u) {
+            policy.layerSplit = true;
+            return policy;
+        }
+        const bool expertRequested =
+                (expertSplitEnv != nullptr && expertSplitEnv[0] == '1' &&
+                 expertSplitEnv[1] == '\0') ||
+                (layerSplitEnv != nullptr && layerSplitEnv[0] == '0' &&
+                 layerSplitEnv[1] == '\0');
+        policy.layerSplit = !expertRequested;
+        return policy;
+    }
+
     bool Qwen4Peer::enabled() {
         if (state_ != State::Unknown) return state_ == State::Ready;
         state_ = State::Disabled;
-        const char *e = std::getenv("TINYCODER_GPUS");
-        // Only the exact strings "1" and "2" are meaningful.  A typo
-        // (or a value another layer of the stack meant for something
-        // else) must not silently select a card count, so anything else
-        // is refused here rather than guessed at.
-        if (e == nullptr || e[0] == '\0' ||
-            (e[0] == '1' && e[1] == '\0')) {
-            return false;
-        }
-        if (!(e[0] == '2' && e[1] == '\0')) {
+        const char *gpuEnv = std::getenv("TINYCODER_GPUS");
+        const Qwen4CardRequest request = qwen4ParseCardRequest(gpuEnv);
+        if (!request.valid) {
             std::fprintf(stderr,
                          "[qwen4] ep: TINYCODER_GPUS=%s is invalid "
-                         "(accepted: 1, 2); refusing to guess\n",
-                         e);
+                         "(expected 0 for all cards, 1, or N); "
+                         "refusing to guess\n",
+                         gpuEnv != nullptr ? gpuEnv : "");
             std::exit(2);
         }
+        if (request.cards == 1u) return false;
         int devices = 0;
-        if (cudaGetDeviceCount(&devices) != cudaSuccess || devices < 2) {
-            std::fprintf(stderr,
-                         "[qwen4] ep: TINYCODER_GPUS=2 needs two devices, "
-                         "found %d; staying single-card\n",
-                         devices);
+        if (cudaGetDeviceCount(&devices) != cudaSuccess || devices < 0) {
+            devices = 0;
+        }
+        const Qwen4CardPlan plan =
+                qwen4ResolveCardPlan(request, static_cast<uint32_t>(devices));
+        if (!plan.usePeers) {
+            if (plan.insufficient) {
+                std::fprintf(stderr,
+                             "[qwen4] ep: TINYCODER_GPUS=%u needs %u devices, "
+                             "found %d; staying single-card\n",
+                             request.cards, request.cards, devices);
+            }
             return false;
         }
-        {
-            std::unique_lock<std::mutex> lk(m_);
-            worker_ = std::thread([this] { workerLoop(); });
-            readyCv_.wait(lk, [this] { return ready_; });
+        const uint32_t requested = plan.cards;
+        p2p_.store(true);
+        cards_ = requested;
+        workers_.reserve(static_cast<size_t>(requested - 1u));
+        for (uint32_t card = 1u; card < requested; ++card) {
+            auto worker = std::make_unique<Worker>();
+            worker->card = card;
+            workers_.push_back(std::move(worker));
         }
-        if (!peerOk_) {
+        for (auto &worker: workers_) {
+            Worker *w = worker.get();
+            w->thread = std::thread([this, w] { workerLoop(w, w->card); });
+        }
+        bool allOk = true;
+        for (auto &worker: workers_) {
+            std::unique_lock<std::mutex> lk(worker->m);
+            worker->readyCv.wait(lk, [&] { return worker->ready; });
+            if (!worker->ok) allOk = false;
+        }
+        if (!allOk) {
             std::fprintf(stderr,
-                         "[qwen4] ep: card 1 could not be initialised; "
+                         "[qwen4] ep: a peer card could not be initialised; "
                          "staying single-card\n");
+            cards_ = 1u;
+            p2p_.store(false);
             return false;
         }
+        if (cudaSetDevice(0) == cudaSuccess) {
+            enablePeerAccess(0u, requested);
+        } else {
+            p2p_.store(false);
+        }
+        if (cudaEventCreateWithFlags(&mainEvent_, cudaEventDisableTiming) !=
+            cudaSuccess) {
+            mainEvent_ = nullptr;
+            p2p_.store(false);
+        }
+        if (p2p_.load()) {
+            std::fprintf(stderr,
+                         "[qwen4] ep: P2P residual handoff enabled\n");
+        } else {
+            std::fprintf(stderr,
+                         "[qwen4] ep: P2P unavailable, using the host residual "
+                         "mirror\n");
+        }
+        cards_ = static_cast<uint32_t>(requested);
         state_ = State::Ready;
         std::fprintf(stderr,
-                     "[qwen4] ep: expert split active on 2 devices "
-                     "(card 1 = device 1)\n");
+                     "[qwen4] ep: %u-card split active (card 0 = device 0, "
+                     "cards 1..%u = devices 1..%u)\n",
+                     cards_, cards_ - 1u, cards_ - 1u);
         return true;
     }
 
-    void Qwen4Peer::post(const std::function<void()> &fn) {
-        {
-            std::lock_guard<std::mutex> lk(m_);
-            if (hasJob_ || done_) {
-                // The caller pairs post()/join(); a second job while
-                // one is in flight would overwrite its slot.
-                std::fprintf(stderr,
-                             "[qwen4] ep: post() with a job in flight\n");
-                std::abort();
-            }
-            job_ = fn;
-            hasJob_ = true;
-            done_ = false;
-        }
-        cv_.notify_all();
+    gpu::GPUModel *Qwen4Peer::model(uint32_t card) {
+        if (card == 0u || card > workers_.size()) return nullptr;
+        return workers_[card - 1u]->model;
     }
 
-    void Qwen4Peer::join() {
+    void Qwen4Peer::post(uint32_t card, const std::function<void()> &fn) {
+        if (card == 0u || card > workers_.size()) {
+            std::fprintf(stderr,
+                         "[qwen4] ep: post() for invalid card %u (%zu peers)\n",
+                         card, workers_.size());
+            std::abort();
+        }
+        Worker &w = *workers_[card - 1u];
+        {
+            std::lock_guard<std::mutex> lk(w.m);
+            if (w.hasJob || w.done) {
+                std::fprintf(stderr,
+                             "[qwen4] ep: post() with a job in flight on card %u\n",
+                             card);
+                std::abort();
+            }
+            w.job = fn;
+            w.hasJob = true;
+            w.done = false;
+        }
+        w.cv.notify_all();
+    }
+
+    void Qwen4Peer::join(uint32_t card) {
+        if (card == 0u || card > workers_.size()) {
+            std::fprintf(stderr,
+                         "[qwen4] ep: join() for invalid card %u (%zu peers)\n",
+                         card, workers_.size());
+            std::abort();
+        }
+        Worker &w = *workers_[card - 1u];
         std::exception_ptr err;
         {
-            std::unique_lock<std::mutex> lk(m_);
-            doneCv_.wait(lk, [this] { return done_; });
-            err = jobError_;
-            jobError_ = nullptr;
-            done_ = false;
+            std::unique_lock<std::mutex> lk(w.m);
+            w.doneCv.wait(lk, [&] { return w.done; });
+            err = w.jobError;
+            w.jobError = nullptr;
+            w.done = false;
         }
         if (err != nullptr) std::rethrow_exception(err);
     }
 
-    void Qwen4Peer::workerLoop() {
-        bool ok = cudaSetDevice(1) == cudaSuccess;
-        // Each thread creates the stream and handle for the device it
-        // selected; without this the GPUModel calls would see a null
-        // stream (the legacy default stream, which crosses devices).
+    void Qwen4Peer::workerLoop(Worker *worker, uint32_t card) {
+        bool ok = cudaSetDevice(static_cast<int>(card)) == cudaSuccess;
         if (ok) ok = gpu::ensureThreadCuda();
         gpu::GPUModel *model = ok ? new gpu::GPUModel() : nullptr;
         if (ok) qwen4SetGpuModel(model);
-        {
-            std::lock_guard<std::mutex> lk(m_);
-            peer_ = model;
-            peerOk_ = ok;
-            ready_ = true;
+        if (ok) {
+            enablePeerAccess(card, cards_);
+            if (cudaEventCreateWithFlags(&worker->event,
+                                         cudaEventDisableTiming) !=
+                cudaSuccess) {
+                worker->event = nullptr;
+                p2p_.store(false);
+            }
         }
-        readyCv_.notify_all();
+        {
+            std::lock_guard<std::mutex> lk(worker->m);
+            worker->model = model;
+            worker->ok = ok;
+            worker->ready = true;
+        }
+        worker->readyCv.notify_all();
         for (;;) {
             std::function<void()> fn;
             {
-                std::unique_lock<std::mutex> lk(m_);
-                cv_.wait(lk, [this] { return hasJob_; });
-                fn = std::move(job_);
-                hasJob_ = false;
+                std::unique_lock<std::mutex> lk(worker->m);
+                worker->cv.wait(lk, [&] { return worker->hasJob; });
+                fn = std::move(worker->job);
+                worker->hasJob = false;
             }
-            // A throw in the job must still signal completion, or the
-            // caller waits forever; carry it to join() instead.
             std::exception_ptr err;
             ThreadPoolBinding poolBinding(pool_.load());
             try {
@@ -135,15 +282,34 @@ namespace tinycoder {
                 err = std::current_exception();
             }
             {
-                std::lock_guard<std::mutex> lk(m_);
-                jobError_ = err;
-                done_ = true;
+                std::lock_guard<std::mutex> lk(worker->m);
+                worker->jobError = err;
+                worker->done = true;
             }
-            doneCv_.notify_all();
+            worker->doneCv.notify_all();
         }
     }
 
     bool qwen4PeerEnabled() { return Qwen4Peer::instance().enabled(); }
+
+    std::pair<uint32_t, uint32_t> qwen4LayerRange(uint32_t card, uint32_t cards,
+                                                  uint32_t nLayer) {
+        const uint32_t total = nLayer > 1u ? nLayer - 1u : 0u;
+        if (card >= cards) return {total, total};
+        if (cards <= 1u) return card == 0u ? std::pair<uint32_t, uint32_t>{0u, total}
+                                           : std::pair<uint32_t, uint32_t>{total, total};
+        if (cards == 2u && total > 22u) {
+            if (card == 0u) return {0u, 22u};
+            return {22u, total};
+        }
+        if (cards > total) {
+            return {card < total ? card : total,
+                    card < total ? card + 1u : total};
+        }
+        const uint32_t start = card * total / cards;
+        const uint32_t end = (card + 1u) * total / cards;
+        return {start, end};
+    }
 }// namespace tinycoder
 
 #endif// USE_CUDA

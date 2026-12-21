@@ -30,17 +30,53 @@
 
 #include "GPUCompute.hpp"
 
+#include <atomic>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
-#include <atomic>
 #include <exception>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <thread>
+#include <utility>
+#include <vector>
 
 namespace tinycoder {
     class ThreadPool;
+
+    /// @brief TINYCODER_GPUS request: cards == 0 means "use every detected
+    /// card", 1 means single-card, N > 1 means exactly N cards.  An invalid
+    /// string is reported so the caller can refuse rather than guess.
+    struct Qwen4CardRequest {
+        bool valid = false;
+        uint32_t cards = 0;
+    };
+
+    /// @brief Resolved request against the device count: how many workers to
+    /// start and whether the requested card count exceeded the detected one.
+    struct Qwen4CardPlan {
+        bool usePeers = false;
+        uint32_t cards = 1;
+        bool insufficient = false;
+    };
+
+    Qwen4CardRequest qwen4ParseCardRequest(const char *value);
+    Qwen4CardPlan qwen4ResolveCardPlan(const Qwen4CardRequest &request,
+                                       uint32_t devices);
+
+    /// @brief Resolve llama.cpp-style split policy.  With more than one peer
+    /// card the layer split is the default; the legacy two-card expert split
+    /// stays available through TINYCODER_QWEN4_EXPERT_SPLIT=1 or
+    /// TINYCODER_QWEN4_LAYER_SPLIT=0.  Three or more cards always use the layer
+    /// split because the expert split is only defined for two cards.
+    struct Qwen4SplitPolicy {
+        bool layerSplit = false;
+    };
+
+    Qwen4SplitPolicy qwen4ResolveSplitPolicy(bool peerReady, uint32_t cards,
+                                             const char *layerSplitEnv,
+                                             const char *expertSplitEnv);
 
     class Qwen4Peer {
     public:
@@ -49,54 +85,90 @@ namespace tinycoder {
             return *peer;
         }
 
-        /// @brief True when the split is requested and both cards exist.
+        /// @brief Initialize the requested peer workers.  TINYCODER_GPUS=0
+        /// (also unset or empty) uses every detected card; 1 keeps the
+        /// single-card path; N starts workers for devices 1..N-1.  The main
+        /// thread keeps device 0.
         bool enabled();
 
-        gpu::GPUModel *model() { return peer_; }
+        /// @brief Total cards in the split (1 when no peer is active).
+        uint32_t cardCount() const { return cards_; }
 
-        /// @brief Queue one job on card 1.  Pair with join(), and run
-        ///        card 0's half between the two so the cards overlap.
-        void post(const std::function<void()> &fn);
+        /// @brief The GPUModel owned by a peer card (card >= 1).  The no-argument
+        /// form is card 1, retained for the two-card expert-split callers.
+        gpu::GPUModel *model(uint32_t card);
+        gpu::GPUModel *model() { return model(1u); }
 
-        /// @brief Wait for the posted job.  A throw in the job is
-        ///        re-thrown here, after completion has been signalled, so
-        ///        the caller never blocks on a failed job.
-        void join();
+        /// @brief Queue one job on a peer card.  Pair with join(card).  The
+        /// no-card forms target card 1 (the two-card expert split).
+        void post(uint32_t card, const std::function<void()> &fn);
+        void post(const std::function<void()> &fn) { post(1u, fn); }
+        void join(uint32_t card);
+        void join() { join(1u); }
 
-        /// @brief Bind a model's thread pool on the peer worker so the
-        ///        card-1 kernels run on the same pool as card 0.
+        /// @brief Bind a model's thread pool on every peer worker so the
+        /// card-0 and peer kernels use the same pool.
         void setPool(ThreadPool *pool) { pool_.store(pool); }
+
+        /// @brief Per-card event used to order the device-to-device residual
+        /// handoff between layer stages.  Card 0's event is created on the
+        /// main device; each peer's event is created on its own device.
+        cudaEvent_t event(uint32_t card) const;
+
+        /// @brief True when every card can access every other card's memory
+        /// and the per-card handoff events exist.  When false the layer split
+        /// falls back to the host residual mirror.
+        bool p2pAvailable() const { return p2p_.load(); }
 
     private:
         enum class State { Unknown,
                            Ready,
                            Disabled };
 
-        void workerLoop();
+        struct Worker {
+            uint32_t card = 0;
+            std::mutex m;
+            std::condition_variable cv;
+            std::condition_variable doneCv;
+            std::condition_variable readyCv;
+            std::thread thread;
+            std::function<void()> job;
+            std::exception_ptr jobError;
+            gpu::GPUModel *model = nullptr;
+            cudaEvent_t event = nullptr;
+            bool hasJob = false;
+            bool done = false;
+            bool ready = false;
+            bool ok = false;
+        };
 
-        std::mutex m_;
-        std::condition_variable cv_;
-        std::condition_variable readyCv_;
-        std::condition_variable doneCv_;
-        std::thread worker_;
-        std::function<void()> job_;
-        std::exception_ptr jobError_;
-        gpu::GPUModel *peer_ = nullptr;
-        bool hasJob_ = false;
-        bool done_ = false;
-        bool ready_ = false;
-        bool peerOk_ = false;
-        State state_ = State::Unknown;
+        void workerLoop(Worker *worker, uint32_t card);
+        void enablePeerAccess(uint32_t card, uint32_t cards);
+
+        std::vector<std::unique_ptr<Worker>> workers_;
         std::atomic<ThreadPool *> pool_{nullptr};
+        std::atomic<bool> p2p_{false};
+        cudaEvent_t mainEvent_ = nullptr;
+        uint32_t cards_ = 1;
+        State state_ = State::Unknown;
     };
 
-    /// @brief True when the expert split is requested (TINYCODER_GPUS=2) and
-    ///        both cards are present.
+    /// @brief True when the split is active.  TINYCODER_GPUS=0 (also unset or
+    /// empty) auto-selects every detected card; N > 1 selects N cards; 1 keeps
+    /// the single-card path.  A requested count above the detected count stays
+    /// single-card.
     bool qwen4PeerEnabled();
 
-    /// @brief Set the calling thread's qwen4 front GPUModel (the peer worker
-    /// sets its own card-1 model; the main thread keeps the card-0 singleton).
+    /// @brief Set the calling thread's qwen4 front GPUModel (each peer worker
+    /// sets its own card's model; the main thread keeps the card-0 singleton).
     void qwen4SetGpuModel(gpu::GPUModel *model);
+
+    /// @brief Contiguous [start, end) layer range owned by card `card` out of
+    /// `cards` cards.  Layer nLayer-1 is the MTP head and is never in a range.
+    /// Two cards preserve the established 22/18 split; other card counts
+    /// distribute the trunk layers evenly and contiguously.
+    std::pair<uint32_t, uint32_t> qwen4LayerRange(uint32_t card, uint32_t cards,
+                                                  uint32_t nLayer);
 }// namespace tinycoder
 
 #endif// USE_CUDA

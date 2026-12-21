@@ -4,6 +4,15 @@ Target: beat llama.cpp on two RTX 2080 Ti 22 GB cards joined by NVLink, canonica
 protocol (`tinycoder_bench --gpu --n-prompts 512 --n-gen 128 --reps 1 --threads 36`
 with `TINYCODER_GPUS=2`): **pp512 > 2206.7, tg128 > 90.76**.
 
+`TINYCODER_GPUS` now defaults to `0`, which resolves to every detected CUDA
+card.  `1` keeps the single-card path, and explicit `N` uses N cards.  The
+multi-card split is now the llama.cpp-style layer split by default; the legacy
+two-card expert split remains behind `TINYCODER_QWEN4_EXPERT_SPLIT=1` (or
+`TINYCODER_QWEN4_LAYER_SPLIT=0`).  The published two-card row below was measured
+with explicit `2` on the legacy expert split and the old host token front, so it
+is reproduced with `TINYCODER_GPUS=2 TINYCODER_QWEN4_EXPERT_SPLIT=1
+TINYCODER_QWEN4_TOKEN_FRONT_DEV=0`.
+
 ## What llama.cpp actually does (measured 2026-12-20)
 
 llama-bench `-ngl 99` on the same two cards reaches pp512 2206.7 / tg128 90.76.
@@ -957,3 +966,107 @@ blocks), plus an accuracy check against the text/parity gates.
   qwen35 shared-memory fp32 scan.  The llama Turing kernel is not a drop-in for
   the engine's qwen4 GDN without its prologue/q/k normalization and the same
   arithmetic order; the qwen35 scan remains the gate-approved GDN.
+
+## Token device-resident front and N-card layer split (2026-12-21)
+
+The token path now consumes the device front instead of mirroring the host
+residual at every mixer.  `qwen4HcMixBatchDev` runs with device-only outputs
+for the attention/GDN/FFN mixers, `qwen4FrontCombine` consumes
+`qwen4FrontBlockDevPtr` (attention/GDN/device FFN) or a host FFN block,
+`qwen4AttnFull` with `bmmDevOut` keeps the full-attention block on the device,
+and the token GDN keeps QKV, beta/alpha, beta/decay, the scan and the ssm_out
+projection on the device (the beta/decay pair is now computed by a device
+kernel).  For a layer whose full expert set is resident on the card (single
+card or layer split), the FFN router, routed MoE, shared expert and combine also
+stay on the device; the two-card expert split keeps the host MoE branch.  The
+residual crosses the host only at the PLE block and the head (and for MTP
+capture); card boundaries use the P2P copy when available and the host mirror
+otherwise, and the old host path remains behind
+`TINYCODER_QWEN4_TOKEN_FRONT_DEV=0`, the trace/dump switches, or an unready
+expert cache.
+
+`Qwen4Peer` is now a per-card worker pool.  `TINYCODER_GPUS=0` (the default,
+also unset or empty) uses every detected card; explicit `N` starts workers for
+devices 1..N-1 and `1` keeps the single-card path.  The default split for two or
+more cards is the llama.cpp layer split; the legacy two-card expert split is
+kept behind the env switches above.  `qwen4LayerRange` keeps the two-card 22/18
+split and distributes the 40 trunk layers contiguously for three or more cards.
+More than two cards cannot use the two-card expert split, so they always run the
+layer split.
+
+The layer-split residual now moves directly between cards with
+`cudaMemcpyPeerAsync` and one per-card CUDA event per boundary when peer access
+and the events are available (`Qwen4Peer::p2pAvailable()`); otherwise the batch
+and token paths fall back to the host residual mirror.  Each card keeps its own
+front and GDN state.  The token head reads card 0's device residual after a
+final peer-to-card-0 copy; the batch head also runs on card 0.  The batch
+prefill still sums split routed-MoE accumulators on the host, while the token
+FFN is device-accumulated.
+
+## Token CUDA-graph replay
+
+The token decode now captures each card's trunk layer range into a CUDA graph
+and replays it.  The graph starts at the first layer after `pleLayer` (the
+Qwen4 checkpoint has `ple.layers=[1]`, so card 0's layers 0/1, the PLE block,
+the card-to-card residual handoff, the head and the MTP capture stay eager);
+peer ranges are captured whole.  Only the device front and device FFN layers
+are captured; the expert-split and diagnostic paths never capture.
+
+- Attention position is a device scalar read by the QNorm/RoPE, K-norm cache
+  and grouped attention kernels.  The graph writes the device KV mirror; after
+  replay the new K/V row is copied to the layer's host cache asynchronously
+  (`qwen4AttnSyncHostKv`) and that copy is ordered before the card's P2P event.
+- GDN conv history ping-pongs between two device buffers every token.  Each
+  card range therefore captures two parity variants: one for the current
+  `convIn` mask and one for its complement.  The host flips the cached
+  `convIn` after each replay; a batch that toggles the parity selects the
+  matching variant.  If the host parity leaves those two variants, the graph is
+  dropped and the range runs eager.
+- The host GDN mirror can also be changed without advancing the device cache
+  (`clearKVCache`, `resetHybridStateForReplay`, snapshot restore in
+  `truncateKVCache`, and the batch/token host-fallback GDN paths).  A per-layer
+  host generation now increments at those points; `qwen4GdnStateCurrent` treats
+  a mismatched generation as not current, so the graph drops and the next
+  device upload re-reads the host state and resets `convIn`.  The Model owner
+  pointer and a process-wide model/session generation (bumped by the Model
+  constructor and `clearKVCache`) are part of the graph key, so a new model or
+  session cannot replay the previous graph.
+- The front device buffers are grow-only and carry an epoch.  A reallocation (a
+  larger prompt after capture) invalidates the graph's frozen pointers.  Every
+  batch drops the graph exec unconditionally because other batch scratch buffers
+  have no epoch; the device GDN state is retained across a batch only when a
+  graph was active.  The next decode warms and recaptures.
+- The batch layer split no longer releases the device GDN state while a token
+  graph is active.  `qwen4GdnStateUpload` preserves a current device state
+  across a caller `nTok` change (only the beta/head pin grows), so a
+  verification batch uses the token-advanced device state instead of
+  overwriting it with the stale host mirror.  A host-fallback layer still bumps
+  its per-layer generation and forces a device re-upload.
+- `TINYCODER_QWEN4_GRAPH=0` disables the token graph; it is on by default when
+  the token device front is active and the expert-split/diagnostic paths are
+  off.  Capture assumes the warm token made every graph-range weight and
+  scratch buffer resident; any allocation or blocking copy fails capture and
+  the range falls back to eager layers.  Three failed capture attempts disable
+  the graph for that thread/range.  A graph launch or post-launch state-update
+  failure sets a process-wide token-runtime poison, so subsequent qwen4
+  forwards refuse until `clearKVCache` or a new Model resets it.
+- The graph is per thread/card.  The host GDN mirror is not updated by a graph
+  token; the batch path downloads it at the end of a verification batch.  The
+  pre-existing Qwen4 speculative GDN host snapshot/rollback may still hold a
+  host snapshot that is stale relative to graph-decoded tokens, so the default
+  speculative path is outside the verified behavior; the graph correctness gate
+  is intended to run with `TINYCODER_SPEC=0`.  The process-lifetime stream
+  weight cache across peer workers is not cleared on model reload (a separate
+  pre-existing qwen4 cache-reset gap).
+
+Verification in this session: the Release core/tool build is warning-free
+(clean build checked), the CPU suite reports 0 failures (197 tests, 158 passed
+/ 39 skipped), and the new compile-time device-front, graph/GDN/runtime API,
+card-request, split-policy and layer-range tests pass.  The graph capture,
+GDN parity switching, host KV sync, host GDN generation invalidation, runtime
+poison and performance were not run: this container
+exposes no NVIDIA device nodes (`/dev/nvidia*` is absent), so CUDA cannot
+initialise.  The two-card text gates, the N-card text gate, the parity script
+and the canonical benchmark were also not run.  No benchmark row's numbers were changed
+and no speed claim is made here; those gates and the canonical row must run on
+the two-card box before this is treated as a measured result.

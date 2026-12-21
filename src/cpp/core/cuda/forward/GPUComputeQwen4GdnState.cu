@@ -37,12 +37,26 @@
 
 #include <cuda_runtime.h>
 
+#include <array>
+#include <atomic>
 #include <cstring>
 #include <string>
 #include <unordered_map>
 
 namespace tinycoder::gpu {
     namespace {
+        constexpr uint32_t kQ4GdnLayerCap = 256u;
+
+        std::array<std::atomic<uint64_t>, kQ4GdnLayerCap> &hostGenerations() {
+            static std::array<std::atomic<uint64_t>, kQ4GdnLayerCap> gen{};
+            return gen;
+        }
+
+        uint64_t hostGenerationFor(uint32_t layer) {
+            if (layer >= kQ4GdnLayerCap) return 0u;
+            return hostGenerations()[layer].load(std::memory_order_acquire);
+        }
+
         struct GdnLayerState {
             float *stateDev = nullptr;
             float *convDev[2] = {nullptr, nullptr};
@@ -62,6 +76,7 @@ namespace tinycoder::gpu {
             float *hostConv = nullptr;
             bool pendingDownload = false;
             bool deviceCurrent = false;
+            uint64_t hostGeneration = 0;
         };
 
         std::unordered_map<uint32_t, GdnLayerState> &gdnStateCache() {
@@ -142,27 +157,14 @@ namespace tinycoder::gpu {
         }
         auto &cache = gdnStateCache();
         GdnLayerState &l = cache[layer];
-        // The token decode can make the device state current without updating
-        // the host mirror; the batch then reuses that device state instead of
-        // overwriting it with the stale host copy.
-        if (skipIfCurrent && l.deviceCurrent && l.stateDev != nullptr &&
-            l.nVHeads == nVHeads && l.headV == headV &&
-            l.convChannels == convChannels && l.convKernel == convKernel &&
-            l.nTok == nTok) {
-            return true;
-        }
-        if (l.nVHeads != nVHeads || l.headV != headV ||
-            l.convChannels != convChannels || l.convKernel != convKernel ||
-            l.stateDev == nullptr) {
-            if (!allocGdnLayer(l, layer, nVHeads, headV, convChannels,
-                               convKernel, errMsg)) {
-                return false;
-            }
-        }
+        const bool sameShape = l.nVHeads == nVHeads && l.headV == headV &&
+                               l.convChannels == convChannels &&
+                               l.convKernel == convKernel;
         const uint64_t betaBytes =
                 (static_cast<uint64_t>(2u) * nTok * nVHeads + headV) *
                 sizeof(float);
-        if (l.betaPin == nullptr || l.betaBytes < betaBytes) {
+        auto ensureBetaPin = [&]() -> bool {
+            if (l.betaPin != nullptr && l.betaBytes >= betaBytes) return true;
             if (l.betaPin != nullptr) {
                 if (g_stream != nullptr) cudaStreamSynchronize(g_stream);
                 cudaFreeHost(l.betaPin);
@@ -177,10 +179,30 @@ namespace tinycoder::gpu {
                 return false;
             }
             l.betaBytes = betaBytes;
+            return true;
+        };
+        // The token decode can make the device state current without updating
+        // the host mirror; a later batch (which may have a different nTok)
+        // must keep using that device state instead of overwriting it with the
+        // stale host copy.  Do not reset convIn or the state/conv buffers.
+        const uint64_t generation = hostGenerationFor(layer);
+        if (skipIfCurrent && l.deviceCurrent && l.stateDev != nullptr &&
+            sameShape && l.hostGeneration == generation) {
+            if (!ensureBetaPin()) return false;
+            l.nTok = nTok;
+            return true;
         }
+        if (!sameShape || l.stateDev == nullptr) {
+            if (!allocGdnLayer(l, layer, nVHeads, headV, convChannels,
+                               convKernel, errMsg)) {
+                return false;
+            }
+        }
+        if (!ensureBetaPin()) return false;
         l.nTok = nTok;
         l.pendingDownload = false;
         l.deviceCurrent = true;
+        l.hostGeneration = generation;
         l.hostState = nullptr;
         l.hostConv = nullptr;
         l.convIn = 0;
@@ -233,6 +255,55 @@ namespace tinycoder::gpu {
         auto it = cache.find(layer);
         if (it != cache.end()) {
             it->second.convIn = 1u - it->second.convIn;
+        }
+    }
+
+    bool qwen4GdnStateConvIn(uint32_t layer, uint32_t &convIn,
+                             std::string &errMsg) {
+        auto &cache = gdnStateCache();
+        auto it = cache.find(layer);
+        if (it == cache.end() || it->second.stateDev == nullptr) {
+            errMsg = "qwen4GdnStateConvIn: layer not uploaded";
+            return false;
+        }
+        convIn = it->second.convIn & 1u;
+        return true;
+    }
+
+    bool qwen4GdnStateSetConvIn(uint32_t layer, uint32_t convIn,
+                                std::string &errMsg) {
+        auto &cache = gdnStateCache();
+        auto it = cache.find(layer);
+        if (it == cache.end() || it->second.stateDev == nullptr) {
+            errMsg = "qwen4GdnStateSetConvIn: layer not uploaded";
+            return false;
+        }
+        it->second.convIn = convIn & 1u;
+        return true;
+    }
+
+    bool qwen4GdnStateCurrent(uint32_t layer, bool &current,
+                              std::string &errMsg) {
+        auto &cache = gdnStateCache();
+        auto it = cache.find(layer);
+        if (it == cache.end() || it->second.stateDev == nullptr) {
+            errMsg = "qwen4GdnStateCurrent: layer not uploaded";
+            return false;
+        }
+        current = it->second.deviceCurrent &&
+                  it->second.hostGeneration == hostGenerationFor(layer);
+        return true;
+    }
+
+    void qwen4GdnInvalidateHostLayer(uint32_t layer) {
+        if (layer < kQ4GdnLayerCap) {
+            hostGenerations()[layer].fetch_add(1, std::memory_order_acq_rel);
+        }
+    }
+
+    void qwen4GdnInvalidateHostState() {
+        for (auto &g: hostGenerations()) {
+            g.fetch_add(1, std::memory_order_acq_rel);
         }
     }
 

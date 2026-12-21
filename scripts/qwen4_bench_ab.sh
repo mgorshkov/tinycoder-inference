@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 # qwen4_bench_ab.sh -- interleaved A/B (and optional llama.cpp baseline) for the
-# Qwen4-35B-A3B (`qwen4exp`) GPU row on one card.
+# Qwen4-35B-A3B (`qwen4exp`) GPU row on one card.  The script pins
+# TINYCODER_GPUS=1 because the zero/default setting now uses every detected card.
 #
 #   bash scripts/qwen4_bench_ab.sh                       # after tree only, 3 runs
 #   BEFORE=/tmp/bench-before bash scripts/qwen4_bench_ab.sh   # + interleaved before arm
 #   BASELINE=1 bash scripts/qwen4_bench_ab.sh            # + interleaved llama-bench
 #
 # Protocol: `tinycoder_bench --n-prompts 512 --n-gen 128 --reps 1 --threads 36`
-# on the checkpoint's part 1, no TINYCODER_* variable set, one process on the
-# card at a time.  Each arm is interleaved with the others so drift lands on
+# on the checkpoint's part 1, TINYCODER_GPUS=1 and no other TINYCODER_*
+# variable set, one process on the card at a time.  Each arm is interleaved with the others so drift lands on
 # both.  The text gate runs first: a speed on a path that cannot answer is not
 # a result (AGENTS.md, "Physics and text, in that order").
 #
@@ -46,8 +47,8 @@ idle() {
 tc() {   # <binary> <label> <run>
     idle
     local out rc pp tg
-    out=$(env -u TINYCODER_QWEN4_GPU_PROF "$1" --model "$MODEL" --n-prompts 512 \
-         --n-gen 128 --reps 1 --threads 36 2>&1); rc=$?
+    out=$(env -u TINYCODER_QWEN4_GPU_PROF TINYCODER_GPUS=1 "$1" --model "$MODEL" \
+         --n-prompts 512 --n-gen 128 --reps 1 --threads 36 2>&1); rc=$?
     pp=$(printf '%s\n' "$out" | grep -a -o -E 'pp512 \| (36 threads \| )?[0-9.]+' | head -1 | awk '{print $NF}')
     tg=$(printf '%s\n' "$out" | grep -a -o -E 'tg128 \| (36 threads \| )?[0-9.]+' | head -1 | awk '{print $NF}')
     echo "$2 run=$3 rc=$rc pp512=$pp tg128=$tg"

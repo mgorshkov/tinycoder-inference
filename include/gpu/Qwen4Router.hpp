@@ -35,13 +35,17 @@ namespace tinycoder::gpu {
     /// the qwen35 router kernels and copies only the selected ids/weights (plus
     /// the logits when hostLogits is non-null, for the route-gap diagnostic) to
     /// the host for the CSR build.  The per-layer F32 router weight is cached
-    /// on the device, so only the first use uploads it.  Returns false for an
-    /// unsupported shape or a CUDA failure; the caller keeps the CPU route.
+    /// on the device, so only the first use uploads it.  When hostIdx/hostWgt
+    /// are null the selected ids/weights stay on the device and no blocking
+    /// download is performed; devIdx/devWgt return their stable pointers for
+    /// the token device-front MoE.  Returns false for an unsupported shape or a
+    /// CUDA failure; the caller keeps the CPU route.
     bool qwen4MoeRouter(uint32_t nTok, uint32_t hidden, uint32_t nExp,
                         uint32_t k, const float *mixDev,
                         const float *routerW, uint32_t *hostIdx,
                         float *hostWgt, float *hostLogits,
-                        std::string &errMsg);
+                        std::string &errMsg, const int32_t **devIdx = nullptr,
+                        const float **devWgt = nullptr);
 
     /// @brief Release the calling thread's qwen4 router device buffers.
     void qwen4RouterRelease();

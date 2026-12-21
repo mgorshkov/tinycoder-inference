@@ -2,7 +2,7 @@
 
 Hardware: 2 x RTX 2080 Ti (22 GB, sm_75), driver 595.112.07, CUDA runtime 12.4,
 2-link NVLink bridge (2 x 25.781 GB/s; measured P2P copy 47.0 GB/s each way).
-Build: Release, sm_75, `TINYCODER_GPUS=2` opt-in.
+Build: Release, sm_75. `TINYCODER_GPUS` defaults to `0` (all detected cards; 2 here); the default split is now the llama.cpp-style layer split and the token layer-range CUDA graph is on by default (`TINYCODER_QWEN4_GRAPH=0` disables it); this row is the legacy two-card expert-split path and is reproduced with `TINYCODER_GPUS=2 TINYCODER_QWEN4_EXPERT_SPLIT=1 TINYCODER_QWEN4_TOKEN_FRONT_DEV=0`.
 
 Protocol: `tinycoder_bench --model <part1> --gpu --n-prompts 512 --n-gen 128
 --reps 1 --threads 36`, default environment unless stated. llama.cpp baseline:

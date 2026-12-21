@@ -26,9 +26,21 @@
 
 #include "ThreadPool.hpp"// complete type for the Model-owned pool_ member
 
+#ifdef USE_CUDA
+#include "gpu/Qwen4Runtime.hpp"
+#include "gpu/Qwen4GdnState.hpp"
+#endif
+
 namespace tinycoder {
 
-    Model::Model() = default;
+    Model::Model() {
+#ifdef USE_CUDA
+        // A new model/session must not inherit the previous model's qwen4
+        // CUDA-graph or device GDN state.
+        gpu::qwen4GdnInvalidateHostState();
+        gpu::qwen4TokenRuntimeReset();
+#endif
+    }
     Model::~Model() {
 #ifdef USE_CUDA
         // Tear down the GPU offload engine (device memory, cuBLAS handle,

@@ -33,17 +33,31 @@
  * so the Ctx/Fns bindings and helper lambdas remain in scope.
  */
 
-// Layer split (A/B, TINYCODER_QWEN4_LAYER_SPLIT=1): card 0 runs layers
-// [0, layerSplitAt), the peer thread runs [layerSplitAt, nLayer-1) on its
-// card-1 front model; the residual and the per-card GDN state move once at
-// the boundary.  The expert split is disabled while this is on.
-static const bool layerSplitWanted = [] {
-    const char *e = std::getenv("TINYCODER_QWEN4_LAYER_SPLIT");
-    return e != nullptr && e[0] == '1';
-}();
-const bool layerSplit = layerSplitWanted && qwen4PeerEnabled() &&
-                        nLayer > 23u;
-const uint32_t layerSplitAt = 22u;
+// llama.cpp's default multi-GPU split is by layer: with more than one card,
+// each card owns a contiguous trunk-layer range and its own front model.  The
+// legacy two-card expert split remains behind TINYCODER_QWEN4_EXPERT_SPLIT=1
+// (or TINYCODER_QWEN4_LAYER_SPLIT=0) for A/B; three or more cards always use
+// the layer split because the expert split is only defined for two cards.
+const bool peerReady = qwen4PeerEnabled();
+const uint32_t peerCards = Qwen4Peer::instance().cardCount();
+const Qwen4SplitPolicy batchSplitPolicy = qwen4ResolveSplitPolicy(
+        peerReady, peerCards, std::getenv("TINYCODER_QWEN4_LAYER_SPLIT"),
+        std::getenv("TINYCODER_QWEN4_EXPERT_SPLIT"));
+const bool layerSplit = peerReady && batchSplitPolicy.layerSplit &&
+                        (peerCards > 2u || nLayer > 23u);
+const uint32_t splitCards = layerSplit ? peerCards : 1u;
+const auto mainRange = qwen4LayerRange(0u, splitCards, nLayer);
+const uint32_t layerSplitAt = mainRange.second;
+if (layerSplit) {
+    static bool reportedLayerSplit = false;
+    if (!reportedLayerSplit) {
+        reportedLayerSplit = true;
+        std::fprintf(stderr,
+                     "[qwen4] layer split active: %u cards, card 0 layers "
+                     "[0,%u)\n",
+                     splitCards, layerSplitAt);
+    }
+}
 const bool gdnStateResident = gdnDev;
 const bool gdnShortBatch = gdnStateResident && nTok <= 64u;
 if (gdnShortBatch) {
@@ -710,6 +724,9 @@ auto runLayer = [&](uint32_t layer) -> bool {
                 if (layer == 0) {
                     dumpF32("linear_attn_out-0", blockOutAll.data(), H);
                 }
+#ifdef USE_CUDA
+                gpu::qwen4GdnInvalidateHostLayer(layer);
+#endif
             }
         } else {
 #include "ModelForwardQwen4BatchAttn.hpp"
@@ -1811,207 +1828,108 @@ auto runLayer = [&](uint32_t layer) -> bool {
         if (!runLayer(layer)) return false;
     }
 
-    if (layerSplit) {
-        // Card 0 (this thread) owns [0, layerSplitAt); the peer thread owns
-        // [layerSplitAt, nLayer-1) with its own card-1 front model.  The
-        // residual is handed over once through the host mirror; the peer
-        // uploads/downloads the GDN state of its own layers, and the main
-        // thread's cache is released after the main's end download so the
-        // next token decode re-uploads the peer-updated host state.
-        if (devFront) {
-            std::string herr;
-            if (!qwen4GpuModel()->qwen4FrontResDownload(
-                        resAll.data(), herr)) {
-                std::fprintf(stderr,
-                             "[qwen4] layer-split res download failed: %s\n",
-                             herr.c_str());
-                gpuFailed = true;
-            }
-        }
-        if (!gpuFailed) {
-            Qwen4Peer::instance().post([&] {
-                if (devFront) {
-                    std::string ferr;
-                    if (!qwen4GpuModel()->qwen4FrontResInit(
-                                nTok, hc, H, hcLR, resAll.data(), ferr)) {
-                        std::fprintf(stderr,
-                                     "[qwen4] layer-split peer front init "
-                                     "failed: %s\n",
-                                     ferr.c_str());
-                        gpuFailed = true;
-                        return;
-                    }
-                    mixDevPtr = qwen4GpuModel()->qwen4HcMixDevPtr();
-                }
-                if (gdnDev) {
-                    std::string qerr;
-                    qkvDevPtr = qwen4GpuModel()->qwen4GdnQkvDev(
-                            nTok, static_cast<uint32_t>(qkvDim + valueDim),
-                            qerr);
-                    if (qkvDevPtr == nullptr) {
-                        std::fprintf(stderr,
-                                     "[qwen4] layer-split peer GDN qkv failed: "
-                                     "%s\n",
-                                     qerr.c_str());
-                        gpuFailed = true;
-                        return;
-                    }
-                }
-                if (gdnShortBatch) {
-                    for (uint32_t l = layerSplitAt; l + 1 < nLayer; ++l) {
-                        if (!c.qwen4Recurrent(l)) continue;
-                        std::string sErr;
-                        if (!gpu::qwen4GdnStateUpload(
-                                    l, kvCache_.q35GdnState[l].data(),
-                                    kvCache_.q35ConvState[l].data(), nTok,
-                                    nVHeads, headV, convChannels, convKernel,
-                                    true, sErr)) {
-                            std::fprintf(stderr,
-                                         "[qwen4] layer-split peer GDN state "
-                                         "upload failed: %s\n",
-                                         sErr.c_str());
-                            gpuFailed = true;
-                            return;
-                        }
-                    }
-                }
-                for (uint32_t l = layerSplitAt;
-                     l + 1 < nLayer && !gpuFailed; ++l) {
-                    if (!runLayer(l)) {
-                        gpuFailed = true;
-                        break;
-                    }
-                }
-                if (gdnStateResident) {
-                    for (uint32_t l = layerSplitAt; l + 1 < nLayer; ++l) {
-                        if (!c.qwen4Recurrent(l)) continue;
-                        std::string dErr;
-                        if (!gpu::qwen4GdnStateDownload(
-                                    l, kvCache_.q35GdnState[l].data(),
-                                    kvCache_.q35ConvState[l].data(), dErr)) {
-                            std::fprintf(stderr,
-                                         "[qwen4] layer-split peer GDN state "
-                                         "download failed: %s\n",
-                                         dErr.c_str());
-                            gpuFailed = true;
-                            return;
-                        }
-                    }
-                    std::string fErr;
-                    if (!gpu::qwen4GdnStateFinish(fErr)) {
-                        std::fprintf(stderr,
-                                     "[qwen4] layer-split peer GDN state "
-                                     "finish failed: %s\n",
-                                     fErr.c_str());
-                        gpuFailed = true;
-                        return;
-                    }
-                }
-                if (devFront) {
-                    std::string derr;
-                    if (!qwen4GpuModel()->qwen4FrontResDownload(
-                                resAll.data(), derr)) {
-                        std::fprintf(stderr,
-                                     "[qwen4] layer-split peer res download "
-                                     "failed: %s\n",
-                                     derr.c_str());
-                        gpuFailed = true;
-                    }
-                }
-            });
-            Qwen4Peer::instance().join();
-        }
-        if (gpuFailed) return false;
-    }
+    // The layer-split handoff is a section fragment so the batch layer file
+    // stays within the 2,000-line rule.
+    bool layerP2P = false;
+#include "ModelForwardQwen4BatchSplit.hpp"
 
-    if (gdnStateResident) {
-        for (uint32_t l = 0; l + 1 < nLayer; ++l) {
-            if (!c.qwen4Recurrent(l)) continue;
-            if (layerSplit && l >= layerSplitAt) continue;
-            std::string dErr;
-            if (!gpu::qwen4GdnStateDownload(
-                        l, kvCache_.q35GdnState[l].data(),
-                        kvCache_.q35ConvState[l].data(), dErr)) {
-                std::fprintf(stderr,
-                             "[qwen4] GDN state download failed: %s\n",
-                             dErr.c_str());
-                return false;
-            }
-        }
-        std::string fErr;
-        if (!gpu::qwen4GdnStateFinish(fErr)) {
-            std::fprintf(stderr, "[qwen4] GDN state finish failed: %s\n",
-                         fErr.c_str());
+    for (uint32_t l = 0; l + 1 < nLayer; ++l) {
+        if (!c.qwen4Recurrent(l)) continue;
+        if (layerSplit && l >= layerSplitAt) continue;
+        std::string dErr;
+        if (!gpu::qwen4GdnStateDownload(
+                    l, kvCache_.q35GdnState[l].data(),
+                    kvCache_.q35ConvState[l].data(), dErr)) {
+            std::fprintf(stderr,
+                         "[qwen4] GDN state download failed: %s\n",
+                         dErr.c_str());
             return false;
         }
     }
-
-    if (layerSplit) {
-        gpu::qwen4GdnStateRelease();
-        if (!gpuFailed && devFront) {
-            std::string uerr;
-            if (!qwen4GpuModel()->qwen4FrontResUpload(
-                        resAll.data(), uerr)) {
-                std::fprintf(stderr,
-                             "[qwen4] layer-split res upload failed: %s\n",
-                             uerr.c_str());
-                gpuFailed = true;
-            }
-        }
+    std::string fErr;
+    if (!gpu::qwen4GdnStateFinish(fErr)) {
+        std::fprintf(stderr, "[qwen4] GDN state finish failed: %s\n",
+                     fErr.c_str());
+        return false;
     }
+}
 
-    if (!gpuFailed) {
-        if (mtpCaptureRequested_ && mtpHeadCandidate()) {
-            bool ok = true;
-            if (devFront) {
-                std::string derr;
-                if (!qwen4GpuModel()->qwen4FrontResDownload(resAll.data(), derr)) {
-                    std::fprintf(stderr,
-                                 "[qwen4] MTP hidden download failed: %s\n",
-                                 derr.c_str());
-                    ok = false;
-                }
-            }
-            if (ok) {
-                lastFwdHiddenWidth_ = hcDim;
-                lastFwdHidden_.assign(resAll.begin(),
-                                      resAll.begin() +
-                                              static_cast<std::ptrdiff_t>(N * hcDim));
-                lastFwdHiddenValid_ = true;
-            }
-        }
-        // Batch the output head mixer over the prompt too: the
-        // per-token hcMix ran two resident GEMVs per token.
-        std::string headErr;
-        if (!hcMixBatch(qwen4OutputHcNorm, qwen4OutputHcDown,
-                        qwen4OutputHcUp, headErr, true)) {
+if (layerSplit) {
+    const bool keepGdnState = q4TokenGraphActive();
+    // Every batch may reallocate scratch that the captured graph froze.  Drop
+    // the graph unconditionally; the next decode warms and recaptures it.
+    q4TokenGraphReset();
+    if (!keepGdnState) gpu::qwen4GdnStateRelease();
+    if (!gpuFailed && devFront && !layerP2P) {
+        std::string uerr;
+        if (!qwen4GpuModel()->qwen4FrontResUpload(
+                    resAll.data(), uerr)) {
             std::fprintf(stderr,
-                         "[qwen4] batched output mixer failed: %s\n",
-                         headErr.c_str());
+                         "[qwen4] layer-split res upload failed: %s\n",
+                         uerr.c_str());
             gpuFailed = true;
         }
-        if (!gpuFailed) {
-            for (size_t ti = 0; ti < N; ++ti) {
-                const float *headMix = mixAll.data() + ti * H;
-                if (!qw4Dump.empty()) {
-                    std::memcpy(qw4DumpHead.data() + ti * H, headMix,
-                                H * sizeof(float));
-                }
-                const bool wantRow = computeAllLogits || ti + 1 == N;
-                if (wantRow) {
-                    float *row =
-                            logits.data() +
-                            (computeAllLogits ? ti * vocab : size_t(0));
-                    if (!lmHead_.empty()) {
-                        mm(lmHead_, headMix, row);
-                    } else {
-                        for (uint32_t id = 0; id < vocab; ++id) {
-                            row[id] = quantizedEmbeddings_.dotRow(headMix, id);
-                        }
+    }
+}
+
+if (!layerSplit) {
+    // Single-card batches keep the device GDN state; drop the graph because
+    // batch scratch may have moved under its frozen pointers.
+    q4TokenGraphReset();
+}
+
+if (!gpuFailed) {
+    if (mtpCaptureRequested_ && mtpHeadCandidate()) {
+        bool ok = true;
+        if (devFront) {
+            std::string derr;
+            if (!qwen4GpuModel()->qwen4FrontResDownload(resAll.data(), derr)) {
+                std::fprintf(stderr,
+                             "[qwen4] MTP hidden download failed: %s\n",
+                             derr.c_str());
+                ok = false;
+            }
+        }
+        if (ok) {
+            lastFwdHiddenWidth_ = hcDim;
+            lastFwdHidden_.assign(resAll.begin(),
+                                  resAll.begin() +
+                                          static_cast<std::ptrdiff_t>(N * hcDim));
+            lastFwdHiddenValid_ = true;
+        }
+    }
+    // Batch the output head mixer over the prompt too: the
+    // per-token hcMix ran two resident GEMVs per token.
+    std::string headErr;
+    if (!hcMixBatch(qwen4OutputHcNorm, qwen4OutputHcDown,
+                    qwen4OutputHcUp, headErr, true)) {
+        std::fprintf(stderr,
+                     "[qwen4] batched output mixer failed: %s\n",
+                     headErr.c_str());
+        gpuFailed = true;
+    }
+    if (!gpuFailed) {
+        for (size_t ti = 0; ti < N; ++ti) {
+            const float *headMix = mixAll.data() + ti * H;
+            if (!qw4Dump.empty()) {
+                std::memcpy(qw4DumpHead.data() + ti * H, headMix,
+                            H * sizeof(float));
+            }
+            const bool wantRow = computeAllLogits || ti + 1 == N;
+            if (wantRow) {
+                float *row =
+                        logits.data() +
+                        (computeAllLogits ? ti * vocab : size_t(0));
+                if (!lmHead_.empty()) {
+                    mm(lmHead_, headMix, row);
+                } else {
+                    for (uint32_t id = 0; id < vocab; ++id) {
+                        row[id] = quantizedEmbeddings_.dotRow(headMix, id);
                     }
                 }
             }
         }
     }
-    return true;
+}
+return true;
 }

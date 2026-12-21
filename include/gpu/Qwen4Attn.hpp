@@ -68,7 +68,17 @@ namespace tinycoder::gpu {
                        const QuantizedMatrix *vW, const float *mixDev,
                        const float *qNorm, const float *kNorm,
                        float *hostKCache, float *hostVCache,
-                       std::string &errMsg);
+                       std::string &errMsg,
+                       const uint32_t *posDev = nullptr,
+                       bool graphMode = false);
+
+    /// @brief Copy one decoded token's new K/V rows from the device mirror to
+    /// the layer's host cache after a CUDA-graph replay.  The graph's attention
+    /// kernels used the device position; the host cache is brought up to date
+    /// asynchronously on the current stream.
+    bool qwen4AttnSyncHostKv(uint32_t slot, uint32_t pos0, uint32_t nTok,
+                             float *hostKCache, float *hostVCache,
+                             std::string &errMsg);
 
     /// @brief Device pointer to the most recent full-device attention output.
     const float *qwen4AttnOutDev();

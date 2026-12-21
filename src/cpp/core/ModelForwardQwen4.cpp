@@ -64,7 +64,11 @@
 #include "ThreadPool.hpp"
 
 #ifdef USE_CUDA
+#include "gpu/Qwen4Attn.hpp"
 #include "gpu/Qwen4GdnState.hpp"
+#include "gpu/Qwen4Runtime.hpp"
+#include "gpu/Qwen4Router.hpp"
+#include "gpu/Qwen4Shexp.hpp"
 #include "GPUCompute.hpp"
 #include "Qwen4Peer.hpp"
 #include <cuda_runtime.h>
@@ -78,6 +82,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <atomic>
 #include <functional>
 #include <limits>
 #include <mutex>
@@ -89,9 +94,9 @@ namespace tinycoder {
 
 #ifdef USE_CUDA
     // Per-thread override for the qwen4 front's GPUModel: the main thread uses
-    // the process-lifetime card-0 singleton, the peer worker sets its thread to
-    // its own card-1 GPUModel.  The batch/token front code and its per-thread
-    // helper caches then follow the card that owns the layer.
+    // the process-lifetime card-0 singleton, each peer worker sets its thread to
+    // the GPUModel for its own card.  The batch/token front code and its
+    // per-thread helper caches then follow the card that owns the layer.
     thread_local gpu::GPUModel *g_qwen4FrontTlsModel = nullptr;
     void qwen4SetGpuModel(gpu::GPUModel *model) { g_qwen4FrontTlsModel = model; }
     namespace {
@@ -103,6 +108,65 @@ namespace tinycoder {
             static gpu::GPUModel *model = new gpu::GPUModel();
             return model;
         }
+
+        /// @brief Per-thread CUDA-graph state for the qwen4 token layer range.
+        /// The graph freezes the front/GDN/attention device pointers and the
+        /// position scalar; any front allocation change bumps the epoch and
+        /// forces a rebuild.  The exec is captured for one card's layer range.
+        struct Q4TokenGraphState {
+            const void *model = nullptr;
+            const void *owner = nullptr;
+            uint64_t modelGeneration = 0;
+            uint32_t begin = 0;
+            uint32_t end = 0;
+            uint64_t frontEpoch = 0;
+            // Two parity variants: exec[0] uses the captured GDN convIn mask,
+            // exec[1] uses its complement.  A GDN layer toggles its conv
+            // history every token, so a single frozen pointer set is wrong.
+            cudaGraphExec_t exec[2] = {nullptr, nullptr};
+            uint64_t baselineConvMask = 0;
+            uint64_t gdnMask = 0;
+            uint32_t *posDev = nullptr;
+            uint32_t captureFailures = 0;
+            bool warm = false;
+            bool failed = false;
+        };
+
+        thread_local Q4TokenGraphState gQ4TokenGraph;
+
+        void q4TokenGraphDropExec() {
+            for (auto &exec: gQ4TokenGraph.exec) {
+                if (exec != nullptr) {
+                    cudaGraphExecDestroy(exec);
+                    exec = nullptr;
+                }
+            }
+        }
+
+        void q4TokenGraphReset() {
+            q4TokenGraphDropExec();
+            gQ4TokenGraph.model = nullptr;
+            gQ4TokenGraph.owner = nullptr;
+            gQ4TokenGraph.modelGeneration = 0;
+            gQ4TokenGraph.begin = 0;
+            gQ4TokenGraph.end = 0;
+            gQ4TokenGraph.frontEpoch = 0;
+            gQ4TokenGraph.baselineConvMask = 0;
+            gQ4TokenGraph.gdnMask = 0;
+            gQ4TokenGraph.captureFailures = 0;
+            gQ4TokenGraph.warm = false;
+            gQ4TokenGraph.failed = false;
+        }
+
+        /// @brief True while this thread has a captured token graph whose
+        /// frozen GDN-state pointers the batch path must keep alive.
+        bool q4TokenGraphActive() {
+            return gQ4TokenGraph.exec[0] != nullptr ||
+                   gQ4TokenGraph.exec[1] != nullptr;
+        }
+
+        std::atomic<bool> gQ4TokenRuntimePoisoned{false};
+        std::atomic<uint64_t> gQ4TokenModelGeneration{0};
 
 
         /// @brief Page-locked float buffer for the qwen4exp batched-prefill GDN
@@ -168,8 +232,25 @@ namespace tinycoder {
             size_t pos;
             int32_t tok;
             size_t ti;
+            bool ffnDev = false;
         };
     }// namespace
+
+    namespace gpu {
+        void qwen4TokenRuntimeReset() {
+            gQ4TokenRuntimePoisoned.store(false, std::memory_order_release);
+            gQ4TokenModelGeneration.fetch_add(1, std::memory_order_acq_rel);
+            q4TokenGraphReset();
+        }
+
+        void qwen4TokenRuntimePoison() {
+            gQ4TokenRuntimePoisoned.store(true, std::memory_order_release);
+        }
+
+        bool qwen4TokenRuntimePoisoned() {
+            return gQ4TokenRuntimePoisoned.load(std::memory_order_acquire);
+        }
+    }// namespace gpu
 
 }// namespace tinycoder
 
@@ -182,6 +263,14 @@ namespace tinycoder {
 
     tinycoder::Array<float> Model::forwardQwen4(const std::vector<int32_t> &tokens,
                                                 bool computeAllLogits) {
+#ifdef USE_CUDA
+        if (gpu::qwen4TokenRuntimePoisoned()) {
+            std::cerr << "[qwen4] forward refused: a previous CUDA-graph launch "
+                         "failed; clear the cache or reload the model"
+                      << std::endl;
+            return tinycoder::Array<float>{};
+        }
+#endif
         // This architecture is dispatched from Model::forward before its own
         // pool binding (it returns early), so bind the model's pool here: the
         // gated-delta-net recurrence below runs one value head per parallel
@@ -218,6 +307,13 @@ namespace tinycoder {
                                                           : H / nHeads;// 256
         const uint32_t nGroups = nHeads / nKVHeads;
         const float kqScale = 1.0f / std::sqrt(static_cast<float>(headDim));
+        uint32_t tokenAttnSlots = 0u;
+        for (uint32_t l = 0; l + 1u < nLayer; ++l) {
+            if (!c.qwen4Recurrent(l)) {
+                const uint32_t slot = hostKvSlot(l);
+                if (slot + 1u > tokenAttnSlots) tokenAttnSlots = slot + 1u;
+            }
+        }
 
         // PLE geometry.
         const uint32_t pleHeads = c.pleHeadsPerNgram * (c.pleNgramSize - 1);// 16
@@ -379,24 +475,46 @@ namespace tinycoder {
         // Token decode's N=1 device front: lets hcMix use the batch's device
         // hc_mix path (residual upload, device RMSNorm/down/up/gated mean,
         // host mix/inject download) instead of the two host GEMVs.
-        bool tokenDevFront = false;
-        // Token decode layer split (A/B, TINYCODER_QWEN4_LAYER_SPLIT=1):
-        // card 0 runs layers 0-21, the peer thread runs 22-39 on its card-1
-        // model and its full expert set; the residual stays in the host `res`
-        // and each card's device front mirrors it per mixer.  The expert split
-        // is disabled in this mode.
-        static const bool tokenLayerSplitWanted = [] {
-            const char *e = std::getenv("TINYCODER_QWEN4_LAYER_SPLIT");
-            return e != nullptr && e[0] == '1';
+        // TINYCODER_QWEN4_TOKEN_FRONT_DEV=0 restores the host-staged token
+        // path for A/B measurements and as a gate escape hatch.
+        static const bool tokenFrontWanted = [] {
+            const char *e = std::getenv("TINYCODER_QWEN4_TOKEN_FRONT_DEV");
+            return !(e != nullptr && e[0] == '0');
         }();
-        const bool tokenLayerSplit = tokenLayerSplitWanted &&
-                                     qwen4PeerEnabled() && nLayer > 23u;
-        const uint32_t tokenLayerSplitAt = 22u;
+        bool tokenDevFront = false;
+        // Token decode uses the same llama.cpp-style layer split as the batch
+        // path: the default for any multi-card run, with the legacy two-card
+        // expert split behind TINYCODER_QWEN4_EXPERT_SPLIT=1 (or
+        // TINYCODER_QWEN4_LAYER_SPLIT=0).  Three or more cards always split by
+        // layer and each card owns its full expert set.
+        const bool tokenPeerReady = qwen4PeerEnabled();
+        const uint32_t tokenPeerCards = Qwen4Peer::instance().cardCount();
+        const Qwen4SplitPolicy tokenSplitPolicy = qwen4ResolveSplitPolicy(
+                tokenPeerReady, tokenPeerCards,
+                std::getenv("TINYCODER_QWEN4_LAYER_SPLIT"),
+                std::getenv("TINYCODER_QWEN4_EXPERT_SPLIT"));
+        const bool tokenLayerSplit = tokenPeerReady && tokenSplitPolicy.layerSplit &&
+                                     (tokenPeerCards > 2u || nLayer > 23u);
+        const uint32_t tokenSplitCards = tokenLayerSplit ? tokenPeerCards : 1u;
+        const auto tokenMainRange =
+                qwen4LayerRange(0u, tokenSplitCards, nLayer);
+        const uint32_t tokenLayerSplitAt = tokenMainRange.second;
+        if (tokenLayerSplit) {
+            static bool reportedTokenLayerSplit = false;
+            if (!reportedTokenLayerSplit) {
+                reportedTokenLayerSplit = true;
+                std::fprintf(stderr,
+                             "[qwen4] token layer split active: %u cards, "
+                             "card 0 layers [0,%u)\n",
+                             tokenSplitCards, tokenLayerSplitAt);
+            }
+        }
 #endif
 
         auto hcMix = [&](const float *x, const tinycoder::Array<float> &normW,
                          const QuantizedMatrix &down, const QuantizedMatrix &up,
-                         float *outMix, float *outInject) {
+                         float *outMix, float *outInject,
+                         bool needHost) -> bool {
             const auto profT0 = std::chrono::steady_clock::now();
             const double profG0 = gpuMsTotal + gpuMsGathered;
 #ifdef USE_CUDA
@@ -409,13 +527,14 @@ namespace tinycoder {
                     return static_cast<uint32_t>(bpr * ts);
                 };
                 std::string herr;
-                if (qwen4GpuModel()->qwen4FrontResUpload(x, herr) &&
-                    qwen4GpuModel()->qwen4HcMixBatchDev(
+                if (qwen4GpuModel()->qwen4HcMixBatchDev(
                             1, hc, H, hcLR, normW.data(), down.type,
                             down.data.data(), rowBytesOf(down), down.rows,
                             down.cols, up.type, up.data.data(),
-                            rowBytesOf(up), up.rows, up.cols, outMix,
-                            outInject, nullptr, nullptr, nullptr, herr)) {
+                            rowBytesOf(up), up.rows, up.cols,
+                            needHost ? outMix : nullptr,
+                            needHost ? outInject : nullptr, nullptr, nullptr,
+                            nullptr, herr)) {
                     if (gpuProf) {
                         dHcMixWallMs +=
                                 std::chrono::duration<double, std::milli>(
@@ -424,16 +543,20 @@ namespace tinycoder {
                                         .count();
                         dHcMixGpuMs += (gpuMsTotal + gpuMsGathered) - profG0;
                     }
-                    return;
+                    return true;
                 }
                 static bool reportedHcDev = false;
                 if (!reportedHcDev) {
                     reportedHcDev = true;
                     std::fprintf(stderr,
-                                 "[qwen4] token device hcMix unavailable, "
-                                 "using host path: %s\n",
+                                 "[qwen4] token device hcMix failed: %s\n",
                                  herr.c_str());
                 }
+                // A device hcMix failure cannot fall back safely once the
+                // residual and inject are device-resident, so refuse instead
+                // of mixing a host mixer with a stale device inject.
+                gpuFailed = true;
+                return false;
             }
 #endif
             // Per-stream RMSNorm with the [n_embd, hc] gamma.
@@ -470,6 +593,7 @@ namespace tinycoder {
                                         .count();
                 dHcMixGpuMs += (gpuMsTotal + gpuMsGathered) - profG0;
             }
+            return true;
         };
 
         auto hcCombineInto = [&](float *resPtr, const float *block,
@@ -742,6 +866,49 @@ namespace tinycoder {
         };
 #endif
 
+        // The token FFN may keep its mix -> MoE -> shared expert -> combine
+        // chain on one card only when that card owns the full expert set
+        // (single-card or layer split) and the routed slices are already
+        // resident.  The two-card expert split keeps the host MoE branch.
+        auto canUseDeviceFfn = [&](uint32_t layer, const LayerWeights &w) -> bool {
+#ifdef USE_CUDA
+            if (!tokenDevFront || layer + 1u >= nLayer) return false;
+            if (tokenPeerReady && !tokenLayerSplit) return false;
+            const uint32_t E = c.expertCount;
+            const uint32_t FF = c.expertFeedForwardLength;
+            if (w.ffnGateExps.empty() || w.ffnUpExps.empty() ||
+                w.ffnDownExpsMoe.empty() || w.ffnGateInpMoe.type != 0u ||
+                w.ffnGateInpMoe.rows != E || w.ffnGateInpMoe.cols != H ||
+                w.ffnGateExps.rows != E * FF || w.ffnUpExps.rows != E * FF ||
+                w.ffnDownExpsMoe.rows != E * H || w.ffnGateExps.cols != H ||
+                w.ffnUpExps.cols != H || w.ffnDownExpsMoe.cols != FF) {
+                return false;
+            }
+            auto rowBytesOf = [](const QuantizedMatrix &m) -> uint32_t {
+                const uint32_t bs = ggmlBlockSize(m.type);
+                const uint32_t ts = ggmlTypeSize(m.type);
+                if (bs == 0u || ts == 0u) return 0u;
+                const uint64_t bpr =
+                        (static_cast<uint64_t>(m.cols) + bs - 1u) / bs;
+                return static_cast<uint32_t>(bpr * ts);
+            };
+            const uint32_t gRow = rowBytesOf(w.ffnGateExps);
+            const uint32_t uRow = rowBytesOf(w.ffnUpExps);
+            const uint32_t dRow = rowBytesOf(w.ffnDownExpsMoe);
+            if (gRow == 0u || uRow == 0u || dRow == 0u) return false;
+            std::string rerr;
+            return qwen4GpuModel()->qwen4MoeDecodeDevReady(
+                    w.ffnGateExps.type, w.ffnGateExps.data.data(), gRow,
+                    w.ffnGateExps.rows, w.ffnUpExps.type,
+                    w.ffnUpExps.data.data(), uRow, w.ffnUpExps.rows,
+                    w.ffnDownExpsMoe.type, w.ffnDownExpsMoe.data.data(), dRow,
+                    w.ffnDownExpsMoe.rows, H, FF, H, rerr);
+#endif
+            (void) layer;
+            (void) w;
+            return false;
+        };
+
         // ---- MoE FFN (qwen4exp's own copy so its GEMVs go through mmRows) --
         // Same routing as computeQwen35MoE: softmax over all experts, top-k,
         // renormalise, SwiGLU per expert, plus the shared expert with its own
@@ -783,550 +950,10 @@ namespace tinycoder {
         // Read only by the fused MoE decode call, which exists under USE_CUDA.
         (void) qw4RowBytes;
 #endif
-        auto moeFfn = [&](const LayerWeights &lw, const float *x, float *out,
-                          uint32_t layer, size_t pos) {
-            const auto profT0 = std::chrono::steady_clock::now();
-            const double profG0 =
-                    gpuMsTotal + gpuMsGathered + gpuMsMoeDecode;
-            const uint32_t E = c.expertCount;
-            const uint32_t K = c.expertUsedCount;
-            const uint32_t FF = c.expertFeedForwardLength;
+        // The token-major MoE FFN lives in its own section fragment so
+        // ModelForwardQwen4.cpp stays within the 2,000-line rule.
+#include "ModelForwardQwen4Moe.hpp"
 
-            const bool haveShexp = !lw.ffnGateShexp.empty() &&
-                                   !lw.ffnUpShexp.empty() &&
-                                   !lw.ffnDownShexp.empty();
-            float shexpGateInp = 0.0f;
-            if (haveShexp) {
-                std::vector<std::pair<const QuantizedMatrix *, float *>> ms;
-                ms.reserve(4);
-                ms.push_back({&lw.ffnGateInpMoe, moeLogits.data()});
-                if (!lw.ffnGateInpShexp.empty()) {
-                    ms.push_back({&lw.ffnGateInpShexp, &shexpGateInp});
-                }
-                ms.push_back({&lw.ffnGateShexp, moeShexpGate.data()});
-                ms.push_back({&lw.ffnUpShexp, moeShexpUp.data()});
-                // Default to the CPU fallback: the CUDA block below flips this
-                // to true only when the batched device GEMV succeeded.
-                bool allOk = false;
-#ifdef USE_CUDA
-                if (!useGpu) allOk = false;
-                if (useGpu) {
-                    std::vector<gpu::GPUModel::GemvMultiDesc> descs;
-                    bool okAll = true;
-                    for (const auto &p: ms) {
-                        const QuantizedMatrix &m = *p.first;
-                        if (m.empty()) {
-                            okAll = false;
-                            break;
-                        }
-                        const uint32_t bs = ggmlBlockSize(m.type);
-                        const uint32_t ts = ggmlTypeSize(m.type);
-                        if (bs == 0 || ts == 0) {
-                            okAll = false;
-                            break;
-                        }
-                        const uint64_t bpr =
-                                (static_cast<uint64_t>(m.cols) + bs - 1) / bs;
-                        gpu::GPUModel::GemvMultiDesc d;
-                        d.ggmlType = m.type;
-                        d.hostW = m.data.data();
-                        d.rowBytes = static_cast<uint32_t>(bpr * ts);
-                        d.rows = m.rows;
-                        d.cols = m.cols;
-                        d.hostOut = p.second;
-                        descs.push_back(d);
-                    }
-                    if (okAll && !descs.empty()) {
-                        std::string gerr;
-                        const auto t0 = std::chrono::steady_clock::now();
-                        const bool ok = qwen4GpuModel()->gemvMulti(
-                                descs.data(),
-                                static_cast<uint32_t>(descs.size()), x, gerr);
-                        if (gpuProf) {
-                            gpuMsTotal +=
-                                    std::chrono::duration<double,
-                                                          std::milli>(
-                                            std::chrono::steady_clock::now() -
-                                            t0)
-                                            .count();
-                            ++gpuCalls;
-                        }
-                        if (ok) {
-                            allOk = true;
-                        } else {
-                            allOk = false;
-                        }
-                    }
-                }
-#endif
-                if (!allOk) {
-                    mm(lw.ffnGateInpMoe, x, moeLogits.data());
-                    if (!lw.ffnGateInpShexp.empty()) {
-                        mm(lw.ffnGateInpShexp, x, &shexpGateInp);
-                    }
-                    mm(lw.ffnGateShexp, x, moeShexpGate.data());
-                    mm(lw.ffnUpShexp, x, moeShexpUp.data());
-                }
-            } else {
-                mm(lw.ffnGateInpMoe, x, moeLogits.data());
-            }
-            float mx = -std::numeric_limits<float>::infinity();
-            for (uint32_t e = 0; e < E; ++e) mx = std::max(mx, moeLogits[e]);
-            double sum = 0.0;
-            for (uint32_t e = 0; e < E; ++e) {
-                moeProbs[e] = std::exp(moeLogits[e] - mx);
-                sum += moeProbs[e];
-            }
-            const float invSum = static_cast<float>(1.0 / sum);
-            for (uint32_t e = 0; e < E; ++e) moeProbs[e] *= invSum;
-            for (uint32_t e = 0; e < E; ++e) moeScored[e] = {moeProbs[e], e};
-            std::partial_sort(moeScored.begin(), moeScored.begin() + K,
-                              moeScored.end(),
-                              [](const auto &a, const auto &b) {
-                                  return a.first > b.first;
-                              });
-            // Debug (TINYCODER_QWEN4_ROUTE_HASH / _GAP): the same per-layer
-            // router fingerprint the batched prefill prints, keyed by the
-            // token position, so the parity script can tell a route near-tie
-            // from a routing defect on the single-token decode path.  Both
-            // switches are off by default and do not change the computation.
-            static const bool qw4RouteHash =
-                    std::getenv("TINYCODER_QWEN4_ROUTE_HASH") != nullptr;
-            static const bool qw4RouteGap =
-                    std::getenv("TINYCODER_QWEN4_ROUTE_GAP") != nullptr;
-            if (qw4RouteHash) {
-                // Order-insensitive over the selected set: the split adds the
-                // card partials in a different order, so a rank swap inside
-                // the top-k is not a routing change.  Summing a splitmix64 of
-                // each id makes a set change (the one that matters at the
-                // K-th/K+1-th boundary) and ignores a reorder.
-                uint64_t h = 0;
-                for (uint32_t r = 0; r < K; ++r) {
-                    uint64_t v =
-                            static_cast<uint64_t>(moeScored[r].second) +
-                            0x9E3779B97F4A7C15ull;
-                    v = (v ^ (v >> 30)) * 0xBF58476D1CE4E5B9ull;
-                    v = (v ^ (v >> 27)) * 0x94D049BB133111EBull;
-                    v ^= v >> 31;
-                    h += v;
-                }
-                std::fprintf(stderr,
-                             "[qwen4] route hash layer=%u pos=%zu h=%016llx\n",
-                             static_cast<unsigned>(layer), pos,
-                             static_cast<unsigned long long>(h));
-            }
-            if (qw4RouteGap) {
-                // The K-th probability (`moeScored[K-1]`) minus the largest
-                // of the remaining ones, i.e. the K-th vs (K+1)-th gap.
-                float next = 0.0f;
-                for (uint32_t e = K; e < E; ++e)
-                    next = std::max(next, moeScored[e].first);
-                const double gap =
-                        static_cast<double>(moeScored[K - 1u].first) -
-                        static_cast<double>(next);
-                std::fprintf(stderr,
-                             "[qwen4] route gap layer=%u pos=%zu min=%.3e\n",
-                             static_cast<unsigned>(layer), pos, gap);
-            }
-            double wsum = 0.0;
-            for (uint32_t r = 0; r < K; ++r) wsum += moeScored[r].first;
-            const float invW = static_cast<float>(
-                    1.0 / std::max(wsum, 6.103515625e-05));
-
-            std::fill(moeAcc.begin(), moeAcc.end(), 0.0f);
-#ifdef USE_CUDA
-            bool expertsFused = false;
-            if (useGpu && !lw.ffnGateExps.empty() &&
-                !lw.ffnUpExps.empty() && !lw.ffnDownExpsMoe.empty()) {
-                for (uint32_t r = 0; r < K; ++r) {
-                    moeExpertIds[r] = moeScored[r].second;
-                    moeExpertW[r] = moeScored[r].first * invW;
-                }
-                const uint32_t gateRowBytes = qw4RowBytes(lw.ffnGateExps);
-                const uint32_t upRowBytes = qw4RowBytes(lw.ffnUpExps);
-                const uint32_t downRowBytes = qw4RowBytes(lw.ffnDownExpsMoe);
-                // Expert parallel (TINYCODER_GPUS=2): card 0 owns experts
-                // [0,E/2), card 1 owns [E/2,E).  Each card caches only its
-                // half, so the set fits twice over, and the two host partial
-                // sums add to the single-card result up to accumulation order.
-                const uint32_t half = E / 2u;
-                // A failed split disables it for the process: retrying a shape
-                // that does not fit on every layer would only re-pay the cost.
-                static bool epFellBack = false;
-                const bool splittable =
-                        !epFellBack && (E % 2u) == 0u && half > 0u &&
-                        qwen4PeerEnabled() && !tokenLayerSplit &&
-                        lw.ffnGateExps.rows == E * FF &&
-                        lw.ffnUpExps.rows == E * FF &&
-                        lw.ffnDownExpsMoe.rows == E * H;
-                const auto fT0 = std::chrono::steady_clock::now();
-                if (splittable) {
-                    // Reused across layers and tokens: the split runs once per
-                    // layer per token, and six fresh vectors (two of H floats)
-                    // per call would allocate inside the decode loop.
-                    static thread_local std::vector<uint32_t> idsLo, idsHi;
-                    static thread_local std::vector<float> wLo, wHi, accLo,
-                            accHi;
-                    if (idsLo.capacity() < K) {
-                        idsLo.reserve(K);
-                        idsHi.reserve(K);
-                        wLo.reserve(K);
-                        wHi.reserve(K);
-                    }
-                    idsLo.clear();
-                    idsHi.clear();
-                    wLo.clear();
-                    wHi.clear();
-                    accLo.assign(H, 0.0f);
-                    accHi.assign(H, 0.0f);
-                    for (uint32_t r = 0; r < K; ++r) {
-                        if (moeExpertIds[r] < half) {
-                            idsLo.push_back(moeExpertIds[r]);
-                            wLo.push_back(moeExpertW[r]);
-                        } else {
-                            idsHi.push_back(moeExpertIds[r] - half);
-                            wHi.push_back(moeExpertW[r]);
-                        }
-                    }
-                    std::string loErr, hiErr;
-                    const uint8_t *gateBase = lw.ffnGateExps.data.data();
-                    const uint8_t *upBase = lw.ffnUpExps.data.data();
-                    const uint8_t *downBase = lw.ffnDownExpsMoe.data.data();
-                    const uint64_t gateOff =
-                            static_cast<uint64_t>(half) * FF * gateRowBytes;
-                    const uint64_t upOff =
-                            static_cast<uint64_t>(half) * FF * upRowBytes;
-                    const uint64_t downOff =
-                            static_cast<uint64_t>(half) * H * downRowBytes;
-                    // Post card 1's half, run card 0's half, then join: the
-                    // two cards must overlap, so join is not part of post.
-                    static const bool epTiming =
-                            std::getenv("TINYCODER_QWEN4_EP_TIMING") != nullptr;
-                    const auto tPost = std::chrono::steady_clock::now();
-                    bool hiOk = true;
-                    bool hiPosted = !idsHi.empty();
-                    // The scratch is thread_local and a lambda does not capture
-                    // statics (it reads the executing thread's own instance),
-                    // so hand the worker plain pointers into card 0's vectors.
-                    const uint32_t nHi = static_cast<uint32_t>(idsHi.size());
-                    const uint32_t *idsHiPtr = idsHi.data();
-                    const float *wHiPtr = wHi.data();
-                    float *accHiPtr = accHi.data();
-                    // Declared outside the if: the job runs asynchronously and
-                    // must not reference a variable whose scope has ended.
-                    gpu::GPUModel *peer = Qwen4Peer::instance().model();
-                    if (hiPosted) {
-                        Qwen4Peer::instance().post([&] {
-                            hiOk = peer->qwen4MoeDecode(
-                                    lw.ffnGateExps.type, gateBase + gateOff,
-                                    gateRowBytes, (E - half) * FF,
-                                    lw.ffnUpExps.type, upBase + upOff, upRowBytes,
-                                    (E - half) * FF, lw.ffnDownExpsMoe.type,
-                                    downBase + downOff, downRowBytes,
-                                    (E - half) * H, H, FF, H, idsHiPtr, nHi,
-                                    wHiPtr, x, accHiPtr, hiErr);
-                        });
-                    }
-                    const auto tLo0 = std::chrono::steady_clock::now();
-                    bool loOk = true;
-                    if (!idsLo.empty()) {
-                        loOk = qwen4GpuModel()->qwen4MoeDecode(
-                                lw.ffnGateExps.type, lw.ffnGateExps.data.data(),
-                                gateRowBytes, half * FF, lw.ffnUpExps.type,
-                                lw.ffnUpExps.data.data(), upRowBytes, half * FF,
-                                lw.ffnDownExpsMoe.type,
-                                lw.ffnDownExpsMoe.data.data(), downRowBytes,
-                                half * H, H, FF, H, idsLo.data(),
-                                static_cast<uint32_t>(idsLo.size()), wLo.data(), x,
-                                accLo.data(), loErr);
-                    }
-                    const auto tLo1 = std::chrono::steady_clock::now();
-                    if (hiPosted) {
-                        try {
-                            Qwen4Peer::instance().join();
-                        } catch (const std::exception &ex) {
-                            hiOk = false;
-                            hiErr = std::string("card 1 threw: ") + ex.what();
-                        } catch (...) {
-                            hiOk = false;
-                            hiErr = "card 1 threw a non-standard exception";
-                        }
-                    }
-                    const auto tJoin = std::chrono::steady_clock::now();
-                    if (epTiming) {
-                        static int shown = 0;
-                        ++shown;
-                        // Skip the first token's layers: their first-use staging
-                        // is not the steady state the split is measured on.
-                        if (shown > 40 && shown < 45) {
-                            const auto ms = [](const auto &a, const auto &b) {
-                                return std::chrono::duration<double, std::milli>(
-                                               b - a)
-                                        .count();
-                            };
-                            std::fprintf(stderr,
-                                         "[qwen4] ep: timing post_to_lo=%.3f "
-                                         "lo=%.3f join_wait=%.3f total=%.3f ms\n",
-                                         ms(tPost, tLo0), ms(tLo0, tLo1),
-                                         ms(tLo1, tJoin), ms(tPost, tJoin));
-                        }
-                    }
-                    expertsFused = loOk && hiOk;
-                    // Full-result check (TINYCODER_QWEN4_EP_CHECK=1): the split
-                    // sum must match the single-card call over the full
-                    // pointers, full rows and the original ids.  The cross-card
-                    // recompute this replaces used the same offsets and ids as
-                    // the peer call, so it could not catch a wrong offset or
-                    // rebase; this can.  Once per process, on the first split
-                    // layer.  The reference allocates one layer of full expert
-                    // matrices in card 0's cache (the log line says so).
-                    static const bool epCheck =
-                            std::getenv("TINYCODER_QWEN4_EP_CHECK") != nullptr;
-                    if (epCheck && expertsFused) {
-                        static bool checked = false;
-                        if (!checked) {
-                            checked = true;
-                            std::vector<float> accFull(H, 0.0f);
-                            std::string refErr;
-                            const bool refOk = qwen4GpuModel()->qwen4MoeDecode(
-                                    lw.ffnGateExps.type, lw.ffnGateExps.data.data(),
-                                    gateRowBytes, lw.ffnGateExps.rows,
-                                    lw.ffnUpExps.type, lw.ffnUpExps.data.data(),
-                                    upRowBytes, lw.ffnUpExps.rows,
-                                    lw.ffnDownExpsMoe.type,
-                                    lw.ffnDownExpsMoe.data.data(), downRowBytes,
-                                    lw.ffnDownExpsMoe.rows, H, FF, H,
-                                    moeExpertIds.data(), K, moeExpertW.data(), x,
-                                    accFull.data(), refErr);
-                            if (refOk) {
-                                float maxAbs = 0.0f;
-                                double sq = 0.0;
-                                for (uint32_t i = 0; i < H; ++i) {
-                                    const float split = accLo[i] + accHi[i];
-                                    const float d = std::fabs(split - accFull[i]);
-                                    if (d > maxAbs) maxAbs = d;
-                                    sq += static_cast<double>(d) * d;
-                                }
-                                std::fprintf(stderr,
-                                             "[qwen4] ep: full-result check "
-                                             "maxAbsDiff=%.3e rms=%.3e "
-                                             "(reference adds one layer of full "
-                                             "experts to card 0's cache)\n",
-                                             static_cast<double>(maxAbs),
-                                             std::sqrt(sq / static_cast<double>(H)));
-                            } else {
-                                std::fprintf(stderr,
-                                             "[qwen4] ep: full-result check "
-                                             "reference failed: %s\n",
-                                             refErr.c_str());
-                            }
-                        }
-                    }
-                    if (expertsFused) {
-                        for (uint32_t i = 0; i < H; ++i)
-                            moeAcc[i] = accLo[i] + accHi[i];
-                        static uint64_t epCalls = 0;
-                        if (++epCalls == 1 || (epCalls % 4096u) == 0u) {
-                            std::fprintf(stderr,
-                                         "[qwen4] ep: split k0=%u k1=%u\n",
-                                         static_cast<unsigned>(idsLo.size()),
-                                         static_cast<unsigned>(idsHi.size()));
-                        }
-                    } else {
-                        epFellBack = true;
-                        std::fprintf(stderr,
-                                     "[qwen4] ep: split unavailable "
-                                     "(lo=%d hi=%d E=%u FF=%u H=%u loErr=%s "
-                                     "hiErr=%s); single-card fallback\n",
-                                     static_cast<int>(loOk),
-                                     static_cast<int>(hiOk), E, FF, H,
-                                     loErr.c_str(), hiErr.c_str());
-                    }
-                }
-                if (!expertsFused && !splittable) {
-                    std::string ferr;
-                    expertsFused = qwen4GpuModel()->qwen4MoeDecode(
-                            lw.ffnGateExps.type, lw.ffnGateExps.data.data(),
-                            gateRowBytes, lw.ffnGateExps.rows,
-                            lw.ffnUpExps.type, lw.ffnUpExps.data.data(),
-                            upRowBytes, lw.ffnUpExps.rows,
-                            lw.ffnDownExpsMoe.type,
-                            lw.ffnDownExpsMoe.data.data(), downRowBytes,
-                            lw.ffnDownExpsMoe.rows, H, FF, H,
-                            moeExpertIds.data(), K, moeExpertW.data(), x,
-                            moeAcc.data(), ferr);
-                    if (!expertsFused &&
-                        ferr.find("do not fit") == std::string::npos) {
-                        static bool reportedF = false;
-                        if (!reportedF) {
-                            reportedF = true;
-                            std::fprintf(stderr,
-                                         "[qwen4] fused moe decode unavailable: "
-                                         "%s\n",
-                                         ferr.c_str());
-                        }
-                    }
-                }
-                if (gpuProf) {
-                    gpuMsMoeDecode +=
-                            std::chrono::duration<double, std::milli>(
-                                    std::chrono::steady_clock::now() - fT0)
-                                    .count();
-                    ++gpuMoeDecodeCalls;
-                }
-            }
-            if (!expertsFused) {
-#else
-            // CPU-only build: no device decode, always the per-expert fallback.
-            {
-#endif
-#ifdef USE_CUDA
-                bool gathered = false;
-                if (useGpu && lw.ffnGateExps.type == lw.ffnUpExps.type) {
-                    const uint32_t gbs = ggmlBlockSize(lw.ffnGateExps.type);
-                    const uint64_t gbpr =
-                            (static_cast<uint64_t>(lw.ffnGateExps.cols) + gbs - 1) / gbs;
-                    const uint32_t rowBytes =
-                            static_cast<uint32_t>(gbpr * ggmlTypeSize(lw.ffnGateExps.type));
-                    for (uint32_t r = 0; r < K; ++r) {
-                        const uint32_t e = moeScored[r].second;
-                        moeGateSlices[r] = lw.ffnGateExps.data.data() +
-                                           static_cast<size_t>(e) * FF * rowBytes;
-                        moeUpSlices[r] = lw.ffnUpExps.data.data() +
-                                         static_cast<size_t>(e) * FF * rowBytes;
-                    }
-                    std::string gerr;
-                    const auto gT0 = std::chrono::steady_clock::now();
-                    const bool gateOk = qwen4GpuModel()->gemvGathered(
-                            lw.ffnGateExps.type, moeGateSlices.data(), FF, K,
-                            rowBytes, lw.ffnGateExps.cols, x, moeGateAll.data(),
-                            gerr, 0, lw.ffnGateExps.data.data(),
-                            lw.ffnGateExps.rows);
-                    if (gpuProf) {
-                        gpuMsGathered += std::chrono::duration<double, std::milli>(
-                                                 std::chrono::steady_clock::now() -
-                                                 gT0)
-                                                 .count();
-                        ++gpuGatheredCalls;
-                    }
-                    const auto gT1 = std::chrono::steady_clock::now();
-                    const bool upOk = gateOk &&
-                                      qwen4GpuModel()->gemvGathered(
-                                              lw.ffnUpExps.type,
-                                              moeUpSlices.data(), FF, K, rowBytes,
-                                              lw.ffnUpExps.cols, x,
-                                              moeUpAll.data(), gerr, 0,
-                                              lw.ffnUpExps.data.data(),
-                                              lw.ffnUpExps.rows);
-                    if (gpuProf && gateOk) {
-                        gpuMsGathered += std::chrono::duration<double, std::milli>(
-                                                 std::chrono::steady_clock::now() -
-                                                 gT1)
-                                                 .count();
-                        ++gpuGatheredCalls;
-                    }
-                    gathered = gateOk && upOk;
-                    if (!gathered) {
-                        std::fprintf(stderr,
-                                     "[qwen4] gathered expert GEMV failed, per-expert "
-                                     "fallback: %s\n",
-                                     gerr.c_str());
-                    }
-                }
-                bool downGathered = false;
-                if (gathered) {
-                    const uint32_t dbs = ggmlBlockSize(lw.ffnDownExpsMoe.type);
-                    const uint64_t dbpr =
-                            (static_cast<uint64_t>(lw.ffnDownExpsMoe.cols) + dbs - 1) /
-                            dbs;
-                    const uint32_t downRowBytes = static_cast<uint32_t>(
-                            dbpr * ggmlTypeSize(lw.ffnDownExpsMoe.type));
-                    for (uint32_t r = 0; r < K; ++r) {
-                        const uint32_t e = moeScored[r].second;
-                        moeDownSlices[r] = lw.ffnDownExpsMoe.data.data() +
-                                           static_cast<size_t>(e) * H * downRowBytes;
-                        float *gRow = moeGateAll.data() + static_cast<size_t>(r) * FF;
-                        const float *uRow =
-                                moeUpAll.data() + static_cast<size_t>(r) * FF;
-                        for (uint32_t i = 0; i < FF; ++i) {
-                            const float g = gRow[i];
-                            gRow[i] = (g / (1.0f + std::exp(-g))) * uRow[i];
-                        }
-                    }
-                    std::string dgerr;
-                    const auto dT0 = std::chrono::steady_clock::now();
-                    downGathered = qwen4GpuModel()->gemvGathered(
-                            lw.ffnDownExpsMoe.type, moeDownSlices.data(), H, K,
-                            downRowBytes, lw.ffnDownExpsMoe.cols,
-                            moeGateAll.data(), moeDownAll.data(), dgerr, FF,
-                            lw.ffnDownExpsMoe.data.data(),
-                            lw.ffnDownExpsMoe.rows);
-                    if (gpuProf) {
-                        gpuMsGathered += std::chrono::duration<double, std::milli>(
-                                                 std::chrono::steady_clock::now() -
-                                                 dT0)
-                                                 .count();
-                        ++gpuGatheredCalls;
-                    }
-                    if (!downGathered) {
-                        std::fprintf(stderr,
-                                     "[qwen4] gathered expert down GEMV failed, "
-                                     "per-expert fallback: %s\n",
-                                     dgerr.c_str());
-                    }
-                }
-#endif
-                for (uint32_t r = 0; r < K; ++r) {
-                    const uint32_t e = moeScored[r].second;
-                    const float rw = moeScored[r].first * invW;
-#ifdef USE_CUDA
-                    if (downGathered) {
-                        const float *d =
-                                moeDownAll.data() + static_cast<size_t>(r) * H;
-                        for (uint32_t i = 0; i < H; ++i) moeAcc[i] += rw * d[i];
-                        continue;
-                    }
-                    if (gathered) {
-                        std::memcpy(moeGate.data(),
-                                    moeGateAll.data() + static_cast<size_t>(r) * FF,
-                                    FF * sizeof(float));
-                        std::memcpy(moeUp.data(),
-                                    moeUpAll.data() + static_cast<size_t>(r) * FF,
-                                    FF * sizeof(float));
-                    } else
-#endif
-                    {
-                        mmRows(lw.ffnGateExps, x, e * FF, FF, moeGate.data());
-                        mmRows(lw.ffnUpExps, x, e * FF, FF, moeUp.data());
-                    }
-                    for (uint32_t i = 0; i < FF; ++i) {
-                        const float g = moeGate[i];
-                        moeGate[i] = (g / (1.0f + std::exp(-g))) * moeUp[i];
-                    }
-                    mmRows(lw.ffnDownExpsMoe, moeGate.data(), e * H, H,
-                           moeDown.data());
-                    for (uint32_t i = 0; i < H; ++i) moeAcc[i] += rw * moeDown[i];
-                }
-            }// !expertsFused
-
-            if (haveShexp) {
-                for (uint32_t i = 0; i < c.expertSharedFeedForwardLength; ++i) {
-                    const float v = moeShexpGate[i];
-                    moeShexpGate[i] = (v / (1.0f + std::exp(-v))) * moeShexpUp[i];
-                }
-                mm(lw.ffnDownShexp, moeShexpGate.data(), moeDown.data());
-                const float sg = 1.0f / (1.0f + std::exp(-shexpGateInp));
-                for (uint32_t i = 0; i < H; ++i) moeAcc[i] += sg * moeDown[i];
-            }
-            std::memcpy(out, moeAcc.data(), H * sizeof(float));
-            if (gpuProf) {
-                dMoeWallMs += std::chrono::duration<double, std::milli>(
-                                      std::chrono::steady_clock::now() - profT0)
-                                      .count();
-                dMoeGpuMs +=
-                        (gpuMsTotal + gpuMsGathered + gpuMsMoeDecode) - profG0;
-            }
-        };
 
         // ---- PLE n-gram gather -------------------------------------------
         auto pleEmbeddingInto = [&](int64_t pos, int32_t tok, float *dst) {
@@ -1572,10 +1199,34 @@ namespace tinycoder {
             }
         };
 
-        auto runFront = [&](uint32_t layer, TokenCtx &tc) {
+        auto runFront = [&](uint32_t layer, TokenCtx &tc, bool graphMode) {
             const LayerWeights &w = layers_[layer];
             const auto fPleT = std::chrono::steady_clock::now();
-            if (layer == c.pleLayer) pleBlock(w, tc);
+            if (layer == c.pleLayer) {
+                if (tokenDevFront) {
+                    std::string perr;
+                    if (!qwen4GpuModel()->qwen4FrontResDownload(tc.res, perr)) {
+                        std::fprintf(stderr,
+                                     "[qwen4] token PLE residual download failed: "
+                                     "%s\n",
+                                     perr.c_str());
+                        gpuFailed = true;
+                        return;
+                    }
+                }
+                pleBlock(w, tc);
+                if (tokenDevFront) {
+                    std::string perr;
+                    if (!qwen4GpuModel()->qwen4FrontResUpload(tc.res, perr)) {
+                        std::fprintf(stderr,
+                                     "[qwen4] token PLE residual upload failed: "
+                                     "%s\n",
+                                     perr.c_str());
+                        gpuFailed = true;
+                        return;
+                    }
+                }
+            }
             if (gpuProf) {
                 fPleMs += std::chrono::duration<double, std::milli>(
                                   std::chrono::steady_clock::now() - fPleT)
@@ -1587,9 +1238,19 @@ namespace tinycoder {
             }
 
             // ---- attention mixer + block ----
-            dumpMixTag = (layer == 0 && tc.ti == 0) ? "ref" : nullptr;
-            hcMix(tc.res, w.qwen4HcAttnNorm, w.qwen4HcAttnDown,
-                  w.qwen4HcAttnUp, tc.mix, tc.inject);
+            const bool recurrent = c.qwen4Recurrent(layer);
+            const bool devAttn = tokenDevFront && !recurrent &&
+                                 headDim == 256u && tokenAttnSlots > 0u;
+            const bool devGdn = tokenDevFront && recurrent;
+            const bool keepAttnHostMix = !(devAttn || devGdn);
+            dumpMixTag = (layer == 0 && tc.ti == 0 && qw4DumpDir != nullptr &&
+                          qw4DumpDir[0] != '\0')
+                                 ? "ref"
+                                 : nullptr;
+            if (!hcMix(tc.res, w.qwen4HcAttnNorm, w.qwen4HcAttnDown,
+                       w.qwen4HcAttnUp, tc.mix, tc.inject, keepAttnHostMix)) {
+                return;
+            }
             dumpMixTag = nullptr;
             if (qw4Trace && (layer < 3 || layer == nLayer - 2)) {
                 std::fprintf(stderr, "[qw4] L%u mix rms=%.6f inj0=%.4f\n", layer,
@@ -1597,122 +1258,131 @@ namespace tinycoder {
             }
 
             std::fill(blockOut.begin(), blockOut.end(), 0.0f);
-            if (c.qwen4Recurrent(layer)) {
+            bool blockOnDevice = false;
+            if (recurrent) {
                 // ---- gated delta net ----
                 auto &convState = kvCache_.q35ConvState[layer];
                 auto &gdnState = kvCache_.q35GdnState[layer];
-
-                float *qkvzDev = nullptr;
-                const float *gnMixDev =
-                        tokenDevFront
-                                ? qwen4GpuModel()->qwen4HcMixDevPtr()
-                                : nullptr;
-                if (gnMixDev != nullptr) {
-                    // The device hc_mix buffer is zero by the GDN point; feed
-                    // the host hc_mix output to the device QKV projection.
-                    cudaError_t xce = cudaMemcpyAsync(
-                            const_cast<float *>(gnMixDev), tc.mix,
-                            static_cast<size_t>(H) * sizeof(float),
-                            cudaMemcpyHostToDevice, gpu::currentStream());
-                    std::string qerr;
-                    qkvzDev = xce == cudaSuccess
-                                      ? qwen4GpuModel()->qwen4GdnQkvDev(
-                                                1, qkvDim + valueDim, qerr)
-                                      : nullptr;
-                    if (qkvzDev == nullptr ||
+                if (tokenDevFront) {
+                    std::string gerr;
+                    const float *mixDev =
+                            qwen4GpuModel()->qwen4HcMixDevPtr();
+                    float *gdnQkvDev = qwen4GpuModel()->qwen4GdnQkvDev(
+                            1, static_cast<uint32_t>(qkvDim + valueDim), gerr);
+                    if (gdnQkvDev == nullptr || mixDev == nullptr ||
                         !qwen4GpuModel()->gemvDevice(
                                 w.qwen4AttnQKVGate.type,
                                 w.qwen4AttnQKVGate.data.data(),
                                 qw4RowBytes(w.qwen4AttnQKVGate),
                                 w.qwen4AttnQKVGate.rows,
-                                w.qwen4AttnQKVGate.cols, gnMixDev, qkvzDev,
-                                qerr)) {
-                        qkvzDev = nullptr;
+                                w.qwen4AttnQKVGate.cols, mixDev, gdnQkvDev,
+                                gerr)) {
+                        std::fprintf(stderr,
+                                     "[qwen4] token device GDN qkv failed: %s\n",
+                                     gerr.c_str());
+                        gpuFailed = true;
+                        return;
                     }
-                }
-                if (qkvzDev != nullptr) {
-                    mmMulti(tc.mix,
-                            {{&w.qwen4SsmBetaAlpha, betaAlpha.data()}});
-                } else {
-                    mmMulti(tc.mix,
-                            {{&w.qwen4AttnQKVGate, qkvz.data()},
-                             {&w.qwen4SsmBetaAlpha, betaAlpha.data()}});
-                }
-                const float *z = qkvz.data() + qkvDim;
-                for (uint32_t hv = 0; hv < nVHeads; ++hv) {
-                    beta[hv] = qw4Sigmoid(betaAlpha[hv]);
-                    const float a = qw4Softplus(
-                            betaAlpha[nVHeads + hv] + w.ssmDtBiasFull.data()[hv]);
-                    gateV[hv] = a * w.ssmABroadcast.data()[hv];
-                }
-
-                if (tokenDevFront) {
-                    std::string gerr;
-                    float *gdnQkvDev = qkvzDev;
-                    if (gdnQkvDev == nullptr) {
-                        gdnQkvDev = qwen4GpuModel()->qwen4GdnQkvDev(
-                                1, qkvDim + valueDim, gerr);
+                    float *betaAlphaDev =
+                            qwen4GpuModel()->qwen4GdnBetaAlphaDev(
+                                    1, 2u * nVHeads, gerr);
+                    if (betaAlphaDev == nullptr ||
+                        !qwen4GpuModel()->gemvDevice(
+                                w.qwen4SsmBetaAlpha.type,
+                                w.qwen4SsmBetaAlpha.data.data(),
+                                qw4RowBytes(w.qwen4SsmBetaAlpha),
+                                w.qwen4SsmBetaAlpha.rows,
+                                w.qwen4SsmBetaAlpha.cols, mixDev, betaAlphaDev,
+                                gerr)) {
+                        std::fprintf(stderr,
+                                     "[qwen4] token device GDN beta/alpha "
+                                     "failed: %s\n",
+                                     gerr.c_str());
+                        gpuFailed = true;
+                        return;
                     }
-                    float *gatedDev = nullptr;
-                    bool gdnOk = gdnQkvDev != nullptr;
-                    cudaError_t ce = cudaSuccess;
-                    if (!gdnOk) {
-                        ce = cudaErrorInvalidValue;
-                    } else if (qkvzDev == nullptr) {
-                        ce = cudaMemcpyAsync(
-                                gdnQkvDev, qkvz.data(),
-                                static_cast<size_t>(qkvDim + valueDim) *
-                                        sizeof(float),
-                                cudaMemcpyHostToDevice,
-                                gpu::currentStream());
+                    const float *betaDev = nullptr;
+                    const float *decayDev = nullptr;
+                    if (!qwen4GpuModel()->qwen4GdnBetaDecayDev(
+                                1, nVHeads, betaAlphaDev,
+                                w.ssmDtBiasFull.data(),
+                                w.ssmABroadcast.data(), gerr, betaDev,
+                                decayDev)) {
+                        std::fprintf(stderr,
+                                     "[qwen4] token device GDN beta/decay "
+                                     "failed: %s\n",
+                                     gerr.c_str());
+                        gpuFailed = true;
+                        return;
                     }
-                    if (ce == cudaSuccess &&
-                        !gpu::qwen4GdnStateUpload(
+                    if (!gpu::qwen4GdnStateUpload(
                                 layer, gdnState.data(), convState.data(), 1,
-                                nVHeads, headV, convChannels, convKernel,
-                                true, gerr)) {
-                        ce = cudaErrorInvalidValue;
+                                nVHeads, headV, convChannels, convKernel, true,
+                                gerr)) {
+                        std::fprintf(stderr,
+                                     "[qwen4] token device GDN state upload "
+                                     "failed: %s\n",
+                                     gerr.c_str());
+                        gpuFailed = true;
+                        return;
                     }
                     float *devState = nullptr;
                     const float *devConvIn = nullptr;
                     float *devConvOut = nullptr;
                     float *gdnPin = nullptr;
-                    if (ce == cudaSuccess &&
-                        (!gpu::qwen4GdnStatePointers(layer, devState,
-                                                     devConvIn, devConvOut,
-                                                     gerr) ||
-                         !gpu::qwen4GdnStatePin(layer, gdnPin, gerr) ||
-                         !qwen4GpuModel()->qwen4GdnFrontDev(
-                                 1, nVHeads, nKHeads, headV, convChannels,
-                                 convKernel, gdnQkvDev, qkvDim + valueDim,
-                                 reinterpret_cast<const float *>(
-                                         w.ssmConv1d.data.data()),
-                                 nullptr, nullptr, beta.data(), gateV.data(),
-                                 nullptr, w.ssmNorm.data(), eps, devState,
-                                 devConvIn, devConvOut, gdnPin, gatedDev,
-                                 gerr))) {
-                        ce = cudaErrorInvalidValue;
-                    }
-                    if (ce == cudaSuccess) {
-                        gpu::qwen4GdnStateCommit(layer);
-                        ce = cudaMemcpyAsync(
-                                gdnGated.data(), gatedDev,
-                                static_cast<size_t>(dInner) * sizeof(float),
-                                cudaMemcpyDeviceToHost,
-                                gpu::currentStream());
-                        if (ce == cudaSuccess) {
-                            ce = cudaStreamSynchronize(gpu::currentStream());
-                        }
-                    }
-                    if (ce != cudaSuccess) {
+                    if (!gpu::qwen4GdnStatePointers(layer, devState, devConvIn,
+                                                    devConvOut, gerr) ||
+                        !gpu::qwen4GdnStatePin(layer, gdnPin, gerr)) {
                         std::fprintf(stderr,
-                                     "[qwen4] token device GDN failed: %s\n",
+                                     "[qwen4] token device GDN state lookup "
+                                     "failed: %s\n",
                                      gerr.c_str());
                         gpuFailed = true;
                         return;
                     }
-                    mm(w.ssmOut, gdnGated.data(), tc.blockOut);
+                    float *gatedDev = nullptr;
+                    if (!qwen4GpuModel()->qwen4GdnFrontDev(
+                                1, nVHeads, nKHeads, headV, convChannels,
+                                convKernel, gdnQkvDev,
+                                static_cast<uint32_t>(qkvDim + valueDim),
+                                reinterpret_cast<const float *>(
+                                        w.ssmConv1d.data.data()),
+                                nullptr, nullptr, nullptr, nullptr, nullptr,
+                                w.ssmNorm.data(), eps, devState, devConvIn,
+                                devConvOut, gdnPin, gatedDev, gerr, betaDev,
+                                decayDev)) {
+                        std::fprintf(stderr,
+                                     "[qwen4] token device GDN front failed: "
+                                     "%s\n",
+                                     gerr.c_str());
+                        gpuFailed = true;
+                        return;
+                    }
+                    if (!graphMode) gpu::qwen4GdnStateCommit(layer);
+                    if (!bmmDevOut(
+                                w.ssmOut, nullptr, gatedDev,
+                                qwen4GpuModel()->qwen4FrontBlockDevPtr(), 1,
+                                gerr)) {
+                        std::fprintf(stderr,
+                                     "[qwen4] token device GDN ssm_out failed: "
+                                     "%s\n",
+                                     gerr.c_str());
+                        gpuFailed = true;
+                        return;
+                    }
+                    blockOnDevice = true;
                 } else {
+                    mmMulti(tc.mix,
+                            {{&w.qwen4AttnQKVGate, qkvz.data()},
+                             {&w.qwen4SsmBetaAlpha, betaAlpha.data()}});
+                    const float *z = qkvz.data() + qkvDim;
+                    for (uint32_t hv = 0; hv < nVHeads; ++hv) {
+                        beta[hv] = qw4Sigmoid(betaAlpha[hv]);
+                        const float a = qw4Softplus(
+                                betaAlpha[nVHeads + hv] +
+                                w.ssmDtBiasFull.data()[hv]);
+                        gateV[hv] = a * w.ssmABroadcast.data()[hv];
+                    }
                     // conv over [history | qkv], silu
                     std::memcpy(convInput.data(), convState.data(),
                                 static_cast<size_t>(convKernel - 1) * convChannels *
@@ -1828,73 +1498,155 @@ namespace tinycoder {
                     if (layer == 0 && tc.ti == 0) {
                         dumpF32("linear_attn_out-0", tc.blockOut, H);
                     }
+#ifdef USE_CUDA
+                    gpu::qwen4GdnInvalidateHostLayer(layer);
+#endif
                 }
             } else {
-                // ---- full attention with the Q+gated projection ----
-                mmMulti(tc.mix,
-                        {{&w.attnQ, qg.data()},
-                         {&w.attnK, k.data()},
-                         {&w.attnV, v.data()}});
-
-                for (uint32_t h = 0; h < nHeads; ++h) {
-                    const float *qSrc = qg.data() + static_cast<size_t>(h) * 2 * headDim;
-                    float *qDst = q.data() + static_cast<size_t>(h) * headDim;
-                    rmsNormSIMD(qSrc, qDst, w.attnQNorm.data(), headDim);
+                bool attnDone = false;
+                if (tokenDevFront && headDim == 256u && tokenAttnSlots > 0u) {
+                    const uint32_t maxSeq = c.maxSeqLen;
+                    const uint32_t slot = hostKvSlot(layer);
+                    const uint32_t rowFloats = nKVHeads * headDim;
+                    const uint32_t pos0 = static_cast<uint32_t>(tc.pos);
+                    const uint32_t ndim =
+                            config_.ropeDimensionCount > 0u
+                                    ? config_.ropeDimensionCount
+                                    : 64u;
+                    float *kCache = kvCache_.k.data() +
+                                    static_cast<size_t>(slot) * maxSeq *
+                                            rowFloats;
+                    float *vCache = kvCache_.v.data() +
+                                    static_cast<size_t>(slot) * maxSeq *
+                                            rowFloats;
+                    std::string aerr;
+                    const float *mixDev =
+                            qwen4GpuModel()->qwen4HcMixDevPtr();
+                    if (mixDev == nullptr ||
+                        !gpu::qwen4AttnFull(
+                                qwen4GpuModel(), 1u, nHeads, nKVHeads, headDim,
+                                ndim, static_cast<float>(config_.ropeTheta),
+                                maxSeq, slot, tokenAttnSlots, pos0, &w.attnQ,
+                                &w.attnK, &w.attnV, mixDev,
+                                w.attnQNorm.data(), w.attnKNorm.data(), kCache,
+                                vCache, aerr,
+                                graphMode ? gQ4TokenGraph.posDev : nullptr,
+                                graphMode)) {
+                        std::fprintf(stderr,
+                                     "[qwen4] token device attention failed: "
+                                     "%s\n",
+                                     aerr.c_str());
+                        gpuFailed = true;
+                        return;
+                    }
+                    if (!bmmDevOut(w.attnO, nullptr, gpu::qwen4AttnOutDev(),
+                                   qwen4GpuModel()->qwen4FrontBlockDevPtr(), 1,
+                                   aerr)) {
+                        std::fprintf(stderr,
+                                     "[qwen4] token device attention output "
+                                     "failed: %s\n",
+                                     aerr.c_str());
+                        gpuFailed = true;
+                        return;
+                    }
+                    attnDone = true;
+                    blockOnDevice = true;
                 }
-                for (uint32_t h = 0; h < nKVHeads; ++h) {
-                    float *kDst = k.data() + static_cast<size_t>(h) * headDim;
-                    rmsNormSIMD(kDst, kDst, w.attnKNorm.data(), headDim);
+                if (!attnDone) {
+                    // ---- full attention with the Q+gated projection ----
+                    mmMulti(tc.mix,
+                            {{&w.attnQ, qg.data()},
+                             {&w.attnK, k.data()},
+                             {&w.attnV, v.data()}});
+
+                    for (uint32_t h = 0; h < nHeads; ++h) {
+                        const float *qSrc = qg.data() + static_cast<size_t>(h) * 2 * headDim;
+                        float *qDst = q.data() + static_cast<size_t>(h) * headDim;
+                        rmsNormSIMD(qSrc, qDst, w.attnQNorm.data(), headDim);
+                    }
+                    for (uint32_t h = 0; h < nKVHeads; ++h) {
+                        float *kDst = k.data() + static_cast<size_t>(h) * headDim;
+                        rmsNormSIMD(kDst, kDst, w.attnKNorm.data(), headDim);
+                    }
+
+                    applyMRoPE(q.data(), k.data(), 1, 1, nHeads, nKVHeads,
+                               static_cast<uint32_t>(tc.pos));
+
+                    const uint32_t maxSeq = c.maxSeqLen;
+                    float *kCache = kvCache_.k.data() +
+                                    static_cast<size_t>(hostKvSlot(layer)) *
+                                            maxSeq * nKVHeads * headDim;
+                    float *vCache = kvCache_.v.data() +
+                                    static_cast<size_t>(hostKvSlot(layer)) *
+                                            maxSeq * nKVHeads * headDim;
+                    std::memcpy(kCache + tc.pos * nKVHeads * headDim, k.data(),
+                                static_cast<size_t>(nKVHeads) * headDim * sizeof(float));
+                    std::memcpy(vCache + tc.pos * nKVHeads * headDim, v.data(),
+                                static_cast<size_t>(nKVHeads) * headDim * sizeof(float));
+
+                    const uint32_t cacheLen = static_cast<uint32_t>(tc.pos) + 1;
+                    const auto fAttnT = std::chrono::steady_clock::now();
+                    // The nHeads query heads are independent (each owns its softmax
+                    // accumulator and output slice), so one head per parallel task.
+                    // attnAcc now carries one headDim slice per head.
+                    ThreadPool::current().parallelForChunks(
+                            nHeads, [&](uint32_t qHead) {
+                                attnHeadStep(
+                                        q.data() + static_cast<size_t>(qHead) * headDim,
+                                        kCache, vCache, qHead / nGroups, cacheLen,
+                                        qg.data() + static_cast<size_t>(qHead) * 2 * headDim +
+                                                headDim,
+                                        attnAcc.data() +
+                                                static_cast<size_t>(qHead) * headDim,
+                                        attnOut.data() +
+                                                static_cast<size_t>(qHead) * headDim);
+                            });
+                    if (gpuProf) {
+                        fAttnLoopMs += std::chrono::duration<double, std::milli>(
+                                               std::chrono::steady_clock::now() - fAttnT)
+                                               .count();
+                    }
+
+                    mm(w.attnO, attnOut.data(), tc.blockOut);
                 }
-
-                applyMRoPE(q.data(), k.data(), 1, 1, nHeads, nKVHeads,
-                           static_cast<uint32_t>(tc.pos));
-
-                const uint32_t maxSeq = c.maxSeqLen;
-                float *kCache = kvCache_.k.data() +
-                                static_cast<size_t>(hostKvSlot(layer)) *
-                                        maxSeq * nKVHeads * headDim;
-                float *vCache = kvCache_.v.data() +
-                                static_cast<size_t>(hostKvSlot(layer)) *
-                                        maxSeq * nKVHeads * headDim;
-                std::memcpy(kCache + tc.pos * nKVHeads * headDim, k.data(),
-                            static_cast<size_t>(nKVHeads) * headDim * sizeof(float));
-                std::memcpy(vCache + tc.pos * nKVHeads * headDim, v.data(),
-                            static_cast<size_t>(nKVHeads) * headDim * sizeof(float));
-
-                const uint32_t cacheLen = static_cast<uint32_t>(tc.pos) + 1;
-                const auto fAttnT = std::chrono::steady_clock::now();
-                // The nHeads query heads are independent (each owns its softmax
-                // accumulator and output slice), so one head per parallel task.
-                // attnAcc now carries one headDim slice per head.
-                ThreadPool::current().parallelForChunks(
-                        nHeads, [&](uint32_t qHead) {
-                            attnHeadStep(
-                                    q.data() + static_cast<size_t>(qHead) * headDim,
-                                    kCache, vCache, qHead / nGroups, cacheLen,
-                                    qg.data() + static_cast<size_t>(qHead) * 2 * headDim +
-                                            headDim,
-                                    attnAcc.data() +
-                                            static_cast<size_t>(qHead) * headDim,
-                                    attnOut.data() +
-                                            static_cast<size_t>(qHead) * headDim);
-                        });
-                if (gpuProf) {
-                    fAttnLoopMs += std::chrono::duration<double, std::milli>(
-                                           std::chrono::steady_clock::now() - fAttnT)
-                                           .count();
-                }
-
-                mm(w.attnO, attnOut.data(), tc.blockOut);
             }
 
             if (qw4Trace && (layer < 3 || layer == nLayer - 2)) {
                 std::fprintf(stderr, "[qw4] L%u block rms=%.6f\n", layer, l2(tc.blockOut, blockOut.size()));
             }
-            hcCombineInto(tc.res, tc.blockOut, tc.inject);
+            if (blockOnDevice) {
+                std::string cerr;
+                if (!qwen4GpuModel()->qwen4FrontCombine(
+                            1, hc, H, nullptr, cerr,
+                            qwen4GpuModel()->qwen4FrontBlockDevPtr())) {
+                    std::fprintf(stderr,
+                                 "[qwen4] token device block combine failed: "
+                                 "%s\n",
+                                 cerr.c_str());
+                    gpuFailed = true;
+                    return;
+                }
+            } else if (tokenDevFront) {
+                std::string cerr;
+                if (!qwen4GpuModel()->qwen4FrontCombine(
+                            1, hc, H, tc.blockOut, cerr)) {
+                    std::fprintf(stderr,
+                                 "[qwen4] token host-block combine failed: "
+                                 "%s\n",
+                                 cerr.c_str());
+                    gpuFailed = true;
+                    return;
+                }
+            } else {
+                hcCombineInto(tc.res, tc.blockOut, tc.inject);
+            }
 
             // ---- FFN mixer + MoE ----
-            hcMix(tc.res, w.qwen4HcFfnNorm, w.qwen4HcFfnDown,
-                  w.qwen4HcFfnUp, tc.mix, tc.inject);
+            tc.ffnDev = canUseDeviceFfn(layer, w);
+            if (!hcMix(tc.res, w.qwen4HcFfnNorm, w.qwen4HcFfnDown,
+                       w.qwen4HcFfnUp, tc.mix, tc.inject, !tc.ffnDev)) {
+                return;
+            }
             if (qw4Trace && (layer < 3 || layer == nLayer - 2)) {
                 std::fprintf(stderr, "[qw4] L%u ffnmix rms=%.6f\n", layer, l2(tc.mix, mix.size()));
             }
@@ -1957,7 +1709,7 @@ namespace tinycoder {
                 }
 #ifdef USE_CUDA
                 tokenDevFront = false;
-                if (useGpu && qw4Dump.empty()) {
+                if (useGpu && tokenFrontWanted && !qw4Trace && qw4Dump.empty()) {
                     std::string ferr;
                     if (qwen4GpuModel()->qwen4FrontResInit(
                                 1, hc, H, hcLR, res.data(), ferr)) {
@@ -1983,72 +1735,37 @@ namespace tinycoder {
 #ifdef USE_CUDA
                 if (gpuFailed) break;
 #endif
-                for (uint32_t layer = 0; layer + 1 < nLayer; ++layer) {
-                    if (tokenLayerSplit && layer >= tokenLayerSplitAt) break;
-                    const LayerWeights &w = layers_[layer];
+            // The token CUDA-graph helper is a section fragment so
+            // ModelForwardQwen4.cpp stays within the 2,000-line rule.
+#include "ModelForwardQwen4TokenGraph.hpp"
 
-                    // ---- PLE block (before the attention mixer) ----
-                    TokenCtx tc{res.data(), mix.data(), inject.data(),
-                                blockOut.data(), pos, tok, ti};
-                    runFront(layer, tc);
-                    moeFfn(w, mix.data(), ffnOut.data(), layer, pos);
-                    if (qw4Trace && (layer < 3 || layer == nLayer - 2)) {
-                        std::fprintf(stderr, "[qw4] L%u moe rms=%.6f\n", layer, l2(ffnOut.data(), ffnOut.size()));
-                    }
-                    hcCombine(ffnOut.data(), inject.data());
-                    if (layer == 0 && ti == 0) {
-                        dumpF32("ffn_out-0", ffnOut.data(), H);
-                        dumpF32("hc_combine-0", res.data(), hcDim);
-                    }
-                    if (!qw4Dump.empty()) {
-                        std::memcpy(qw4Dump[layer].data() + ti * hcDim, res.data(),
-                                    hcDim * sizeof(float));
-                    }
-                }
-                if (tokenLayerSplit) {
-                    if (!gpuFailed) {
-                        Qwen4Peer::instance().post([&] {
-                            if (tokenDevFront) {
-                                std::string ferr;
-                                if (!qwen4GpuModel()->qwen4FrontResInit(
-                                            1, hc, H, hcLR, res.data(),
-                                            ferr)) {
-                                    std::fprintf(stderr,
-                                                 "[qwen4] token layer-split peer "
-                                                 "front init failed: %s\n",
-                                                 ferr.c_str());
-                                    tokenDevFront = false;
-                                }
-                            }
-                            for (uint32_t l = tokenLayerSplitAt;
-                                 l + 1 < nLayer && !gpuFailed; ++l) {
-                                const LayerWeights &w = layers_[l];
-                                TokenCtx ptc{res.data(), mix.data(),
-                                             inject.data(), blockOut.data(),
-                                             pos, tok, ti};
-                                runFront(l, ptc);
-                                moeFfn(w, mix.data(), ffnOut.data(), l, pos);
-                                hcCombine(ffnOut.data(), inject.data());
-                                if (!qw4Dump.empty()) {
-                                    std::memcpy(
-                                            qw4Dump[l].data() +
-                                                    ti * hcDim,
-                                            res.data(),
-                                            hcDim * sizeof(float));
-                                }
-                            }
-                        });
-                        Qwen4Peer::instance().join();
-                    }
-                }
+            // The token layer-split handoff is a section fragment so
+            // ModelForwardQwen4.cpp stays within the 2,000-line rule.
+#include "ModelForwardQwen4TokenSplit.hpp"
+
                 // Native MTP drafter: the nextn head consumes the flat hc-stream
-                // residual (before the head mixer).
-                bool captureHead = mtpCaptureRequested_ && mtpHeadCandidate() &&
-                                   lastFwdHidden_.size() >=
-                                           (ti + 1) * static_cast<size_t>(hcDim);
+                // residual (before the head mixer).  Only this consumer still
+                // needs the host mirror; the head mixer itself now reads the
+                // device-resident residual.
+                const bool mtpWanted =
+                        mtpCaptureRequested_ && mtpHeadCandidate() &&
+                        lastFwdHidden_.size() >=
+                                (ti + 1) * static_cast<size_t>(hcDim);
+                if (mtpWanted && !gpuFailed && tokenDevFront) {
+                    std::string derr;
+                    if (!qwen4GpuModel()->qwen4FrontResDownload(
+                                res.data(), derr)) {
+                        std::fprintf(stderr,
+                                     "[qwen4] token MTP residual download "
+                                     "failed: %s\n",
+                                     derr.c_str());
+                        gpuFailed = true;
+                    }
+                }
 #ifdef USE_CUDA
-                captureHead = captureHead && !gpuFailed;
+                if (gpuFailed) break;
 #endif
+                const bool captureHead = mtpWanted && !gpuFailed;
                 if (captureHead) {
                     std::memcpy(lastFwdHidden_.data() + ti * hcDim, res.data(),
                                 hcDim * sizeof(float));
@@ -2058,8 +1775,11 @@ namespace tinycoder {
                 const auto headT0 = std::chrono::steady_clock::now();
                 const double headG0 = gpuMsTotal + gpuMsGathered;
                 std::vector<float> headMix(H, 0.0f);
-                hcMix(res.data(), qwen4OutputHcNorm, qwen4OutputHcDown,
-                      qwen4OutputHcUp, headMix.data(), nullptr);
+                if (!hcMix(res.data(), qwen4OutputHcNorm,
+                           qwen4OutputHcDown, qwen4OutputHcUp,
+                           headMix.data(), nullptr, true)) {
+                    break;
+                }
 
                 if (!qw4Dump.empty()) {
                     std::memcpy(qw4DumpHead.data() + ti * H, headMix.data(),

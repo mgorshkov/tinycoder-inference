@@ -45,6 +45,7 @@
 
 #include "EXL3Kernels.hpp"
 #include "GPUComputeInternal.hpp"
+#include "gpu/Qwen4MoeShape.hpp"
 
 #include <cublasLt.h>
 #include <cublas_v2.h>
@@ -943,27 +944,43 @@ namespace tinycoder::gpu {
             const uint8_t *downW, uint32_t downRowBytes, uint32_t downRows,
             uint32_t cols, uint32_t ff, uint32_t hidden,
             const uint32_t *expertIds, uint32_t K, const float *expertWeights,
-            const float *hostX, float *hostOut, std::string &errMsg) {
+            const float *hostX, float *hostOut, std::string &errMsg,
+            const float *devX, float *devOut, const int32_t *devExpertIds,
+            const float *devExpertWeights) {
+        const bool useDevX = devX != nullptr;
+        const bool useDevOut = devOut != nullptr;
+        const bool useDevIds = devExpertIds != nullptr;
+        const bool useDevWgt = devExpertWeights != nullptr;
         if (gateType != kTypeIQ4XS || upType != kTypeIQ4XS ||
             downType != kTypeQ4K || gateW == nullptr || upW == nullptr ||
-            downW == nullptr || expertIds == nullptr ||
-            expertWeights == nullptr || hostX == nullptr || hostOut == nullptr ||
-            K == 0 || ff == 0 || hidden == 0 || cols != hidden ||
-            (cols % 256u) != 0u || (ff % 256u) != 0u ||
-            gateRowBytes == 0 || upRowBytes == 0 || downRowBytes == 0) {
+            downW == nullptr || useDevIds != useDevWgt ||
+            (!useDevIds && (expertIds == nullptr || expertWeights == nullptr)) ||
+            (!useDevX && hostX == nullptr) ||
+            (!useDevOut && hostOut == nullptr) || K == 0 || ff == 0 ||
+            hidden == 0 || cols != hidden || (cols % 256u) != 0u ||
+            (ff % 256u) != 0u || gateRowBytes == 0 || upRowBytes == 0 ||
+            downRowBytes == 0) {
             return false;
         }
         const uint32_t totalGateSlices = gateRows / ff;
+        const uint32_t totalUpSlices = upRows / ff;
         const uint32_t totalDownSlices = downRows / hidden;
-        if (totalGateSlices == 0 || totalDownSlices == 0 ||
-            (gateRows % ff) != 0u || (upRows % ff) != 0u ||
-            (downRows % hidden) != 0u) {
+        if (totalGateSlices == 0 || totalUpSlices == 0 ||
+            totalDownSlices == 0 || (gateRows % ff) != 0u ||
+            (upRows % ff) != 0u || (downRows % hidden) != 0u) {
             return false;
         }
-        for (uint32_t r = 0; r < K; ++r) {
-            if (expertIds[r] >= totalGateSlices ||
-                expertIds[r] >= totalDownSlices) {
-                return false;
+        if (K > totalGateSlices || K > totalUpSlices ||
+            K > totalDownSlices) {
+            return false;
+        }
+        if (!useDevIds) {
+            for (uint32_t r = 0; r < K; ++r) {
+                if (expertIds[r] >= totalGateSlices ||
+                    expertIds[r] >= totalUpSlices ||
+                    expertIds[r] >= totalDownSlices) {
+                    return false;
+                }
             }
         }
         ensureStreamCacheBudget();
@@ -985,6 +1002,11 @@ namespace tinycoder::gpu {
                     streamCacheKey(hostW, type, 0, totalRows, colsIn);
             auto it = streamCache_.find(key);
             if (it != streamCache_.end() && it->second.bytes >= fullBytes) {
+                const uint32_t totalSlices = totalRows / sliceRows;
+                const uint32_t words = (totalSlices + 63u) / 64u;
+                if (it->second.valid.size() < words) {
+                    it->second.valid.assign(words, 0ull);
+                }
                 it->second.lastUse = ++streamClock_;
                 return &it->second;
             }
@@ -1003,12 +1025,15 @@ namespace tinycoder::gpu {
             streamCacheBytes_ += fullBytes;
             return &ins.first->second;
         };
+        const Qwen4MoeCacheKeyCols keyCols = qwen4MoeCacheKeyCols(cols, ff);
         StreamCacheEntry *gEnt =
-                resolveFull(gateW, gateType, gateRows, gateRowBytes, ff, cols);
+                resolveFull(gateW, gateType, gateRows, gateRowBytes, ff,
+                            keyCols.gate);
         StreamCacheEntry *uEnt =
-                resolveFull(upW, upType, upRows, upRowBytes, ff, cols);
-        StreamCacheEntry *dEnt = resolveFull(downW, downType, downRows,
-                                             downRowBytes, hidden, ff);
+                resolveFull(upW, upType, upRows, upRowBytes, ff, keyCols.up);
+        StreamCacheEntry *dEnt =
+                resolveFull(downW, downType, downRows, downRowBytes, hidden,
+                            keyCols.down);
         if (gEnt == nullptr || uEnt == nullptr || dEnt == nullptr) {
             errMsg = "qwen4MoeDecode: expert matrices do not fit the cache";
             return false;
@@ -1020,19 +1045,50 @@ namespace tinycoder::gpu {
                 static_cast<uint64_t>(hidden) * downRowBytes;
         std::vector<uint8_t> missG(K, 0), missU(K, 0), missD(K, 0);
         uint64_t missBytes = 0;
-        for (uint32_t r = 0; r < K; ++r) {
-            const uint32_t e = expertIds[r];
-            if (!(gEnt->valid[e >> 6u] & (1ull << (e & 63u)))) {
-                missG[r] = 1;
-                missBytes += gSliceBytes;
+        if (useDevIds) {
+            // The host does not know the selected ids, so no slice can be
+            // staged here.  The batched prefill warms every full matrix with
+            // the same cache key, allowing the graph/token path to skip the
+            // host round trip; an unwarmed cache falls back to the host route.
+            auto allSlicesValid = [](const StreamCacheEntry *ent,
+                                     uint32_t totalRows,
+                                     uint32_t sliceRows) -> bool {
+                if (ent == nullptr || sliceRows == 0 ||
+                    (totalRows % sliceRows) != 0u) {
+                    return false;
+                }
+                const uint32_t slices = totalRows / sliceRows;
+                if (ent->valid.size() < (slices + 63u) / 64u) {
+                    return false;
+                }
+                for (uint32_t s = 0; s < slices; ++s) {
+                    if (!(ent->valid[s >> 6u] & (1ull << (s & 63u)))) {
+                        return false;
+                    }
+                }
+                return true;
+            };
+            if (!allSlicesValid(gEnt, gateRows, ff) ||
+                !allSlicesValid(uEnt, upRows, ff) ||
+                !allSlicesValid(dEnt, downRows, hidden)) {
+                errMsg = "qwen4MoeDecode: expert slices not resident";
+                return false;
             }
-            if (!(uEnt->valid[e >> 6u] & (1ull << (e & 63u)))) {
-                missU[r] = 1;
-                missBytes += uSliceBytes;
-            }
-            if (!(dEnt->valid[e >> 6u] & (1ull << (e & 63u)))) {
-                missD[r] = 1;
-                missBytes += dSliceBytes;
+        } else {
+            for (uint32_t r = 0; r < K; ++r) {
+                const uint32_t e = expertIds[r];
+                if (!(gEnt->valid[e >> 6u] & (1ull << (e & 63u)))) {
+                    missG[r] = 1;
+                    missBytes += gSliceBytes;
+                }
+                if (!(uEnt->valid[e >> 6u] & (1ull << (e & 63u)))) {
+                    missU[r] = 1;
+                    missBytes += uSliceBytes;
+                }
+                if (!(dEnt->valid[e >> 6u] & (1ull << (e & 63u)))) {
+                    missD[r] = 1;
+                    missBytes += dSliceBytes;
+                }
             }
         }
         if (missBytes > 0) {
@@ -1158,7 +1214,7 @@ namespace tinycoder::gpu {
             errMsg = "qwen4MoeDecode: scratch cudaMalloc failed";
             return false;
         }
-        if (q4DecAccPinCap_ < hidden) {
+        if (hostOut != nullptr && q4DecAccPinCap_ < hidden) {
             if (q4DecAccPin_) cudaFreeHost(q4DecAccPin_);
             q4DecAccPin_ = nullptr;
             q4DecAccPinCap_ = 0;
@@ -1173,85 +1229,91 @@ namespace tinycoder::gpu {
             q4DecAccPinCap_ = hidden;
         }
         const uint64_t xBytes = static_cast<uint64_t>(cols) * sizeof(float);
-        if (streamPinXCap_ < xBytes) {
-            if (streamPinX_) cudaFreeHost(streamPinX_);
-            streamPinX_ = nullptr;
-            streamPinXCap_ = 0;
-            cudaError_t ce =
-                    cudaHostAlloc(&streamPinX_, xBytes, cudaHostAllocDefault);
-            if (ce != cudaSuccess) {
-                errMsg = std::string("qwen4MoeDecode: cudaHostAlloc(x): ") +
-                         cudaGetErrorString(ce);
-                return false;
+        if (!useDevX) {
+            if (streamPinXCap_ < xBytes) {
+                if (streamPinX_) cudaFreeHost(streamPinX_);
+                streamPinX_ = nullptr;
+                streamPinXCap_ = 0;
+                cudaError_t ce =
+                        cudaHostAlloc(&streamPinX_, xBytes, cudaHostAllocDefault);
+                if (ce != cudaSuccess) {
+                    errMsg = std::string("qwen4MoeDecode: cudaHostAlloc(x): ") +
+                             cudaGetErrorString(ce);
+                    return false;
+                }
+                streamPinXCap_ = xBytes;
             }
-            streamPinXCap_ = xBytes;
-        }
-        std::memcpy(streamPinX_, hostX, xBytes);
-        if (streamXCap_ < xBytes) {
-            if (streamX_) cudaFree(streamX_);
-            streamX_ = nullptr;
-            streamXCap_ = 0;
-            cudaError_t ce = cudaMalloc(&streamX_, xBytes);
-            if (ce != cudaSuccess) {
-                errMsg = std::string("qwen4MoeDecode: cudaMalloc(x): ") +
-                         cudaGetErrorString(ce);
-                return false;
+            std::memcpy(streamPinX_, hostX, xBytes);
+            if (streamXCap_ < xBytes) {
+                if (streamX_) cudaFree(streamX_);
+                streamX_ = nullptr;
+                streamXCap_ = 0;
+                cudaError_t ce = cudaMalloc(&streamX_, xBytes);
+                if (ce != cudaSuccess) {
+                    errMsg = std::string("qwen4MoeDecode: cudaMalloc(x): ") +
+                             cudaGetErrorString(ce);
+                    return false;
+                }
+                streamXCap_ = xBytes;
             }
-            streamXCap_ = xBytes;
         }
         const uint64_t idxBytes = static_cast<uint64_t>(K) * sizeof(int);
-        if (streamRowIdxPinCap_ < idxBytes) {
-            if (streamRowIdxPin_) cudaFreeHost(streamRowIdxPin_);
-            streamRowIdxPin_ = nullptr;
-            streamRowIdxPinCap_ = 0;
-            cudaError_t ce = cudaHostAlloc(&streamRowIdxPin_, idxBytes,
-                                           cudaHostAllocDefault);
-            if (ce != cudaSuccess) {
-                errMsg = std::string("qwen4MoeDecode: rowIdx pin: ") +
-                         cudaGetErrorString(ce);
-                return false;
+        if (!useDevIds) {
+            if (streamRowIdxPinCap_ < idxBytes) {
+                if (streamRowIdxPin_) cudaFreeHost(streamRowIdxPin_);
+                streamRowIdxPin_ = nullptr;
+                streamRowIdxPinCap_ = 0;
+                cudaError_t ce = cudaHostAlloc(&streamRowIdxPin_, idxBytes,
+                                               cudaHostAllocDefault);
+                if (ce != cudaSuccess) {
+                    errMsg = std::string("qwen4MoeDecode: rowIdx pin: ") +
+                             cudaGetErrorString(ce);
+                    return false;
+                }
+                streamRowIdxPinCap_ = idxBytes;
             }
-            streamRowIdxPinCap_ = idxBytes;
-        }
-        std::memcpy(streamRowIdxPin_, expertIds, idxBytes);
-        if (streamRowIdxCap_ < idxBytes) {
-            if (streamRowIdxDev_) cudaFree(streamRowIdxDev_);
-            streamRowIdxDev_ = nullptr;
-            streamRowIdxCap_ = 0;
-            cudaError_t ce = cudaMalloc(&streamRowIdxDev_, idxBytes);
-            if (ce != cudaSuccess) {
-                errMsg = std::string("qwen4MoeDecode: rowIdx cudaMalloc: ") +
-                         cudaGetErrorString(ce);
-                return false;
+            std::memcpy(streamRowIdxPin_, expertIds, idxBytes);
+            if (streamRowIdxCap_ < idxBytes) {
+                if (streamRowIdxDev_) cudaFree(streamRowIdxDev_);
+                streamRowIdxDev_ = nullptr;
+                streamRowIdxCap_ = 0;
+                cudaError_t ce = cudaMalloc(&streamRowIdxDev_, idxBytes);
+                if (ce != cudaSuccess) {
+                    errMsg = std::string("qwen4MoeDecode: rowIdx cudaMalloc: ") +
+                             cudaGetErrorString(ce);
+                    return false;
+                }
+                streamRowIdxCap_ = idxBytes;
             }
-            streamRowIdxCap_ = idxBytes;
         }
         const uint64_t wgtBytes = static_cast<uint64_t>(K) * sizeof(float);
-        if (streamMoeWgtPinCap_ < wgtBytes) {
-            if (streamMoeWgtPin_) cudaFreeHost(streamMoeWgtPin_);
-            streamMoeWgtPin_ = nullptr;
-            streamMoeWgtPinCap_ = 0;
-            cudaError_t ce = cudaHostAlloc(&streamMoeWgtPin_, wgtBytes,
-                                           cudaHostAllocDefault);
-            if (ce != cudaSuccess) {
-                errMsg = std::string("qwen4MoeDecode: wgt pin: ") +
-                         cudaGetErrorString(ce);
-                return false;
+        if (!useDevWgt) {
+            if (streamMoeWgtPinCap_ < wgtBytes) {
+                if (streamMoeWgtPin_) cudaFreeHost(streamMoeWgtPin_);
+                streamMoeWgtPin_ = nullptr;
+                streamMoeWgtPinCap_ = 0;
+                cudaError_t ce = cudaHostAlloc(&streamMoeWgtPin_, wgtBytes,
+                                               cudaHostAllocDefault);
+                if (ce != cudaSuccess) {
+                    errMsg = std::string("qwen4MoeDecode: wgt pin: ") +
+                             cudaGetErrorString(ce);
+                    return false;
+                }
+                streamMoeWgtPinCap_ = wgtBytes;
             }
-            streamMoeWgtPinCap_ = wgtBytes;
-        }
-        std::memcpy(streamMoeWgtPin_, expertWeights, wgtBytes);
-        if (streamMoeWgtCap_ < wgtBytes) {
-            if (streamMoeWgtDev_) cudaFree(streamMoeWgtDev_);
-            streamMoeWgtDev_ = nullptr;
-            streamMoeWgtCap_ = 0;
-            cudaError_t ce = cudaMalloc(&streamMoeWgtDev_, wgtBytes);
-            if (ce != cudaSuccess) {
-                errMsg = std::string("qwen4MoeDecode: wgt cudaMalloc: ") +
-                         cudaGetErrorString(ce);
-                return false;
+            std::memcpy(streamMoeWgtPin_, expertWeights, wgtBytes);
+            if (streamMoeWgtCap_ < wgtBytes) {
+                if (streamMoeWgtDev_) cudaFree(streamMoeWgtDev_);
+                streamMoeWgtDev_ = nullptr;
+                streamMoeWgtCap_ = 0;
+                cudaError_t ce = cudaMalloc(&streamMoeWgtDev_, wgtBytes);
+                if (ce != cudaSuccess) {
+                    errMsg = std::string("qwen4MoeDecode: wgt cudaMalloc: ") +
+                             cudaGetErrorString(ce);
+                    return false;
+                }
+                streamMoeWgtCap_ = wgtBytes;
             }
-            streamMoeWgtCap_ = wgtBytes;
         }
         const uint32_t gateBs = ggmlBlockSize(gateType);
         const uint64_t blocksGate =
@@ -1274,13 +1336,16 @@ namespace tinycoder::gpu {
             }
             streamQ81Cap_ = qNeed;
         }
-        cudaError_t ce = cudaMemcpyAsync(streamX_, streamPinX_, xBytes,
-                                         cudaMemcpyHostToDevice, g_stream);
-        if (ce == cudaSuccess) {
+        cudaError_t ce = cudaSuccess;
+        if (!useDevX) {
+            ce = cudaMemcpyAsync(streamX_, streamPinX_, xBytes,
+                                 cudaMemcpyHostToDevice, g_stream);
+        }
+        if (ce == cudaSuccess && !useDevIds) {
             ce = cudaMemcpyAsync(streamRowIdxDev_, streamRowIdxPin_, idxBytes,
                                  cudaMemcpyHostToDevice, g_stream);
         }
-        if (ce == cudaSuccess) {
+        if (ce == cudaSuccess && !useDevWgt) {
             ce = cudaMemcpyAsync(streamMoeWgtDev_, streamMoeWgtPin_, wgtBytes,
                                  cudaMemcpyHostToDevice, g_stream);
         }
@@ -1289,24 +1354,28 @@ namespace tinycoder::gpu {
                      cudaGetErrorString(ce);
             return false;
         }
+        const float *xDev = useDevX ? devX
+                                    : static_cast<const float *>(streamX_);
+        const int *idsDev = useDevIds ? devExpertIds : streamRowIdxDev_;
+        const float *wgtDev = useDevWgt ? devExpertWeights : streamMoeWgtDev_;
+        float *outDev = useDevOut ? devOut : q4DecAcc_;
         const uint32_t qStrideUp =
                 static_cast<uint32_t>(blocksGate * kQ8K_STRIDE);
         dim3 qGrid(static_cast<uint32_t>(blocksGate), 1);
         kQuantizeQ8K_Batch<<<qGrid, 256, 0, g_stream>>>(
-                static_cast<const float *>(streamX_),
-                static_cast<uint8_t *>(streamQ81_),
+                xDev, static_cast<uint8_t *>(streamQ81_),
                 static_cast<uint32_t>(cols), 1u, qStrideUp);
         dim3 rowBlock(32, 8);
         dim3 rowGrid(static_cast<uint32_t>((kff + 31ull) / 32ull));
         kQwen4ExpertRowsQ8K4W<kTypeIQ4XS><<<rowGrid, rowBlock, 0, g_stream>>>(
                 static_cast<const uint8_t *>(gEnt->dev),
-                static_cast<const uint8_t *>(streamQ81_), streamRowIdxDev_,
-                q4DecGate_, static_cast<uint32_t>(kff), ff,
+                static_cast<const uint8_t *>(streamQ81_), idsDev, q4DecGate_,
+                static_cast<uint32_t>(kff), ff,
                 static_cast<uint32_t>(blocksGate), gateRowBytes, 0u);
         kQwen4ExpertRowsQ8K4W<kTypeIQ4XS><<<rowGrid, rowBlock, 0, g_stream>>>(
                 static_cast<const uint8_t *>(uEnt->dev),
-                static_cast<const uint8_t *>(streamQ81_), streamRowIdxDev_,
-                q4DecUp_, static_cast<uint32_t>(kff), ff,
+                static_cast<const uint8_t *>(streamQ81_), idsDev, q4DecUp_,
+                static_cast<uint32_t>(kff), ff,
                 static_cast<uint32_t>(blocksGate), upRowBytes, 0u);
         const uint32_t swigluBlocks =
                 static_cast<uint32_t>((kff + 255ull) / 256ull);
@@ -1320,27 +1389,103 @@ namespace tinycoder::gpu {
         gemvLaunchExpertQ4K(
                 dEnt->dev, streamQ81_, q4DecDown_, static_cast<int>(ff),
                 static_cast<int>(khid), static_cast<int>(ffPadded / 32u),
-                streamRowIdxDev_, static_cast<int>(hidden),
+                idsDev, static_cast<int>(hidden),
                 reinterpret_cast<void *>(g_stream));
         const uint32_t accBlocks = (hidden + 255u) / 256u;
         kQwen4DecodeWeightedSum<<<accBlocks, 256, 0, g_stream>>>(
-                q4DecDown_, streamMoeWgtDev_, q4DecAcc_, K, hidden);
+                q4DecDown_, wgtDev, outDev, K, hidden);
         const cudaError_t le = cudaGetLastError();
         if (le != cudaSuccess) {
             errMsg = std::string("qwen4MoeDecode: launch: ") +
                      cudaGetErrorString(le);
             return false;
         }
-        ce = cudaMemcpyAsync(q4DecAccPin_, q4DecAcc_,
-                             hidden * sizeof(float), cudaMemcpyDeviceToHost,
-                             g_stream);
-        if (ce == cudaSuccess) ce = cudaStreamSynchronize(g_stream);
-        if (ce != cudaSuccess) {
-            errMsg = std::string("qwen4MoeDecode: download: ") +
-                     cudaGetErrorString(ce);
+        if (hostOut != nullptr) {
+            ce = cudaMemcpyAsync(q4DecAccPin_, outDev,
+                                 hidden * sizeof(float), cudaMemcpyDeviceToHost,
+                                 g_stream);
+            if (ce == cudaSuccess) ce = cudaStreamSynchronize(g_stream);
+            if (ce != cudaSuccess) {
+                errMsg = std::string("qwen4MoeDecode: download: ") +
+                         cudaGetErrorString(ce);
+                return false;
+            }
+            std::memcpy(hostOut, q4DecAccPin_, hidden * sizeof(float));
+        }
+        return true;
+    }
+
+    bool GPUModel::qwen4MoeDecodeDev(
+            uint32_t gateType, const uint8_t *gateW, uint32_t gateRowBytes,
+            uint32_t gateRows, uint32_t upType, const uint8_t *upW,
+            uint32_t upRowBytes, uint32_t upRows, uint32_t downType,
+            const uint8_t *downW, uint32_t downRowBytes, uint32_t downRows,
+            uint32_t cols, uint32_t ff, uint32_t hidden,
+            const int32_t *devExpertIds, uint32_t K,
+            const float *devExpertWeights, const float *devX,
+            std::string &errMsg) {
+        if (devExpertIds == nullptr || devExpertWeights == nullptr ||
+            devX == nullptr) {
+            errMsg = "qwen4MoeDecodeDev: null device buffer";
             return false;
         }
-        std::memcpy(hostOut, q4DecAccPin_, hidden * sizeof(float));
+        if (!qwen4MoeAccReset(1u, hidden, errMsg)) return false;
+        return qwen4MoeDecode(
+                gateType, gateW, gateRowBytes, gateRows, upType, upW,
+                upRowBytes, upRows, downType, downW, downRowBytes, downRows,
+                cols, ff, hidden, nullptr, K, nullptr, nullptr, nullptr, errMsg,
+                devX, static_cast<float *>(moeAccDev_), devExpertIds,
+                devExpertWeights);
+    }
+
+    bool GPUModel::qwen4MoeDecodeDevReady(
+            uint32_t gateType, const uint8_t *gateW, uint32_t gateRowBytes,
+            uint32_t gateRows, uint32_t upType, const uint8_t *upW,
+            uint32_t upRowBytes, uint32_t upRows, uint32_t downType,
+            const uint8_t *downW, uint32_t downRowBytes, uint32_t downRows,
+            uint32_t cols, uint32_t ff, uint32_t hidden,
+            std::string &errMsg) {
+        if (gateType != kTypeIQ4XS || upType != kTypeIQ4XS ||
+            downType != kTypeQ4K || gateW == nullptr || upW == nullptr ||
+            downW == nullptr || ff == 0u || hidden == 0u || cols != hidden ||
+            (cols % 256u) != 0u || (ff % 256u) != 0u || gateRowBytes == 0u ||
+            upRowBytes == 0u || downRowBytes == 0u ||
+            (gateRows % ff) != 0u || (upRows % ff) != 0u ||
+            (downRows % hidden) != 0u) {
+            errMsg = "qwen4MoeDecodeDevReady: unsupported shape or type";
+            return false;
+        }
+        auto resident = [&](const uint8_t *hostW, uint32_t type,
+                            uint32_t rows, uint32_t rowBytes,
+                            uint32_t sliceRows, uint32_t keyCols) -> bool {
+            const uint64_t fullBytes =
+                    static_cast<uint64_t>(rows) * rowBytes;
+            const uint64_t key =
+                    streamCacheKey(hostW, type, 0u, rows, keyCols);
+            auto it = streamCache_.find(key);
+            if (it == streamCache_.end() || it->second.bytes < fullBytes) {
+                return false;
+            }
+            const uint32_t slices = rows / sliceRows;
+            if (it->second.valid.size() < (slices + 63u) / 64u) {
+                return false;
+            }
+            for (uint32_t s = 0; s < slices; ++s) {
+                if (!(it->second.valid[s >> 6u] & (1ull << (s & 63u)))) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        const Qwen4MoeCacheKeyCols keyCols = qwen4MoeCacheKeyCols(cols, ff);
+        if (!resident(gateW, gateType, gateRows, gateRowBytes, ff,
+                      keyCols.gate) ||
+            !resident(upW, upType, upRows, upRowBytes, ff, keyCols.up) ||
+            !resident(downW, downType, downRows, downRowBytes, hidden,
+                      keyCols.down)) {
+            errMsg = "qwen4MoeDecodeDevReady: expert slices not resident";
+            return false;
+        }
         return true;
     }
 
