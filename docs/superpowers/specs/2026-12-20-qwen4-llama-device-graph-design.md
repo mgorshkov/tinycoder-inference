@@ -566,6 +566,16 @@ path needs the qwen4's resident device weights (the `gemvStream` cache already
 resolves them) and the activation Q8_1 quantize; that is the device-output
 token GEMV the CUDA-graph decode needs.
 
+## Round 52: IQ4_XS has no int8 device GEMV path
+
+`GemmDispatch.cu`'s int8 type list is Q4_K / Q5_K / Q6_K / Q8_0 / IQ2_S /
+IQ3_XXS / IQ3_S / IQ2_XS / PQ2_0 / PTQ1_0 -- **no IQ4_XS**.  The qwen4
+UD-IQ4_XS checkpoint's weights are IQ4_XS, which is why its decode stays on the
+host-output `gemvStream` and not the `int8Gemv` device path.  A device-output
+token GEMV (the CUDA-graph prerequisite) therefore needs an IQ4_XS int8 kernel
+or a requantised resident copy (Q8_0/Q4_K) for the token front; that is a new
+kernel/type path, not a wiring change.
+
 ## Falsified attempts
 
 The int8 prefill GEMM does support Q8_0 weights (`Int8Gemm.hpp`: Q4_K / Q5_K
