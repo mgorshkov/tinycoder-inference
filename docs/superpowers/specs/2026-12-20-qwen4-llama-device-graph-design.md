@@ -613,6 +613,17 @@ GEMV itself is now available.  It is not yet wired into the qwen4 `mm`/
 front's device chain (activation from `q4MixDev_`, device outputs, then the
 attention/GDN/router device side).
 
+## Round 61: GDN QKV gemvDevice attempt fails the text gates
+
+Wired the token GDN's QKVGate through `gemvDevice` (device hc_mix -> GDN qkv
+device buffer, removing the 32 KB H2D), keeping beta/alpha host.  The single
+and two-card text gates failed (3/4 and 4/4) though the row was flat/slower
+(default tg 31.80 vs 32.63, layer-split 27.03 vs 27.38).  The cause:
+`gemvDevice` calls `int8Gemv` (Q8_1 activation) while the token's `gemvStream`
+path uses the row GEMV (`launchQGemm`/`ggRowGemv`), so the QKV numerics differ
+and the qwen4 answers flip.  Reverted.  `gemvDevice` must mirror the
+`gemvStream` row-GEMV path (not `int8Gemv`) before the GDN/device-front wiring.
+
 ## Falsified attempts
 
 The int8 prefill GEMM does support Q8_0 weights (`Int8Gemm.hpp`: Q4_K / Q5_K
