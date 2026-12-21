@@ -344,6 +344,20 @@ token ops, plus the two-card MoE host-combine removal.  The goal stays active.
   two-card parity illegal access is expected to go away with the expert-split
   path it lives in.
 
+## Round 32: thread-local front model + parity race isolation
+
+`qwen4GpuModel()` is now thread-local: the main thread uses the card-0
+singleton, `Qwen4Peer`'s worker sets its thread's model to its own card-1
+GPUModel (`qwen4SetGpuModel`).  This is the layer split's front-selection
+prerequisite; it is behavior-preserving while the peer still runs only expert
+halves.
+
+Parity race isolation: the arm-2 (two-card, `QWEN4_EP_CHECK=1`) illegal access
+is intermittent.  Standalone arm-2 runs passed 3/3 with the Q8_0 PLE and 3/3
+with the BF16 PLE, and passed 3/3 under `CUDA_LAUNCH_BLOCKING=1`, so the Q8_0
+PLE is not the culprit; the race is in the two-card expert-split path and is
+expected to go away when the layer split retires it.
+
 ## Falsified attempts
 
 The int8 prefill GEMM does support Q8_0 weights (`Int8Gemm.hpp`: Q4_K / Q5_K

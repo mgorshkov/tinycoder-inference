@@ -88,11 +88,18 @@
 namespace tinycoder {
 
 #ifdef USE_CUDA
+    // Per-thread override for the qwen4 front's GPUModel: the main thread uses
+    // the process-lifetime card-0 singleton, the peer worker sets its thread to
+    // its own card-1 GPUModel.  The batch/token front code and its per-thread
+    // helper caches then follow the card that owns the layer.
+    thread_local gpu::GPUModel *g_qwen4FrontTlsModel = nullptr;
+    void qwen4SetGpuModel(gpu::GPUModel *model) { g_qwen4FrontTlsModel = model; }
     namespace {
         /// @brief Process-lifetime device engine for the streamed/cached GPU
         /// path.  Default construction allocates nothing; the first GEMV grows
         /// the scratch and the resident-matrix cache.
         gpu::GPUModel *qwen4GpuModel() {
+            if (g_qwen4FrontTlsModel != nullptr) return g_qwen4FrontTlsModel;
             static gpu::GPUModel *model = new gpu::GPUModel();
             return model;
         }

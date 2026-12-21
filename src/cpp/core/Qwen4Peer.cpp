@@ -108,6 +108,7 @@ namespace tinycoder {
         // stream (the legacy default stream, which crosses devices).
         if (ok) ok = gpu::ensureThreadCuda();
         gpu::GPUModel *model = ok ? new gpu::GPUModel() : nullptr;
+        if (ok) qwen4SetGpuModel(model);
         {
             std::lock_guard<std::mutex> lk(m_);
             peer_ = model;
