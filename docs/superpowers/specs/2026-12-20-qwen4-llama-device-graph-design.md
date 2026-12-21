@@ -469,6 +469,20 @@ peer handoff is still slower than the expert split's parallel halves.  The
 default stays 390.9 / 32.63 until the decode's per-token overhead and kernels
 are addressed; the layer split now exists end-to-end.
 
+## Round 41: layer-split decode profile and peer pool
+
+Layer-split decode profile (env, warm): MoE 40 calls 5.8 ms device (wall 9.4
+ms) vs the default's 9.6 ms device (wall 13.4) -- the full-expert per-card
+path is faster than the expert split's halves.  The new cost is `attn-loop`
+4.2 ms (vs the default's 0.14) on the peer thread; hcMix 7.5 ms (vs 6.4).
+
+`forwardQwen4` now hands the model's ThreadPool to the peer worker
+(`Qwen4Peer::setPool`), and the worker binds it per job (`ThreadPoolBinding`),
+so the card-1 kernels use the same 36-thread pool.  A/B: pp 396.0, tg 27.32
+(vs 26.94 before the binding, 32.63 default).  The 4.2 ms `attn-loop` persists,
+so it is not the fallback pool; the peer thread's host attention/KV locality is
+the next target, then the CUDA-graph decode.
+
 ## Falsified attempts
 
 The int8 prefill GEMM does support Q8_0 weights (`Int8Gemm.hpp`: Q4_K / Q5_K
