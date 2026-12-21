@@ -771,6 +771,14 @@ Q4_K blocks per row, strideChannelX=4096), tileX=32, tileY=128, grid
 256 * ntx * 16.  Next: profile/tune tcInt8Moe_Q4K_x32 (small K=512 / 2
 blocks per row, 2048 rows) -- the real prefill lever.
 
+## Lever 1 (round 102): Q4_K down tileX=64 is a small win
+
+Added `tcInt8Moe_Q4K_x64` and launched it for the Q4_K down (tileX 64 for
+Q4_K, 32 otherwise).  Single/two-card gates 4/4; pp 401.4 (vs 392.1 / 388.3
+before), expert-gemm 3456.8 ms (vs 3480.3; 28807 us/call), tg 32.72
+(unchanged).  Kept.  The down is still ~96% of expert-gemm, so the next lever
+is its K=512/strided layout (2 blocks/row) or a different Q4_K MoE tiling.
+
 ## Falsified attempts
 
 The int8 prefill GEMM does support Q8_0 weights (`Int8Gemm.hpp`: Q4_K / Q5_K
