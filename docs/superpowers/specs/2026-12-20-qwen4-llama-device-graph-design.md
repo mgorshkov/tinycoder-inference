@@ -495,6 +495,17 @@ the query scratch are allocated/touched by the main thread), then the
 CUDA-graph decode (the 164 `gemvStream` calls and the host-staged token ops)
 as the larger lever.
 
+## Round 43: peer attention is not a dispatch fallback
+
+Confirmed `parallelForChunks` runs the static-slab path with the bound model
+pool on the peer worker; the pool's `reentrantDepth_` guard is clear (the main
+thread is in `join`).  The peer's ~4.0 ms for five full-attention layers is the
+attention/scratch work itself: the KV rows and the query/accumulator scratch
+are first-touched by the main thread, and the peer's 16-head slab is the only
+consumer.  Next: pin/bind the card-1 attention scratch or run both cards'
+attention on the main's thread; otherwise the CUDA-graph decode (164
+`gemvStream` calls, host-staged token ops) is the larger lever.
+
 ## Falsified attempts
 
 The int8 prefill GEMM does support Q8_0 weights (`Int8Gemm.hpp`: Q4_K / Q5_K
