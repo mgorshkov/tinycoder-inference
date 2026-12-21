@@ -529,6 +529,21 @@ binding active.  Remaining suspects are the pool's `activeThreads()` and the
 those before pinning the scratch, then the CUDA-graph decode as the larger
 lever.
 
+## Round 47: layer-split token breakdown
+
+Layer-split decode profile (`--n-gen 8`, env): hcMix 5.9 ms (wall), MoE 8.9 ms
+wall (5.4-5.8 ms device, 40 calls), attention 0.24 ms, PLE 0.43 ms, head 0.08
+ms.  The `gemvStream` diagnostic line does not print for the layer-split mode,
+and ~21 ms/token remains unaccounted: the host-staged front projections
+(`mm`/`gemvStream`) and the per-token peer handoff (`post`/`join`, peer
+`qwen4FrontResInit`, GDN qkv/state setup).  The layer-split token total is
+~36.6 ms (tg 27.38) against the default's ~30.6 ms (32.63); the default's
+`gemvStream` 164 calls were 12.1 ms.
+
+Next: make the `gemvStream`/front projections device-side and graph-capturable
+(CUDA-graph decode), and remove the per-token peer handoff, which is the same
+lever the goal names.
+
 ## Falsified attempts
 
 The int8 prefill GEMM does support Q8_0 weights (`Int8Gemm.hpp`: Q4_K / Q5_K
