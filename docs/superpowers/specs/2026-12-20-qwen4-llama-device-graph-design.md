@@ -387,6 +387,19 @@ to come from the CUDA graph and the per-card kernels, not from the layer split
 alone.  Plan: land the batched layer split first and measure pp; evaluate the
 token decode's layer range against the decode row before keeping it.
 
+## Round 36: runLayer lambda extraction
+
+The batch's per-layer body (the loop that started at the top of
+`ModelForwardQwen4BatchLayers.hpp`) is now an `auto runLayer = [&](uint32_t
+layer) -> bool` lambda; the loop calls it.  Behavior is unchanged (text gates
+pass; build clean).  This is the callable the peer's 22-39 range needs.
+
+The two-card parity's intermittent arm-2 illegal access now reproduces in
+consecutive parity runs (arm-2 fails at the expert-split MoE/GDN download after
+layer 8), while the same standalone arm-2 command passes; the trigger is the
+parity's preceding arm-1a/arm-1b runs or the expert-split ordering.  It remains
+in the expert-split path that the layer split retires.
+
 ## Falsified attempts
 
 The int8 prefill GEMM does support Q8_0 weights (`Int8Gemm.hpp`: Q4_K / Q5_K
