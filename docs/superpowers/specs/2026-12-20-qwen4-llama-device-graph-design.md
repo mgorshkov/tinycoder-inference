@@ -400,6 +400,27 @@ layer 8), while the same standalone arm-2 command passes; the trigger is the
 parity's preceding arm-1a/arm-1b runs or the expert-split ordering.  It remains
 in the expert-split path that the layer split retires.
 
+## Round 37: batch layer-split A/B (TINYCODER_QWEN4_LAYER_SPLIT=1)
+
+The batch now has a layer-split A/B: card 0 runs layers 0-21 and the peer
+thread runs 22-39 through the `runLayer` lambda on its card-1 front model.
+The residual is handed over once through the host mirror; the peer
+front-inits its own `q4Front`, sets its own GDN qkv and hc_mix pointers,
+uploads/downloads the GDN state of its own layers, and the main's GDN cache is
+released after the batch so the next token decode re-uploads the peer-updated
+host state.  The expert split is disabled in this mode.
+
+Two-card text gate with the env: 4/4 PASS (the first failure was the card-0
+`mixDevPtr` being passed to the peer's router/GDN paths; it is now per-card).
+Default (expert split) text gates: PASS.
+
+A/B row (rep 1): env pp512 202.1 / 202.3 (vs 390.9 default), tg128 15.7 (vs
+32.63 default).  The layer split is currently much slower, so it is not the
+default; the published row stays 390.9 / 32.63.  The next step is profiling the
+peer's card-1 front: its front weights are streamed rather than resident (the
+expert split only cached per-layer half-experts on card 1), and the peer's
+front kernels/cache need the 22-39 fronts/experts to stay on the card.
+
 ## Falsified attempts
 
 The int8 prefill GEMM does support Q8_0 weights (`Int8Gemm.hpp`: Q4_K / Q5_K

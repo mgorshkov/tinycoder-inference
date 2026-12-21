@@ -33,11 +33,23 @@
  * so the Ctx/Fns bindings and helper lambdas remain in scope.
  */
 
+// Layer split (A/B, TINYCODER_QWEN4_LAYER_SPLIT=1): card 0 runs layers
+// [0, layerSplitAt), the peer thread runs [layerSplitAt, nLayer-1) on its
+// card-1 front model; the residual and the per-card GDN state move once at
+// the boundary.  The expert split is disabled while this is on.
+static const bool layerSplitWanted = [] {
+    const char *e = std::getenv("TINYCODER_QWEN4_LAYER_SPLIT");
+    return e != nullptr && e[0] == '1';
+}();
+const bool layerSplit = layerSplitWanted && qwen4PeerEnabled() &&
+                        nLayer > 23u;
+const uint32_t layerSplitAt = 22u;
 const bool gdnStateResident = gdnDev;
 const bool gdnShortBatch = gdnStateResident && nTok <= 64u;
 if (gdnShortBatch) {
     for (uint32_t l = 0; l + 1 < nLayer; ++l) {
         if (!c.qwen4Recurrent(l)) continue;
+        if (layerSplit && l >= layerSplitAt) continue;
         std::string sErr;
         if (!gpu::qwen4GdnStateUpload(
                     l, kvCache_.q35GdnState[l].data(),
@@ -937,7 +949,7 @@ auto runLayer = [&](uint32_t layer) -> bool {
             return v < 0 ? 0u : static_cast<uint32_t>(v);
         }();
         const bool splitExperts =
-                qwen4PeerEnabled() && N <= batchSplitMax &&
+                qwen4PeerEnabled() && N <= batchSplitMax && !layerSplit &&
                 (E % 2u) == 0u && epHalf > 0u &&
                 w.ffnGateExps.rows == E * FF &&
                 w.ffnUpExps.rows == E * FF &&
@@ -1793,12 +1805,127 @@ auto runLayer = [&](uint32_t layer) -> bool {
     };// runLayer
     for (uint32_t layer = 0; layer + 1 < nLayer; ++layer) {
         if (gpuFailed) break;
+        if (layerSplit && layer >= layerSplitAt) break;
         if (!runLayer(layer)) return false;
+    }
+
+    if (layerSplit) {
+        // Card 0 (this thread) owns [0, layerSplitAt); the peer thread owns
+        // [layerSplitAt, nLayer-1) with its own card-1 front model.  The
+        // residual is handed over once through the host mirror; the peer
+        // uploads/downloads the GDN state of its own layers, and the main
+        // thread's cache is released after the main's end download so the
+        // next token decode re-uploads the peer-updated host state.
+        if (devFront) {
+            std::string herr;
+            if (!qwen4GpuModel()->qwen4FrontResDownload(
+                        resAll.data(), herr)) {
+                std::fprintf(stderr,
+                             "[qwen4] layer-split res download failed: %s\n",
+                             herr.c_str());
+                gpuFailed = true;
+            }
+        }
+        if (!gpuFailed) {
+            Qwen4Peer::instance().post([&] {
+                if (devFront) {
+                    std::string ferr;
+                    if (!qwen4GpuModel()->qwen4FrontResInit(
+                                nTok, hc, H, hcLR, resAll.data(), ferr)) {
+                        std::fprintf(stderr,
+                                     "[qwen4] layer-split peer front init "
+                                     "failed: %s\n",
+                                     ferr.c_str());
+                        gpuFailed = true;
+                        return;
+                    }
+                    mixDevPtr = qwen4GpuModel()->qwen4HcMixDevPtr();
+                }
+                if (gdnDev) {
+                    std::string qerr;
+                    qkvDevPtr = qwen4GpuModel()->qwen4GdnQkvDev(
+                            nTok, static_cast<uint32_t>(qkvDim + valueDim),
+                            qerr);
+                    if (qkvDevPtr == nullptr) {
+                        std::fprintf(stderr,
+                                     "[qwen4] layer-split peer GDN qkv failed: "
+                                     "%s\n",
+                                     qerr.c_str());
+                        gpuFailed = true;
+                        return;
+                    }
+                }
+                if (gdnShortBatch) {
+                    for (uint32_t l = layerSplitAt; l + 1 < nLayer; ++l) {
+                        if (!c.qwen4Recurrent(l)) continue;
+                        std::string sErr;
+                        if (!gpu::qwen4GdnStateUpload(
+                                    l, kvCache_.q35GdnState[l].data(),
+                                    kvCache_.q35ConvState[l].data(), nTok,
+                                    nVHeads, headV, convChannels, convKernel,
+                                    true, sErr)) {
+                            std::fprintf(stderr,
+                                         "[qwen4] layer-split peer GDN state "
+                                         "upload failed: %s\n",
+                                         sErr.c_str());
+                            gpuFailed = true;
+                            return;
+                        }
+                    }
+                }
+                for (uint32_t l = layerSplitAt;
+                     l + 1 < nLayer && !gpuFailed; ++l) {
+                    if (!runLayer(l)) {
+                        gpuFailed = true;
+                        break;
+                    }
+                }
+                if (gdnStateResident) {
+                    for (uint32_t l = layerSplitAt; l + 1 < nLayer; ++l) {
+                        if (!c.qwen4Recurrent(l)) continue;
+                        std::string dErr;
+                        if (!gpu::qwen4GdnStateDownload(
+                                    l, kvCache_.q35GdnState[l].data(),
+                                    kvCache_.q35ConvState[l].data(), dErr)) {
+                            std::fprintf(stderr,
+                                         "[qwen4] layer-split peer GDN state "
+                                         "download failed: %s\n",
+                                         dErr.c_str());
+                            gpuFailed = true;
+                            return;
+                        }
+                    }
+                    std::string fErr;
+                    if (!gpu::qwen4GdnStateFinish(fErr)) {
+                        std::fprintf(stderr,
+                                     "[qwen4] layer-split peer GDN state "
+                                     "finish failed: %s\n",
+                                     fErr.c_str());
+                        gpuFailed = true;
+                        return;
+                    }
+                }
+                if (devFront) {
+                    std::string derr;
+                    if (!qwen4GpuModel()->qwen4FrontResDownload(
+                                resAll.data(), derr)) {
+                        std::fprintf(stderr,
+                                     "[qwen4] layer-split peer res download "
+                                     "failed: %s\n",
+                                     derr.c_str());
+                        gpuFailed = true;
+                    }
+                }
+            });
+            Qwen4Peer::instance().join();
+        }
+        if (gpuFailed) return false;
     }
 
     if (gdnStateResident) {
         for (uint32_t l = 0; l + 1 < nLayer; ++l) {
             if (!c.qwen4Recurrent(l)) continue;
+            if (layerSplit && l >= layerSplitAt) continue;
             std::string dErr;
             if (!gpu::qwen4GdnStateDownload(
                         l, kvCache_.q35GdnState[l].data(),
@@ -1814,6 +1941,20 @@ auto runLayer = [&](uint32_t layer) -> bool {
             std::fprintf(stderr, "[qwen4] GDN state finish failed: %s\n",
                          fErr.c_str());
             return false;
+        }
+    }
+
+    if (layerSplit) {
+        gpu::qwen4GdnStateRelease();
+        if (!gpuFailed && devFront) {
+            std::string uerr;
+            if (!qwen4GpuModel()->qwen4FrontResUpload(
+                        resAll.data(), uerr)) {
+                std::fprintf(stderr,
+                             "[qwen4] layer-split res upload failed: %s\n",
+                             uerr.c_str());
+                gpuFailed = true;
+            }
         }
     }
 
