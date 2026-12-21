@@ -259,6 +259,13 @@ the host attention (0.13 ms/token).
 
 ## Falsified attempts
 
+The int8 prefill GEMM does support Q8_0 weights (`Int8Gemm.hpp`: Q4_K / Q5_K
+/ Q6_K / Q8_0; the decode GEMV is a separate small-batch path), so a Q8_0 copy
+of the two BF16 PLE matrices is still a viable PLE projection target.  The
+missing piece is a BF16 -> Q8_0 weight-block quantizer for those matrices (the
+engine's `quantizeQ8K` produces the Q8_K activation layout, not the Q8_0 weight
+blocks), plus an accuracy check against the text/parity gates.
+
 - Converting the PLE `ple_key.weight` / `ple_value.weight` BF16 matrices to
   F32 copies for the batched prefill `bmm`: the PLE got slower, not faster.
   The sub-profile's key/value `bmm` moved 36.2 -> 47.1 (warm) / 52.9 (cold first
