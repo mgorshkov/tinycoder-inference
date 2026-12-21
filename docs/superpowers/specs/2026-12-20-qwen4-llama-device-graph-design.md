@@ -305,6 +305,17 @@ prefill / 2.8x decode gap; the required work is the layer split (whole layers
 per card, one boundary transfer) and the CUDA-graph decode over device-side
 token ops, plus the two-card MoE host-combine removal.  The goal stays active.
 
+- Removing the `nTok` gate from the shared GDN state's `skipIfCurrent` (and
+  sizing the beta pin for the requesting token count first) so the token
+  decode's device state is reused by a batch of a different length: the
+  batched prefill improved (pp512 392.5 -> 405.1, +3.2%) but the decode
+  regressed (tg128 32.58 -> ~28.0 over six runs: 29.44/32.75/24.87 and
+  24.78/28.09/28.07).  Reverted; the pre-fix value is the published row.  The
+  cross-nTok state sharing needs the token/batch switch revisited, not just
+  the skip gate; and the intermittent two-card parity illegal access (one
+  failure in the arm-2 batch, passing on reruns and under
+  CUDA_LAUNCH_BLOCKING) is still open pending the layer split.
+
 ## Falsified attempts
 
 The int8 prefill GEMM does support Q8_0 weights (`Int8Gemm.hpp`: Q4_K / Q5_K
