@@ -1593,6 +1593,10 @@ namespace tinycoder::gpu {
         q4ShexpPinCap_ = 0;
     }
 
+    extern "C" void gemvLaunchQuantizeQ8F32(const void *x, void *vy, int kx,
+                                            int kx_padded, int num_rows,
+                                            void *stream);
+
     bool GPUModel::gemvDevice(uint32_t ggmlType, const uint8_t *hostW,
                               uint32_t rowBytes, uint32_t rows, uint32_t cols,
                               const float *devX, float *devOut,
@@ -1635,24 +1639,57 @@ namespace tinycoder::gpu {
             streamCache_[key] = {wDev, wBytes, ++streamClock_, {}};
             streamCacheBytes_ += wBytes;
         }
-        const uint64_t qBytes = int8GemvQuantRowBytes(cols);
-        if (streamQ81Cap_ < qBytes) {
-            if (streamQ81_) cudaFree(streamQ81_);
-            streamQ81_ = nullptr;
-            streamQ81Cap_ = 0;
-            cudaError_t ce = cudaMalloc(&streamQ81_, qBytes);
-            if (ce != cudaSuccess) {
-                errMsg = std::string("gemvDevice: cudaMalloc(q81): ") +
-                         cudaGetErrorString(ce);
-                return false;
+        // Mirror gemvMulti's int8 route (the host GDN mmMulti's path):
+        // quantize the activation with the padded Q8_1 layout, then the plain
+        // Q8_0/Q4_K/Q5_K F32 GEMV.  Q6_K and other types fall back to the
+        // launchQGemv (the gemvStream path).
+        const bool int8Type = ggmlType == kTypeQ8_0 || ggmlType == kTypeQ4K ||
+                              ggmlType == kTypeQ5K;
+        if (int8Type) {
+            const uint32_t colsPadded = (cols + 511u) & ~511u;
+            const uint64_t qNeed =
+                    static_cast<uint64_t>(colsPadded / 32u) * 36ull;
+            if (streamQ81Cap_ < qNeed) {
+                if (streamQ81_) cudaFree(streamQ81_);
+                streamQ81_ = nullptr;
+                streamQ81Cap_ = 0;
+                cudaError_t ce = cudaMalloc(&streamQ81_, qNeed);
+                if (ce != cudaSuccess) {
+                    errMsg = std::string("gemvDevice: cudaMalloc(q81): ") +
+                             cudaGetErrorString(ce);
+                    return false;
+                }
+                streamQ81Cap_ = qNeed;
             }
-            streamQ81Cap_ = qBytes;
+            gemvLaunchQuantizeQ8F32(devX, streamQ81_,
+                                    static_cast<int>(cols),
+                                    static_cast<int>(colsPadded), 1,
+                                    reinterpret_cast<void *>(g_stream));
+            const int strideY = static_cast<int>(colsPadded / 32u);
+            if (ggmlType == kTypeQ8_0) {
+                gemvLaunchQ80F32Plain(
+                        wDev, streamQ81_, devOut, static_cast<int>(cols),
+                        static_cast<int>(rows), strideY,
+                        static_cast<int>(rows), 1,
+                        reinterpret_cast<void *>(g_stream));
+            } else if (ggmlType == kTypeQ4K) {
+                gemvLaunchQ4KF32Plain(
+                        wDev, streamQ81_, devOut, static_cast<int>(cols),
+                        static_cast<int>(rows), strideY,
+                        static_cast<int>(rows), 1,
+                        reinterpret_cast<void *>(g_stream));
+            } else {
+                gemvLaunchQ5KF32Plain(
+                        wDev, streamQ81_, devOut, static_cast<int>(cols),
+                        static_cast<int>(rows), strideY,
+                        static_cast<int>(rows), 1,
+                        reinterpret_cast<void *>(g_stream));
+            }
+            return true;
         }
-        int8GemvQuantize(devX, streamQ81_, cols, 1u,
-                         reinterpret_cast<void *>(g_stream));
-        if (!int8GemvQ8(static_cast<int>(ggmlType), wDev, streamQ81_, devOut,
-                        rows, cols, reinterpret_cast<void *>(g_stream))) {
-            errMsg = "gemvDevice: int8GemvQ8 refused the shape or type";
+        if (!int8Gemv(static_cast<int>(ggmlType), wDev, devX, devOut, 1u,
+                      rows, cols, reinterpret_cast<void *>(g_stream))) {
+            errMsg = "gemvDevice: int8Gemv refused the shape or type";
             return false;
         }
         return true;

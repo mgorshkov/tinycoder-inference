@@ -703,6 +703,19 @@ path (`int8GemvQ8`/Q8_1 scratch or its stream/ordering vs the host
 for a single matrix against `gemvMulti`'s item output (same wDev/q81) in
 isolation, and check the Q5_K gate/quant layout.
 
+## Round 75: gemvDevice mirrors gemvMulti plain int8 launch
+
+`gemvDevice` now uses `gemvMulti`'s exact int8 route: `gemvLaunchQuantizeQ8F32`
+with the padded Q8_1 layout + `gemvLaunchQ8_0F32Plain`/`Q4KF32Plain`/
+`Q5KF32Plain` (`colsPadded`, `strideY`), not `int8Gemv`/`int8GemvQ8`.  The GDN
+QKV dev-vs-host maxdiff is **still 24.688 at 3512** -- so the difference is not
+the launch or the Q8_1 quantize.  Remaining: the output buffer/pointer
+(`gemvDevice` writes `qkvzDev = qwen4GdnQkvDev`; `gemvMulti` writes
+`streamO_ + outOff`) or the GDN's `qkvzDev`/`qwen4GdnQkvDev` buffer rows.
+GDN wiring reverted; `gemvDevice` keeps the plain-launch mirror.  Next: dump
+`qkvzDev` vs `streamO_` for the same QKVGate in isolation and compare the
+`qwen4GdnQkvDev` buffer row count/layout.
+
 ## Falsified attempts
 
 The int8 prefill GEMM does support Q8_0 weights (`Int8Gemm.hpp`: Q4_K / Q5_K
