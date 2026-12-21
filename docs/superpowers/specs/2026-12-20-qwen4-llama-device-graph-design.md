@@ -506,6 +506,17 @@ consumer.  Next: pin/bind the card-1 attention scratch or run both cards'
 attention on the main's thread; otherwise the CUDA-graph decode (164
 `gemvStream` calls, host-staged token ops) is the larger lever.
 
+## Round 45: token attention call site
+
+The token attention loop is `ThreadPool::current().parallelForChunks(nHeads,
+...)` around `attnHeadStep` (host KV `kCache`/`vCache`, `q`, `qg`, `attnAcc`,
+`attnOut`); the timer covers only that dispatch.  The peer's 4.0 ms / five
+layers against the main's 0.14 ms is inside the dispatch, with the pool
+binding active.  Remaining suspects are the pool's `activeThreads()` and the
+`reentrantDepth_` early-out on the peer's thread (the parallel path); check
+those before pinning the scratch, then the CUDA-graph decode as the larger
+lever.
+
 ## Falsified attempts
 
 The int8 prefill GEMM does support Q8_0 weights (`Int8Gemm.hpp`: Q4_K / Q5_K
