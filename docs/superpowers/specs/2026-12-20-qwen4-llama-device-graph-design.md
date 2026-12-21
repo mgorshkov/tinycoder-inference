@@ -160,6 +160,13 @@ table gather 0.6 ms, key/value `bmm` 36.2 ms, tail+conv 23.5 ms, residual
 upload 3.1 ms (total 74.0 ms).  The gather is already negligible; the next PLE
 levers are the key/value batched projection and the host tail/conv.
 
+After the Q8_0 copies the warm PLE breaks down as residual download 10.2 ms,
+table gather 0.6 ms, key/value Q8_0 bmm 18.8 ms, host tail+conv 13.1 ms and
+residual upload 3.1 ms.  The remaining PLE levers are the Q8_0 bmm (the two
+PLE projections are 21.5 GFLOP, so 18.8 ms is ~1.1 TFLOPS against the int8
+peak), the host tail+conv, and the device-front residual round trip at the one
+PLE layer.
+
 The PLE key/value Q8_0 copies (BF16 -> Q8_0 weight blocks, BF16 kept for the
 token GEMV) move the warm PLE 73.5 -> 45.8 ms (bmm 36.2 -> 18.8, tail+conv 23.5
 -> 13.1); the canonical row moved pp512 376.2 -> 392.5 and tg128 32.46 -> 32.58
