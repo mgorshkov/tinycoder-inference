@@ -838,6 +838,22 @@ Rules: rebuild `tinycoder_core` explicitly; canonical header on new files;
 English comments; <=2000 lines/file; zero warnings; one-line commit message
 <=255 chars; no push; run text gate before trust; a row may not get slower.
 
+## Round 137 (resumed): MoE GEMM is ~172 ms, NOT 3.4 s -- profile walls were sync-inflated
+
+cudaEvent timing of the Q4_K down `int8GemmMoE`: **59.1 ms over 120 calls
+(0.49 ms/call)**; the IQ4_XS gate/up was already 113.4 ms (240 calls, 0.47
+ms/call).  So the routed-MoE GEMM total during the 512-token prefill is
+~172 ms.  The profiled `expert-gemm 3480 ms` wall is **sync/wait inflation**:
+the profiled prefill total is 4663 ms vs 1275 ms unprofiled (~3.7x).  The
+profiled breakdown (front 730, route 154, expert 3499, shexp 242, combine 37)
+must not be read as kernel time.  The actual prefill gap is the host-staged
+front/GEMV and syncs: the profile's `gpu gemv: 143 calls in 377.5 ms` (the
+resident dense front's gemvStream kernels) plus the host uploads/syncs.
+=> Lever 1 (expert GEMM) is NOT the prefill lever; the host-staged front and
+CUDA-graph/sync elimination are.  The dense-run timers in
+`TINYCODER_QWEN4_GPU_PROF` are event-based (gpu gemv/moe-decode) vs the
+host-wall layer-major counters -- trust the event ones.
+
 ## Falsified attempts
 
 The int8 prefill GEMM does support Q8_0 weights (`Int8Gemm.hpp`: Q4_K / Q5_K
