@@ -1900,31 +1900,89 @@ if (!gpuFailed) {
     }
     // Batch the output head mixer over the prompt too: the
     // per-token hcMix ran two resident GEMVs per token.
+    const bool gpuHeadTrace =
+            std::getenv("TINYCODER_QWEN4_TRACE") != nullptr;
+    const bool gpuHead = gpu::qwen4GpuHeadUsable(
+            qwen4GpuHeadRequested(), devFront, !qw4Dump.empty(),
+            gpuHeadTrace, !lmHead_.empty());
     std::string headErr;
     if (!hcMixBatch(qwen4OutputHcNorm, qwen4OutputHcDown,
-                    qwen4OutputHcUp, headErr, true)) {
+                    qwen4OutputHcUp, headErr, !gpuHead)) {
         std::fprintf(stderr,
                      "[qwen4] batched output mixer failed: %s\n",
                      headErr.c_str());
         gpuFailed = true;
     }
     if (!gpuFailed) {
-        for (size_t ti = 0; ti < N; ++ti) {
-            const float *headMix = mixAll.data() + ti * H;
-            if (!qw4Dump.empty()) {
-                std::memcpy(qw4DumpHead.data() + ti * H, headMix,
-                            H * sizeof(float));
+        bool useGpuRows = gpuHead;
+        if (gpuHead) {
+            const auto headRows = gpu::qwen4GpuHeadRows(
+                    computeAllLogits, static_cast<uint32_t>(N));
+            const uint32_t rows = headRows.count;
+            const float *devHeadMix =
+                    mixDevPtr + static_cast<size_t>(headRows.firstRow) * H;
+            std::string herr;
+            const auto hst =
+                    qwen4GpuLmHeadDev(devHeadMix, rows, logits.data(), herr);
+            if (hst == gpu::Qwen4LmHeadStatus::Ok) {
+                static bool loggedRows1 = false;
+                static bool loggedRowsN = false;
+                if (rows == 1u) {
+                    if (!loggedRows1) {
+                        loggedRows1 = true;
+                        std::fprintf(stderr,
+                                     "[qwen4] gpu head: target batch rows=1\n");
+                    }
+                } else if (!loggedRowsN) {
+                    loggedRowsN = true;
+                    std::fprintf(
+                            stderr,
+                            "[qwen4] gpu head: target batch rows=%u\n", rows);
+                }
+                gpu::qwen4GpuHeadMarkPrepared();
+            } else if (hst == gpu::Qwen4LmHeadStatus::Refused) {
+                static bool loggedBatchRefused = false;
+                if (!loggedBatchRefused) {
+                    loggedBatchRefused = true;
+                    std::fprintf(stderr,
+                                 "[qwen4] gpu head: target batch refused: %s\n",
+                                 herr.c_str());
+                }
+                gpu::qwen4GpuHeadMarkPrepared();
+                useGpuRows = false;
+                if (!hcMixBatch(qwen4OutputHcNorm, qwen4OutputHcDown,
+                                qwen4OutputHcUp, headErr, true)) {
+                    std::fprintf(stderr,
+                                 "[qwen4] batched output mixer fallback "
+                                 "failed: %s\n",
+                                 headErr.c_str());
+                    gpuFailed = true;
+                }
+            } else {
+                std::fprintf(stderr, "[qwen4] gpu head: target batch error: %s\n",
+                             herr.c_str());
+                gpuFailed = true;
+                gpu::qwen4TokenRuntimePoison();
             }
-            const bool wantRow = computeAllLogits || ti + 1 == N;
-            if (wantRow) {
-                float *row =
-                        logits.data() +
-                        (computeAllLogits ? ti * vocab : size_t(0));
-                if (!lmHead_.empty()) {
-                    mm(lmHead_, headMix, row);
-                } else {
-                    for (uint32_t id = 0; id < vocab; ++id) {
-                        row[id] = quantizedEmbeddings_.dotRow(headMix, id);
+        }
+        if (!gpuFailed && !useGpuRows) {
+            for (size_t ti = 0; ti < N; ++ti) {
+                const float *headMix = mixAll.data() + ti * H;
+                if (!qw4Dump.empty()) {
+                    std::memcpy(qw4DumpHead.data() + ti * H, headMix,
+                                H * sizeof(float));
+                }
+                const bool wantRow = computeAllLogits || ti + 1 == N;
+                if (wantRow) {
+                    float *row =
+                            logits.data() +
+                            (computeAllLogits ? ti * vocab : size_t(0));
+                    if (!lmHead_.empty()) {
+                        mm(lmHead_, headMix, row);
+                    } else {
+                        for (uint32_t id = 0; id < vocab; ++id) {
+                            row[id] = quantizedEmbeddings_.dotRow(headMix, id);
+                        }
                     }
                 }
             }

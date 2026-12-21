@@ -28,6 +28,7 @@
 #include <functional>
 
 #include "IModelLoader.hpp"
+#include "gpu/Qwen4Head.hpp"
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -1347,6 +1348,12 @@ namespace tinycoder::gpu {
         uint64_t q4PinBlockCap_ = 0;
         float *q4PinNorm_ = nullptr;
         uint64_t q4PinNormCap_ = 0;
+        // Shared qwen4 Q6_K LM-head device staging: input row staging for the
+        // MTP host headMix and the batched logits output.
+        float *q4LmHeadX_ = nullptr;
+        uint64_t q4LmHeadXCap_ = 0;
+        float *q4LmHeadLogits_ = nullptr;
+        uint64_t q4LmHeadLogitsCap_ = 0;
         // qwen4exp batched-prefill GPU GDN recurrence workspace: one pinned
         // input staging buffer and one pinned output mirror (gated output +
         // updated state), plus the device workspace holding the staged inputs,

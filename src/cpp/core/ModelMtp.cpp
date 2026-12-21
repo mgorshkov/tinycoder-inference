@@ -50,6 +50,9 @@
 #include "ModelInternal.hpp"
 #include "SIMDMatMulVec.hpp"
 #include "ThreadPool.hpp"
+#ifdef USE_CUDA
+#include "gpu/Qwen4Runtime.hpp"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -317,7 +320,8 @@ namespace tinycoder {
     // qwen4exp MTP block (hc streams + full attention + MoE + hc head mixer).
     // -----------------------------------------------------------------------
     void Model::mtpStepQwen4(int32_t token, const float *hIn, size_t pos,
-                             float *hOut, float *logitsOut, bool computeLogits) {
+                             float *hOut, float *logitsOut, bool computeLogits,
+                             float *headMixOut) {
         const uint32_t idx = mtpLayerIndex();
         const LayerWeights &w = layers_[idx];
         const uint32_t H = config_.hiddenSize;
@@ -459,7 +463,12 @@ namespace tinycoder {
             std::vector<float> headMix;
             hcMixMtp(res, w.qwen4NextnHcHeadNorm, w.qwen4NextnHcHeadDown,
                      w.qwen4NextnHcHeadUp, headMix, nullptr);
-            computeLmHeadRow(headMix.data(), logitsOut);
+            if (headMixOut != nullptr) {
+                std::memcpy(headMixOut, headMix.data(),
+                            static_cast<size_t>(H) * sizeof(float));
+            } else {
+                computeLmHeadRow(headMix.data(), logitsOut);
+            }
         }
     }
 
@@ -543,12 +552,56 @@ namespace tinycoder {
         const uint32_t width = mtpHiddenWidth_;
         std::vector<float> hChain(width), hNext(width);
         std::vector<float> logits(config_.vocabSize, 0.0f);
+        // The nextn headMix row is reused across draft steps; without this
+        // hoist the GPU head allocated a fresh host row for every draft token.
+        std::vector<float> q4HeadMix;
+#ifdef USE_CUDA
+        const bool q4GpuHead =
+                config_.architecture == ARCH_QWEN4EXP &&
+                qwen4GpuHeadRequested() && !lmHead_.empty();
+        if (q4GpuHead) q4HeadMix.resize(config_.hiddenSize);
+#else
+        const bool q4GpuHead = false;
+#endif
         for (uint32_t i = 0; i < k; ++i) {
             const int32_t tok = (i == 0) ? pendingToken : out.back();
             const float *hIn = (i == 0) ? mtpPendingH_.data() : hChain.data();
             const size_t pos = mtpPos_ + i;
             if (config_.architecture == ARCH_QWEN4EXP) {
-                mtpStepQwen4(tok, hIn, pos, hNext.data(), logits.data(), true);
+                mtpStepQwen4(tok, hIn, pos, hNext.data(), logits.data(), true,
+                             q4GpuHead ? q4HeadMix.data() : nullptr);
+#ifdef USE_CUDA
+                if (q4GpuHead) {
+                    std::string herr;
+                    const auto hst = qwen4GpuLmHeadHost(
+                            q4HeadMix.data(), 1, logits.data(), herr);
+                    if (hst == gpu::Qwen4LmHeadStatus::Ok) {
+                        static bool loggedMtHead = false;
+                        if (!loggedMtHead) {
+                            loggedMtHead = true;
+                            std::fprintf(stderr,
+                                         "[qwen4] gpu head: mtp rows=1\n");
+                        }
+                        gpu::qwen4GpuHeadMarkPrepared();
+                    } else if (hst == gpu::Qwen4LmHeadStatus::Refused) {
+                        static bool loggedMtRefused = false;
+                        if (!loggedMtRefused) {
+                            loggedMtRefused = true;
+                            std::fprintf(
+                                    stderr,
+                                    "[qwen4] gpu head: mtp refused: %s\n",
+                                    herr.c_str());
+                        }
+                        gpu::qwen4GpuHeadMarkPrepared();
+                        computeLmHeadRow(q4HeadMix.data(), logits.data());
+                    } else {
+                        std::fprintf(stderr, "[qwen4] gpu head: mtp error: %s\n",
+                                     herr.c_str());
+                        gpu::qwen4TokenRuntimePoison();
+                        break;
+                    }
+                }
+#endif
             } else {
                 mtpStepQwen35(tok, hIn, pos, hNext.data(), logits.data(), true);
             }

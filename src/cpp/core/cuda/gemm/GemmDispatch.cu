@@ -760,6 +760,10 @@ namespace tinycoder::gpu {
         return mode != 0 && ctx().ok;
     }
 
+    bool int8GemvQ6KUsable() {
+        return int8GemmAvailable() && q6kInt8Enabled();
+    }
+
     // -------------------------------------------------------------------------
     // Per-shape path selection: int8 MMA vs the cuBLAS fp16 twin.
     //

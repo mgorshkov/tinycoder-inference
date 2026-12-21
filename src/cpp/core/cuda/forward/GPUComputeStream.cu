@@ -1408,6 +1408,7 @@ namespace tinycoder::gpu {
         qwen4ShexpRelease();
         qwen4RouterRelease();
         qwen4GdnStateRelease();
+        qwen4HeadRelease();
         for (auto &kv: streamCache_) {
             if (kv.second.dev) cudaFree(kv.second.dev);
         }

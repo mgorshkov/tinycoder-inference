@@ -120,6 +120,7 @@ namespace tinycoder {
             uint32_t begin = 0;
             uint32_t end = 0;
             uint64_t frontEpoch = 0;
+            uint64_t q4GraphScratchSignature = 0;
             // Two parity variants: exec[0] uses the captured GDN convIn mask,
             // exec[1] uses its complement.  A GDN layer toggles its conv
             // history every token, so a single frozen pointer set is wrong.
@@ -151,6 +152,7 @@ namespace tinycoder {
             gQ4TokenGraph.begin = 0;
             gQ4TokenGraph.end = 0;
             gQ4TokenGraph.frontEpoch = 0;
+            gQ4TokenGraph.q4GraphScratchSignature = 0;
             gQ4TokenGraph.baselineConvMask = 0;
             gQ4TokenGraph.gdnMask = 0;
             gQ4TokenGraph.captureFailures = 0;
@@ -166,6 +168,7 @@ namespace tinycoder {
         }
 
         std::atomic<bool> gQ4TokenRuntimePoisoned{false};
+        std::atomic<bool> gQ4GpuHeadPrepared{false};
         std::atomic<uint64_t> gQ4TokenModelGeneration{0};
 
 
@@ -239,8 +242,17 @@ namespace tinycoder {
     namespace gpu {
         void qwen4TokenRuntimeReset() {
             gQ4TokenRuntimePoisoned.store(false, std::memory_order_release);
+            gQ4GpuHeadPrepared.store(false, std::memory_order_release);
             gQ4TokenModelGeneration.fetch_add(1, std::memory_order_acq_rel);
             q4TokenGraphReset();
+        }
+
+        void qwen4GpuHeadMarkPrepared() {
+            gQ4GpuHeadPrepared.store(true, std::memory_order_release);
+        }
+
+        bool qwen4GpuHeadPrepared() {
+            return gQ4GpuHeadPrepared.load(std::memory_order_acquire);
         }
 
         void qwen4TokenRuntimePoison() {
@@ -260,6 +272,66 @@ namespace tinycoder {
 #include "ModelForwardQwen4Batch.hpp"
 
 namespace tinycoder {
+
+#ifdef USE_CUDA
+    gpu::Qwen4LmHeadStatus Model::qwen4GpuLmHeadDev(
+            const float *devHidden, uint32_t nRows, float *hostLogits,
+            std::string &errMsg) {
+        if (lmHead_.empty()) {
+            errMsg = "qwen4GpuLmHeadDev: no separate LM head";
+            return gpu::Qwen4LmHeadStatus::Refused;
+        }
+        const uint32_t bs = ggmlBlockSize(lmHead_.type);
+        const uint32_t ts = ggmlTypeSize(lmHead_.type);
+        if (bs == 0 || ts == 0) {
+            errMsg = "qwen4GpuLmHeadDev: unmapped LM head type";
+            return gpu::Qwen4LmHeadStatus::Refused;
+        }
+        const uint64_t bpr =
+                (static_cast<uint64_t>(lmHead_.cols) + bs - 1) / bs;
+        const uint64_t rb = bpr * ts;
+        if (rb == 0 || rb > std::numeric_limits<uint32_t>::max()) {
+            errMsg = "qwen4GpuLmHeadDev: row bytes out of range";
+            return gpu::Qwen4LmHeadStatus::Refused;
+        }
+        return qwen4GpuModel()->qwen4LmHeadDev(
+                nRows, devHidden, lmHead_.type, lmHead_.data.data(),
+                static_cast<uint32_t>(rb), lmHead_.rows, lmHead_.cols,
+                hostLogits, errMsg);
+    }
+
+    gpu::Qwen4LmHeadStatus Model::qwen4GpuLmHeadHost(
+            const float *hostHidden, uint32_t nRows, float *hostLogits,
+            std::string &errMsg) {
+        if (lmHead_.empty()) {
+            errMsg = "qwen4GpuLmHeadHost: no separate LM head";
+            return gpu::Qwen4LmHeadStatus::Refused;
+        }
+        const uint32_t bs = ggmlBlockSize(lmHead_.type);
+        const uint32_t ts = ggmlTypeSize(lmHead_.type);
+        if (bs == 0 || ts == 0) {
+            errMsg = "qwen4GpuLmHeadHost: unmapped LM head type";
+            return gpu::Qwen4LmHeadStatus::Refused;
+        }
+        const uint64_t bpr =
+                (static_cast<uint64_t>(lmHead_.cols) + bs - 1) / bs;
+        const uint64_t rb = bpr * ts;
+        if (rb == 0 || rb > std::numeric_limits<uint32_t>::max()) {
+            errMsg = "qwen4GpuLmHeadHost: row bytes out of range";
+            return gpu::Qwen4LmHeadStatus::Refused;
+        }
+        return qwen4GpuModel()->qwen4LmHeadHost(
+                nRows, hostHidden, lmHead_.type, lmHead_.data.data(),
+                static_cast<uint32_t>(rb), lmHead_.rows, lmHead_.cols,
+                hostLogits, errMsg);
+    }
+
+    bool Model::qwen4GpuHeadRequested() const {
+        return gpu::qwen4GpuHeadEnvEnabled(
+                       std::getenv("TINYCODER_QWEN4_GPU_HEAD")) &&
+               qwen4GpuRan_ && !lmHead_.empty();
+    }
+#endif// USE_CUDA
 
     tinycoder::Array<float> Model::forwardQwen4(const std::vector<int32_t> &tokens,
                                                 bool computeAllLogits) {
@@ -1771,40 +1843,10 @@ namespace tinycoder {
                                 hcDim * sizeof(float));
                 }
 
-                // ---- head mixer (its own norm; there is no output_norm) ----
-                const auto headT0 = std::chrono::steady_clock::now();
-                const double headG0 = gpuMsTotal + gpuMsGathered;
-                std::vector<float> headMix(H, 0.0f);
-                if (!hcMix(res.data(), qwen4OutputHcNorm,
-                           qwen4OutputHcDown, qwen4OutputHcUp,
-                           headMix.data(), nullptr, true)) {
-                    break;
-                }
+            // The token output head is a section fragment so
+            // ModelForwardQwen4.cpp stays within the 2,000-line rule.
+#include "ModelForwardQwen4TokenHead.hpp"
 
-                if (!qw4Dump.empty()) {
-                    std::memcpy(qw4DumpHead.data() + ti * H, headMix.data(),
-                                H * sizeof(float));
-                }
-                const bool wantRow = computeAllLogits || ti + 1 == tokens.size();
-                if (wantRow) {
-                    float *row = logits.data() +
-                                 (computeAllLogits ? ti * vocab : size_t(0));
-                    if (!lmHead_.empty()) {
-                        mm(lmHead_, headMix.data(), row);
-                    } else {
-                        for (uint32_t id = 0; id < vocab; ++id) {
-                            row[id] = quantizedEmbeddings_.dotRow(headMix.data(), id);
-                        }
-                    }
-                }
-
-                if (gpuProf && tokens.size() == 1) {
-                    dHeadWallMs += std::chrono::duration<double, std::milli>(
-                                           std::chrono::steady_clock::now() -
-                                           headT0)
-                                           .count();
-                    dHeadGpuMs += (gpuMsTotal + gpuMsGathered) - headG0;
-                }
                 // The PLE hash reads the predecessors from this history; appending
                 // per token keeps it aligned with kvCache_.pos + ti inside a
                 // multi-token prefill as well as across decode steps.
