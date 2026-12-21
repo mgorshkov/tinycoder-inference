@@ -544,6 +544,17 @@ Next: make the `gemvStream`/front projections device-side and graph-capturable
 (CUDA-graph decode), and remove the per-token peer handoff, which is the same
 lever the goal names.
 
+## Round 49: CUDA-graph decode prerequisite
+
+The token's front projections go through `mm`/`mmMulti` (`gemvStream` and
+`GemvMultiDesc`), whose outputs are **host** pointers; the output is downloaded
+and synchronized per call (the 164 `gemvStream` calls, 12.1 ms in the default
+decode).  `gemmGrouped` has device outputs but is the prefill/m>=8 path; there
+is no device-output small-batch GEMV wired for the token front.  A CUDA-graph
+decode therefore needs a device-output token GEMV (and device-side attention/
+router/PLE) first; the layer split's per-token peer handoff is separate and
+also forces a host round trip per token.
+
 ## Falsified attempts
 
 The int8 prefill GEMM does support Q8_0 weights (`Int8Gemm.hpp`: Q4_K / Q5_K
