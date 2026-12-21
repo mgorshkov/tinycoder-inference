@@ -866,6 +866,18 @@ are the profile's `gpu gemv` term: 377.5 ms / 143 calls (prefill) and 12.3 ms /
 same host K/V cache append), then PLE/shexp via gemvDevice with device
 activations, then CUDA-graph decode replay.
 
+## Round 148: per-op token device attention is net negative
+
+Wired the token full-attention layer to qwen4AttnFull (nTok=1) + bmmDevOut
+(attnO) + D2H of the block, with the H2D of host tc.mix into q4MixDev_ before
+the projections (mix is zero there).  Single gate 4/4; **two-card gate fails
+(1)**; pp 383.0 vs 401.4; tg 32.71 (flat).  The gpu gemv prefill term dropped
+(377.5 -> 51.3 ms over 148 calls) but the per-attention-layer H2D/D2H + stream
+sync (and the two-card peer path) cost more than the saved host GEMVs.
+=> The device attention is only a win with the full device-resident front
+(no per-op sync): the residual/mix/combine chain on the device, then the
+CUDA graph.  Reverted.
+
 ## Falsified attempts
 
 The int8 prefill GEMM does support Q8_0 weights (`Int8Gemm.hpp`: Q4_K / Q5_K
