@@ -1635,9 +1635,24 @@ namespace tinycoder::gpu {
             streamCache_[key] = {wDev, wBytes, ++streamClock_, {}};
             streamCacheBytes_ += wBytes;
         }
-        if (!int8Gemv(static_cast<int>(ggmlType), wDev, devX, devOut, 1u,
-                      rows, cols, reinterpret_cast<void *>(g_stream))) {
-            errMsg = "gemvDevice: int8Gemv refused the shape or type";
+        const uint64_t qBytes = int8GemvQuantRowBytes(cols);
+        if (streamQ81Cap_ < qBytes) {
+            if (streamQ81_) cudaFree(streamQ81_);
+            streamQ81_ = nullptr;
+            streamQ81Cap_ = 0;
+            cudaError_t ce = cudaMalloc(&streamQ81_, qBytes);
+            if (ce != cudaSuccess) {
+                errMsg = std::string("gemvDevice: cudaMalloc(q81): ") +
+                         cudaGetErrorString(ce);
+                return false;
+            }
+            streamQ81Cap_ = qBytes;
+        }
+        int8GemvQuantize(devX, streamQ81_, cols, 1u,
+                         reinterpret_cast<void *>(g_stream));
+        if (!int8GemvQ8(static_cast<int>(ggmlType), wDev, streamQ81_, devOut,
+                        rows, cols, reinterpret_cast<void *>(g_stream))) {
+            errMsg = "gemvDevice: int8GemvQ8 refused the shape or type";
             return false;
         }
         return true;
