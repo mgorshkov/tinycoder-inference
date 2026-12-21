@@ -576,6 +576,19 @@ token GEMV (the CUDA-graph prerequisite) therefore needs an IQ4_XS int8 kernel
 or a requantised resident copy (Q8_0/Q4_K) for the token front; that is a new
 kernel/type path, not a wiring change.
 
+## Round 54: IQ4_XS is only the routed gate/up
+
+The qwen4 type map (docs/specs/2026-12-11-qwen4-35b-a3b.md): IQ4_XS (routed
+gate/up), Q4_K (routed down), **Q8_0 (dense)**, Q6_K/Q5_K, F32 norms, BF16
+(indexer/PLE), IQ4_NL (PLE table).  The token front's dense projections
+(`mm`/`gemvStream`) are Q8_0/Q6_K/Q5_K/Q4_K -- all in the `int8Gemv` list.
+Only the experts' IQ4_XS gate/up lacks a device int8 path.  Round 52's "IQ4_XS
+blocks the device-output token GEMV" was overbroad: the front can move to the
+existing `int8Gemv` device-output path (Q8_1 activation quantize + resident
+device weights) now; the experts' IQ4_XS is the separate MoE kernel gap.
+Next: wire the front `mm`/`mmMulti` to `int8Gemv` device outputs, then the
+attention/router/PLE device side, then the graph.
+
 ## Falsified attempts
 
 The int8 prefill GEMM does support Q8_0 weights (`Int8Gemm.hpp`: Q4_K / Q5_K
