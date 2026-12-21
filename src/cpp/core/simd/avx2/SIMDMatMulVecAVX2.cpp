@@ -88,6 +88,34 @@ namespace tinycoder::simd {
         }
     }
 
+    // Same round-trip, but truncating the mantissa toward zero like
+    // GGMLDequantize::floatToHalf (which the MLA cache and v_b output used).
+    // F16C with FROUND_TO_ZERO matches the scalar decode for every finite
+    // value; the scalar function maps overflow to inf/NaN where F16C gives the
+    // max finite half, so a lane above 65504 takes the scalar path.
+    void roundToF16Trunc_AVX2(float *x, uint32_t n) {
+        const __m256 lim = _mm256_set1_ps(65504.0f);
+        const __m256 sign = _mm256_set1_ps(-0.0f);
+        uint32_t i = 0;
+        for (; i + 8 <= n; i += 8) {
+            const __m256 v = _mm256_loadu_ps(x + i);
+            const __m256 av = _mm256_andnot_ps(sign, v);
+            if (_mm256_movemask_ps(_mm256_cmp_ps(av, lim, _CMP_GT_OQ)) != 0) {
+                for (uint32_t k = 0; k < 8; ++k)
+                    x[i + k] = tinycoder::GGMLDequantize::halfToFloat(
+                            tinycoder::GGMLDequantize::floatToHalf(x[i + k]));
+                continue;
+            }
+            const __m128i h = _mm256_cvtps_ph(
+                    v, _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC);
+            _mm256_storeu_ps(x + i, _mm256_cvtph_ps(h));
+        }
+        for (; i < n; ++i) {
+            x[i] = tinycoder::GGMLDequantize::halfToFloat(
+                    tinycoder::GGMLDequantize::floatToHalf(x[i]));
+        }
+    }
+
     // MLA scores: out[j] = scale * dot(q, cache[j]) for j in [0, nPos).
     // One 8-lane accumulator per position, eight positions at a time; the old
     // loop issued one dotProductFMA call per (head, position) -- ~2.4M calls

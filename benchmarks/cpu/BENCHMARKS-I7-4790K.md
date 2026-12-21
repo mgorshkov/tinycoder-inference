@@ -14,9 +14,9 @@ the median of three interleaved rounds of TinyCoder and llama.cpp in one window,
 
 | Model | File size | TinyCoder pp16 | TinyCoder tg1 | llama.cpp CPU pp16 | llama.cpp CPU tg1 |
 |---|---|---|---|---|---|
-| [GigaChat3.1-10B-A1.8B `q6_K`](https://huggingface.co/ai-sage/GigaChat3.1-10B-A1.8B-GGUF) | 8.18 GiB | 35.6 | 13.85 | **43.47** | **15.54** |
-| [GigaChat3.1-10B-A1.8B `q4_K_M`](https://huggingface.co/ai-sage/GigaChat3.1-10B-A1.8B-GGUF) | 6.03 GiB | 32.9 | 13.18 | **59.38** | **20.05** |
-| [NVIDIA-Nemotron-3.5-Bolt-E4B `Q4_K_M`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-GGUF) | 5.76 GiB | 31.2 | **6.78** | **32.23** | 6.60 |
+| [GigaChat3.1-10B-A1.8B `q6_K`](https://huggingface.co/ai-sage/GigaChat3.1-10B-A1.8B-GGUF) | 8.18 GiB | **58.2** | **16.27** | 45.85 | 15.58 |
+| [GigaChat3.1-10B-A1.8B `q4_K_M`](https://huggingface.co/ai-sage/GigaChat3.1-10B-A1.8B-GGUF) | 6.03 GiB | **65.1** | **20.49** | 59.19 | 20.04 |
+| [NVIDIA-Nemotron-3.5-Bolt-E4B `Q4_K_M`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-GGUF) | 5.76 GiB | **35.3** | **6.93** | 31.31 | 6.60 |
 
 Text gate PASS on the CPU build for all three checkpoints — `gigachat q6_K`,
 `gigachat q4_K_M` and `nemotron bolt e4b` all answer `"Paris"`.

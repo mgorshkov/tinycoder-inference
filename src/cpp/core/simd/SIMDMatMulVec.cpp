@@ -457,6 +457,24 @@ namespace tinycoder {
         }
     }
 
+    void roundToF16TruncInPlaceSIMD(float *x, uint32_t n) {
+        static std::atomic<int> s_level{-1};
+        int level = s_level.load(std::memory_order_acquire);
+        if (level < 0) {
+            level = static_cast<int>(tinycoder::cpu::maxSimdLevel());
+            s_level.store(level, std::memory_order_release);
+        }
+#if defined(__AVX2__) && defined(__FMA__)
+        if (level >= static_cast<int>(tinycoder::cpu::SimdLevel::AVX2)) {
+            simd::roundToF16Trunc_AVX2(x, n);
+            return;
+        }
+#endif
+        for (uint32_t i = 0; i < n; ++i) {
+            x[i] = GGMLDequantize::halfToFloat(GGMLDequantize::floatToHalf(x[i]));
+        }
+    }
+
     void mlaScoresSIMD(const float *q, const float *cache, uint32_t kRow,
                        uint32_t nPos, float scale, float *out) {
         static std::atomic<int> s_level{-1};

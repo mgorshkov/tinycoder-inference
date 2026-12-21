@@ -3953,11 +3953,22 @@ namespace tinycoder {
                     continue;
                 }
                 // First element whose |x| equals amax, matching `ax > amax`.
+                // Vectorised: the scalar 256-element scan was a third of the
+                // per-block quantise cost and sits on the expert GEMM path
+                // (64 slots x 6 blocks x 3 projections x 25 layers).
                 float maxv = 0.0f;
-                for (uint32_t j = 0; j < BLOCK_SIZE; ++j) {
-                    if (std::fabs(xb[j]) == amax) {
-                        maxv = xb[j];
-                        break;
+                {
+                    const __m256 amaxv = _mm256_set1_ps(amax);
+                    const __m256 signMask = _mm256_set1_ps(-0.0f);
+                    for (uint32_t j = 0; j < BLOCK_SIZE; j += 8) {
+                        const __m256 v = _mm256_loadu_ps(xb + j);
+                        const __m256 av = _mm256_andnot_ps(signMask, v);
+                        const unsigned m = static_cast<unsigned>(_mm256_movemask_ps(
+                                _mm256_cmp_ps(av, amaxv, _CMP_EQ_OQ)));
+                        if (m != 0) {
+                            maxv = xb[j + static_cast<uint32_t>(__builtin_ctz(m))];
+                            break;
+                        }
                     }
                 }
                 const float iscale = -127.0f / maxv;
@@ -3969,8 +3980,13 @@ namespace tinycoder {
                 // the same bytes allow.  _mm_packs_epi32 keeps order here because
                 // both halves are consumed as a single 128-bit value.
                 const __m256i max127 = _mm256_set1_epi32(127);
-                int32_t sums[16];
-                for (int g = 0; g < 16; ++g) sums[g] = 0;
+                const __m128i ones16 = _mm_set1_epi16(1);
+                // bsums: sum each 16 quantized values with madd_epi16 and one
+                // horizontal add per 16-group instead of 8 scalar int16 adds per
+                // 8 elements (the scalar sums were the bulk of the per-block
+                // cost on the expert GEMM path).
+                __m128i halfSum = _mm_setzero_si128();
+                uint32_t g = 0;
                 for (uint32_t j = 0; j < BLOCK_SIZE; j += 8) {
                     const __m256 v = _mm256_mul_ps(vi, _mm256_loadu_ps(xb + j));
                     const __m256 adj = _mm256_add_ps(
@@ -3983,14 +3999,16 @@ namespace tinycoder {
                     _mm_storel_epi64(
                             reinterpret_cast<__m128i *>(blk.qs + j),
                             _mm_packs_epi16(p16, p16));
-                    alignas(16) int16_t sv[8];
-                    _mm_store_si128(reinterpret_cast<__m128i *>(sv), p16);
-                    const uint32_t g = j / 16;
-                    sums[g] += sv[0] + sv[1] + sv[2] + sv[3] + sv[4] + sv[5] +
-                               sv[6] + sv[7];
-                }
-                for (int g = 0; g < 16; ++g) {
-                    blk.bsums[g] = static_cast<int16_t>(sums[g]);
+                    halfSum = _mm_add_epi32(
+                            halfSum, _mm_madd_epi16(p16, ones16));
+                    if (((j >> 3) & 1u) != 0) {
+                        __m128i t = _mm_add_epi32(
+                                halfSum, _mm_shuffle_epi32(halfSum, 0x4E));
+                        t = _mm_add_epi32(t, _mm_shuffle_epi32(t, 0xB1));
+                        blk.bsums[g++] =
+                                static_cast<int16_t>(_mm_cvtsi128_si32(t));
+                        halfSum = _mm_setzero_si128();
+                    }
                 }
                 blk.d = 1.0f / iscale;
             }

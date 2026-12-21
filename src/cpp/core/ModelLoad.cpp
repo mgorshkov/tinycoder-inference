@@ -31,6 +31,9 @@
 #include <sched.h>
 #include <unistd.h>
 #endif
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 #include "ThreadPool.hpp"
 #include "gpu/InklingGPU.hpp"
 
@@ -78,6 +81,90 @@ namespace tinycoder {
         m.type = GGML_TYPE_Q4_K;
         m.data = std::move(out);
         return true;
+    }
+
+    // Lossless Q5_0 -> Q8_0 layout transcode for the CPU grouped dots.  A Q5_0
+    // block (22 B) holds an fp16 scale, 32 high bits and 16 nibble bytes; a
+    // Q8_0 block (34 B) holds the same fp16 scale and the 32 centered values
+    // (q5 - 16) as signed bytes.  The centered 5-bit integers fit int8 and the
+    // scale is unchanged, so decoding either block gives identical floats; the
+    // Q8_0 layout just skips the per-row bit expansion in the dot kernel.
+    static std::vector<uint8_t> transcodeQ5_0ToQ8_0(const std::vector<uint8_t> &src,
+                                                    uint32_t cols) {
+        if (cols == 0 || (cols % 32) != 0) return {};
+        const uint32_t blocks = cols / 32;
+        const uint64_t rowBytesIn = static_cast<uint64_t>(blocks) * 22;
+        const uint64_t rowBytesOut = static_cast<uint64_t>(blocks) * 34;
+        if (src.empty() || (src.size() % rowBytesIn) != 0) return {};
+        const uint64_t rows = src.size() / rowBytesIn;
+        std::vector<uint8_t> out(rows * rowBytesOut);
+        const uint8_t *in = src.data();
+        uint8_t *dst = out.data();
+#if defined(__SSE2__)
+        static const auto table = [] {
+            struct T {
+                uint64_t v[256]{};
+            } t;
+            for (int b = 0; b < 256; ++b) {
+                uint64_t x = 0;
+                for (int j = 0; j < 8; ++j)
+                    if ((b >> j) & 1) x |= static_cast<uint64_t>(0x10) << (8 * j);
+                t.v[b] = x;
+            }
+            return t;
+        }();
+        const __m128i lowmask = _mm_set1_epi8(0x0F);
+        const __m128i sixteen = _mm_set1_epi8(16);
+        for (uint64_t r = 0; r < rows; ++r) {
+            const uint8_t *rowIn = in + r * rowBytesIn;
+            uint8_t *rowOut = dst + r * rowBytesOut;
+            for (uint32_t b = 0; b < blocks; ++b) {
+                const uint8_t *bi = rowIn + static_cast<uint64_t>(b) * 22;
+                uint8_t *bo = rowOut + static_cast<uint64_t>(b) * 34;
+                bo[0] = bi[0];
+                bo[1] = bi[1];
+                uint32_t qh;
+                std::memcpy(&qh, bi + 2, sizeof(uint32_t));
+                const __m128i qs = _mm_loadu_si128(
+                        reinterpret_cast<const __m128i *>(bi + 6));
+                __m128i lo = _mm_and_si128(qs, lowmask);
+                __m128i hi = _mm_and_si128(_mm_srli_epi16(qs, 4), lowmask);
+                const __m128i xh0 = _mm_set_epi64x(
+                        static_cast<long long>(table.v[(qh >> 8) & 0xFF]),
+                        static_cast<long long>(table.v[qh & 0xFF]));
+                const __m128i xh1 = _mm_set_epi64x(
+                        static_cast<long long>(table.v[(qh >> 24) & 0xFF]),
+                        static_cast<long long>(table.v[(qh >> 16) & 0xFF]));
+                lo = _mm_sub_epi8(_mm_or_si128(lo, xh0), sixteen);
+                hi = _mm_sub_epi8(_mm_or_si128(hi, xh1), sixteen);
+                _mm_storeu_si128(reinterpret_cast<__m128i *>(bo + 2), lo);
+                _mm_storeu_si128(reinterpret_cast<__m128i *>(bo + 18), hi);
+            }
+        }
+#else
+        for (uint64_t r = 0; r < rows; ++r) {
+            const uint8_t *rowIn = in + r * rowBytesIn;
+            uint8_t *rowOut = dst + r * rowBytesOut;
+            for (uint32_t b = 0; b < blocks; ++b) {
+                const uint8_t *bi = rowIn + static_cast<uint64_t>(b) * 22;
+                uint8_t *bo = rowOut + static_cast<uint64_t>(b) * 34;
+                bo[0] = bi[0];
+                bo[1] = bi[1];
+                uint32_t qh;
+                std::memcpy(&qh, bi + 2, sizeof(uint32_t));
+                const uint8_t *qs = bi + 6;
+                for (int j = 0; j < 16; ++j) {
+                    const uint8_t q = qs[j];
+                    const int x0 = (q & 0x0F) | (((qh >> j) & 1) << 4);
+                    const int x1 = (q >> 4) | (((qh >> (j + 16)) & 1) << 4);
+                    bo[2 + j] = static_cast<uint8_t>(static_cast<int8_t>(x0 - 16));
+                    bo[2 + j + 16] =
+                            static_cast<uint8_t>(static_cast<int8_t>(x1 - 16));
+                }
+            }
+        }
+#endif
+        return out;
     }
 
 
@@ -1208,8 +1295,6 @@ namespace tinycoder {
             std::cout << "[TinyCoder] LM head: tied (no output.weight tensor)"
                       << std::endl;
         }
-
-
         // Load final norm (F32)
         finalNorm_ = loadF32_1D("output_norm.weight");
         if (finalNorm_.empty()) {
@@ -1424,6 +1509,15 @@ namespace tinycoder {
                               << i << std::endl;
                     return false;
                 }
+                // Q5_0 attn_k_b (the Q4_K_M mix): transcode once to Q8_0 so the
+                // CPU grouped dots skip the per-row bit expansion.  Lossless;
+                // the GPU resident path keeps using mlaKB.
+                if (layers_[i].mlaKB.type == GGML_TYPE_Q5_0 &&
+                    (layers_[i].mlaKB.ne0 % 32) == 0) {
+                    auto q8 = transcodeQ5_0ToQ8_0(layers_[i].mlaKB.data,
+                                                  layers_[i].mlaKB.ne0);
+                    if (!q8.empty()) layers_[i].mlaKBQ8 = std::move(q8);
+                }
 
                 // Dense layer 0, MoE for the rest.
                 layers_[i].ffnGate = loadQuantized(prefix + "ffn_gate.weight");
@@ -1444,6 +1538,44 @@ namespace tinycoder {
                                      "layer "
                                   << i << std::endl;
                         return false;
+                    }
+                    // Same default-on Q6_K -> Q4_K requant as the dense ffnDown:
+                    // the down experts are a third of the expert bytes, and the
+                    // text gates answer correctly with it (TINYCODER_REQUANT_DOWN=0
+                    // keeps the checkpoint's Q6_K experts).
+                    if (requantDown) {
+                        requantDownToQ4K(layers_[i].ffnDownExps);
+                        requantDownToQ4K(layers_[i].ffnDownShexp);
+                    }
+                }
+                // Repack the dense Q4_K matrices to the x8 layout for the prefill
+                // GEMM (the cold bench measures ~43% higher GMAC/s on this CPU).
+                // TINYCODER_DS2_X8=0 keeps the standard-layout kernels for A/B.
+                static const bool ds2X8 = [] {
+                    const char *e = std::getenv("TINYCODER_DS2_X8");
+                    return !(e != nullptr && e[0] == '0');
+                }();
+                if (ds2X8) {
+                    QuantizedMatrix *qmats[] = {
+                            &layers_[i].attnQ, &layers_[i].attnO,
+                            &layers_[i].mlaKvA, &layers_[i].ffnGate,
+                            &layers_[i].ffnUp, &layers_[i].ffnDown,
+                            &layers_[i].ffnGateShexp, &layers_[i].ffnUpShexp,
+                            &layers_[i].ffnDownShexp};
+                    for (QuantizedMatrix *qm: qmats) {
+                        if (qm->type != GGML_TYPE_Q4_K || qm->empty() ||
+                            qm->rows % 8 != 0 || qm->cols % 256 != 0) {
+                            continue;
+                        }
+                        auto x8v = repackQ4Kx8(qm->data.data(), qm->rows,
+                                               qm->cols);
+                        const size_t need = x8v.size();
+                        const size_t kHuge = 2u << 20;
+                        const size_t cap = ((need + kHuge - 1) / kHuge) * kHuge;
+                        qm->dataX8.resize(cap);
+                        (void) madvise(qm->dataX8.data(), cap, MADV_HUGEPAGE);
+                        std::memcpy(qm->dataX8.data(), x8v.data(), need);
+                        registerQ4KX8(qm->data.data(), qm->dataX8.data());
                     }
                 }
             } else if (config_.architecture == ARCH_GEMMA4) {
@@ -1471,11 +1603,26 @@ namespace tinycoder {
                 layers_[i].attnV = loadQuantized(prefix + "attn_v.weight");
                 layers_[i].attnO = loadQuantized(prefix + "attn_output.weight");
 
-                // Dequantize attnO to FP16 for exact float dot product (halves memory bandwidth vs F32)
+                // Dequantize attnO to FP16 only for a type with no native
+                // quantized kernel; Q4_K/Q6_K/Q8_0 and the other K-quants are
+                // handled by the batch/native kernels, so the twin would be
+                // dead host memory (3.1 GB on Nemotron).
                 {
                     auto &qm = layers_[i].attnO;
-                    uint64_t numElements = static_cast<uint64_t>(qm.rows) * qm.cols;
-                    layers_[i].attnO_deq_f16 = GGMLDequantize::dequantizeToF16(qm.type, qm.data.data(), numElements);
+                    const bool hasNative = qm.type == GGML_TYPE_Q2_K ||
+                                           qm.type == GGML_TYPE_Q3_K ||
+                                           qm.type == GGML_TYPE_Q4_K ||
+                                           qm.type == GGML_TYPE_Q5_K ||
+                                           qm.type == GGML_TYPE_Q6_K ||
+                                           qm.type == GGML_TYPE_Q8_0 ||
+                                           GGMLDequantize::supportsQ8KDot(qm.type);
+                    if (!hasNative || !hostF16) {
+                        auto &q = layers_[i].attnO;
+                        uint64_t numElements = static_cast<uint64_t>(q.rows) * q.cols;
+                        layers_[i].attnO_deq_f16 =
+                                GGMLDequantize::dequantizeToF16(q.type, q.data.data(),
+                                                                numElements);
+                    }
                 }
 
                 // Quantized FFN weights (GeGLU: gate+up, down)
@@ -1500,7 +1647,8 @@ namespace tinycoder {
                     // Only matrices this large benefit: repacking attn_q/k/v made
                     // layer_qkv slower (115 vs 110 ms) because their copies are too
                     // small to repay the TLB saving.
-                    for (QuantizedMatrix *qm: {&layers_[i].ffnGate, &layers_[i].ffnUp}) {
+                    for (QuantizedMatrix *qm: {&layers_[i].ffnGate, &layers_[i].ffnUp,
+                                               &layers_[i].ffnDown, &layers_[i].attnO}) {
                         if (qm->type == GGML_TYPE_Q4_K && qm->rows % 8 == 0 &&
                             qm->cols % 256 == 0 && !qm->empty()) {
                             {
@@ -1529,11 +1677,22 @@ namespace tinycoder {
                     layers_[i].perLayerPostNorm =
                             loadF32_1D(prefix + "post_norm.weight");
                 }
-                // Dequantize ffnDown to FP16
+                // Dequantize ffnDown to FP16 only when no native kernel covers
+                // the (possibly requantised) type; see attnO above.
                 {
                     auto &qm = layers_[i].ffnDown;
-                    uint64_t numElements = static_cast<uint64_t>(qm.rows) * qm.cols;
-                    layers_[i].ffnDown_deq_f16 = GGMLDequantize::dequantizeToF16(qm.type, qm.data.data(), numElements);
+                    const bool hasNative = qm.type == GGML_TYPE_Q2_K ||
+                                           qm.type == GGML_TYPE_Q3_K ||
+                                           qm.type == GGML_TYPE_Q4_K ||
+                                           qm.type == GGML_TYPE_Q5_K ||
+                                           qm.type == GGML_TYPE_Q6_K ||
+                                           qm.type == GGML_TYPE_Q8_0 ||
+                                           GGMLDequantize::supportsQ8KDot(qm.type);
+                    if (!hasNative || !hostF16) {
+                        auto &q = layers_[i].ffnDown;
+                        uint64_t numElements = static_cast<uint64_t>(q.rows) * q.cols;
+                        layers_[i].ffnDown_deq_f16 = GGMLDequantize::dequantizeToF16(q.type, q.data.data(), numElements);
+                    }
                 }
 
                 // Pre-pack ffnGate and ffnUp for gather-free SIMD access (Q2_K only)

@@ -94,10 +94,13 @@ namespace tinycoder {
         // the capped build 20.99 / 20.92 / 21.00, a loss of 12% in two pairs.
         //
         // Prefill keeps every thread (pp512 is compute-bound). Only an
-        // architecture whose forward opts in gets the cap. Nothing was
-        // measured below a 17-thread pool, so those keep every thread.
+        // architecture whose forward opts in gets the cap. On a small
+        // hyperthreaded pool the physical-core count is the cap: the Haswell
+        // box measures 4 threads faster than 8 on decode for both models.
         if (poolThreads <= 16) {
-            return 0;
+            static const uint32_t phys =
+                    static_cast<uint32_t>(physicalThreadCount());
+            return (phys > 0 && phys < poolThreads) ? phys : 0u;
         }
         return detail::clampThreads(static_cast<uint32_t>(poolThreads * 7u / 9u),
                                     16u, static_cast<uint32_t>(poolThreads));

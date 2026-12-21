@@ -334,6 +334,12 @@ namespace tinycoder {
                 bool empty() const { return data.empty(); }
             };
             Mla3d mlaKB;// ne0=nope, ne1=lora, ne2=heads
+            // Lossless Q5_0 -> Q8_0 transcode of mlaKB for the CPU dot kernels:
+            // Q8_0 carries the same fp16 block scale and the centered 5-bit
+            // weights as signed bytes, so the row dot skips the per-row bit
+            // expansion.  Empty unless the source tensor is Q5_0; the GPU path
+            // keeps reading mlaKB.
+            std::vector<uint8_t> mlaKBQ8;
             Mla3d mlaVB;// ne0=lora, ne1=v,    ne2=heads
 
             QuantizedMatrix attnQ;// hiddenSize x (nHeads * headDim)

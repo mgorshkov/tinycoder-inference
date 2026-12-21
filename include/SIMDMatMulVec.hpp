@@ -140,6 +140,18 @@ namespace tinycoder {
                                     uint32_t rowsPer, uint32_t cols,
                                     uint32_t nTokens, float *out);
 
+    /// @brief Grouped routed-expert GEMM over a list of active experts.
+    /// X has totalSlots compact rows [totalSlots, cols]; expert j owns the rows
+    /// [slotStart[j], slotStart[j+1]) and its weights are expertIds[j]. out is
+    /// [totalSlots, rowsPerExpert]. One parallel region covers all
+    /// (active expert, row) pairs for Q4_K / Q6_K.
+    bool matMulVecExpertGrouped_SIMD(uint32_t type, const uint8_t *W,
+                                     uint32_t rowsPerExpert, uint32_t cols,
+                                     const uint32_t *expertIds, uint32_t nExperts,
+                                     const uint32_t *slotStart,
+                                     uint32_t totalSlots, const float *X,
+                                     float *out);
+
     /// @brief Native Q8_0 row GEMV (no Q8_K copy); row-per-task.
     bool matMulVecQ8_0Row_SIMD(const uint8_t *W, const float *x, uint32_t rows,
                                uint32_t cols, float *out);
@@ -149,6 +161,10 @@ namespace tinycoder {
 
     /// @brief Round x to fp16 and back (the MLA q vector's f16 rounding).
     void roundToF16InPlaceSIMD(float *x, uint32_t n);
+    /// @brief Same round-trip but truncating the mantissa, matching
+    /// GGMLDequantize::floatToHalf bit-for-bit (the MLA KV cache and attn_v_b
+    /// output rounding); 8 lanes at a time via F16C.
+    void roundToF16TruncInPlaceSIMD(float *x, uint32_t n);
     /// @brief MLA scores: out[j] = scale * dot(q, cache[j]) over kRow.
     void mlaScoresSIMD(const float *q, const float *cache, uint32_t kRow,
                        uint32_t nPos, float scale, float *out);

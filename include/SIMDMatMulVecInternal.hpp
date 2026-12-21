@@ -201,6 +201,7 @@ namespace tinycoder::simd {
                                     uint32_t seqLen, uint32_t rows, uint32_t cols,
                                     float *out);
     void roundToF16_AVX2(float *x, uint32_t n);
+    void roundToF16Trunc_AVX2(float *x, uint32_t n);
     void mlaScores_AVX2(const float *q, const float *cache, uint32_t kRow,
                         uint32_t nPos, float scale, float *out);
     void matMulVecBatchQ4K_X8i_AVX2(const uint8_t *vx, const uint8_t *vy,

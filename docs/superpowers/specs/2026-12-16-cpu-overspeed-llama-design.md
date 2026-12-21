@@ -439,3 +439,60 @@ The benchmark row is accepted only if every row the change can touch is faster
 than or equal to the number already in
 [`BENCHMARKS-2X-XEON-E5-2686-V4.md`](../../../benchmarks/cpu/BENCHMARKS-2X-XEON-E5-2686-V4.md),
 and the GigaChat tg128 row is in that set for every prefill lever.
+
+## Results on the i7-4790K (pp16 / tg1)
+
+Interleaved windows (`scripts/cpu_ab_bench.sh -p 16 -n 1 -t 8 -r 3`) put the CPU
+rows for `q6_K`, `q4_K_M` and Nemotron above llama.cpp in both columns; numbers
+are in [`benchmarks/cpu/BENCHMARKS-I7-4790K.md`](../../../benchmarks/cpu/BENCHMARKS-I7-4790K.md).
+
+What moved the numbers, each measured on its own:
+
+- **Batched activation reuse in the grouped kernels** — the per-row loops re-read
+  the prompt activations from L2/L3 on every row (32 KB per head at 16 tokens),
+  capping the Q5_0/Q8_0 batch dots at ~35-75 GMAC/s. Decoding 4 rows of a group
+  and reusing each activation vector across them took Q5_0 batch from
+  0.886 -> 0.376 ms per layer (kb geometry) and the Q8_0 kernel to the same
+  shape. The Q5_0 decode path (one token) is dominated by the nibble/high-bit
+  expansion; its per-token geometry is now blocked 4 rows per task.
+- **Q5_0 `attn_k_b` transcoded to Q8_0 at load (lossless)** — same fp16 scale and
+  the centered 5-bit weights as signed bytes. Q4_K_M decode kb went 4.82 ->
+  2.86 ms/token, and the q6_K checkpoint already used Q8_0; its scalar Q8_0
+  quantiser was replaced by the AVX2 version in both grouped paths.
+- **Q4_K grouped multi-token dot in the integer domain** — sub-block scales via
+  `madd_epi16(prod, broadcast(scv))`, the min term folded through
+  `madd_epi16(bsums, duplicated mv)`, two float converts per token-block instead
+  of eight. Realistic expert projection 2.2 -> 1.85 ms; `v_b` grouped batch
+  0.75 -> 0.66 ms; the 6-bit scale/min decode is now packed-word arithmetic
+  instead of eight scalar branches (m=1 rows alone: 4.03 -> 3.40 ms for 64
+  experts, 20.8 GB/s against 23.7 GB/s streaming peak).
+- **MLA fp16 rounding vectorised with F16C truncation** — the v_b output and KV
+  cache loops were scalar `floatToHalf`/`halfToFloat` (2.5M conversions per
+  prefill). `_mm256_cvtps_ph` with `FROUND_TO_ZERO` matches the scalar
+  truncating decode bit-for-bit; the overflow lane falls back to the scalar
+  function. `q4_K_M` pp16 271 -> 245 ms.
+- **`quantizeQ8K` first-max and bsums vectorised** — the scalar 256-element
+  first-max scan and 8 scalar int16 adds per 8 elements sat on every grouped
+  expert call.
+- **Decode scratch hoisted out of the layer loop; decode experts as one grouped
+  dispatch; diagnostic accumulators gated on verbose** — the decode path
+  re-allocated and zeroed ~2.5 MB of scratch per token and ran 12 separate
+  expert GEMV launches per layer.
+- **Small-SMT decode cap** — `decodeThreadCount` now returns the physical core
+  count when the pool is a small SMT pool (4 on this i7, measured faster than 8).
+
+Falsified and reverted:
+
+- Round-to-nearest F16C rounding for the MLA cache/v_b output flipped the q6_K
+  text gate; the scalar truncation semantics must be kept (the truncating F16C
+  helper reproduces them exactly).
+- A 2-row x 2-token version of the Q5_0 batch kernel (0.93 vs 0.53 ms) lost
+  because four FMA chains cannot hide the 5-cycle latency; eight chains are the
+  minimum and the 4x2 blocking keeps them.
+- A first integer-domain Q4_K kernel with scalar scale extraction was 5-10%
+  slower than the float form; only after the packed-word scale/min decode did it
+  win.
+- Requesting 8 decode threads on this SMT box is slower than 4 (19.4 vs 20.5
+  tok/s `q4_K_M` tg1), matching the existing cap result.
+- `attn_k_b` kept in Q5_0 with an expanded int8 cache would be 1.55x bytes; the
+  Q8_0 transcode (same 544 B/row) has the same memory floor without a new format.
