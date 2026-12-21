@@ -259,6 +259,13 @@ the host attention (0.13 ms/token).
 
 ## Falsified attempts
 
+- Converting the PLE `ple_key.weight` / `ple_value.weight` BF16 matrices to
+  F32 copies for the batched prefill `bmm`: the PLE got slower, not faster.
+  The sub-profile's key/value `bmm` moved 36.2 -> 47.1 (warm) / 52.9 (cold first
+  rep) ms and the PLE block 74.0 -> 84.9 ms; the F32 `gemmGrouped` path loses
+  to the per-token BF16 `kQGemvBF16` on this shape and card.  Reverted; the
+  BF16 matrices stay.  A faster PLE projection needs a real batched BF16 GEMM
+  (the sm_75 has no BF16 tensor-core path) or an int8 Q8_0 copy, not F32.
 - The staged plan's assumption that the decode host attention loop is 3 ms/token:
   the token-decode profile measures it at 0.13 ms/token, while the 324
   `gemvStream` calls are 20.3 ms (63 us/call), the hcMix wall 9.64 ms, the MoE
