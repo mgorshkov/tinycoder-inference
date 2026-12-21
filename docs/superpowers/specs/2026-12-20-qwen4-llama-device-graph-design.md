@@ -483,6 +483,18 @@ so the card-1 kernels use the same 36-thread pool.  A/B: pp 396.0, tg 27.32
 so it is not the fallback pool; the peer thread's host attention/KV locality is
 the next target, then the CUDA-graph decode.
 
+## Round 42: attn-loop 4.2 ms persists
+
+`parallelForChunks` is `parallelForSlabImpl(0, nChunks, func, true)` (static
+slabs on the pool); the peer worker's `ThreadPoolBinding` is active, so the
+4.2 ms `attn-loop` is not the fallback pool.  The peer's five full-attention
+layers (23/27/31/35/39) take ~4.0 ms of host attention against the main's
+0.14 ms for its five; the pool's slab dispatch and reentrancy guard are not the
+cause.  Next: the peer thread's host attention/KV locality (the KV rows and
+the query scratch are allocated/touched by the main thread), then the
+CUDA-graph decode (the 164 `gemvStream` calls and the host-staged token ops)
+as the larger lever.
+
 ## Falsified attempts
 
 The int8 prefill GEMM does support Q8_0 weights (`Int8Gemm.hpp`: Q4_K / Q5_K
