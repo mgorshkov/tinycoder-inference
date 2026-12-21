@@ -679,6 +679,18 @@ projection itself is wrong (shape/layout/weight resolution in the
 `gemvDevice`'s rows/cols/rowBytes/wDev against `gemvMulti`'s same values for the
 QKVGate and fix the shape/weight resolution.
 
+## Round 70: gemvDevice hoisted Q8_1 route; QKV still wrong
+
+`gemvDevice` now mirrors `gemvMulti`: `int8GemvQuantize` into the model's
+`streamQ81_` scratch then `int8GemvQ8` (same Q8_1 layout/padding).  Re-testing
+the GDN QKV wiring gave the **same** dev-vs-host maxdiff 24.688 at 3512, so the
+difference is not the quantize route: the `gemvDevice`'s QKV projection is
+wrong at the weights/shape level (`rows`/`cols`/`rowBytes`/`wDev` or the buffer
+rows vs the host `mmMulti`'s `GemvMultiDesc`).  GDN wiring reverted;
+`gemvDevice` keeps the int8GemvQ8 route.  Next: compare the QKVGate's
+rows/cols/rowBytes and the resolved `wDev`/cache key against `gemvMulti`'s
+values, and the `qwen4GdnQkvDev` buffer row count (`qkvDim + valueDim`).
+
 ## Falsified attempts
 
 The int8 prefill GEMM does support Q8_0 weights (`Int8Gemm.hpp`: Q4_K / Q5_K
