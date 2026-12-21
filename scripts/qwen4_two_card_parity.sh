@@ -3,7 +3,8 @@
 #
 # Three runs of the same 45+-token chat prompt:
 #   arm1a, arm1b : TINYCODER_GPUS=1 (single card), twice, as a control
-#   arm2         : TINYCODER_GPUS=2 (expert split), once, with the full-result check
+#   arm2         : TINYCODER_GPUS=2 with TINYCODER_QWEN4_EXPERT_SPLIT=1 (the
+#                  legacy expert split), once, with the full-result check
 #
 # Hard gates:
 #   * all three runs exit 0 and print token ids;
@@ -37,7 +38,10 @@
 #
 # Speculative decoding is off in the decode arms (TINYCODER_SPEC=0): the split
 # lives in the per-token MoE path, and a verification batch takes the batched
-# prefill path instead.
+# prefill path instead.  The default split is now the llama.cpp-style layer
+# split; arm2 selects the legacy expert split explicitly so this script keeps
+# its expert-split contract.  The default layer split is exercised by the text
+# gate and the default benchmark run.
 #
 # Batched arm: the same prompt goes through the batched path with
 # TINYCODER_GPUS=1 and =2 via tiny_logits_probe (forward on the whole prompt).
@@ -76,7 +80,7 @@ run_arm() { # arm, tag, extra-env (may be empty)
 
 rc1a="$(run_arm 1 arm1a '')"
 rc1b="$(run_arm 1 arm1b '')"
-rc2="$(run_arm 2 arm2 'TINYCODER_QWEN4_EP_CHECK=1')"
+rc2="$(run_arm 2 arm2 'TINYCODER_QWEN4_EXPERT_SPLIT=1 TINYCODER_QWEN4_EP_CHECK=1')"
 toks1a="$(grep -a '\[tokens\]' "$OUT/arm1a.log" | tail -1 | sed 's/.*\[tokens\]//')"
 toks1b="$(grep -a '\[tokens\]' "$OUT/arm1b.log" | tail -1 | sed 's/.*\[tokens\]//')"
 toks2="$(grep -a '\[tokens\]' "$OUT/arm2.log" | tail -1 | sed 's/.*\[tokens\]//')"
@@ -237,8 +241,8 @@ else
     # The default now splits every batch size; the override pins the split on
     # for the prompt length even if the default is later narrowed again.
     p1="$(run_prefill 1 prefill1 '')"
-    p2="$(run_prefill 2 prefill2 'TINYCODER_QWEN4_EP_CHECK=1')"
-    p2b="$(run_prefill 2 prefill2b 'TINYCODER_QWEN4_EP_CHECK=1')"
+    p2="$(run_prefill 2 prefill2 'TINYCODER_QWEN4_EXPERT_SPLIT=1 TINYCODER_QWEN4_EP_CHECK=1')"
+    p2b="$(run_prefill 2 prefill2b 'TINYCODER_QWEN4_EXPERT_SPLIT=1 TINYCODER_QWEN4_EP_CHECK=1')"
     [ "$p1" = 0 ] || { echo "FAIL batched arm1 exited $p1"; fail=1; }
     [ "$p2" = 0 ] || { echo "FAIL batched arm2 exited $p2"; fail=1; }
     [ "$p2b" = 0 ] || { echo "FAIL batched arm2b exited $p2b"; fail=1; }

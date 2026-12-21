@@ -47,7 +47,9 @@ namespace tinycoder::gpu {
                          uint32_t downType, const uint8_t *downW,
                          uint32_t downRowBytes, const float *mixDev,
                          const float *hostGateInp, float *hostDown,
-                         float *hostAcc, std::string &errMsg);
+                         float *hostAcc, std::string &errMsg,
+                         const float *devGateInp = nullptr,
+                         bool deviceAccum = false);
 
     /// @brief Release the calling thread's qwen4 shared-expert device scratch.
     void qwen4ShexpRelease();

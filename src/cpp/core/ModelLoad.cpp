@@ -36,6 +36,10 @@
 #endif
 #include "ThreadPool.hpp"
 #include "gpu/InklingGPU.hpp"
+#ifdef USE_CUDA
+#include "gpu/Qwen4Runtime.hpp"
+#include "gpu/Qwen4GdnState.hpp"
+#endif
 
 #include "EXL3Loader.hpp"
 #include "GGMLDequantize.hpp"
@@ -2672,6 +2676,12 @@ namespace tinycoder {
         for (auto &buf: inklingConvState_) {
             std::fill(buf.begin(), buf.end(), 0.0f);
         }
+#ifdef USE_CUDA
+        // Host GDN state was zeroed above; drop the device mirrors and any
+        // poisoned token graph so the next session re-uploads clean state.
+        gpu::qwen4GdnInvalidateHostState();
+        gpu::qwen4TokenRuntimeReset();
+#endif
     }
 
     bool Model::hasRecurrentState() const {
@@ -2739,6 +2749,11 @@ namespace tinycoder {
         for (auto &buf: inklingConvState_) {
             std::fill(buf.begin(), buf.end(), 0.0f);
         }
+#ifdef USE_CUDA
+        // Host recurrent state was zeroed; force the device GDN caches to
+        // re-upload it before the replay.
+        gpu::qwen4GdnInvalidateHostState();
+#endif
         gpuClearKV();
     }
 
@@ -2864,6 +2879,11 @@ namespace tinycoder {
                     qwen4Tokens_.resize(recSnapQwen4Tokens_);
                 }
             }
+#ifdef USE_CUDA
+            // The host GDN state was restored from the snapshot; the device
+            // mirror must not silently keep the rejected tokens' state.
+            gpu::qwen4GdnInvalidateHostState();
+#endif
             if (config_.architecture == ARCH_INKLING2 ||
                 config_.architecture == ARCH_INKLING2_LOOP) {
                 inklingConvState_ = recSnapInkling_;

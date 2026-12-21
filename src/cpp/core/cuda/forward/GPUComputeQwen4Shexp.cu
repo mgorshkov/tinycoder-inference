@@ -89,12 +89,14 @@ namespace tinycoder::gpu {
                          uint32_t downType, const uint8_t *downW,
                          uint32_t downRowBytes, const float *mixDev,
                          const float *hostGateInp, float *hostDown,
-                         float *hostAcc, std::string &errMsg) {
+                         float *hostAcc, std::string &errMsg,
+                         const float *devGateInp, bool deviceAccum) {
         if (gpu == nullptr || nTok == 0u || hidden == 0u || sff == 0u ||
             gateW == nullptr || upW == nullptr || downW == nullptr ||
-            mixDev == nullptr || hostGateInp == nullptr ||
-            hostDown == nullptr || hostAcc == nullptr || gateRowBytes == 0u ||
-            upRowBytes == 0u || downRowBytes == 0u) {
+            mixDev == nullptr ||
+            (hostGateInp == nullptr && devGateInp == nullptr) ||
+            (!deviceAccum && (hostDown == nullptr || hostAcc == nullptr)) ||
+            gateRowBytes == 0u || upRowBytes == 0u || downRowBytes == 0u) {
             errMsg = "qwen4ShexpBatch: null buffer or empty shape";
             return false;
         }
@@ -120,6 +122,11 @@ namespace tinycoder::gpu {
             errMsg = std::string("qwen4ShexpBatch: silu: ") +
                      cudaGetErrorString(ce);
             return false;
+        }
+        if (deviceAccum) {
+            return gpu->qwen4ShexpDownDev(
+                    nTok, hidden, downType, downW, downRowBytes, hidden, sff,
+                    nullptr, hostGateInp, errMsg, st.g, devGateInp);
         }
         if (!gpu->gemmGrouped(downType, downW, downRowBytes, 0u, hidden, sff,
                               nTok, nullptr, hostDown, errMsg, st.g, nullptr)) {

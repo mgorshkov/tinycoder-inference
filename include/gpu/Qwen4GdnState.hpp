@@ -29,6 +29,15 @@
 
 namespace tinycoder::gpu {
 
+    /// @brief Invalidate every layer's device GDN state because the host
+    /// mirror changed (clear, replay reset or rollback restore).  The next
+    /// upload re-reads the host state and resets the conv parity.
+    void qwen4GdnInvalidateHostState();
+
+    /// @brief Invalidate one layer's device GDN state after a host-fallback
+    /// layer advanced the host mirror for that layer only.
+    void qwen4GdnInvalidateHostLayer(uint32_t layer);
+
     /// @brief Keep one qwen4 GDN layer's state and conv history on the device
     /// for a whole batched prefill: upload the host state/conv history once at
     /// the batch start, run every layer against the device buffers, and
@@ -53,6 +62,20 @@ namespace tinycoder::gpu {
 
     /// @brief Swap the current/next conv-history device pointers for a layer.
     void qwen4GdnStateCommit(uint32_t layer);
+
+    /// @brief Read or flip a layer's current conv-history index.  A CUDA graph
+    /// captures the two parity variants; the host flips this index after each
+    /// replay to keep the next graph (or a batch) on the next buffer.
+    bool qwen4GdnStateConvIn(uint32_t layer, uint32_t &convIn,
+                             std::string &errMsg);
+    bool qwen4GdnStateSetConvIn(uint32_t layer, uint32_t convIn,
+                                std::string &errMsg);
+
+    /// @brief True while the layer's device state is authoritative (token
+    /// decode has advanced it without updating the host mirror).  A token
+    /// CUDA graph may only capture/replay over a current device state.
+    bool qwen4GdnStateCurrent(uint32_t layer, bool &current,
+                              std::string &errMsg);
 
     /// @brief Schedule the state/conv-history download for one layer.  Call
     /// qwen4GdnStateFinish once after the layer loop to sync and copy to host.

@@ -218,7 +218,7 @@ git commit -m "gpu: per-thread stream and cuBLAS handle so two devices can share
 **Interfaces:**
 - Consumes: Task 3's `thread_local` stream state.
 - Produces: `GPUModel &qwen4PeerModel()` returning the card-1 instance; `bool qwen4PeerExperts(std::string &err)` that joins the worker after the card-1 expert job.
-- Produces: env `TINYCODER_GPUS` (`1` default = today's path; `2` = split).
+- Produces: env `TINYCODER_GPUS` (`0` default = all detected cards; `1` = today's single-card path; `2` = split).
 - Produces: expert split at `E/2`; card-1 ids rebased by `-E/2`; card-1 device buffers hold rows `[E/2*FF, E*FF)` of gate/up and `[E/2*H, E*H)` of down.
 
 - [ ] **Step 1: Write the parity script (fails today)**

@@ -232,14 +232,16 @@ namespace tinycoder::gpu {
                        const QuantizedMatrix *vW, const float *mixDev,
                        const float *qNorm, const float *kNorm,
                        float *hostKCache, float *hostVCache,
-                       std::string &errMsg) {
+                       std::string &errMsg, const uint32_t *posDev,
+                       bool graphMode) {
         if (gpu == nullptr || nTok == 0u || nHeads == 0u || nKVHeads == 0u ||
             nSlots == 0u || headDim != kQ4AttnHd || nDims == 0u ||
             (nDims & 1u) != 0u || nDims > headDim || theta <= 0.0f ||
             maxSeq < pos0 + nTok || slot >= nSlots || qW == nullptr ||
             kW == nullptr || vW == nullptr || mixDev == nullptr ||
-            qNorm == nullptr || kNorm == nullptr || hostKCache == nullptr ||
-            hostVCache == nullptr || (nHeads % nKVHeads) != 0u) {
+            qNorm == nullptr || kNorm == nullptr ||
+            (!graphMode && (hostKCache == nullptr || hostVCache == nullptr)) ||
+            (graphMode && posDev == nullptr) || (nHeads % nKVHeads) != 0u) {
             errMsg = "qwen4AttnFull: unsupported geometry or null buffer";
             return false;
         }
@@ -406,28 +408,39 @@ namespace tinycoder::gpu {
         const uint64_t slotOff =
                 static_cast<uint64_t>(slot) * maxSeq * rowFloats;
         uint32_t have = slot < st.kvValidRows.size() ? st.kvValidRows[slot] : 0u;
-        if (pos0 < have) have = 0u;
-        if (pos0 > have) {
-            const uint64_t off = static_cast<uint64_t>(have) * rowFloats;
-            const uint64_t bytes =
-                    static_cast<uint64_t>(pos0 - have) * rowFloats *
-                    sizeof(float);
-            ce = cudaMemcpyAsync(st.k + slotOff + off, hostKCache + off, bytes,
-                                 cudaMemcpyHostToDevice, g_stream);
-            if (ce == cudaSuccess) {
-                ce = cudaMemcpyAsync(st.v + slotOff + off, hostVCache + off,
-                                     bytes, cudaMemcpyHostToDevice, g_stream);
-            }
-            if (ce != cudaSuccess) {
-                errMsg = std::string("qwen4AttnFull: prior KV upload: ") +
-                         cudaGetErrorString(ce);
+        if (graphMode) {
+            // A replay's device mirror must already contain every prior row;
+            // the captured kernels have no host-upload node.  Rows beyond pos0
+            // (a rejected speculative draft) are simply ignored.
+            if (pos0 > have) {
+                errMsg = "qwen4AttnFull: graph replay needs current device KV";
                 return false;
+            }
+        } else {
+            if (pos0 < have) have = 0u;
+            if (pos0 > have) {
+                const uint64_t off = static_cast<uint64_t>(have) * rowFloats;
+                const uint64_t bytes =
+                        static_cast<uint64_t>(pos0 - have) * rowFloats *
+                        sizeof(float);
+                ce = cudaMemcpyAsync(st.k + slotOff + off, hostKCache + off,
+                                     bytes, cudaMemcpyHostToDevice, g_stream);
+                if (ce == cudaSuccess) {
+                    ce = cudaMemcpyAsync(st.v + slotOff + off, hostVCache + off,
+                                         bytes, cudaMemcpyHostToDevice,
+                                         g_stream);
+                }
+                if (ce != cudaSuccess) {
+                    errMsg = std::string("qwen4AttnFull: prior KV upload: ") +
+                             cudaGetErrorString(ce);
+                    return false;
+                }
             }
         }
         kQ35QNormRoPE<<<dim3(nTok, nHeads), 128, 128 * sizeof(float),
                         g_stream>>>(
                 st.qg, st.q, st.qNormDev, headDim, nDims, nHeads, nTok, pos0,
-                nullptr, st.cosDev, st.sinDev);
+                posDev, st.cosDev, st.sinDev);
         ce = cudaGetLastError();
         if (ce != cudaSuccess) {
             errMsg = std::string("qwen4AttnFull: Q norm/RoPE launch: ") +
@@ -437,7 +450,7 @@ namespace tinycoder::gpu {
         kQ35KNormRoPECache<<<dim3(nTok, nKVHeads), 128, 128 * sizeof(float),
                              g_stream>>>(
                 st.kProj, st.vProj, st.kNormDev, st.k + slotOff, st.v + slotOff,
-                headDim, nDims, nKVHeads, nTok, pos0, nullptr, st.cosDev,
+                headDim, nDims, nKVHeads, nTok, pos0, posDev, st.cosDev,
                 st.sinDev);
         ce = cudaGetLastError();
         if (ce != cudaSuccess) {
@@ -445,19 +458,22 @@ namespace tinycoder::gpu {
                      cudaGetErrorString(ce);
             return false;
         }
-        const uint64_t newOff = static_cast<uint64_t>(pos0) * rowFloats;
-        const uint64_t newBytes =
-                static_cast<uint64_t>(nTok) * rowFloats * sizeof(float);
-        ce = cudaMemcpyAsync(hostKCache + newOff, st.k + slotOff + newOff,
-                             newBytes, cudaMemcpyDeviceToHost, g_stream);
-        if (ce == cudaSuccess) {
-            ce = cudaMemcpyAsync(hostVCache + newOff, st.v + slotOff + newOff,
+        if (!graphMode) {
+            const uint64_t newOff = static_cast<uint64_t>(pos0) * rowFloats;
+            const uint64_t newBytes =
+                    static_cast<uint64_t>(nTok) * rowFloats * sizeof(float);
+            ce = cudaMemcpyAsync(hostKCache + newOff, st.k + slotOff + newOff,
                                  newBytes, cudaMemcpyDeviceToHost, g_stream);
-        }
-        if (ce != cudaSuccess) {
-            errMsg = std::string("qwen4AttnFull: host KV download: ") +
-                     cudaGetErrorString(ce);
-            return false;
+            if (ce == cudaSuccess) {
+                ce = cudaMemcpyAsync(hostVCache + newOff,
+                                     st.v + slotOff + newOff, newBytes,
+                                     cudaMemcpyDeviceToHost, g_stream);
+            }
+            if (ce != cudaSuccess) {
+                errMsg = std::string("qwen4AttnFull: host KV download: ") +
+                         cudaGetErrorString(ce);
+                return false;
+            }
         }
         uint32_t tq = 2u;
         if (const char *e = std::getenv("TINYCODER_QWEN4_ATTN_TQ")) {
@@ -470,7 +486,7 @@ namespace tinycoder::gpu {
         kQ35PrefillAttnSharedKVGroupMQ<kQ4AttnHd>
                 <<<dim3(gridX, nKVHeads), dim3(32u, group * tq), 0, g_stream>>>(
                         st.q, st.k + slotOff, st.v + slotOff, st.qg, st.out,
-                        nTok, nHeads, nKVHeads, pos0, nullptr,
+                        nTok, nHeads, nKVHeads, pos0, posDev,
                         1.0f / std::sqrt(static_cast<float>(headDim)), tq);
         ce = cudaGetLastError();
         if (ce != cudaSuccess) {
@@ -478,7 +494,41 @@ namespace tinycoder::gpu {
                      cudaGetErrorString(ce);
             return false;
         }
-        st.kvValidRows[slot] = pos0 + nTok;
+        if (!graphMode) st.kvValidRows[slot] = pos0 + nTok;
+        return true;
+    }
+
+    bool qwen4AttnSyncHostKv(uint32_t slot, uint32_t pos0, uint32_t nTok,
+                             float *hostKCache, float *hostVCache,
+                             std::string &errMsg) {
+        Q4AttnState &st = q4AttnState();
+        if (st.k == nullptr || st.v == nullptr || st.maxSeq == 0u ||
+            st.nKV == 0u || st.hd == 0u || slot >= st.nSlots ||
+            hostKCache == nullptr || hostVCache == nullptr ||
+            pos0 > st.maxSeq || nTok > st.maxSeq - pos0) {
+            errMsg = "qwen4AttnSyncHostKv: device cache not ready";
+            return false;
+        }
+        const uint32_t rowFloats = st.nKV * st.hd;
+        const uint64_t slotOff =
+                static_cast<uint64_t>(slot) * st.maxSeq * rowFloats;
+        const uint64_t newOff = static_cast<uint64_t>(pos0) * rowFloats;
+        const uint64_t newBytes =
+                static_cast<uint64_t>(nTok) * rowFloats * sizeof(float);
+        cudaError_t ce = cudaMemcpyAsync(hostKCache + newOff,
+                                         st.k + slotOff + newOff, newBytes,
+                                         cudaMemcpyDeviceToHost, g_stream);
+        if (ce == cudaSuccess) {
+            ce = cudaMemcpyAsync(hostVCache + newOff,
+                                 st.v + slotOff + newOff, newBytes,
+                                 cudaMemcpyDeviceToHost, g_stream);
+        }
+        if (ce != cudaSuccess) {
+            errMsg = std::string("qwen4AttnSyncHostKv: download: ") +
+                     cudaGetErrorString(ce);
+            return false;
+        }
+        if (slot < st.kvValidRows.size()) st.kvValidRows[slot] = pos0 + nTok;
         return true;
     }
 

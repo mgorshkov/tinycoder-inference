@@ -677,6 +677,11 @@ namespace tinycoder::gpu {
                     streamCacheKey(hostW, type, 0, totalRows, colsIn);
             auto it = streamCache_.find(key);
             if (it != streamCache_.end() && it->second.bytes >= fullBytes) {
+                const uint32_t totalSlices = totalRows / sliceRows;
+                const uint32_t words = (totalSlices + 63u) / 64u;
+                if (it->second.valid.size() < words) {
+                    it->second.valid.assign(words, 0ull);
+                }
                 it->second.lastUse = ++streamClock_;
                 return &it->second;
             }
@@ -1556,7 +1561,8 @@ namespace tinycoder::gpu {
         freeFrontPin(q4PinInj_, q4PinInjCap_);
         freeFrontPin(q4PinBlock_, q4PinBlockCap_);
         freeFrontPin(q4PinNorm_, q4PinNormCap_);
-        q4FrontTok_ = q4FrontHc_ = q4FrontH_ = q4FrontHcLR_ = 0;
+        q4FrontTok_ = q4FrontCapTok_ = q4FrontHc_ = q4FrontH_ = q4FrontHcLR_ = 0;
+        ++q4FrontEpoch_;
         if (q4GdnDev_) cudaFree(q4GdnDev_);
         if (q4GdnPinIn_) cudaFreeHost(q4GdnPinIn_);
         if (q4GdnPinOut_) cudaFreeHost(q4GdnPinOut_);
@@ -1567,14 +1573,23 @@ namespace tinycoder::gpu {
         q4GdnPinInCap_ = 0;
         q4GdnPinOutCap_ = 0;
         if (q4QkvDev_) cudaFree(q4QkvDev_);
+        if (q4GdnBetaAlphaDev_) cudaFree(q4GdnBetaAlphaDev_);
+        if (q4GdnBetaDev_) cudaFree(q4GdnBetaDev_);
+        if (q4GdnDecayDev_) cudaFree(q4GdnDecayDev_);
         if (q4GdnFrontDev_) cudaFree(q4GdnFrontDev_);
         if (q4GdnFrontPinIn_) cudaFreeHost(q4GdnFrontPinIn_);
         if (q4GdnFrontPinOut_) cudaFreeHost(q4GdnFrontPinOut_);
         q4QkvDev_ = nullptr;
+        q4GdnBetaAlphaDev_ = nullptr;
+        q4GdnBetaDev_ = nullptr;
+        q4GdnDecayDev_ = nullptr;
         q4GdnFrontDev_ = nullptr;
         q4GdnFrontPinIn_ = nullptr;
         q4GdnFrontPinOut_ = nullptr;
         q4QkvDevCap_ = 0;
+        q4GdnBetaAlphaCap_ = 0;
+        q4GdnBetaCap_ = 0;
+        q4GdnDecayCap_ = 0;
         q4GdnFrontCap_ = 0;
         q4GdnFrontPinInCap_ = 0;
         q4GdnFrontPinOutCap_ = 0;
@@ -1582,6 +1597,18 @@ namespace tinycoder::gpu {
             if (kv.second) cudaFree(kv.second);
         }
         q4ConvW_.clear();
+        for (auto &kv: q4GdnNormW_) {
+            if (kv.second) cudaFree(kv.second);
+        }
+        q4GdnNormW_.clear();
+        for (auto &kv: q4GdnDtBiasW_) {
+            if (kv.second) cudaFree(kv.second);
+        }
+        q4GdnDtBiasW_.clear();
+        for (auto &kv: q4GdnSsmAW_) {
+            if (kv.second) cudaFree(kv.second);
+        }
+        q4GdnSsmAW_.clear();
         if (q4ShexpDev_) cudaFree(q4ShexpDev_);
         if (q4ShexpSgDev_) cudaFree(q4ShexpSgDev_);
         if (q4ShexpPin_) cudaFreeHost(q4ShexpPin_);

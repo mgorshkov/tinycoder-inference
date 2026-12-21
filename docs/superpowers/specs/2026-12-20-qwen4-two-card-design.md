@@ -125,8 +125,8 @@ owns the front anyway.
   device-pointer variant of the two calls is a follow-up only if profiling says
   otherwise. NVLink first carries real traffic in Stage 2 (the front's
   collectives). Any Stage 1 row says `expert split, link idle`.
-- **Kill switch.** `TINYCODER_GPUS=1` (default) keeps today's single-card path
-  bit-for-bit; `TINYCODER_GPUS=2` opts in.
+- **Kill switch.** `TINYCODER_GPUS=1` keeps today's single-card path bit-for-bit;
+  `0` (the default, also unset) uses every detected card; `2` selects two.
 
 ### Stage 2 - tensor-parallel dense front
 

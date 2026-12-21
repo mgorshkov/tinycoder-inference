@@ -44,7 +44,8 @@ set(TINYCODER_TEST_SOURCES
     SharedTestEnv.cpp
 )
 if(ENABLE_CUDA)
-    list(APPEND TINYCODER_TEST_SOURCES Deepseek2GpuTest.cpp Gemma4GpuTest.cpp)
+    list(APPEND TINYCODER_TEST_SOURCES Deepseek2GpuTest.cpp Gemma4GpuTest.cpp
+        Qwen4TokenFrontApiTest.cpp)
 endif()
 
 add_executable(tinycoder_test ${TINYCODER_TEST_SOURCES})
