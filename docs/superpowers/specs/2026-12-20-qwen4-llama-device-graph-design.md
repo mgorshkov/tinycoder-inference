@@ -779,6 +779,13 @@ before), expert-gemm 3456.8 ms (vs 3480.3; 28807 us/call), tg 32.72
 (unchanged).  Kept.  The down is still ~96% of expert-gemm, so the next lever
 is its K=512/strided layout (2 blocks/row) or a different Q4_K MoE tiling.
 
+## Lever 1 (round 103): Q4_K down tileY=64 regresses the row
+
+tileY=64 for the Q4_K MoE: expert-gemm 3440.4 ms (-0.5% vs 3456.8) but pp
+391.2 (vs 401.4, -2.5%) and tg 32.58 (vs 32.72) -- row regression.  Reverted
+(tileX=64 kept).  The MoE down's tileY is not the lever; next look at the K=512
+(2 Q4_K blocks/row) staging/loader or the down's buffer layout.
+
 ## Falsified attempts
 
 The int8 prefill GEMM does support Q8_0 weights (`Int8Gemm.hpp`: Q4_K / Q5_K
