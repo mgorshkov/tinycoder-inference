@@ -316,6 +316,34 @@ token ops, plus the two-card MoE host-combine removal.  The goal stays active.
   failure in the arm-2 batch, passing on reruns and under
   CUDA_LAUNCH_BLOCKING) is still open pending the layer split.
 
+## Layer-split implementation plan (round 31)
+
+- **Front model selection**: `qwen4GpuModel()` is a process singleton (card 0).
+  The peer worker owns a separate GPUModel on card 1.  Make the accessor
+  thread-local: the main thread keeps the singleton, the peer worker sets its
+  thread's current model to its own GPUModel (an exported setter called from
+  `Qwen4Peer::workerLoop`).  The thread-local helper caches (`qwen4Attn`,
+  `Qwen4GdnState`, router, shexp) then follow the card/thread.
+- **Layer ranges**: split the active 40 layers at 22 (card 0: 0-21, card 1:
+  22-39).  The batch prefill and token decode gain a layer start/end so the
+  peer thread can run its range on its GPUModel.  The residual/hc streams cross
+  once at 21->22 and once after layer 39 (head back on card 0) with
+  `cudaMemcpyPeerAsync`.
+- **Weights**: retire `splitExperts`; each layer's full expert set stays on its
+  card's GPUModel cache (card caches ~15 GB each), so the per-layer expert
+  split, the peer partial sums and the host combine (`buildCard`, `accLo`,
+  `accHi`) go away.  The grouped int8 MoE and exact tail run wholly on one card
+  per layer.
+- **State**: the host KV cache stays the decode source of truth, with the
+  per-card device mirror per thread; the GDN state/conv and PLE device front
+  are per card/thread; the PLE host table stays shared.
+- **Token decode**: same layer ranges per token; the per-token MoE runs its 8
+  experts on the layer's card (no peer partial sum); final head on card 0.
+- **Gates**: single-card/2-card text gates, parity (the batch check's reference
+  becomes layer-split vs single-card), then the row.  The intermittent
+  two-card parity illegal access is expected to go away with the expert-split
+  path it lives in.
+
 ## Falsified attempts
 
 The int8 prefill GEMM does support Q8_0 weights (`Int8Gemm.hpp`: Q4_K / Q5_K
