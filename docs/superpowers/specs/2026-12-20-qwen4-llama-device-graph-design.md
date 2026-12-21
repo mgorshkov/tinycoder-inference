@@ -440,6 +440,19 @@ than the per-expert fallback); the layer split's remaining handicap against
 the expert split is then the 2x expert time (sequential layers vs the split's
 parallel halves), offset by the gone host combine.
 
+## Round 39: grouped branch for the layer split's full experts
+
+The layer split now routes the layer's whole expert set through the grouped
+branch with `epHalf = E` (the high half is empty, so the peer post is skipped
+by `hasHi`).  Expert-gemm 1638.5 -> 406.2 ms and 14,475 -> 120 calls.
+
+A/B (rep 1): **pp512 398.9 vs 390.9 default (+2%)**; tg128 12.84 vs 32.63.
+The token decode still runs the expert split (the peer caches half-experts for
+all 40 layers) while the batch left the peer's cache holding the 22-39 full
+experts; the 22 GB card-1 cache thrashes.  The token decode needs the same
+layer ranges (0-21 card 0, 22-39 peer, full experts per layer) to recover the
+decode.  The default row stays 390.9 / 32.63.
+
 ## Falsified attempts
 
 The int8 prefill GEMM does support Q8_0 weights (`Int8Gemm.hpp`: Q4_K / Q5_K

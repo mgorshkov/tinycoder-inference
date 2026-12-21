@@ -935,7 +935,9 @@ auto runLayer = [&](uint32_t layer) -> bool {
         // owns [E/2, E); the two device accumulators are summed on the
         // host, so the shared expert and the combine below take the
         // host-accumulator path.  The single-card path is unchanged.
-        const uint32_t epHalf = E / 2u;
+        // Layer split: the layer's whole expert set runs on the layer's own
+        // card through the grouped branch, so the high half is empty.
+        const uint32_t epHalf = layerSplit ? E : (E / 2u);
         // The batched expert path reads expert weights from the same
         // resident device cache as the token path, so splitting a batch
         // across both cards now uses both caches and both sets of GEMMs
@@ -949,7 +951,7 @@ auto runLayer = [&](uint32_t layer) -> bool {
             return v < 0 ? 0u : static_cast<uint32_t>(v);
         }();
         const bool splitExperts =
-                qwen4PeerEnabled() && N <= batchSplitMax && !layerSplit &&
+                qwen4PeerEnabled() && N <= batchSplitMax &&
                 (E % 2u) == 0u && epHalf > 0u &&
                 w.ffnGateExps.rows == E * FF &&
                 w.ffnUpExps.rows == E * FF &&
