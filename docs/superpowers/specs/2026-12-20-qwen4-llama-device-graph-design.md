@@ -282,6 +282,17 @@ combine), stage 6 layer split and stage 7 CUDA-graph decode remain; the
 decode's next local targets are the hcMix device path and the two-card MoE, not
 the host attention (0.13 ms/token).
 
+## Status at round 29
+
+The row is 392.5 / 32.58 against llama.cpp's 2319.1 / 90.47.  The tree carries
+the verified local stages (device attention/router/shared expert, qwen35 GDN
+scan + state-resident, token-decode device hcMix and GDN, parallel PLE gather,
+PLE Q8_0 key/value copies); the gates, parity, warning-clean build and CPU suite
+pass on the last compute commit (`0aefbfd`).  The remaining work is the layer
+split, the CUDA-graph decode and the two-card MoE host combine; the local
+stages cannot close the gap in the remaining rounds.  The design document stays
+until that implementation lands (per the deferred cleanup instruction).
+
 ## Remaining-gap assessment (round 27)
 
 The row is 392.5 / 32.58 against llama.cpp's 2319.1 / 90.47.  The measured
