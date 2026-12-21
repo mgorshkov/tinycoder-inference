@@ -231,11 +231,11 @@ namespace tinycoder {
             // pleHist past rows + the current one (the conv window is
             // [t - (K-1)*dil, t], which is pleHist+1 samples for a kernel of
             // K and a dilation of dil).
-            qwen4PleConvHist_.assign(static_cast<size_t>(pleHist + 1) * hcDim, 0.0f);
+            qwen4PleConvHist_.assign((static_cast<size_t>(pleHist) + 1) * hcDim, 0.0f);
         }
         if (qwen4PleConvHist_.size() !=
-            static_cast<size_t>(pleHist + 1) * hcDim) {
-            qwen4PleConvHist_.assign(static_cast<size_t>(pleHist + 1) * hcDim, 0.0f);
+            (static_cast<size_t>(pleHist) + 1) * hcDim) {
+            qwen4PleConvHist_.assign((static_cast<size_t>(pleHist) + 1) * hcDim, 0.0f);
         }
 
         const bool qw4Trace = std::getenv("TINYCODER_QWEN4_TRACE") != nullptr;
@@ -333,26 +333,33 @@ namespace tinycoder {
         // Read only by the device GEMV helpers, which exist under USE_CUDA.
         [[maybe_unused]] const bool gpuFallback = fbEnv != nullptr && fbEnv[0] != '0';
         double gpuMsTotal = 0.0;
-        double gpuMsStream = 0.0;
+        // Device-only counters: updated by the USE_CUDA blocks, so unused in a
+        // CPU-only build.
+        [[maybe_unused]] double gpuMsStream = 0.0;
         double gpuMsGathered = 0.0;
-        uint64_t gpuCalls = 0;
-        uint64_t gpuStreamCalls = 0;
-        uint64_t gpuGatheredCalls = 0;
+        [[maybe_unused]] uint64_t gpuCalls = 0;
+        [[maybe_unused]] uint64_t gpuStreamCalls = 0;
+        [[maybe_unused]] uint64_t gpuGatheredCalls = 0;
         double gpuMsMoeDecode = 0.0;
-        uint64_t gpuMoeDecodeCalls = 0;
+        [[maybe_unused]] uint64_t gpuMoeDecodeCalls = 0;
         // Layer-major prefill breakdown (TINYCODER_QWEN4_GPU_PROF=1): the
         // per-token front, the router+CSR, the grouped expert GEMMs, the shared
         // expert, and the final combine.
-        double bgMsFront = 0.0, bgMsRoute = 0.0, bgMsGemm = 0.0, bgMsShexp = 0.0,
-               bgMsCombine = 0.0;
+        [[maybe_unused]] double bgMsFront = 0.0;
+        [[maybe_unused]] double bgMsRoute = 0.0;
+        [[maybe_unused]] double bgMsGemm = 0.0;
+        [[maybe_unused]] double bgMsShexp = 0.0;
+        [[maybe_unused]] double bgMsCombine = 0.0;
         // Front sub-parts: PLE block, the gated-delta-net recurrence, and the
         // full-attention score loop -- the O(headV^2) and O(seqLen) CPU work.
         double fPleMs = 0.0, fGdnRecMs = 0.0, fAttnLoopMs = 0.0;
         double dHcMixWallMs = 0.0, dHcMixGpuMs = 0.0;
         double dMoeWallMs = 0.0, dMoeGpuMs = 0.0;
         double dHeadWallMs = 0.0, dHeadGpuMs = 0.0;
-        uint64_t bgGemmCalls = 0;
+        [[maybe_unused]] uint64_t bgGemmCalls = 0;
+#ifdef USE_CUDA
         bool gpuFailed = false;
+#endif
 
         auto hcMix = [&](const float *x, const tinycoder::Array<float> &normW,
                          const QuantizedMatrix &down, const QuantizedMatrix &up,
@@ -727,7 +734,9 @@ namespace tinycoder {
                 }
                 ms.push_back({&lw.ffnGateShexp, moeShexpGate.data()});
                 ms.push_back({&lw.ffnUpShexp, moeShexpUp.data()});
-                bool allOk = true;
+                // Default to the CPU fallback: the CUDA block below flips this
+                // to true only when the batched device GEMV succeeded.
+                bool allOk = false;
 #ifdef USE_CUDA
                 if (!useGpu) allOk = false;
                 if (useGpu) {
@@ -811,8 +820,8 @@ namespace tinycoder {
                     1.0 / std::max(wsum, 6.103515625e-05));
 
             std::fill(moeAcc.begin(), moeAcc.end(), 0.0f);
-            bool expertsFused = false;
 #ifdef USE_CUDA
+            bool expertsFused = false;
             if (useGpu && !lw.ffnGateExps.empty() &&
                 !lw.ffnUpExps.empty() && !lw.ffnDownExpsMoe.empty()) {
                 for (uint32_t r = 0; r < K; ++r) {
@@ -848,12 +857,13 @@ namespace tinycoder {
                     }
                 }
             }
-#endif
             if (!expertsFused) {
-                // Declared outside USE_CUDA: the CPU path reads it below to pick
-                // the per-expert fallback, where it is always false.
-                bool gathered = false;
+#else
+            // CPU-only build: no device decode, always the per-expert fallback.
+            {
+#endif
 #ifdef USE_CUDA
+                bool gathered = false;
                 if (useGpu && lw.ffnGateExps.type == lw.ffnUpExps.type) {
                     const uint32_t gbs = ggmlBlockSize(lw.ffnGateExps.type);
                     const uint64_t gbpr =
@@ -905,9 +915,7 @@ namespace tinycoder {
                                      gerr.c_str());
                     }
                 }
-#endif
                 bool downGathered = false;
-#ifdef USE_CUDA
                 if (gathered) {
                     const uint32_t dbs = ggmlBlockSize(lw.ffnDownExpsMoe.type);
                     const uint64_t dbpr =
@@ -953,6 +961,7 @@ namespace tinycoder {
                 for (uint32_t r = 0; r < K; ++r) {
                     const uint32_t e = moeScored[r].second;
                     const float rw = moeScored[r].first * invW;
+#ifdef USE_CUDA
                     if (downGathered) {
                         const float *d =
                                 moeDownAll.data() + static_cast<size_t>(r) * H;
@@ -966,7 +975,9 @@ namespace tinycoder {
                         std::memcpy(moeUp.data(),
                                     moeUpAll.data() + static_cast<size_t>(r) * FF,
                                     FF * sizeof(float));
-                    } else {
+                    } else
+#endif
+                    {
                         mmRows(lw.ffnGateExps, x, e * FF, FF, moeGate.data());
                         mmRows(lw.ffnUpExps, x, e * FF, FF, moeUp.data());
                     }
@@ -1087,8 +1098,10 @@ namespace tinycoder {
                                 static_cast<size_t>(s) * H,
                         H);
             }
-            if (qw4Trace) std::fprintf(stderr, "[qw4] PLE gate ok\n");
-            if (qw4Trace) std::fprintf(stderr, "[qw4] PLE conv-norm ok n0=%f\n", pleNorm[0]);
+            if (qw4Trace) {
+                std::fprintf(stderr, "[qw4] PLE gate ok\n");
+                std::fprintf(stderr, "[qw4] PLE conv-norm ok n0=%f\n", pleNorm[0]);
+            }
             // shift the window left and append this token at the end
             std::memmove(qwen4PleConvHist_.data(),
                          qwen4PleConvHist_.data() + hcDim,
@@ -1526,7 +1539,9 @@ namespace tinycoder {
                 }
                 if (qw4Trace) std::fprintf(stderr, "[qw4] tok=%d pos=%zu emb ok\n", tok, pos);
 
+#ifdef USE_CUDA
                 if (gpuFailed) break;
+#endif
                 for (uint32_t layer = 0; layer + 1 < nLayer; ++layer) {
                     const LayerWeights &w = layers_[layer];
 
@@ -1550,9 +1565,13 @@ namespace tinycoder {
                 }
                 // Native MTP drafter: the nextn head consumes the flat hc-stream
                 // residual (before the head mixer).
-                if (mtpCaptureRequested_ && mtpHeadCandidate() && !gpuFailed &&
-                    lastFwdHidden_.size() >=
-                            (ti + 1) * static_cast<size_t>(hcDim)) {
+                bool captureHead = mtpCaptureRequested_ && mtpHeadCandidate() &&
+                                   lastFwdHidden_.size() >=
+                                           (ti + 1) * static_cast<size_t>(hcDim);
+#ifdef USE_CUDA
+                captureHead = captureHead && !gpuFailed;
+#endif
+                if (captureHead) {
                     std::memcpy(lastFwdHidden_.data() + ti * hcDim, res.data(),
                                 hcDim * sizeof(float));
                 }
@@ -1594,6 +1613,7 @@ namespace tinycoder {
                 qwen4Tokens_.push_back(tok);
             }
 
+#ifdef USE_CUDA
         if (gpuFailed) {
             std::cerr << "[qwen4] forward refused: a device GEMV failed and the "
                          "CPU fallback is disabled (TINYCODER_QWEN4_GPU_FALLBACK=1 "
@@ -1661,6 +1681,7 @@ namespace tinycoder {
                          "attn-loop %.1f ms (front %.1f ms)\n",
                          fPleMs, fGdnRecMs, fAttnLoopMs, bgMsFront);
         }
+#endif// USE_CUDA
         if (qw4DumpDir != nullptr && qw4DumpDir[0] != '\0') {
             auto writeFile = [&](const std::string &name, const std::vector<float> &v) {
                 const std::string path = std::string(qw4DumpDir) + "/" + name + ".bin";

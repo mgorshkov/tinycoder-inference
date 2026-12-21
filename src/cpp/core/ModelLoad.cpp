@@ -1124,7 +1124,7 @@ namespace tinycoder {
             QuantizedMatrix out;
             out.rows = qm.rows;
             out.cols = qm.cols;
-            out.type = GGML_TYPE_F32;
+            // out.type keeps the QuantizedMatrix default, GGML_TYPE_F32.
             out.data.assign(reinterpret_cast<const uint8_t *>(f32.data()),
                             reinterpret_cast<const uint8_t *>(f32.data()) + n * sizeof(float));
             std::cout << "[TinyCoder] " << name << ": converted BF16 -> F32 ("
@@ -2816,8 +2816,9 @@ namespace tinycoder {
         const bool haveHistory =
                 hybridHistory_.size() >= newPos &&
                 hybridHistory_.size() >= recSnapPos_;
-        if (recSnapValid_ && recSnapPos_ <= newPos && recSnapPos_ <= curPos &&
-            haveHistory) {
+        // recSnapPos_ <= curPos follows from recSnapPos_ <= newPos and
+        // newPos <= curPos (guarded at the top of this function).
+        if (recSnapValid_ && recSnapPos_ <= newPos && haveHistory) {
             const size_t snapPos = recSnapPos_;
             std::vector<int32_t> replay(hybridHistory_.begin() +
                                                 static_cast<std::ptrdiff_t>(snapPos),

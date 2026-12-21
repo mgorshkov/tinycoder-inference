@@ -355,33 +355,22 @@ namespace tinycoder {
     uint32_t SafetensorsReader::dtypeSize(DType dt) {
         switch (dt) {
             case DType::F64:
-                return 8;
-            case DType::F32:
-                return 4;
-            case DType::F16:
-                return 2;
-            case DType::BF16:
-                return 2;
             case DType::I64:
-                return 8;
-            case DType::I32:
-                return 4;
-            case DType::I16:
-                return 2;
-            case DType::I8:
-                return 1;
-            case DType::U8:
-                return 1;
-            case DType::BOOL:
-                return 1;
-            case DType::U16:
-                return 2;
-            case DType::U32:
-                return 4;
             case DType::U64:
                 return 8;
+            case DType::F32:
+            case DType::I32:
+            case DType::U32:
+                return 4;
+            case DType::F16:
+            case DType::BF16:
+            case DType::I16:
+            case DType::U16:
+                return 2;
+            case DType::I8:
+            case DType::U8:
+            case DType::BOOL:
             case DType::F8_E4M3:
-                return 1;
             case DType::F8_E5M2:
                 return 1;
             default:

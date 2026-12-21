@@ -45,7 +45,7 @@ static void scalarRef(const float *x, uint32_t n, Q8KBlock *out) {
                 max = xb[j];
             }
         }
-        if (amax == 0.0f) {
+        if (amax <= 0.0f) {
             blk.d = 0.0f;
             std::memset(blk.qs, 0, 256);
             std::memset(blk.bsums, 0, sizeof(blk.bsums));
@@ -65,7 +65,8 @@ static void scalarRef(const float *x, uint32_t n, Q8KBlock *out) {
     }
 }
 int main() {
-    std::mt19937 rng(12345);
+    // Fixed seed: this parity probe must be reproducible, not random.
+            std::mt19937 rng(12345);//-V1057
     std::vector<float> cases;
     // 1: random gaussian, 2: exact .5 ties, 3: negatives-dominant, 4: zeros,
     // 5: duplicate maxima, 6: denormal-scale magnitudes

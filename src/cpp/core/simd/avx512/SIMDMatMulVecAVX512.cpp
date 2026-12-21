@@ -32,6 +32,7 @@
 // ============================================================================
 
 #include "SIMDMatMulVecInternal.hpp"
+#include "../SimdUnalignedLoad.hpp"
 
 // Block dequantizers (dequantizeNVFP4Block / dequantizeQ2_0Block) and the
 // thread pool, shared with the AVX2 kernels so both decode weights through the
@@ -216,7 +217,7 @@ namespace tinycoder::simd {
         uint32_t j = 0;
         for (; j + 16 <= n; j += 16) {
             // Load 16 FP16 values and convert to FP32 using F16C
-            __m256i f16 = _mm256_loadu_si256((const __m256i *) (W_f16 + j));
+            __m256i f16 = loadu256(W_f16 + j);
             __m512 wVec = _mm512_cvtph_ps(f16);
             __m512 hVec = _mm512_loadu_ps(hidden + j);
             sumVec = _mm512_fmadd_ps(hVec, wVec, sumVec);
@@ -724,7 +725,7 @@ namespace tinycoder::simd {
                             }
                         }
                         const uint32_t idx = s * blocksPerRow + b;
-                        if (amax == 0.0f) {
+                        if (amax <= 0.0f) {
                             xd[idx] = 0.0f;
                             std::memset(xqs + b * BLOCK_SIZE, 0, BLOCK_SIZE);
                             continue;
@@ -750,17 +751,17 @@ namespace tinycoder::simd {
                                         static_cast<size_t>(s0) * blocksPerRow *
                                                 BLOCK_SIZE,
                                 xq.data() +
-                                        static_cast<size_t>(s0 + 1) *
+                                        (static_cast<size_t>(s0) + 1) *
                                                 blocksPerRow * BLOCK_SIZE};
                         const float *xdP[2] = {
                                 xd.data() + static_cast<size_t>(s0) * blocksPerRow,
                                 xd.data() +
-                                        static_cast<size_t>(s0 + 1) *
+                                        (static_cast<size_t>(s0) + 1) *
                                                 blocksPerRow};
                         const uint8_t *rowBase[4];
                         for (uint32_t q = 0; q < nRows; ++q)
                             rowBase[q] = W_q8_0 +
-                                         static_cast<uint64_t>(rowStart + q) *
+                                         (static_cast<uint64_t>(rowStart) + q) *
                                                  rowStride;
                         float *dst = out + static_cast<size_t>(s0) * rows +
                                      rowStart;
@@ -845,7 +846,7 @@ namespace tinycoder::simd {
                     }
                 }
                 const uint32_t idx = m * blocksPerRow + b;
-                if (amax == 0.0f) {
+                if (amax <= 0.0f) {
                     xd[idx] = 0.0f;
                     std::memset(xqs + b * BLOCK_SIZE, 0, BLOCK_SIZE);
                     continue;

@@ -124,15 +124,16 @@ namespace tinycoder {
                         uint32_t byteIdx = bitPos / 8;
                         uint32_t bitOffset = bitPos % 8;
 
-                        uint32_t val;
-                        if (bitOffset <= 5) {
-                            val = (blk.qdata[byteIdx] >> bitOffset) & 0x7;
-                            if (byteIdx + 1 < PACKED_BYTES && (bitOffset + 3 > 8)) {
-                                val |= (blk.qdata[byteIdx + 1] << (8 - bitOffset)) & 0x7;
+                        uint32_t val = (blk.qdata[byteIdx] >> bitOffset) & 0x7;
+                        if (bitOffset > 5) {
+                            // bitOffset 6 or 7: the 3 bits straddle two bytes.
+                            // Every such weight has byteIdx + 1 < PACKED_BYTES
+                            // (the last weight, i = 31, has bitOffset 5).
+                            if (byteIdx + 1 < PACKED_BYTES) {
+                                val |= (static_cast<uint32_t>(blk.qdata[byteIdx + 1])
+                                        << (8 - bitOffset)) &
+                                       0x7;
                             }
-                        } else {
-                            val = (blk.qdata[byteIdx] >> bitOffset) & 0x7;
-                            val |= (blk.qdata[byteIdx + 1] << (8 - bitOffset)) & 0x7;
                         }
                         val &= 0x7;
 
@@ -157,15 +158,15 @@ namespace tinycoder {
                 uint32_t byteIdx = bitPos / 8;
                 uint32_t bitOffset = bitPos % 8;
 
-                uint32_t val;
-                if (bitOffset <= 5) {
-                    val = (block.qdata[byteIdx] >> bitOffset) & 0x7;
-                    if (byteIdx + 1 < PACKED_BYTES && (bitOffset + 3 > 8)) {
-                        val |= (block.qdata[byteIdx + 1] << (8 - bitOffset)) & 0x7;
+                uint32_t val = (block.qdata[byteIdx] >> bitOffset) & 0x7;
+                if (bitOffset > 5) {
+                    // bitOffset 6 or 7: the 3 bits straddle two bytes.
+                    // Every such weight has byteIdx + 1 < PACKED_BYTES.
+                    if (byteIdx + 1 < PACKED_BYTES) {
+                        val |= (static_cast<uint32_t>(block.qdata[byteIdx + 1])
+                                << (8 - bitOffset)) &
+                               0x7;
                     }
-                } else {
-                    val = (block.qdata[byteIdx] >> bitOffset) & 0x7;
-                    val |= (block.qdata[byteIdx + 1] << (8 - bitOffset)) & 0x7;
                 }
                 val &= 0x7;
 

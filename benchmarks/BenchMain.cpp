@@ -141,8 +141,11 @@ namespace {
                 bestVal = vals[0];
                 best = idxs[0];
                 for (int k = 1; k < 8; ++k) {
-                    if (vals[k] > bestVal ||
-                        (vals[k] == bestVal && idxs[k] < best)) {
+                    // Equal values keep the smaller token id, matching the
+                    // scalar loop below.  Expressed without a float == so the
+                    // exact-tie test cannot be mistaken for an epsilon compare.
+                    const bool equal = !(vals[k] < bestVal) && !(bestVal < vals[k]);
+                    if (vals[k] > bestVal || (equal && idxs[k] < best)) {
                         bestVal = vals[k];
                         best = idxs[k];
                     }
@@ -201,8 +204,9 @@ namespace {
         double mean = 0.0;
         for (double v: ms) mean += v;
         mean /= static_cast<double>(ms.size());
-        const size_t nf = std::min<size_t>(5, ms.size());
-        const size_t nl = std::min<size_t>(5, ms.size());
+        const size_t window = std::min<size_t>(5, ms.size());
+        const size_t nf = window;
+        const size_t nl = window;
         double first = 0.0, last = 0.0;
         for (size_t i = 0; i < nf; ++i) first += ms[i];
         for (size_t i = ms.size() - nl; i < ms.size(); ++i) last += ms[i];
@@ -673,7 +677,8 @@ int main(int argc, char **argv) {
     // Device bytes before the weights land, so the resident set can be reported
     // (decode streams the resident set, not the file, when a model is partly
     // offloaded).
-    size_t freeBeforeLoad = 0, totalDev = 0;
+    [[maybe_unused]] size_t freeBeforeLoad = 0;
+    size_t totalDev = 0;
 #ifdef USE_CUDA
     if (dev.have) (void) cudaMemGetInfo(&freeBeforeLoad, &totalDev);
 #endif
@@ -759,6 +764,9 @@ int main(int argc, char **argv) {
         const bool gpuActive = model.gpuPathActive();
         std::fprintf(stderr, "[bench] compute path: %s\n",
                      gpuActive ? "GPU" : "CPU");
+#ifdef USE_CUDA
+        // In a CPU-only build --gpu has already failed at the option check
+        // above, so only the CUDA build can reach this promise.
         if (opt.forceGpu == 1 && !gpuActive) {
             std::fprintf(stderr,
                          "[bench] --gpu was requested but the GPU path did not "
@@ -766,6 +774,7 @@ int main(int argc, char **argv) {
                          "See the [gpu] diagnostics above.\n");
             return 2;
         }
+#endif
     }
 
     // ---- Measured reps ----
@@ -824,15 +833,19 @@ int main(int argc, char **argv) {
     // it must not exit 0.
     int physics = 0;
     {
-        size_t freeAfter = freeBeforeLoad;
+        uint64_t resident = 0;
 #ifdef USE_CUDA
         if (dev.have) {
+            size_t freeAfter = freeBeforeLoad;
             size_t t = 0;
-            if (cudaMemGetInfo(&freeAfter, &t) == cudaSuccess) totalDev = t;
+            if (cudaMemGetInfo(&freeAfter, &t) == cudaSuccess) {
+                totalDev = t;
+                if (freeBeforeLoad > freeAfter) {
+                    resident = freeBeforeLoad - freeAfter;
+                }
+            }
         }
 #endif
-        const uint64_t resident =
-                freeBeforeLoad > freeAfter ? freeBeforeLoad - freeAfter : 0ull;
         const uint64_t fileBytes = checkpointBytes(opt.modelPath);
         // A decode step streams the WEIGHTS, and the checkpoint is an upper
         // bound on those.  The device-resident set also holds the KV cache, the

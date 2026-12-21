@@ -26,6 +26,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <random>
 #include <string>
@@ -432,7 +433,11 @@ namespace tinycoder {
             samplingTopPairs_.clear();
             samplingTopPairs_.reserve(vocabSize);
             for (uint32_t k = 0; k < vocabSize; ++k) {
-                if (dst[k] != 0.0f) {
+                // Exact nonzero test on the magnitude bits (same set as
+                // dst[k] != 0.0f, without a float equality comparison).
+                uint32_t bits;
+                std::memcpy(&bits, &dst[k], sizeof(bits));
+                if ((bits & 0x7fffffffu) != 0u) {
                     samplingTopPairs_.emplace_back(dst[k], k);
                 }
             }

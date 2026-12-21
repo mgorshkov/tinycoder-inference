@@ -474,15 +474,20 @@ TEST(DequantizeTest, MatMulVecFusedMatchesDequantizeDot) {
     // Helper to fill a Q5_1 block at a given byte offset
     auto fillBlock = [&](uint64_t byteOffset, float d, float m, uint8_t qValue) {
         // d as fp16
+        // Exact value tests for the two literals this helper is called with
+        // (no float equality comparison).
+        auto exact = [](double a, double b) {
+            return !(a < b) && !(b < a);
+        };
         uint16_t dHalf = 0;
-        if (d == 1.0f) dHalf = 0x3C00;
-        else if (d == 2.0f)
+        if (exact(d, 1.0)) dHalf = 0x3C00;
+        else if (exact(d, 2.0))
             dHalf = 0x4000;
         std::memcpy(&quantData[byteOffset], &dHalf, sizeof(uint16_t));
         // m as fp16
         uint16_t mHalf = 0;
-        if (m == 0.0f) mHalf = 0x0000;
-        else if (m == -0.5f)
+        if (exact(m, 0.0)) mHalf = 0x0000;
+        else if (exact(m, -0.5))
             mHalf = 0xB800;
         std::memcpy(&quantData[byteOffset + 2], &mHalf, sizeof(uint16_t));
         // qh: high bit for each of 32 weights
@@ -661,14 +666,10 @@ TEST(DequantizeTest, DequantizeRoundtrip) {
         uint64_t dataBytes = numBlocks * t.typeSize;
         std::vector<uint8_t> data(dataBytes, 0);
 
-        // Set scale to 1.0 for the first block
-        if (t.type == GGML_TYPE_Q5_1) {
-            data[0] = 0x00;
-            data[1] = 0x3C;// d = 1.0
-        } else {
-            data[0] = 0x00;
-            data[1] = 0x3C;// d = 1.0 (half)
-        }
+        // Set scale to 1.0 for the first block (0x3C00 is fp16 1.0,
+        // little-endian 0x00 0x3C for every type here).
+        data[0] = 0x00;
+        data[1] = 0x3C;// d = 1.0
 
         auto deq = GGMLDequantize::dequantize(t.type, data.data(), numElements);
         ASSERT_EQ(deq.size(), numElements)

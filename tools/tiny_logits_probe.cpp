@@ -212,7 +212,7 @@ int main(int argc, char **argv) {
         // prompt (no chat template), so an arbitrary prompt -- including an
         // oracle-verified one -- can be run through the real generate() path.
         std::string chatPrompt =
-                promptLabel.empty() || promptLabel == "default-wrapped-Q1"
+                promptLabel == "default-wrapped-Q1"
                         ? model.formatChat(
                                   {{"system",
                                     "You are TinyCoder, an AI coding assistant. Be concise."},

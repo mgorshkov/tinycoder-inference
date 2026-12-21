@@ -153,9 +153,9 @@ namespace tinycoder {
         /// @brief Token embeddings stored quantized. Dequantized on-the-fly.
         struct QuantizedEmbedding {
             std::vector<uint8_t> data;// Raw quantized data
-            uint32_t vocabSize;
-            uint32_t hiddenSize;
-            uint32_t type;// GGML_TYPE_* enum
+            uint32_t vocabSize = 0;
+            uint32_t hiddenSize = 0;
+            uint32_t type = 0;// GGML_TYPE_* enum
 
             // ---- Prism latent embedding (Ternary-Bonsai-2-27B PQ2_0) ----
             // When true, `data` holds a PQ2_0 table whose rows are stored

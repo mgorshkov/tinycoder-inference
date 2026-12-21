@@ -103,21 +103,23 @@ namespace tinycoder {
     uint32_t ggmlTypeSize(uint32_t type) {
         switch (type) {
             case GGML_TYPE_F32:
-                return 4;
-            case GGML_TYPE_F16:
-                return 2;
-            case GGML_TYPE_I8:
-                return 1;
-            case GGML_TYPE_I16:
-                return 2;
             case GGML_TYPE_I32:
                 return 4;
+            case GGML_TYPE_F16:
+            case GGML_TYPE_I16:
             case GGML_TYPE_BF16:
                 return 2;// 2 bytes/element (no quantized block)
+            case GGML_TYPE_I8:
+            case GGML_TYPE_F8_E4M3:
+                return 1;// 1 element: OCP FP8 E4M3 (no block, not quantized)
             // Quantized types: bytes per block
             // Reference: the GGUF quant block layouts (block_q4_0, block_q4_1, etc.)
             case GGML_TYPE_Q4_0:
+            case GGML_TYPE_IQ4_NL:
                 return 18;// 32 weights: d(fp16,2) + qs(16) = 18 bytes
+            case GGML_TYPE_Q1_0:
+            case GGML_TYPE_Q2_0:
+                return 18;// 128/64 weights: d(fp16,2) + qs(16) = 18 bytes
             case GGML_TYPE_Q4_1:
                 return 20;// 32 weights: d(fp16,2) + m(fp16,2) + qs(16) = 20 bytes
             case GGML_TYPE_Q5_0:
@@ -125,13 +127,16 @@ namespace tinycoder {
             case GGML_TYPE_Q5_1:
                 return 24;// 32 weights: d(fp16,2) + m(fp16,2) + qh(4) + ql(16) = 24 bytes
             case GGML_TYPE_Q8_0:
-                return 34;// 32 weights: d(fp16,2) + qs(32) = 34 bytes
+            case GGML_TYPE_PQ2_0:
+                return 34;// 32/128 weights: d(fp16,2) + qs(32) = 34 bytes
             case GGML_TYPE_Q8_1:
-                return 36;// 32 weights: d(fp16,2) + s(fp16,2) + qs(32) = 36 bytes (block_q8_1)
+            case GGML_TYPE_NVFP4:
+                return 36;// Q8_1: 32 weights, d+s+qs; NVFP4: 64 weights, d[4]+qs(32)
             case GGML_TYPE_Q2_K:
                 return 84;// 256 weights in 84 bytes (block_q2_K)
             case GGML_TYPE_Q3_K:
-                return 110;// 256 weights in 110 bytes (block_q3_K: 2+64+32+12)
+            case GGML_TYPE_IQ3_S:
+                return 110;// 256 weights in 110 bytes
             case GGML_TYPE_Q4_K:
                 return 144;// 256 weights in 144 bytes (block_q4_K)
             case GGML_TYPE_Q5_K:
@@ -150,29 +155,15 @@ namespace tinycoder {
                 return 50;// 256 weights: d(fp16,2) + qs(32) + qh(8xuint16,16) = 50 bytes (block_iq1_s)
             case GGML_TYPE_IQ1_M:
                 return 56;// 256 weights: qs(32) + qh(16) + scales(8) = 56 bytes (block_iq1_m)
-            case GGML_TYPE_IQ4_NL:
-                return 18;// 32 weights: d(fp16,2) + qs(16) = 18 bytes (block_iq4_nl)
-            case GGML_TYPE_IQ3_S:
-                return 110;// 256 weights in 110 bytes (block_iq3_s)
             case GGML_TYPE_IQ2_S:
                 return 82;// 256 weights in 82 bytes (block_iq2_s)
             case GGML_TYPE_IQ4_XS:
                 return 136;// 256 weights: d(fp16,2) + scales_h(2) + scales_l(4) + qs(128) = 136 bytes (block_iq4_xs)
-            case GGML_TYPE_PQ2_0:
-                return 34;// 128 weights: d(fp16,2) + qs(32) = 34 bytes (block_pq2_0)
             case GGML_TYPE_PTQ1_0:
                 return 28;// 128 weights: qs(24) + qh(2) + d(fp16,2)
             // Inkling-2-Mini types (ggml-common.h layouts, verified there):
             case GGML_TYPE_MXFP4:
                 return 17;// 32 weights: e(E8M0,1) + qs(16) = 17 bytes (block_mxfp4)
-            case GGML_TYPE_NVFP4:
-                return 36;// 64 weights: d[4] (UE4M3 per 16) + qs(32) = 36 bytes (block_nvfp4)
-            case GGML_TYPE_Q1_0:
-                return 18;// 128 weights: d(fp16,2) + qs(16) = 18 bytes (block_q1_0)
-            case GGML_TYPE_Q2_0:
-                return 18;// 64 weights: d(fp16,2) + qs(16) = 18 bytes (block_q2_0)
-            case GGML_TYPE_F8_E4M3:
-                return 1;// 1 element: OCP FP8 E4M3 (no block, not quantized)
             default:
                 return 0;
         }
@@ -186,7 +177,9 @@ namespace tinycoder {
             case GGML_TYPE_Q5_1:
             case GGML_TYPE_Q8_0:
             case GGML_TYPE_Q8_1:
-                return 32;
+            case GGML_TYPE_IQ4_NL:
+            case GGML_TYPE_MXFP4:
+                return 32;// 32 weights per block
             case GGML_TYPE_Q2_K:
             case GGML_TYPE_Q3_K:
             case GGML_TYPE_Q4_K:
@@ -200,23 +193,15 @@ namespace tinycoder {
             case GGML_TYPE_IQ3_S:
             case GGML_TYPE_IQ2_S:
             case GGML_TYPE_IQ4_XS:
-                return 256;
-            case GGML_TYPE_IQ4_NL:
-                return 32;// 32 weights per block (block_iq4_nl)
             case GGML_TYPE_IQ3_XXS:
-                return 256;
+                return 256;// 256 weights per block
             case GGML_TYPE_PQ2_0:
-                return 128;// 128 weights per block (block_pq2_0, Prism-private)
             case GGML_TYPE_PTQ1_0:
-                return 128;// 128 weights per block (block_ptq1_0, Prism-private)
-            case GGML_TYPE_NVFP4:
-                return 64;// 64 weights per block (block_nvfp4)
-            case GGML_TYPE_Q2_0:
-                return 64;// 64 weights per block (block_q2_0)
             case GGML_TYPE_Q1_0:
-                return 128;// 128 weights per block (block_q1_0)
-            case GGML_TYPE_MXFP4:
-                return 32;// 32 weights per block (block_mxfp4)
+                return 128;// 128 weights per block
+            case GGML_TYPE_NVFP4:
+            case GGML_TYPE_Q2_0:
+                return 64;// 64 weights per block
             case GGML_TYPE_F8_E4M3:
                 return 1;// 1 element per "block" (unquantized)
             default:
@@ -367,25 +352,18 @@ namespace tinycoder {
     static uint32_t ggufValueTypeSize(uint32_t type) {
         switch (type) {
             case GGUF_TYPE_UINT8:
-                return 1;
             case GGUF_TYPE_INT8:
+            case GGUF_TYPE_BOOL:
                 return 1;
             case GGUF_TYPE_UINT16:
-                return 2;
             case GGUF_TYPE_INT16:
                 return 2;
             case GGUF_TYPE_UINT32:
-                return 4;
             case GGUF_TYPE_INT32:
-                return 4;
             case GGUF_TYPE_FLOAT32:
                 return 4;
-            case GGUF_TYPE_BOOL:
-                return 1;
             case GGUF_TYPE_UINT64:
-                return 8;
             case GGUF_TYPE_INT64:
-                return 8;
             case GGUF_TYPE_FLOAT64:
                 return 8;
             default:
@@ -781,31 +759,23 @@ namespace tinycoder {
                                                                  : (joined == "1" ? "true" : "false");
                                 break;
                             }
-                            case GGUF_TYPE_UINT64: {
-                                uint64_t val;
-                                file_.read(reinterpret_cast<char *>(&val), sizeof(uint64_t));
-                                metadata_[key] = std::to_string(val);
-                                for (uint64_t j = 1; j < arrayLen; ++j) {
-                                    file_.seekg(8, std::ios::cur);
-                                }
-                                break;
-                            }
+                            case GGUF_TYPE_UINT64:
                             case GGUF_TYPE_INT64: {
-                                int64_t val;
-                                file_.read(reinterpret_cast<char *>(&val), sizeof(int64_t));
-                                metadata_[key] = std::to_string(val);
-                                for (uint64_t j = 1; j < arrayLen; ++j) {
-                                    file_.seekg(8, std::ios::cur);
-                                }
+                                uint64_t bits;
+                                file_.read(reinterpret_cast<char *>(&bits), sizeof(uint64_t));
+                                metadata_[key] = arrayType == GGUF_TYPE_INT64
+                                                         ? std::to_string(static_cast<int64_t>(bits))
+                                                         : std::to_string(bits);
+                                file_.seekg(static_cast<std::streamoff>((arrayLen - 1) * 8),
+                                            std::ios::cur);
                                 break;
                             }
                             case GGUF_TYPE_FLOAT64: {
                                 double val;
                                 file_.read(reinterpret_cast<char *>(&val), sizeof(double));
                                 metadata_[key] = std::to_string(val);
-                                for (uint64_t j = 1; j < arrayLen; ++j) {
-                                    file_.seekg(8, std::ios::cur);
-                                }
+                                file_.seekg(static_cast<std::streamoff>((arrayLen - 1) * 8),
+                                            std::ios::cur);
                                 break;
                             }
                             case GGUF_TYPE_STRING: {
@@ -818,11 +788,10 @@ namespace tinycoder {
                                 break;
                             }
                             default: {
-                                // Unknown element type - skip all elements
-                                uint32_t elemSize = ggufValueTypeSize(arrayType);
-                                if (elemSize > 0) {
-                                    file_.seekg(elemSize * arrayLen, std::ios::cur);
-                                }
+                                // Every fixed-size element type has its own case
+                                // above, so only a nested GGUF_TYPE_ARRAY (or an
+                                // unknown type) can reach here: no element size to
+                                // skip by, so leave the stream where it is.
                                 break;
                             }
                         }
@@ -924,19 +893,31 @@ namespace tinycoder {
                     config_.nLayerKvFromStart =
                             shared < nLayers ? nLayers - shared : 0u;
                 } else if (key == prefix + ".attention.sliding_window_pattern") {
-                    // Stored as a comma-separated UINT32 array, the same shape
-                    // dimension_sections arrives in.  One entry per block; true
-                    // means the block uses sliding-window attention and reads a
-                    // different shared-KV source than a full-attention block.
+                    // Stored as a comma-separated per-block array ("1,0,..." for
+                    // a BOOL array, an integer list for a UINT32 array).  One
+                    // entry per block; true means the block uses sliding-window
+                    // attention and reads a different shared-KV source than a
+                    // full-attention block.  Both per-layer fields are filled
+                    // here: swaPattern (gemma4 / qwen3.5 attention) and
+                    // slidingWindowPattern (inkling2 / model-load layer
+                    // selection).  This key used to have a second, unreachable
+                    // branch lower in this chain, so inkling2 checkpoints
+                    // never received a pattern.
                     config_.swaPattern.clear();
+                    config_.slidingWindowPattern.clear();
                     const std::string &v = metadata_[key];
                     size_t p = 0;
                     while (p < v.size()) {
                         const size_t q = v.find(',', p);
                         const std::string tok =
                                 v.substr(p, q == std::string::npos ? q : q - p);
-                        if (!tok.empty())
-                            config_.swaPattern.push_back(std::stoi(tok) != 0);
+                        if (!tok.empty()) {
+                            const bool on = tok == "true" ||
+                                            (tok != "false" &&
+                                             std::stoi(tok) != 0);
+                            config_.swaPattern.push_back(on);
+                            config_.slidingWindowPattern.push_back(on ? 1u : 0u);
+                        }
                         if (q == std::string::npos) break;
                         p = q + 1;
                     }
@@ -1140,20 +1121,6 @@ namespace tinycoder {
                     config_.vocabSizeUnpadded = std::stoul(metadata_[key]);
                 } else if (key == prefix + ".attention.sliding_window") {
                     config_.slidingWindow = std::stoul(metadata_[key]);
-                } else if (key == prefix + ".attention.sliding_window_pattern") {
-                    config_.slidingWindowPattern.clear();
-                    const std::string &pat = metadata_[key];
-                    size_t start = 0;
-                    while (start < pat.size()) {
-                        size_t comma = pat.find(',', start);
-                        std::string tok = comma == std::string::npos
-                                                  ? pat.substr(start)
-                                                  : pat.substr(start, comma - start);
-                        config_.slidingWindowPattern.push_back(
-                                tok == "1" || tok == "true" ? 1 : 0);
-                        if (comma == std::string::npos) break;
-                        start = comma + 1;
-                    }
                 }
             };
 
@@ -1197,11 +1164,12 @@ namespace tinycoder {
                 config_.inklingExpandedLayout = false;
             }
             config_.numKvSlots = config_.numPhysicalLayers + extra;
-            config_.numLayers = config_.numPhysicalLayers;
-            if (config_.numAttentionHeads == 0 || config_.numKVHeads == 0) {
+            // Head-count check (not numLayers: that is assigned just below).
+            if (config_.numAttentionHeads == 0 || config_.numKVHeads == 0) {//-V1051
                 std::cerr << "[TinyCoder] inkling2: missing head counts" << std::endl;
                 return false;
             }
+            config_.numLayers = config_.numPhysicalLayers;
             if (config_.vocabSizeUnpadded == 0) {
                 config_.vocabSizeUnpadded = config_.vocabSize;
             }
@@ -1323,9 +1291,8 @@ namespace tinycoder {
         const ModelConfig savedConfig = config_;
         const PrismMetadata savedPrism = prism_;
 
-        bool ok = readHeader() && readMetadata();
         const size_t firstTensor = tensorInfos_.size();
-        if (ok) ok = readTensorInfos();
+        const bool ok = readHeader() && readMetadata() && readTensorInfos();
         const uint64_t dataOffset = tensorDataOffset_;
 
         metadata_ = std::move(savedMetadata);
@@ -1668,7 +1635,7 @@ namespace tinycoder {
                 TensorInfo rec;
                 rec.name = info.name;
                 rec.offset = info.offset;
-                rec.size = 0;// not computed here (see getTensorInfo)
+                // rec.size stays 0: not computed here (see getTensorInfo).
                 rec.shape = info.shape;
                 rec.type = info.type;
                 tensorRecordCache_.push_back(std::move(rec));

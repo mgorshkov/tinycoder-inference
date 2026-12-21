@@ -249,10 +249,10 @@ namespace tinycoder {
                 kvCache_.v.data() + static_cast<size_t>(hostKvSlot(layer)) *
                                             maxSeqLen * nKVHeads * headDim;
         for (uint32_t s = 0; s < seqLen; ++s) {
-            std::memcpy(kCacheLayer + static_cast<size_t>(cachePos + s) * nKVHeads * headDim,
+            std::memcpy(kCacheLayer + (static_cast<size_t>(cachePos) + s) * nKVHeads * headDim,
                         k + static_cast<size_t>(s) * nKVHeads * headDim,
                         static_cast<size_t>(nKVHeads) * headDim * sizeof(float));
-            std::memcpy(vCacheLayer + static_cast<size_t>(cachePos + s) * nKVHeads * headDim,
+            std::memcpy(vCacheLayer + (static_cast<size_t>(cachePos) + s) * nKVHeads * headDim,
                         v + static_cast<size_t>(s) * nKVHeads * headDim,
                         static_cast<size_t>(nKVHeads) * headDim * sizeof(float));
         }
@@ -562,7 +562,8 @@ namespace tinycoder {
             // row j of M = column j of S, matching the reference gated delta net).
             for (uint32_t hv = 0; hv < nVHeads; ++hv) {
                 float *state = gdnState.data() + static_cast<size_t>(hv) * headV * headV;
-                const float *qHead = qN.data() + static_cast<size_t>(hv) * headK;
+                // Q/K/V head slices: symmetric by design.
+                const float *qHead = qN.data() + static_cast<size_t>(hv) * headK;//-V525
                 const float *kHead = kN.data() + static_cast<size_t>(hv) * headK;
                 const float *vHead = vN.data() + static_cast<size_t>(hv) * headV;
 

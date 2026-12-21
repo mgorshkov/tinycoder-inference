@@ -174,8 +174,7 @@ namespace tinycoder::detail {
         // ---- Grant -----------------------------------------------------------
         std::string reason;
         if (want < kFloorSeqLen || bestFit < kFloorSeqLen) {
-            plan.seqLen = 0;
-            plan.maxAllowed = 0;
+            // Nothing is granted: seqLen/maxAllowed stay at their defaults (0).
             plan.kvOnGpu = gpu;
             // An auto request has no size to compare against the floor: report the
             // fit, not "requested 0" (which is what the 27B printed while the fixed
@@ -218,8 +217,7 @@ namespace tinycoder::detail {
             }
         }
         if (chosen == nullptr) {
-            plan.seqLen = 0;
-            plan.maxAllowed = 0;
+            // Nothing is granted: seqLen/maxAllowed stay at their defaults (0).
             plan.kvOnGpu = gpu;
             reason = "no context plan fits the available memory";
             if (!gpu) reason += "; no GPU, RAM path";

@@ -184,9 +184,8 @@ namespace tinycoder::gpu {
             case 900:
                 return 4800;// H200 (H100 SXM 3350, H20 4000)
             case 1000:
-                return 8000;// B200 / GB200
             case 1030:
-                return 8000;// B300 / GB300
+                return 8000;// B200 / B300 / GB200 / GB300
             case 1070:
                 return 19200;// Rubin
             case 1200:
@@ -276,7 +275,6 @@ namespace tinycoder::gpu {
     inline const char *tcArchMinToolkit(int cc) noexcept {
         switch (cc) {
             case 600:
-                return "8.0";
             case 610:
                 return "8.0";
             case 700:
@@ -288,21 +286,18 @@ namespace tinycoder::gpu {
             case 860:
                 return "11.1";
             case 890:
-                return "11.8";
             case 900:
                 return "11.8";
             case 1000:
+            case 1200:
                 return "12.8";
             case 1030:
+            case 1210:
                 return "12.9";
             case 1070:
                 return "13.4";
             case 1100:
                 return "13.0";
-            case 1200:
-                return "12.8";
-            case 1210:
-                return "12.9";
             default:
                 return "";
         }

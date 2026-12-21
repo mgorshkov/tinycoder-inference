@@ -130,8 +130,8 @@ namespace tinycoder {
         // state.  Always zero/false for pure-CPU runs and for architectures
         // that fully offload to the GPU.
         uint32_t gpuContinueLayer = 0;
-        bool hiddenFromGpu = false;
 #ifdef USE_CUDA
+        bool hiddenFromGpu = false;
         // Inkling full-device graph.  It owns its own K/V and conv state; the
         // CPU path below remains the reference and the fallback.
         // GPU by default, like every other model: the full-device graph owns
@@ -353,9 +353,7 @@ namespace tinycoder {
 
         // Token embeddings: [seqLen, hiddenSize]
         // Dequantize from quantized format on-the-fly (parallel over tokens).
-        // Skipped when the qwen35 hybrid resumes from a GPU-produced hidden
-        // state (hiddenData then already holds the post-layer-nGpu activations).
-        if (!hiddenFromGpu) {
+        auto runEmbedding = [&]() {
             runParallel([&](uint32_t i) {
                 int32_t tokenId = tokens[i];
                 if (tokenId >= 0 &&
@@ -373,7 +371,15 @@ namespace tinycoder {
                     }
                 }
             });
-        }
+        };
+#ifdef USE_CUDA
+        // Skipped when the qwen35 hybrid resumes from a GPU-produced hidden
+        // state (hiddenData then already holds the post-layer-nGpu activations).
+        if (!hiddenFromGpu) runEmbedding();
+#else
+        // No GPU continuation in a CPU-only build.
+        runEmbedding();
+#endif
         sumDbg("inp_scaled", hiddenData, static_cast<size_t>(seqLen) * hiddenSize);
 
         // TINYCODER_DUMP_NORM=1: dump the CPU's raw token-embedding row 0 so it
@@ -470,8 +476,9 @@ namespace tinycoder {
         scratch.attnNorm.resize(static_cast<size_t>(seqLen) * hiddenSize);
         float *attnNormData = scratch.attnNorm.data();
 
-        // Q, K, V projections
-        scratch.q.resize(static_cast<size_t>(seqLen) * nHeads * headDim);
+        // Q, K, V projections: structurally symmetric by design (Q has
+        // nHeads, K and V share nKVHeads).
+        scratch.q.resize(static_cast<size_t>(seqLen) * nHeads * headDim);//-V525
         scratch.k.resize(static_cast<size_t>(seqLen) * nKVHeads * headDim);
         scratch.v.resize(static_cast<size_t>(seqLen) * nKVHeads * headDim);
         float *qData = scratch.q.data();
@@ -523,7 +530,8 @@ namespace tinycoder {
         // 512-wide one addressed slot 22 at the wrong offset and read an empty
         // row, so the first shared-KV block produced an all-zero attention.
         const uint32_t maxHd = config_.headDim;
-        for (uint32_t layer = gpuContinueLayer; layer < nLayers; ++layer) {
+        for (uint32_t layer = gpuContinueLayer;
+             layer < nLayers && layer < layers_.size(); ++layer) {
             ScopedProfile spLayer("layer_total");
             // Gemma4 variants can switch head width per block (full vs SWA).
             // The helpers all read config_.headDim, so set it for this block and
@@ -644,8 +652,7 @@ namespace tinycoder {
                     // QKV reads ONE activation: quantise it to Q8_K once and let
                     // all three projections share it (measured 0.308 ms/call of
                     // duplicate work in the gate/up pair).
-                    const bool qkvShared = seqLen > 1 &&
-                                           w.attnQ.type == GGML_TYPE_Q4_K &&
+                    const bool qkvShared = w.attnQ.type == GGML_TYPE_Q4_K &&
                                            w.attnK.type == GGML_TYPE_Q4_K &&
                                            w.attnV.type == GGML_TYPE_Q4_K &&
                                            w.attnQ.cols % 256 == 0 &&
@@ -768,7 +775,8 @@ namespace tinycoder {
                                      w.attnV.cols % 256 == 0);
                     runParallel([&](uint32_t s) {
                         const float *hRowPtr = attnNormData + s * hiddenSize;
-                        float *qRowPtr = qData + s * nHeads * headDim;
+                        // Q/K/V row pointers: symmetric by design.
+                        float *qRowPtr = qData + s * nHeads * headDim;//-V525
                         float *kRowPtr = kData + s * nKVHeads * headDim;
                         float *vRowPtr = vData + s * nKVHeads * headDim;
 
@@ -797,8 +805,9 @@ namespace tinycoder {
                         // Qwen2: separate Q/K/V with biases. Gemma4/Qwen35MoE do
                         // not carry Q/K/V biases (linear attention projections).
                         if (config_.architecture == ARCH_QWEN2) {
+                            // Q/K/V bias add: symmetric by design.
                             if (!w.attnQBias.empty()) {
-                                addSIMD(qRowPtr, w.attnQBias.data(), nHeads * headDim);
+                                addSIMD(qRowPtr, w.attnQBias.data(), nHeads * headDim);//-V525
                             }
                             if (!w.attnKBias.empty()) {
                                 addSIMD(kRowPtr, w.attnKBias.data(), nKVHeads * headDim);
@@ -899,7 +908,11 @@ namespace tinycoder {
                         const size_t n = static_cast<size_t>(seqLen) * nHeads * headDim;
                         for (size_t i = 0; i < n; ++i) {
                             acc += attnOutData[i];
-                            if (attnOutData[i] != 0.0f) ++nz;
+                            // Nonzero test on the magnitude bits (exact, and
+                            // no float equality comparison).
+                            uint32_t bits;
+                            std::memcpy(&bits, &attnOutData[i], sizeof(bits));
+                            if ((bits & 0x7fffffffu) != 0u) ++nz;
                         }
                         double qs = 0.0, ks = 0.0, vs = 0.0;
                         for (uint32_t i = 0; i < hiddenSize && i < static_cast<uint32_t>(n); ++i)
@@ -1167,8 +1180,7 @@ namespace tinycoder {
                                                           gateData, seqLen, w.ffnDown.rows,
                                                           w.ffnDown.cols,
                                                           scratch.ffnOut.data());
-                    } else if (seqLen > 1 &&
-                               quantizedMatMulVecBatchSIMD(
+                    } else if (quantizedMatMulVecBatchSIMD(
                                        w.ffnDown.type, w.ffnDown.data.data(), gateData,
                                        seqLen, w.ffnDown.rows, w.ffnDown.cols,
                                        scratch.ffnOut.data())) {
@@ -1849,13 +1861,13 @@ namespace tinycoder {
                 // only adds overhead. Subsequent tokens then use the normal
                 // parallel-for LM head path.
                 if (cand * 2 > vocabSize) {
-                    if (!lmHeadPruneUseless_) {
-                        fprintf(stderr,
-                                "[TinyCoder] P0 LM-head top-K pruning disabled: "
-                                "candidate set covers %u/%u vocab rows (bounds too "
-                                "loose for this quant). Falling back to full LM head.\n",
-                                cand, vocabSize);
-                    }
+                    // usePruning implies !lmHeadPruneUseless_, so this branch
+                    // runs at most once before the latch disables it.
+                    fprintf(stderr,
+                            "[TinyCoder] P0 LM-head top-K pruning disabled: "
+                            "candidate set covers %u/%u vocab rows (bounds too "
+                            "loose for this quant). Falling back to full LM head.\n",
+                            cand, vocabSize);
                     lmHeadPruneUseless_ = true;
                 }
             } else if (!forceScalarPath() && lmHead_.type == GGML_TYPE_Q6_K &&

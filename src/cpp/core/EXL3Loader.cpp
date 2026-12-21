@@ -519,7 +519,9 @@ namespace tinycoder {
             return false;
         }
         tokenizerPath_ = tokenizerPath;
-        if (configPath.empty() || !parseConfig(configPath)) {
+        // parseConfig reads the model config; tokenizerPath_ is used later
+        // (mapArchitecture stores it in config_.tokenizerPath).
+        if (configPath.empty() || !parseConfig(configPath)) {//-V1051
             std::cerr << "[EXL3] Failed to parse model config" << std::endl;
             return false;
         }
@@ -612,7 +614,7 @@ namespace tinycoder {
             if (st_->find(base + ".weight")) {
                 Src s;
                 s.base = base;
-                s.exl3 = false;
+                // s.exl3 keeps the default (false): plain safetensors tensor.
                 s.valid = true;
                 return s;
             }
@@ -923,8 +925,8 @@ namespace tinycoder {
         info.n = out;
         info.K = K;
         info.tileU16 = tileU16;
-        info.frac = false;
-        info.codebook = EXL3Codec::CB_3INST;
+        // info.frac (false) and info.codebook (CB_3INST == 0) keep the
+        // Exl3LinearInfo defaults; the markers below override the codebook.
         if (st_->find(src.base + ".mcg")) {
             info.codebook = EXL3Codec::CB_MCG;
         } else if (st_->find(src.base + ".mul1")) {

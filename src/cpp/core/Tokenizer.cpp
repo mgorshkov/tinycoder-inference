@@ -303,22 +303,18 @@ namespace tinycoder {
                 switch (valueType) {
                     case 0:
                     case 1:
+                    case 7:
                         file.seekg(1, std::ios::cur);
-                        break;// UINT8, INT8
+                        break;// UINT8, INT8, BOOL
                     case 2:
                     case 3:
                         file.seekg(2, std::ios::cur);
                         break;// UINT16, INT16
                     case 4:
                     case 5:
-                        file.seekg(4, std::ios::cur);
-                        break;// UINT32, INT32, FLOAT32
                     case 6:
                         file.seekg(4, std::ios::cur);
-                        break;// FLOAT32
-                    case 7:
-                        file.seekg(1, std::ios::cur);
-                        break;// BOOL
+                        break;// UINT32, INT32, FLOAT32
                     case 8: { // STRING
                         uint64_t strLen;
                         file.read(reinterpret_cast<char *>(&strLen), sizeof(uint64_t));
@@ -366,11 +362,9 @@ namespace tinycoder {
                     }
                     case 10:
                     case 11:
-                        file.seekg(8, std::ios::cur);
-                        break;// UINT64, INT64
                     case 12:
                         file.seekg(8, std::ios::cur);
-                        break;// FLOAT64
+                        break;// UINT64, INT64, FLOAT64
                     default:
                         break;
                 }
@@ -568,14 +562,15 @@ namespace tinycoder {
         auto bytesToUnicode = [](int b) -> int {
             const bool good = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) ||
                               (b >= 174 && b <= 255);
-            if (good) return b;
             int n = 0;
-            for (int x = 0; x < b; ++x) {
-                const bool gx = (x >= 33 && x <= 126) || (x >= 161 && x <= 172) ||
-                                (x >= 174 && x <= 255);
-                if (!gx) ++n;
+            if (!good) {
+                for (int x = 0; x < b; ++x) {
+                    const bool gx = (x >= 33 && x <= 126) || (x >= 161 && x <= 172) ||
+                                    (x >= 174 && x <= 255);
+                    if (!gx) ++n;
+                }
             }
-            return 256 + n;
+            return good ? b : 256 + n;
         };
         auto utf8Encode = [](int cp) -> std::string {
             std::string s;

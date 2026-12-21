@@ -95,8 +95,8 @@ namespace tinycoder {
 
         struct GGUFTensorInfo {
             std::string name;
-            uint32_t type;              // GGML_TYPE_* enum
-            uint64_t offset;            // Offset from start of this shard's tensor data
+            uint32_t type = 0;          // GGML_TYPE_* enum
+            uint64_t offset = 0;        // Offset from start of this shard's tensor data
             std::vector<uint32_t> shape;// Dimensions (numpy-style, reversed)
             uint32_t shard = 0;         // Which split part holds the bytes (0 = primary)
         };

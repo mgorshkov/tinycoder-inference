@@ -230,7 +230,8 @@ namespace tinycoder {
         rmsNormSIMD(cur.data(), attnNorm.data(), w.rmsNormAttn.data(), H);
         const float *aFolded = applyPrismTransform(attnNorm.data(), H, false);
         std::vector<float> qGate(qgDims);
-        std::vector<float> q(static_cast<size_t>(nHeads) * headDim);
+        // Q/K/V buffers: symmetric by design (K and V share nKVHeads).
+        std::vector<float> q(static_cast<size_t>(nHeads) * headDim);//-V525
         std::vector<float> k(static_cast<size_t>(nKVHeads) * headDim);
         std::vector<float> v(static_cast<size_t>(nKVHeads) * headDim);
         w.attnQ.matMulVec(aFolded, qGate.data());

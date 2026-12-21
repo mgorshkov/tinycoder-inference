@@ -81,7 +81,9 @@ namespace tinycoder {
         tinycoder::Array<float> attnNorm = tinycoder::Array<float>(tinycoder::Shape{seqLen, hiddenSize});
         float *attnNormData = attnNorm.data();
 
-        tinycoder::Array<float> q = tinycoder::Array<float>(tinycoder::Shape{seqLen, nHeads, headDim});
+        // Q/K/V are structurally symmetric (Q has nHeads, K and V share
+        // nKVHeads); the parallel construction is intentional.
+        tinycoder::Array<float> q = tinycoder::Array<float>(tinycoder::Shape{seqLen, nHeads, headDim});//-V525
         tinycoder::Array<float> k = tinycoder::Array<float>(tinycoder::Shape{seqLen, nKVHeads, headDim});
         tinycoder::Array<float> v = tinycoder::Array<float>(tinycoder::Shape{seqLen, nKVHeads, headDim});
         float *qData = q.data();
@@ -514,7 +516,8 @@ namespace tinycoder {
         tinycoder::Array<float> attnNorm = tinycoder::Array<float>(tinycoder::Shape{seqLen, hiddenSize});
         float *attnNormData = attnNorm.data();
 
-        tinycoder::Array<float> q = tinycoder::Array<float>(tinycoder::Shape{seqLen, nHeads, headDim});
+        // Q/K/V are structurally symmetric (Q has nHeads, K and V share nKVHeads).
+        tinycoder::Array<float> q = tinycoder::Array<float>(tinycoder::Shape{seqLen, nHeads, headDim});//-V525
         tinycoder::Array<float> k = tinycoder::Array<float>(tinycoder::Shape{seqLen, nKVHeads, headDim});
         tinycoder::Array<float> v = tinycoder::Array<float>(tinycoder::Shape{seqLen, nKVHeads, headDim});
         float *qData = q.data();
@@ -888,7 +891,8 @@ namespace tinycoder {
         tinycoder::Array<float> attnNorm = tinycoder::Array<float>(tinycoder::Shape{seqLen, hiddenSize});
         float *attnNormData = attnNorm.data();
 
-        tinycoder::Array<float> q = tinycoder::Array<float>(tinycoder::Shape{seqLen, nHeads, headDim});
+        // Q/K/V are structurally symmetric (Q has nHeads, K and V share nKVHeads).
+        tinycoder::Array<float> q = tinycoder::Array<float>(tinycoder::Shape{seqLen, nHeads, headDim});//-V525
         tinycoder::Array<float> k = tinycoder::Array<float>(tinycoder::Shape{seqLen, nKVHeads, headDim});
         tinycoder::Array<float> v = tinycoder::Array<float>(tinycoder::Shape{seqLen, nKVHeads, headDim});
         float *qData = q.data();
@@ -1302,12 +1306,16 @@ namespace tinycoder {
 
             // RoPE (mirrors forwardWithPerLayerStates: applyRoPE then store
             // rotated values into the cache, no double rotation).
-            if (pos == seqLen - 1) snapshot("Qpre-0", q.data(), nHeads * headDim);
-            if (pos == seqLen - 1) snapshot("Kpre-0", k.data(), nKVHeads * headDim);
+            if (pos == seqLen - 1) {
+                snapshot("Qpre-0", q.data(), nHeads * headDim);
+                snapshot("Kpre-0", k.data(), nKVHeads * headDim);
+            }
             applyRoPE(q.data(), k.data(), 1, 1, nHeads, nKVHeads, pos, /*rotateK=*/false);
-            if (pos == seqLen - 1) snapshot("Qcur-0", q.data(), nHeads * headDim);
-            if (pos == seqLen - 1) snapshot("Kcur-0", k.data(), nKVHeads * headDim);
-            if (pos == seqLen - 1) snapshot("Vcur-0", v.data(), nKVHeads * headDim);
+            if (pos == seqLen - 1) {
+                snapshot("Qcur-0", q.data(), nHeads * headDim);
+                snapshot("Kcur-0", k.data(), nKVHeads * headDim);
+                snapshot("Vcur-0", v.data(), nKVHeads * headDim);
+            }
 
             // Store K/V in cache
             uint32_t cachePos = pos;
@@ -1349,8 +1357,10 @@ namespace tinycoder {
             std::memcpy(gate.data(), gateRow.data(), intermediateSize * sizeof(float));
             tinycoder::Array<float> upRow = w.ffnUp.matMulVec(ffnNorm.data());
             std::memcpy(up.data(), upRow.data(), intermediateSize * sizeof(float));
-            if (pos == seqLen - 1) snapshot("ffn_gate-0", gate.data(), intermediateSize);
-            if (pos == seqLen - 1) snapshot("ffn_up-0", up.data(), intermediateSize);
+            if (pos == seqLen - 1) {
+                snapshot("ffn_gate-0", gate.data(), intermediateSize);
+                snapshot("ffn_up-0", up.data(), intermediateSize);
+            }
 
             // SwiGLU
             swiGLUInPlace(gate.data(), up.data(), intermediateSize);
@@ -1533,14 +1543,17 @@ namespace tinycoder {
                     matMulVecFusedQKV(w.attnQ, w.attnK, w.attnV, attnNorm.data(),
                                       q.data(), k.data(), v.data());
 
-                    if (config_.architecture == ARCH_QWEN2 && !w.attnQBias.empty()) {
-                        addSIMD(q.data(), w.attnQBias.data(), nHeads * headDim);
-                    }
-                    if (config_.architecture == ARCH_QWEN2 && !w.attnKBias.empty()) {
-                        addSIMD(k.data(), w.attnKBias.data(), nKVHeads * headDim);
-                    }
-                    if (config_.architecture == ARCH_QWEN2 && !w.attnVBias.empty()) {
-                        addSIMD(v.data(), w.attnVBias.data(), nKVHeads * headDim);
+                    if (config_.architecture == ARCH_QWEN2) {
+                        // Q/K/V bias add: structurally symmetric by design.
+                        if (!w.attnQBias.empty()) {
+                            addSIMD(q.data(), w.attnQBias.data(), nHeads * headDim);//-V525
+                        }
+                        if (!w.attnKBias.empty()) {
+                            addSIMD(k.data(), w.attnKBias.data(), nKVHeads * headDim);
+                        }
+                        if (!w.attnVBias.empty()) {
+                            addSIMD(v.data(), w.attnVBias.data(), nKVHeads * headDim);
+                        }
                     }
 
 

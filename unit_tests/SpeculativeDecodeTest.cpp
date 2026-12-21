@@ -200,7 +200,8 @@ TEST(SpeculativeDecodeTest, ConfigFromEnvHonoursApiDefaultsAndDrafterKnob) {
         EXPECT_EQ(c.maxMatch, 4u);
         EXPECT_EQ(c.drafter, Drafter::Mtp);
     }
-    ::setenv("TINYCODER_SPEC_DRAFTER", "ngram", 1);
+    // Third argument is the overwrite flag, not a length.
+    ::setenv("TINYCODER_SPEC_DRAFTER", "ngram", 1);//-V666
     ::setenv("TINYCODER_SPEC_K", "5", 1);
     {
         const auto c = draftConfigFromEnv(&api);
@@ -208,7 +209,7 @@ TEST(SpeculativeDecodeTest, ConfigFromEnvHonoursApiDefaultsAndDrafterKnob) {
         EXPECT_EQ(c.maxDraft, 5u);
         EXPECT_EQ(c.drafter, Drafter::Ngram);
     }
-    ::setenv("TINYCODER_SPEC_DRAFTER", "auto", 1);
+    ::setenv("TINYCODER_SPEC_DRAFTER", "auto", 1);//-V666
     {
         const auto c = draftConfigFromEnv(&api);
         EXPECT_EQ(c.drafter, Drafter::Auto);

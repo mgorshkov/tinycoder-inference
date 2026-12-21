@@ -658,7 +658,7 @@ namespace tinycoder {
                         }
 
                         // Extract loop body (from after {% for %} to before {% endfor %})
-                        std::string loopBody = tmpl.substr(close + 2, endforStart - close - 2);
+                        std::string body = tmpl.substr(close + 2, endforStart - close - 2);
 
                         // Determine what to iterate over
                         if (loopCollection == "messages") {
@@ -668,7 +668,7 @@ namespace tinycoder {
                                                 mi == 0, mi == ctx.messages.size() - 1};
                                 std::string loopOut;
                                 size_t lp = 0;
-                                processBlock(loopBody, lp, loopOut, loopCtx);
+                                processBlock(body, lp, loopOut, loopCtx);
                                 if (endforStripLeft) {
                                     stripTrailingWhitespace(loopOut);
                                 }
@@ -682,13 +682,7 @@ namespace tinycoder {
                         continue;
                     }
 
-                    // Handle {% set var = value %} - skip
-                    if (tag.find("set ") == 0) {
-                        pos = close + 2;
-                        continue;
-                    }
-
-                    // Unknown tag - skip
+                    // Unknown tag (including {% set var = value %}) - skip
                     pos = close + 2;
                     continue;
                 }
@@ -829,7 +823,7 @@ namespace tinycoder {
                         }
 
                         // Extract loop body (from after {% for %} to before {% endfor %})
-                        std::string loopBody = tmpl.substr(close + 2, endforStart - close - 2);
+                        std::string body = tmpl.substr(close + 2, endforStart - close - 2);
 
                         // Determine what to iterate over
                         if (loopCollection == "messages") {
@@ -839,7 +833,7 @@ namespace tinycoder {
                                             mi == 0, mi == messages.size() - 1};
                                 std::string loopOut;
                                 size_t lp = 0;
-                                processBlock(loopBody, lp, loopOut, ctx);
+                                processBlock(body, lp, loopOut, ctx);
                                 if (endforStripLeft) {
                                     stripTrailingWhitespace(loopOut);
                                 }

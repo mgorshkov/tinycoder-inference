@@ -557,8 +557,9 @@ TEST_F(ModelTest, KVCacheClear) {
     SharedTestEnv::model->clearKVCache();
     auto logits1 = SharedTestEnv::model->forward({tokens[0]});
 
-    // Second forward pass (should use KV cache)
-    auto logits2 = SharedTestEnv::model->forward({tokens[0]});
+    // Second forward pass (should use KV cache).  Same call as logits1 on
+    // purpose: the two runs must match.
+    auto logits2 = SharedTestEnv::model->forward({tokens[0]});//-V656
 
     // Clear and re-run
     SharedTestEnv::model->clearKVCache();
@@ -1239,7 +1240,8 @@ TEST_F(ModelTest, CompareBatchVsSequentialPrefill) {
 
     // Fill cache with all but the last token
     for (size_t t = 0; t + 1 < tokens.size(); ++t) {
-        SharedTestEnv::model->forward({tokens[t]});
+        // The logits are discarded on purpose: this loop only warms the cache.
+        (void) SharedTestEnv::model->forward({tokens[t]});
     }
 
     // Now process the last token (KV cache has positions 0..n-2 filled)
@@ -1411,7 +1413,7 @@ TEST_F(ModelTest, CompareBatchVsSequentialPrefill) {
     for (uint32_t i = 0; i < vocabSize; ++i) {
         const float v = mixedLogits.get(i);
         mixedDiff = std::max(mixedDiff, std::abs(v - shortRef.get(i)));
-        if (v > mixedBest) {
+        if (v > mixedBest) {//-V1051
             mixedBest = v;
             mixedBestId = static_cast<int32_t>(i);
         }
@@ -1572,7 +1574,8 @@ TEST_F(Qwen35Test, BatchVsSequentialCoherent) {
     // Sequential prefill (token-by-token).
     SharedTestEnv::model->clearKVCache();
     for (size_t t = 0; t + 1 < tokens.size(); ++t) {
-        SharedTestEnv::model->forward({tokens[t]});
+        // The logits are discarded on purpose: this loop only warms the cache.
+        (void) SharedTestEnv::model->forward({tokens[t]});
     }
     auto seqAll = SharedTestEnv::model->forward({tokens.back()});
     ASSERT_FALSE(seqAll.empty());

@@ -154,7 +154,13 @@ namespace tinycoder {
         auto bfe16 = [](uint32_t x, int off) -> uint32_t {
             return (x >> off) & 0xffffu;
         };
-        const uint32_t *p = reinterpret_cast<const uint32_t *>(packed);
+        // The trellis words are read in 32-bit units; copy them into an
+        // aligned local buffer instead of casting the (2-byte-aligned)
+        // input pointer.
+        std::array<uint32_t, 24> words{};
+        const size_t wordCount = K == 1 ? 8u : (K == 2 ? 16u : 24u);
+        std::memcpy(words.data(), packed, wordCount * sizeof(uint32_t));
+        const uint32_t *p = words.data();
         float tile[16][16];
         auto laneFrag = [&](int lane, float *f) {
             const int to = lane * 8;
@@ -316,7 +322,7 @@ namespace tinycoder {
                     // Gather the tile (rows are contiguous in `out`).
                     for (uint32_t r = 0; r < rows; ++r) {
                         std::memcpy(blk + static_cast<size_t>(r) * cols,
-                                    out + static_cast<size_t>(kb + r) * n + nb,
+                                    out + (static_cast<size_t>(kb) + r) * n + nb,
                                     cols * sizeof(float));
                     }
                     // Transform each column inside the tile.
@@ -339,7 +345,7 @@ namespace tinycoder {
                     }
                     // Scatter back.
                     for (uint32_t r = 0; r < rows; ++r) {
-                        std::memcpy(out + static_cast<size_t>(kb + r) * n + nb,
+                        std::memcpy(out + (static_cast<size_t>(kb) + r) * n + nb,
                                     blk + static_cast<size_t>(r) * cols,
                                     cols * sizeof(float));
                     }

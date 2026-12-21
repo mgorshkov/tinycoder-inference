@@ -246,7 +246,7 @@ namespace tinycoder {
                 y(H), ffnOut(H),
                 gate(std::max<uint32_t>(config_.intermediateSize,
                                         config_.expertFeedForwardLength ? config_.expertFeedForwardLength : 0u)),
-                up(gate.size()), act(gate.size());
+                up(gate.size()), act(up.size());
         // Prefill scratch: the attention projections are reused across prompt
         // tokens, so compute them once for the whole prompt instead of once
         // per token (weight traffic 16x lower at pp16).
@@ -270,9 +270,10 @@ namespace tinycoder {
         std::vector<uint32_t> gMember(moeSlots);
         std::vector<float> gWeight(moeSlots);
         const uint32_t eFFMax = config_.expertFeedForwardLength;
-        std::vector<float> gX(moeSlots * H), gGate(moeSlots * std::max(eFFMax, H)),
-                gUp(moeSlots * std::max(eFFMax, H)),
-                gAct(moeSlots * std::max(eFFMax, H)),
+        const size_t gWide = moeSlots * std::max(eFFMax, H);
+        std::vector<float> gX(moeSlots * H), gGate(gWide),
+                gUp(gWide),
+                gAct(gWide),
                 gDown(moeSlots * H);
 
         // The reference scales by 1/sqrt(n_embd_head_k_mla) = 1/sqrt(192), i.e. the
@@ -766,8 +767,11 @@ namespace tinycoder {
                         ds2MatVec(w.mlaKvA, x.data(), kvA.data(), "kva");
                     }
                 }
-                if (layer == 1 && s == 0 && std::getenv("TINYCODER_DUMP_X") != nullptr) {
-                    FILE *fx = std::fopen("/tmp/x1.bin", "wb");
+                if (const char *xp = std::getenv("TINYCODER_DUMP_X");
+                    xp != nullptr && layer == 1 && s == 0) {
+                    // The variable carries the dump path; "x1.bin" (cwd) is
+                    // the default when it is set but empty.
+                    FILE *fx = std::fopen(xp[0] != '\0' ? xp : "x1.bin", "wb");
                     if (fx) {
                         std::fwrite(x.data(), sizeof(float), H, fx);
                         std::fclose(fx);
@@ -1058,8 +1062,9 @@ namespace tinycoder {
                                  "[mlav] s=%u vOut[0..2]=%.6f %.6f %.6f proj[0]=%.6f (sums %.4f %.4f)\n",
                                  s, vOutP[0], vOutP[1], vOutP[2], projP[0], vs, ps);
                 }
-                if (layer == 0 && s == 0 && std::getenv("TINYCODER_DUMP_WO") != nullptr) {
-                    FILE *fv = std::fopen("/tmp/vout0.bin", "wb");
+                if (const char *vp = std::getenv("TINYCODER_DUMP_WO");
+                    vp != nullptr && layer == 0 && s == 0) {
+                    FILE *fv = std::fopen(vp[0] != '\0' ? vp : "vout0.bin", "wb");
                     if (fv) {
                         std::fwrite(vOutP, sizeof(float), static_cast<size_t>(NH) * vdim, fv);
                         std::fclose(fv);
@@ -1115,8 +1120,9 @@ namespace tinycoder {
                         w.ffnGateInp.matMulVec(routerPreNorm ? h : y.data(),
                                                logits.data());
                     }
-                    if (layer == 1 && s == 0 && std::getenv("TINYCODER_DUMP_Y") != nullptr) {
-                        FILE *fy = std::fopen("/tmp/y0.bin", "wb");
+                    if (const char *yp = std::getenv("TINYCODER_DUMP_Y");
+                        yp != nullptr && layer == 1 && s == 0) {
+                        FILE *fy = std::fopen(yp[0] != '\0' ? yp : "y0.bin", "wb");
                         if (fy) {
                             std::fwrite(y.data(), sizeof(float), H, fy);
                             std::fclose(fy);
@@ -1478,10 +1484,10 @@ namespace tinycoder {
                                         sDown[static_cast<size_t>(s) * H + i];
                     }
                 }
-            }
-            if (batchMoe) {
-                ScopedProfile spMoe("ds_moe_routed");
-                runBatchedMoe();
+                {
+                    ScopedProfile spMoe("ds_moe_routed");
+                    runBatchedMoe();
+                }
             }
             if (mlaVerbose()) {
                 double ss = 0.0;
@@ -1521,11 +1527,11 @@ namespace tinycoder {
         const uint32_t first = computeAllLogits ? 0u : (n - 1);
         ScopedProfile spLm("ds_lmhead");
         for (uint32_t s = 0; s < rows; ++s) {
-            rmsNormSIMD(hidden.data() + static_cast<size_t>(first + s) * H, x.data(),
-                        finalNorm_.data(), H);
+            const size_t rowOff = (static_cast<size_t>(first) + s) * H;
+            rmsNormSIMD(hidden.data() + rowOff, x.data(), finalNorm_.data(), H);
             {
                 double hn = 0.0, xn = 0.0;
-                const float *hh = hidden.data() + static_cast<size_t>(first + s) * H;
+                const float *hh = hidden.data() + rowOff;
                 for (uint32_t i = 0; i < H; ++i) {
                     hn += (double) hh[i] * hh[i];
                     xn += (double) x[i] * x[i];

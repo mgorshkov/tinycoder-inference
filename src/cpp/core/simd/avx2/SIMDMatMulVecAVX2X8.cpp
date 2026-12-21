@@ -91,14 +91,14 @@ namespace tinycoder::simd {
                     for (int sb = 0; sb < QK_K / 64; sb++) {
 
                         // Load the eight block_q4_K for two sub blocks quantized values interleaved with each other in chunks of eight bytes - B0,B1 ....B6,B7
-                        const __m256i rhs_raw_mat_0123_0 = _mm256_loadu_si256((const __m256i *) (b_ptr[b].qs + sb * 256));
-                        const __m256i rhs_raw_mat_4567_0 = _mm256_loadu_si256((const __m256i *) (b_ptr[b].qs + 32 + sb * 256));
-                        const __m256i rhs_raw_mat_0123_1 = _mm256_loadu_si256((const __m256i *) (b_ptr[b].qs + 64 + sb * 256));
-                        const __m256i rhs_raw_mat_4567_1 = _mm256_loadu_si256((const __m256i *) (b_ptr[b].qs + 96 + sb * 256));
-                        const __m256i rhs_raw_mat_0123_2 = _mm256_loadu_si256((const __m256i *) (b_ptr[b].qs + 128 + sb * 256));
-                        const __m256i rhs_raw_mat_4567_2 = _mm256_loadu_si256((const __m256i *) (b_ptr[b].qs + 160 + sb * 256));
-                        const __m256i rhs_raw_mat_0123_3 = _mm256_loadu_si256((const __m256i *) (b_ptr[b].qs + 192 + sb * 256));
-                        const __m256i rhs_raw_mat_4567_3 = _mm256_loadu_si256((const __m256i *) (b_ptr[b].qs + 224 + sb * 256));
+                        const __m256i rhs_raw_mat_0123_0 = loadu256(b_ptr[b].qs + sb * 256);
+                        const __m256i rhs_raw_mat_4567_0 = loadu256(b_ptr[b].qs + 32 + sb * 256);
+                        const __m256i rhs_raw_mat_0123_1 = loadu256(b_ptr[b].qs + 64 + sb * 256);
+                        const __m256i rhs_raw_mat_4567_1 = loadu256(b_ptr[b].qs + 96 + sb * 256);
+                        const __m256i rhs_raw_mat_0123_2 = loadu256(b_ptr[b].qs + 128 + sb * 256);
+                        const __m256i rhs_raw_mat_4567_2 = loadu256(b_ptr[b].qs + 160 + sb * 256);
+                        const __m256i rhs_raw_mat_0123_3 = loadu256(b_ptr[b].qs + 192 + sb * 256);
+                        const __m256i rhs_raw_mat_4567_3 = loadu256(b_ptr[b].qs + 224 + sb * 256);
 
                         // Save the values in the following vectors in the formats B0B1B4B5, B2B3B6B7 for further processing and storing of values
                         const __m256i rhs_raw_mat_0145_0 = _mm256_blend_epi32(rhs_raw_mat_0123_0, _mm256_permutevar8x32_epi32(rhs_raw_mat_4567_0, requiredOrder), 240);
@@ -192,20 +192,38 @@ namespace tinycoder::simd {
 
                         // Scales and Mins of corresponding sub blocks from different Q4_K structures are stored together
                         // The below block is for eg to extract first sub block's scales and mins from different Q4_K structures for the sb loop
-                        memcpy(utmp_0, b_ptr[b].scales + 24 * sb, 12);
-                        utmp_0[3] = ((utmp_0[2] >> 4) & kmask2) | (((utmp_0[1] >> 6) & kmask3) << 4);
-                        const uint32_t uaux_0 = utmp_0[1] & kmask1;
-                        utmp_0[1] = (utmp_0[2] & kmask2) | (((utmp_0[0] >> 6) & kmask3) << 4);
-                        utmp_0[2] = uaux_0;
-                        utmp_0[0] &= kmask1;
+                        {
+                            const uint8_t *usp = b_ptr[b].scales + 24 * sb;
+                            utmp_0[0] = loadU32(usp);
+                            utmp_0[1] = loadU32(usp + 4);
+                            utmp_0[2] = loadU32(usp + 8);
+                        }
+                        {
+                            const uint32_t s0 = utmp_0[0];
+                            const uint32_t s1 = utmp_0[1];
+                            const uint32_t s2 = utmp_0[2];
+                            utmp_0[0] = s0 & kmask1;
+                            utmp_0[1] = (s2 & kmask2) | (((s0 >> 6) & kmask3) << 4);
+                            utmp_0[2] = s1 & kmask1;
+                            utmp_0[3] = ((s2 >> 4) & kmask2) | (((s1 >> 6) & kmask3) << 4);
+                        }
 
                         // The below block is for eg to extract second sub block's scales and mins from different Q4_K structures for the sb loop
-                        memcpy(utmp_1, b_ptr[b].scales + 12 + sb * 24, 12);
-                        utmp_1[3] = ((utmp_1[2] >> 4) & kmask2) | (((utmp_1[1] >> 6) & kmask3) << 4);
-                        const uint32_t uaux_1 = utmp_1[1] & kmask1;
-                        utmp_1[1] = (utmp_1[2] & kmask2) | (((utmp_1[0] >> 6) & kmask3) << 4);
-                        utmp_1[2] = uaux_1;
-                        utmp_1[0] &= kmask1;
+                        {
+                            const uint8_t *usp = b_ptr[b].scales + 12 + sb * 24;
+                            utmp_1[0] = loadU32(usp);
+                            utmp_1[1] = loadU32(usp + 4);
+                            utmp_1[2] = loadU32(usp + 8);
+                        }
+                        {
+                            const uint32_t s0 = utmp_1[0];
+                            const uint32_t s1 = utmp_1[1];
+                            const uint32_t s2 = utmp_1[2];
+                            utmp_1[0] = s0 & kmask1;
+                            utmp_1[1] = (s2 & kmask2) | (((s0 >> 6) & kmask3) << 4);
+                            utmp_1[2] = s1 & kmask1;
+                            utmp_1[3] = ((s2 >> 4) & kmask2) | (((s1 >> 6) & kmask3) << 4);
+                        }
 
                         // Scales of first sub block in the sb loop
                         const __m128i mins_and_scales_0 = _mm_set_epi32(utmp_0[3], utmp_0[2], utmp_0[1], utmp_0[0]);
@@ -228,33 +246,33 @@ namespace tinycoder::simd {
 
                             // Load the four block_q8_k quantized values interleaved with each other in chunks of eight bytes - A0,A1,A2,A3
                             // Loaded as set of 128 bit vectors and repeated into a 256 bit vector
-                            __m256i lhs_mat_0123_00 = _mm256_loadu_si256((const __m256i *) ((a_ptrs[rp][b].qs + 256 * sb)));
+                            __m256i lhs_mat_0123_00 = loadu256(a_ptrs[rp][b].qs + 256 * sb);
                             __m256i lhs_mat_01_00 = _mm256_permute2f128_si256(lhs_mat_0123_00, lhs_mat_0123_00, 0);
                             __m256i lhs_mat_23_00 = _mm256_permute2f128_si256(lhs_mat_0123_00, lhs_mat_0123_00, 17);
-                            __m256i lhs_mat_0123_01 = _mm256_loadu_si256((const __m256i *) ((a_ptrs[rp][b].qs + 32 + 256 * sb)));
+                            __m256i lhs_mat_0123_01 = loadu256(a_ptrs[rp][b].qs + 32 + 256 * sb);
                             __m256i lhs_mat_01_01 = _mm256_permute2f128_si256(lhs_mat_0123_01, lhs_mat_0123_01, 0);
                             __m256i lhs_mat_23_01 = _mm256_permute2f128_si256(lhs_mat_0123_01, lhs_mat_0123_01, 17);
-                            __m256i lhs_mat_0123_02 = _mm256_loadu_si256((const __m256i *) ((a_ptrs[rp][b].qs + 64 + 256 * sb)));
+                            __m256i lhs_mat_0123_02 = loadu256(a_ptrs[rp][b].qs + 64 + 256 * sb);
                             __m256i lhs_mat_01_02 = _mm256_permute2f128_si256(lhs_mat_0123_02, lhs_mat_0123_02, 0);
                             __m256i lhs_mat_23_02 = _mm256_permute2f128_si256(lhs_mat_0123_02, lhs_mat_0123_02, 17);
-                            __m256i lhs_mat_0123_03 = _mm256_loadu_si256((const __m256i *) ((a_ptrs[rp][b].qs + 96 + 256 * sb)));
+                            __m256i lhs_mat_0123_03 = loadu256(a_ptrs[rp][b].qs + 96 + 256 * sb);
                             __m256i lhs_mat_01_03 = _mm256_permute2f128_si256(lhs_mat_0123_03, lhs_mat_0123_03, 0);
                             __m256i lhs_mat_23_03 = _mm256_permute2f128_si256(lhs_mat_0123_03, lhs_mat_0123_03, 17);
-                            __m256i lhs_mat_0123_10 = _mm256_loadu_si256((const __m256i *) ((a_ptrs[rp][b].qs + 128 + 256 * sb)));
+                            __m256i lhs_mat_0123_10 = loadu256(a_ptrs[rp][b].qs + 128 + 256 * sb);
                             __m256i lhs_mat_01_10 = _mm256_permute2f128_si256(lhs_mat_0123_10, lhs_mat_0123_10, 0);
                             __m256i lhs_mat_23_10 = _mm256_permute2f128_si256(lhs_mat_0123_10, lhs_mat_0123_10, 17);
-                            __m256i lhs_mat_0123_11 = _mm256_loadu_si256((const __m256i *) ((a_ptrs[rp][b].qs + 160 + 256 * sb)));
+                            __m256i lhs_mat_0123_11 = loadu256(a_ptrs[rp][b].qs + 160 + 256 * sb);
                             __m256i lhs_mat_01_11 = _mm256_permute2f128_si256(lhs_mat_0123_11, lhs_mat_0123_11, 0);
                             __m256i lhs_mat_23_11 = _mm256_permute2f128_si256(lhs_mat_0123_11, lhs_mat_0123_11, 17);
-                            __m256i lhs_mat_0123_12 = _mm256_loadu_si256((const __m256i *) ((a_ptrs[rp][b].qs + 192 + 256 * sb)));
+                            __m256i lhs_mat_0123_12 = loadu256(a_ptrs[rp][b].qs + 192 + 256 * sb);
                             __m256i lhs_mat_01_12 = _mm256_permute2f128_si256(lhs_mat_0123_12, lhs_mat_0123_12, 0);
                             __m256i lhs_mat_23_12 = _mm256_permute2f128_si256(lhs_mat_0123_12, lhs_mat_0123_12, 17);
-                            __m256i lhs_mat_0123_13 = _mm256_loadu_si256((const __m256i *) ((a_ptrs[rp][b].qs + 224 + 256 * sb)));
+                            __m256i lhs_mat_0123_13 = loadu256(a_ptrs[rp][b].qs + 224 + 256 * sb);
                             __m256i lhs_mat_01_13 = _mm256_permute2f128_si256(lhs_mat_0123_13, lhs_mat_0123_13, 0);
                             __m256i lhs_mat_23_13 = _mm256_permute2f128_si256(lhs_mat_0123_13, lhs_mat_0123_13, 17);
 
                             // Bsums are loaded - four bsums are loaded (for two sub blocks) for the different Q8_K blocks
-                            __m256i lhs_bsums_0123_01 = _mm256_loadu_si256((const __m256i *) ((a_ptrs[rp][b].bsums + 16 * sb)));
+                            __m256i lhs_bsums_0123_01 = loadu256(a_ptrs[rp][b].bsums + 16 * sb);
                             __m256i lhs_bsums_hsum_0123_01 = _mm256_castsi128_si256(_mm_hadd_epi16(_mm256_castsi256_si128(lhs_bsums_0123_01), _mm256_extractf128_si256(lhs_bsums_0123_01, 1)));
                             lhs_bsums_hsum_0123_01 = _mm256_permute2x128_si256(lhs_bsums_hsum_0123_01, lhs_bsums_hsum_0123_01, 0);
 
@@ -424,14 +442,14 @@ namespace tinycoder::simd {
                     for (int sb = 0; sb < QK_K / 64; sb++) {
 
                         // Load the eight block_q4_k for two sub blocks quantized values interleaved with each other in chunks of eight bytes - B0,B1 ....B6,B7
-                        const __m256i rhs_raw_mat_0123_0 = _mm256_loadu_si256((const __m256i *) (b_ptr[b].qs + sb * 256));
-                        const __m256i rhs_raw_mat_4567_0 = _mm256_loadu_si256((const __m256i *) (b_ptr[b].qs + 32 + sb * 256));
-                        const __m256i rhs_raw_mat_0123_1 = _mm256_loadu_si256((const __m256i *) (b_ptr[b].qs + 64 + sb * 256));
-                        const __m256i rhs_raw_mat_4567_1 = _mm256_loadu_si256((const __m256i *) (b_ptr[b].qs + 96 + sb * 256));
-                        const __m256i rhs_raw_mat_0123_2 = _mm256_loadu_si256((const __m256i *) (b_ptr[b].qs + 128 + sb * 256));
-                        const __m256i rhs_raw_mat_4567_2 = _mm256_loadu_si256((const __m256i *) (b_ptr[b].qs + 160 + sb * 256));
-                        const __m256i rhs_raw_mat_0123_3 = _mm256_loadu_si256((const __m256i *) (b_ptr[b].qs + 192 + sb * 256));
-                        const __m256i rhs_raw_mat_4567_3 = _mm256_loadu_si256((const __m256i *) (b_ptr[b].qs + 224 + sb * 256));
+                        const __m256i rhs_raw_mat_0123_0 = loadu256(b_ptr[b].qs + sb * 256);
+                        const __m256i rhs_raw_mat_4567_0 = loadu256(b_ptr[b].qs + 32 + sb * 256);
+                        const __m256i rhs_raw_mat_0123_1 = loadu256(b_ptr[b].qs + 64 + sb * 256);
+                        const __m256i rhs_raw_mat_4567_1 = loadu256(b_ptr[b].qs + 96 + sb * 256);
+                        const __m256i rhs_raw_mat_0123_2 = loadu256(b_ptr[b].qs + 128 + sb * 256);
+                        const __m256i rhs_raw_mat_4567_2 = loadu256(b_ptr[b].qs + 160 + sb * 256);
+                        const __m256i rhs_raw_mat_0123_3 = loadu256(b_ptr[b].qs + 192 + sb * 256);
+                        const __m256i rhs_raw_mat_4567_3 = loadu256(b_ptr[b].qs + 224 + sb * 256);
 
                         // Save the values in the following vectors in the formats B0B1B4B5, B2B3B6B7 for further processing and storing of values
                         const __m256i rhs_raw_mat_0145_0 = _mm256_blend_epi32(rhs_raw_mat_0123_0, _mm256_permutevar8x32_epi32(rhs_raw_mat_4567_0, requiredOrder), 240);
@@ -524,20 +542,38 @@ namespace tinycoder::simd {
 
                         // Scales and Mins of corresponding sub blocks from different Q4_K structures are stored together
                         // The below block is for eg to extract first sub block's scales and mins from different Q4_K structures for the sb loop
-                        memcpy(utmp_0, b_ptr[b].scales + 24 * sb, 12);
-                        utmp_0[3] = ((utmp_0[2] >> 4) & kmask2) | (((utmp_0[1] >> 6) & kmask3) << 4);
-                        const uint32_t uaux_0 = utmp_0[1] & kmask1;
-                        utmp_0[1] = (utmp_0[2] & kmask2) | (((utmp_0[0] >> 6) & kmask3) << 4);
-                        utmp_0[2] = uaux_0;
-                        utmp_0[0] &= kmask1;
+                        {
+                            const uint8_t *usp = b_ptr[b].scales + 24 * sb;
+                            utmp_0[0] = loadU32(usp);
+                            utmp_0[1] = loadU32(usp + 4);
+                            utmp_0[2] = loadU32(usp + 8);
+                        }
+                        {
+                            const uint32_t s0 = utmp_0[0];
+                            const uint32_t s1 = utmp_0[1];
+                            const uint32_t s2 = utmp_0[2];
+                            utmp_0[0] = s0 & kmask1;
+                            utmp_0[1] = (s2 & kmask2) | (((s0 >> 6) & kmask3) << 4);
+                            utmp_0[2] = s1 & kmask1;
+                            utmp_0[3] = ((s2 >> 4) & kmask2) | (((s1 >> 6) & kmask3) << 4);
+                        }
 
                         // The below block is for eg to extract second sub block's scales and mins from different Q4_K structures when sb = 1
-                        memcpy(utmp_1, b_ptr[b].scales + 12 + sb * 24, 12);
-                        utmp_1[3] = ((utmp_1[2] >> 4) & kmask2) | (((utmp_1[1] >> 6) & kmask3) << 4);
-                        const uint32_t uaux_1 = utmp_1[1] & kmask1;
-                        utmp_1[1] = (utmp_1[2] & kmask2) | (((utmp_1[0] >> 6) & kmask3) << 4);
-                        utmp_1[2] = uaux_1;
-                        utmp_1[0] &= kmask1;
+                        {
+                            const uint8_t *usp = b_ptr[b].scales + 12 + sb * 24;
+                            utmp_1[0] = loadU32(usp);
+                            utmp_1[1] = loadU32(usp + 4);
+                            utmp_1[2] = loadU32(usp + 8);
+                        }
+                        {
+                            const uint32_t s0 = utmp_1[0];
+                            const uint32_t s1 = utmp_1[1];
+                            const uint32_t s2 = utmp_1[2];
+                            utmp_1[0] = s0 & kmask1;
+                            utmp_1[1] = (s2 & kmask2) | (((s0 >> 6) & kmask3) << 4);
+                            utmp_1[2] = s1 & kmask1;
+                            utmp_1[3] = ((s2 >> 4) & kmask2) | (((s1 >> 6) & kmask3) << 4);
+                        }
 
                         // Scales of first sub block in the sb loop
                         const __m128i mins_and_scales_0 = _mm_set_epi32(utmp_0[3], utmp_0[2], utmp_0[1], utmp_0[0]);
@@ -558,33 +594,33 @@ namespace tinycoder::simd {
 
                         // Load the four block_q8_k quantized values interleaved with each other in chunks of eight bytes - A0,A1,A2,A3
                         // Loaded as set of 128 bit vectors and repeated into a 256 bit vector
-                        __m256i lhs_mat_0123_00 = _mm256_loadu_si256((const __m256i *) ((a_ptr[b].qs + 256 * sb)));
+                        __m256i lhs_mat_0123_00 = loadu256(a_ptr[b].qs + 256 * sb);
                         __m256i lhs_mat_01_00 = _mm256_permute2f128_si256(lhs_mat_0123_00, lhs_mat_0123_00, 0);
                         __m256i lhs_mat_23_00 = _mm256_permute2f128_si256(lhs_mat_0123_00, lhs_mat_0123_00, 17);
-                        __m256i lhs_mat_0123_01 = _mm256_loadu_si256((const __m256i *) ((a_ptr[b].qs + 32 + 256 * sb)));
+                        __m256i lhs_mat_0123_01 = loadu256(a_ptr[b].qs + 32 + 256 * sb);
                         __m256i lhs_mat_01_01 = _mm256_permute2f128_si256(lhs_mat_0123_01, lhs_mat_0123_01, 0);
                         __m256i lhs_mat_23_01 = _mm256_permute2f128_si256(lhs_mat_0123_01, lhs_mat_0123_01, 17);
-                        __m256i lhs_mat_0123_02 = _mm256_loadu_si256((const __m256i *) ((a_ptr[b].qs + 64 + 256 * sb)));
+                        __m256i lhs_mat_0123_02 = loadu256(a_ptr[b].qs + 64 + 256 * sb);
                         __m256i lhs_mat_01_02 = _mm256_permute2f128_si256(lhs_mat_0123_02, lhs_mat_0123_02, 0);
                         __m256i lhs_mat_23_02 = _mm256_permute2f128_si256(lhs_mat_0123_02, lhs_mat_0123_02, 17);
-                        __m256i lhs_mat_0123_03 = _mm256_loadu_si256((const __m256i *) ((a_ptr[b].qs + 96 + 256 * sb)));
+                        __m256i lhs_mat_0123_03 = loadu256(a_ptr[b].qs + 96 + 256 * sb);
                         __m256i lhs_mat_01_03 = _mm256_permute2f128_si256(lhs_mat_0123_03, lhs_mat_0123_03, 0);
                         __m256i lhs_mat_23_03 = _mm256_permute2f128_si256(lhs_mat_0123_03, lhs_mat_0123_03, 17);
-                        __m256i lhs_mat_0123_10 = _mm256_loadu_si256((const __m256i *) ((a_ptr[b].qs + 128 + 256 * sb)));
+                        __m256i lhs_mat_0123_10 = loadu256(a_ptr[b].qs + 128 + 256 * sb);
                         __m256i lhs_mat_01_10 = _mm256_permute2f128_si256(lhs_mat_0123_10, lhs_mat_0123_10, 0);
                         __m256i lhs_mat_23_10 = _mm256_permute2f128_si256(lhs_mat_0123_10, lhs_mat_0123_10, 17);
-                        __m256i lhs_mat_0123_11 = _mm256_loadu_si256((const __m256i *) ((a_ptr[b].qs + 160 + 256 * sb)));
+                        __m256i lhs_mat_0123_11 = loadu256(a_ptr[b].qs + 160 + 256 * sb);
                         __m256i lhs_mat_01_11 = _mm256_permute2f128_si256(lhs_mat_0123_11, lhs_mat_0123_11, 0);
                         __m256i lhs_mat_23_11 = _mm256_permute2f128_si256(lhs_mat_0123_11, lhs_mat_0123_11, 17);
-                        __m256i lhs_mat_0123_12 = _mm256_loadu_si256((const __m256i *) ((a_ptr[b].qs + 192 + 256 * sb)));
+                        __m256i lhs_mat_0123_12 = loadu256(a_ptr[b].qs + 192 + 256 * sb);
                         __m256i lhs_mat_01_12 = _mm256_permute2f128_si256(lhs_mat_0123_12, lhs_mat_0123_12, 0);
                         __m256i lhs_mat_23_12 = _mm256_permute2f128_si256(lhs_mat_0123_12, lhs_mat_0123_12, 17);
-                        __m256i lhs_mat_0123_13 = _mm256_loadu_si256((const __m256i *) ((a_ptr[b].qs + 224 + 256 * sb)));
+                        __m256i lhs_mat_0123_13 = loadu256(a_ptr[b].qs + 224 + 256 * sb);
                         __m256i lhs_mat_01_13 = _mm256_permute2f128_si256(lhs_mat_0123_13, lhs_mat_0123_13, 0);
                         __m256i lhs_mat_23_13 = _mm256_permute2f128_si256(lhs_mat_0123_13, lhs_mat_0123_13, 17);
 
                         // Bsums are loaded - four bsums are loaded (for two sub blocks) for the different Q8_K blocks
-                        __m256i lhs_bsums_0123_01 = _mm256_loadu_si256((const __m256i *) ((a_ptr[b].bsums + 16 * sb)));
+                        __m256i lhs_bsums_0123_01 = loadu256(a_ptr[b].bsums + 16 * sb);
                         __m256i lhs_bsums_hsum_0123_01 = _mm256_castsi128_si256(_mm_hadd_epi16(_mm256_castsi256_si128(lhs_bsums_0123_01), _mm256_extractf128_si256(lhs_bsums_0123_01, 1)));
                         lhs_bsums_hsum_0123_01 = _mm256_permute2x128_si256(lhs_bsums_hsum_0123_01, lhs_bsums_hsum_0123_01, 0);
 

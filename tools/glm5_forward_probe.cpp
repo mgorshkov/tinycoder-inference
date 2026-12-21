@@ -623,7 +623,7 @@ namespace {
         matmulBatch(L.wo, gp, outv.data(), nt);
         for (int t = 0; t < nt; ++t)
             outs[t].assign(outv.begin() + static_cast<size_t>(t) * n,
-                           outv.begin() + static_cast<size_t>(t + 1) * n);
+                           outv.begin() + (static_cast<size_t>(t) + 1) * n);
     }
 
     // Pool the keys of the kpool tokens that end at `pos` (the pool's last
@@ -864,7 +864,7 @@ namespace {
         matmulBatch(L.wo, vp, outv.data(), nt);
         for (int t = 0; t < nt; ++t)
             outs[t].assign(outv.begin() + static_cast<size_t>(t) * n,
-                           outv.begin() + static_cast<size_t>(t + 1) * n);
+                           outv.begin() + (static_cast<size_t>(t) + 1) * n);
     }
 
     void denseFfn(const Glm5 &g, const Layer &L, const float *x, float *out) {
@@ -940,7 +940,7 @@ namespace {
         matmulBatch(L.ffn_down, ap, outv.data(), nt);
         for (int t = 0; t < nt; ++t)
             outs[t].assign(outv.begin() + static_cast<size_t>(t) * n,
-                           outv.begin() + static_cast<size_t>(t + 1) * n);
+                           outv.begin() + (static_cast<size_t>(t) + 1) * n);
     }
 
     // Batched MoE: the shared expert runs over the whole prompt.  The routed

@@ -323,7 +323,7 @@ namespace tinycoder::detail {
                 const float rowScale = q8kRow ? GGMLDequantize::q8KDotRowScale(ggmlType) : 1.0f;
 
                 uint32_t col = 0;
-                float acc = (q8kRow ? 0.0f : 0.0f);
+                float acc = 0.0f;
                 for (uint32_t b = 0; b < blocksPerRow; ++b) {
                     uint32_t n = std::min(ggmlBlockSize(ggmlType), cols - col);
                     const float *xBlock = x + col;
@@ -385,7 +385,7 @@ namespace tinycoder::detail {
                 uint32_t n = std::min(kBlockCols, cols - b);
                 for (uint32_t r = 0; r < tRows; ++r) {
                     const uint16_t *Wrow =
-                            W_f16 + static_cast<size_t>(rowStart + r) * cols + b;
+                            W_f16 + (static_cast<size_t>(rowStart) + r) * cols + b;
                     for (uint32_t s = 0; s < seqLen; ++s) {
                         const float *xrow = X + static_cast<size_t>(s) * cols + b;
                         acc[static_cast<size_t>(r) * seqLen + s] +=
@@ -461,7 +461,7 @@ namespace tinycoder::detail {
 
             for (uint32_t b = 0; b < blocksPerRow; ++b) {
                 for (uint32_t r = 0; r < tRows; ++r) {
-                    const Q8KBlock &wrow = W_q8k[static_cast<size_t>(rowStart + r) * blocksPerRow + b];
+                    const Q8KBlock &wrow = W_q8k[(static_cast<size_t>(rowStart) + r) * blocksPerRow + b];
                     for (uint32_t s = 0; s < seqLen; ++s) {
                         const Q8KBlock &q8 = q8All[static_cast<size_t>(s) * blocksPerRow + b];
                         acc[static_cast<size_t>(r) * seqLen + s] +=

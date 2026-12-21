@@ -299,8 +299,7 @@ int main(int argc, char **argv) {
                             "= %zu B/token\n",
                             static_cast<unsigned long long>(sgpu.expertCopies()),
                             sgpu.bytesCopied(), tokens.size(),
-                            tokens.empty() ? 0
-                                           : sgpu.bytesCopied() / tokens.size());
+                            sgpu.bytesCopied() / tokens.size());
                 if (!logitsGpu.empty()) {
                     double maxAbs = 0.0;
                     for (size_t i = 0; i < logitsGpu.size(); ++i)
@@ -311,7 +310,7 @@ int main(int argc, char **argv) {
                     const bool sameOrder = top5(logitsGpu) == top5(logitsStream);
                     std::printf("stream vs resident: max |dlogit| = %.9g, top5 %s\n",
                                 maxAbs, sameOrder ? "IDENTICAL" : "DIFFERENT");
-                    if (!sameOrder || !(maxAbs == 0.0)) {
+                    if (!sameOrder || maxAbs > 0.0) {
                         std::fprintf(stderr,
                                      "FAIL: streamed path differs from the resident "
                                      "store (sameOrder=%d maxAbs=%.3g)\n",
@@ -419,7 +418,7 @@ int main(int argc, char **argv) {
             std::printf("env flag: TINYCODER_GLM_CUDA=1 selected the CUDA backend, "
                         "max |dlogit| vs direct API = %.3g\n",
                         maxAbs);
-            if (!(maxAbs == 0.0)) {
+            if (maxAbs > 0.0) {
                 std::fprintf(stderr, "FAIL: env-selected path differs from the API\n");
                 ++failures;
             }

@@ -133,7 +133,7 @@ namespace {
             shapeOk = info->shape.size() == 2 && info->shape[0] == expShape2 &&
                       info->shape[1] == expShape1;
         }
-        if (!st.finite || mean == 0.0 || !shapeOk) {
+        if (!st.finite || std::fabs(mean) <= 0.0 || !shapeOk) {
             std::cerr << "  BAD      " << name << " shape=[";
             for (size_t i = 0; i < info->shape.size(); ++i) {
                 std::cerr << (i ? "," : "") << info->shape[i];

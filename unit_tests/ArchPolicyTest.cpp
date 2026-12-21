@@ -111,7 +111,7 @@ TEST(GpuArchPolicyTest, PolicyReproducesTodaysAnswersOnMeasuredCards) {
     // the behaviour being preserved, not a claim about Ada.
     for (int cc: {750, 800, 860, 870, 890}) {
         const ArchPolicy p = archPolicyForCc(cc);
-        const bool ampere = cc >= 800 && cc < 900;
+        const bool ampere = (cc / 100) == 8;// Ampere: [800, 900)
         EXPECT_EQ(p.iqQuantInt8, ampere) << cc;
         EXPECT_EQ(p.twinSkip, ampere) << cc; // int8GemmTwinSkipArch(): [800, 900)
         EXPECT_EQ(p.iq2xsInt8, ampere) << cc;// iq2xsInt8Enabled(): isAmpere()

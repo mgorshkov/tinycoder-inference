@@ -246,18 +246,9 @@ namespace tinycoder {
 
         // If no chat template is available, fall back to architecture-specific default
         if (config_.chatTemplate.empty()) {
-            if (config_.architecture == ARCH_GEMMA4) {
-                // Gemma4 default: <start_of_turn>user\n...<end_of_turn>\n<start_of_turn>model\n
-                std::string result;
-                for (const auto &msg: messages) {
-                    result += "<start_of_turn>" + msg.first + "\n" + msg.second + "<end_of_turn>\n";
-                }
-                if (addGenerationPrompt) {
-                    result += "<start_of_turn>model\n";
-                }
-                return result;
-            } else {
-                // Qwen2 / Qwen35MoE / Qwen35 default: <|im_start|>role\n...<|im_end|>\n
+            // Gemma4 always returned above, so this is the Qwen2 /
+            // Qwen35MoE / Qwen35 default: <|im_start|>role\n...<|im_end|>\n
+            {
                 std::string result;
                 for (const auto &msg: messages) {
                     result += "<|im_start|>" + msg.first + "\n" + msg.second + "<|im_end|>\n";
@@ -422,9 +413,14 @@ namespace tinycoder {
         penaltyHistory.reserve(tokens.size() + params.maxTokens);
         penaltyHistory.insert(penaltyHistory.end(), tokens.begin(), tokens.end());
 
+        // Exact "penalty differs from the default 1.0" test, without a float
+        // equality comparison: the penalty is the identity at exactly 1.0.
+        const bool repeatPenaltyActive =
+                params.repeatPenalty < 1.0f || params.repeatPenalty > 1.0f;
+
         auto applyRepeatPenaltyTo = [&](tinycoder::Array<float> &logitsArr,
                                         const std::vector<int32_t> &history) {
-            if (params.repeatPenalty == 1.0f) {
+            if (!repeatPenaltyActive) {
                 return;
             }
             float *logitsPtr = logitsArr.data();
@@ -538,7 +534,7 @@ namespace tinycoder {
             if (draft.empty()) {
                 // Forward pass for single token (P0 top-K pruning of the LM head).
                 forceInclude.clear();
-                if (params.repeatPenalty != 1.0f && !penaltyHistory.empty()) {
+                if (repeatPenaltyActive && !penaltyHistory.empty()) {
                     int32_t startPenalty = std::max(
                             0, static_cast<int32_t>(penaltyHistory.size()) -
                                        params.repeatLastN);

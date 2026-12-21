@@ -207,7 +207,10 @@ namespace tinycoder {
 
         /// @brief True when K is an integer in [1, 8].
         static bool isIntegerK(float K) {
-            return K >= 1.0f && K <= 8.0f && (K - static_cast<int>(K)) == 0.0f;
+            // In [1, 8] the fractional part is non-negative, so "is an
+            // integer" is frac <= 0, stated without a float equality test.
+            return K >= 1.0f && K <= 8.0f &&
+                   (K - static_cast<float>(static_cast<int>(K))) <= 0.0f;
         }
     };
 

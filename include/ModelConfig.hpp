@@ -352,7 +352,7 @@ namespace tinycoder {
 
             // Norms (F32)
             uint64_t normBytes =
-                    static_cast<uint64_t>(numLayers + 1) * hiddenSize * sizeof(float);
+                    (static_cast<uint64_t>(numLayers) + 1) * hiddenSize * sizeof(float);
 
             // Activations (F32, temporary buffers during forward pass)
             uint64_t activationBytes =

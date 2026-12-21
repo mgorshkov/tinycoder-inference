@@ -93,7 +93,7 @@ int main(int argc, char **argv) {
         return 2;
     }
 
-    if (argc >= 3 && strcmp(argv[2], "--write-wrapped") == 0 && argc >= 4) {
+    if (argc >= 4 && strcmp(argv[2], "--write-wrapped") == 0) {
         const std::string question =
                 argc >= 5 ? argv[4]
                           : "What is the capital of France?";
@@ -105,7 +105,7 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    if (argc >= 3 && strcmp(argv[2], "--write-unwrapped") == 0 && argc >= 4) {
+    if (argc >= 4 && strcmp(argv[2], "--write-unwrapped") == 0) {
         const std::string question =
                 argc >= 5 ? argv[4]
                           : "What is the capital of France?";
@@ -117,7 +117,7 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    if (argc >= 3 && strcmp(argv[2], "--encode-file") == 0 && argc >= 4) {
+    if (argc >= 4 && strcmp(argv[2], "--encode-file") == 0) {
         std::ifstream in(argv[3], std::ios::binary);
         std::string data((std::istreambuf_iterator<char>(in)),
                          std::istreambuf_iterator<char>());

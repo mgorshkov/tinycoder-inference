@@ -192,26 +192,26 @@ namespace tinycoder::simd {
         for (; j + 32 <= n; j += 32) {
             acc0 = _mm256_fmadd_ps(
                     _mm256_loadu_ps(hidden + j),
-                    _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (W_f16 + j))),
+                    _mm256_cvtph_ps(loadu128(W_f16 + j)),
                     acc0);
             acc1 = _mm256_fmadd_ps(
                     _mm256_loadu_ps(hidden + j + 8),
-                    _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (W_f16 + j + 8))),
+                    _mm256_cvtph_ps(loadu128(W_f16 + j + 8)),
                     acc1);
             acc2 = _mm256_fmadd_ps(
                     _mm256_loadu_ps(hidden + j + 16),
-                    _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (W_f16 + j + 16))),
+                    _mm256_cvtph_ps(loadu128(W_f16 + j + 16)),
                     acc2);
             acc3 = _mm256_fmadd_ps(
                     _mm256_loadu_ps(hidden + j + 24),
-                    _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (W_f16 + j + 24))),
+                    _mm256_cvtph_ps(loadu128(W_f16 + j + 24)),
                     acc3);
         }
         for (; j + 8 <= n; j += 8) {
             // Remainder: keep accumulating into acc0 (single chain).
             acc0 = _mm256_fmadd_ps(
                     _mm256_loadu_ps(hidden + j),
-                    _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (W_f16 + j))),
+                    _mm256_cvtph_ps(loadu128(W_f16 + j)),
                     acc0);
         }
         __m256 sumVec = _mm256_add_ps(_mm256_add_ps(acc0, acc1),
@@ -291,6 +291,8 @@ namespace tinycoder::simd {
         }
     }
 
+    static inline __m256 exp256_ps(__m256 x);
+
     void softmax_AVX2(float *x, uint32_t n) {
         // Find max using AVX2
         __m256 maxVec = _mm256_set1_ps(-std::numeric_limits<float>::infinity());
@@ -313,31 +315,10 @@ namespace tinycoder::simd {
         }
 
         // Compute exp(x - maxVal) and sum, store exp in-place.
-        // §5 Optimization: Vectorized exp polynomial approximation using AVX2.
-        // Uses a Taylor series approximation: exp(x) ≈ sum_{k=0}^{7} x^k/k!
-        // evaluated in SIMD for 8-wide vectors in the typical [-60, 0] softmax range.
-        auto expVectorized_AVX2 = [](__m256 v) -> __m256 {
-            // Minimax polynomial (7th order) on [-128, 127]:
-            // exp(x) ≈ x*(a1 + x*(a2 + x*(a3 + x*(a4 + x*(a5 + x*(a6 + x*a7)))))) + 1
-            const __m256 a1 = _mm256_set1_ps(1.0f);
-            const __m256 a2 = _mm256_set1_ps(1.0f);
-            const __m256 a3 = _mm256_set1_ps(0.5f);
-            const __m256 a4 = _mm256_set1_ps(0.16666666666666666f);
-            const __m256 a5 = _mm256_set1_ps(0.041666666666666664f);
-            const __m256 a6 = _mm256_set1_ps(0.008333333333333333f);
-            const __m256 a7 = _mm256_set1_ps(0.001388888888888889f);
-
-            __m256 p = _mm256_set1_ps(1.0f);
-            p = _mm256_fmadd_ps(v, a7, p);
-            p = _mm256_fmadd_ps(v, a6, p);
-            p = _mm256_fmadd_ps(v, a5, p);
-            p = _mm256_fmadd_ps(v, a4, p);
-            p = _mm256_fmadd_ps(v, a3, p);
-            p = _mm256_fmadd_ps(v, a2, p);
-            p = _mm256_fmadd_ps(v, a1, p);
-            p = _mm256_fmadd_ps(v, _mm256_set1_ps(1.0f), p);
-            return p;
-        };
+        // exp256_ps (below) is the range-reduced degree-6 polynomial with
+        // ~1e-7 relative error.  The previous plain Horner series was neither
+        // bounded nor accurate over the [-60, 0] softmax range and could
+        // return negative "exponentials".
 
         __m256 maxBroadcast = _mm256_set1_ps(maxVal);
         __m256 sumVec = _mm256_setzero_ps();
@@ -345,7 +326,7 @@ namespace tinycoder::simd {
         for (; i + 8 <= n; i += 8) {
             __m256 xVec = _mm256_loadu_ps(x + i);
             __m256 sub = _mm256_sub_ps(xVec, maxBroadcast);
-            __m256 expVec = expVectorized_AVX2(sub);
+            __m256 expVec = exp256_ps(sub);
             _mm256_storeu_ps(x + i, expVec);
             sumVec = _mm256_add_ps(sumVec, expVec);
         }
@@ -466,7 +447,7 @@ namespace tinycoder::simd {
                 }
             }
             int8_t *dst = xq.data() + static_cast<size_t>(b) * 32;
-            if (amax == 0.0f) {
+            if (amax <= 0.0f) {
                 xd[b] = 0.0f;
                 std::memset(dst, 0, 32);
                 continue;
@@ -657,7 +638,7 @@ namespace tinycoder::simd {
                 float ml = dmin * (sc >> 4);
 
                 // Load 16 bytes of q data
-                __m128i q16 = _mm_loadu_si128((const __m128i *) (q));
+                __m128i q16 = loadu128(q);
 
                 // Lower 8 bytes -> 8 x 32-bit ints
                 __m256i q_lo = _mm256_cvtepu8_epi32(q16);
@@ -695,7 +676,7 @@ namespace tinycoder::simd {
                 dl = d * (sc & 0xF);
                 ml = dmin * (sc >> 4);
 
-                __m128i q16_2 = _mm_loadu_si128((const __m128i *) (q + 16));
+                __m128i q16_2 = loadu128(q + 16);
 
                 __m256i q2_lo = _mm256_cvtepu8_epi32(q16_2);
                 q2_lo = _mm256_srlv_epi32(q2_lo, _mm256_set1_epi32(shift));
@@ -800,7 +781,7 @@ namespace tinycoder::simd {
                 float ml = dmin * (sc >> 4);
 
                 // Load 16 pre-expanded byte values (0-3) directly — no bit extraction needed!
-                __m128i q16 = _mm_loadu_si128((const __m128i *) (qs_expanded));
+                __m128i q16 = loadu128(qs_expanded);
 
                 // Expand to 32-bit ints, convert to float
                 __m256i q_lo = _mm256_cvtepu8_epi32(q16);
@@ -830,7 +811,7 @@ namespace tinycoder::simd {
                 ml = dmin * (sc >> 4);
 
                 // Load next 16 pre-expanded byte values directly
-                __m128i q16_2 = _mm_loadu_si128((const __m128i *) (qs_expanded + 16));
+                __m128i q16_2 = loadu128(qs_expanded + 16);
 
                 __m256i q2_lo = _mm256_cvtepu8_epi32(q16_2);
                 __m256i q2_hi = _mm256_cvtepu8_epi32(_mm_srli_si128(q16_2, 8));
@@ -920,12 +901,12 @@ namespace tinycoder::simd {
         // Fold the min term: acc += -dmin * d * sum_g mins[g] * bsums[g].
         // mins are 4-bit (0-15), bsums are int16. madd_epi16 -> int32.
         {
-            __m128i mins_and_scales = _mm_loadu_si128((const __m128i *) scales);
+            __m128i mins_and_scales = loadu128(scales);
             // Extract high nibble of each byte: (scales >> 4) & 0xF
             __m128i mins8 = _mm_and_si128(_mm_srli_epi16(mins_and_scales, 4), _mm_set1_epi8(0xF));
             // Sign-extend to 16-bit
             __m256i mins = _mm256_cvtepi8_epi16(mins8);
-            __m256i prod = _mm256_madd_epi16(mins, _mm256_loadu_si256((const __m256i *) q8->bsums));
+            __m256i prod = _mm256_madd_epi16(mins, loadu256(q8->bsums));
             acc = _mm256_fmadd_ps(_mm256_set1_ps(-dmin * d), _mm256_cvtepi32_ps(prod), acc);
         }
 
@@ -1066,15 +1047,15 @@ namespace tinycoder::simd {
         // Optimization: pre-load all 4 shuffle vectors into registers before the
         // inner loop to avoid redundant _mm256_loadu_si256 in the inner loop.
         __m256i k_shuf[4] = {
-                _mm256_loadu_si256((const __m256i *) (k_shuffle + 0)),
-                _mm256_loadu_si256((const __m256i *) (k_shuffle + 32)),
-                _mm256_loadu_si256((const __m256i *) (k_shuffle + 64)),
-                _mm256_loadu_si256((const __m256i *) (k_shuffle + 96)),
+                loadu256(k_shuffle + 0),
+                loadu256(k_shuffle + 32),
+                loadu256(k_shuffle + 64),
+                loadu256(k_shuffle + 96),
         };
 
         // Load all 16 scale bytes once. scales_shuf[0] holds scales 0-7 (16-bit),
         // scales_shuf[1] holds scales 8-15.
-        __m128i sc128 = _mm_loadu_si128((const __m128i *) scales);
+        __m128i sc128 = loadu128(scales);
         __m128i scales8 = _mm_and_si128(sc128, _mm_set1_epi8(0xF));
         __m256i scales16 = _mm256_cvtepi8_epi16(scales8);
         __m128i slo = _mm256_extracti128_si256(scales16, 0);
@@ -1094,8 +1075,8 @@ namespace tinycoder::simd {
             // sub 2 -> groups 4,5 (scales 4,5) -> k_shuffle + 64
             // sub 3 -> groups 6,7 (scales 6,7) -> k_shuffle + 96
             for (int sub = 0; sub < 4; ++sub) {
-                __m256i q2 = _mm256_loadu_si256((const __m256i *) (qs_expanded + sub * 32));
-                __m256i q8v = _mm256_loadu_si256((const __m256i *) &q8->qs[n + sub * 32]);
+                __m256i q2 = loadu256(qs_expanded + sub * 32);
+                __m256i q8v = loadu256(&q8->qs[n + sub * 32]);
                 // q2 values are 0-3 (unsigned), q8 are int8 (signed).
                 // maddubs treats the first operand as unsigned, second as signed.
                 __m256i p = _mm256_maddubs_epi16(q2, q8v);

@@ -877,7 +877,9 @@ TEST_F(ReferenceCompareTest, Q3K_BatchKernelVsScalar) {
 
         // Unpack the 16 6-bit scales (identical transform to both references).
         uint32_t aux[4];
-        std::memcpy(aux, scRaw, 12);
+        std::memcpy(&aux[0], scRaw, sizeof(uint32_t));
+        std::memcpy(&aux[1], scRaw + 4, sizeof(uint32_t));
+        std::memcpy(&aux[2], scRaw + 8, sizeof(uint32_t));
         uint32_t tmp = aux[2];
         aux[2] = ((aux[0] >> 4) & 0x0f0f0f0fu) | (((tmp >> 4) & 0x03030303u) << 4);
         aux[3] = ((aux[1] >> 4) & 0x0f0f0f0fu) | (((tmp >> 6) & 0x03030303u) << 4);
@@ -1007,7 +1009,9 @@ TEST_F(ReferenceCompareTest, Q3K_BatchKernelVsScalar) {
             const uint8_t *hm0 = blk0;
             const uint8_t *q0 = blk0 + 32;
             uint32_t aux0[4];
-            std::memcpy(aux0, blk0 + 96, 12);
+            std::memcpy(&aux0[0], blk0 + 96, sizeof(uint32_t));
+            std::memcpy(&aux0[1], blk0 + 100, sizeof(uint32_t));
+            std::memcpy(&aux0[2], blk0 + 104, sizeof(uint32_t));
             uint32_t tmp0 = aux0[2];
             aux0[2] = ((aux0[0] >> 4) & 0x0f0f0f0fu) | (((tmp0 >> 4) & 0x03030303u) << 4);
             aux0[3] = ((aux0[1] >> 4) & 0x0f0f0f0fu) | (((tmp0 >> 6) & 0x03030303u) << 4);
@@ -2072,7 +2076,7 @@ TEST_F(ReferenceCompareTest, Qwen35LayerwiseDivergence) {
     // The SIMD and scalar paths must stay close enough through all layers that
     // their differing argmax is Q8_K noise, not corruption. The exact threshold
     // is generous: |diff| must stay small relative to the norm.
-    if (simdLayers.size() > 0 && !simdLayers.back().empty()) {
+    if (!simdLayers.back().empty()) {
         double lastNorm = 0.0;
         for (float v: simdLayers.back()) lastNorm += (double) v * v;
         lastNorm = std::sqrt(lastNorm);

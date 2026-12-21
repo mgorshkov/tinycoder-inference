@@ -126,7 +126,7 @@ namespace tinycoder {
         for (uint32_t y = 0; y < nTokens / 4; ++y) {
             const Q8KBlock *tok[4];
             for (int m = 0; m < 4; ++m) {
-                tok[m] = q8PerToken + static_cast<size_t>(y * 4 + m) * blocksPerRow;
+                tok[m] = q8PerToken + (static_cast<size_t>(y) * 4 + m) * blocksPerRow;
             }
             for (uint32_t l = 0; l < blocksPerRow; ++l) {
                 auto *o = reinterpret_cast<BlockQ8Kx4 *>(

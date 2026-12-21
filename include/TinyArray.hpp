@@ -161,10 +161,10 @@ namespace tinycoder {
         T get(std::size_t i) const noexcept { return data_[i]; }
         void set(std::size_t i, T value) noexcept { data_[i] = value; }
 
-        T *begin() noexcept { return data_.get(); }
-        T *end() noexcept { return data_.get() + size_; }
-        const T *begin() const noexcept { return data_.get(); }
-        const T *end() const noexcept { return data_.get() + size_; }
+        T *begin() noexcept { return data(); }
+        T *end() noexcept { return data() + size_; }
+        const T *begin() const noexcept { return data(); }
+        const T *end() const noexcept { return data() + size_; }
 
         void swap(Array &other) noexcept {
             std::swap(shape_, other.shape_);

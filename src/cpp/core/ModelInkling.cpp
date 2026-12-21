@@ -121,7 +121,11 @@ namespace tinycoder {
                 for (uint32_t h = 0; h < nHeads; ++h) {
                     for (uint32_t lag = 0; lag < nConv; ++lag) {
                         const float tap = dynamic[static_cast<size_t>(h) * nConv + lag];
-                        if (tap == 0.0f) continue;
+                        // Exact zero test on the magnitude bits: skipping a
+                        // zero tap is bit-identical to adding 0 * sv.
+                        uint32_t tapBits;
+                        std::memcpy(&tapBits, &tap, sizeof(tapBits));
+                        if ((tapBits & 0x7fffffffu) == 0u) continue;
                         const uint32_t src = nConv - 1 - lag;// 0..hist, hist = cur
                         const float *vv = src < hist
                                                   ? history + static_cast<size_t>(src) * channels
@@ -134,7 +138,7 @@ namespace tinycoder {
             }
             for (uint32_t k = 0; k + 1 < hist; ++k) {
                 std::memcpy(history + static_cast<size_t>(k) * channels,
-                            history + static_cast<size_t>(k + 1) * channels,
+                            history + (static_cast<size_t>(k) + 1) * channels,
                             channels * sizeof(float));
             }
             if (hist > 0) {
@@ -268,7 +272,7 @@ namespace tinycoder {
         std::vector<float> convH(hidden);
         std::vector<float> rel(static_cast<size_t>(nRel) * nHeads);
         std::vector<float> sink(nHeads);
-        std::vector<float> table(static_cast<size_t>(extent + 1) * nHeads);
+        std::vector<float> table((static_cast<size_t>(extent) + 1) * nHeads);
         std::vector<float> attnOut(static_cast<size_t>(nHeads) * headDim);
         std::vector<float> o(hidden);
         std::vector<float> gateProj(static_cast<size_t>(nHeads) * headDim);
@@ -777,19 +781,19 @@ namespace tinycoder {
                         const uint32_t i = ip - start;
                         std::memcpy(legacy.data() + 0 * hidden,
                                     inklingLoopResQuery_.data() +
-                                            static_cast<size_t>(2 * i) * hidden,
+                                            static_cast<size_t>(i) * 2 * hidden,
                                     hidden * sizeof(float));
                         std::memcpy(legacy.data() + 1 * hidden,
                                     inklingLoopKvResQuery_.data() +
-                                            static_cast<size_t>(2 * i) * hidden,
+                                            static_cast<size_t>(i) * 2 * hidden,
                                     hidden * sizeof(float));
                         std::memcpy(legacy.data() + 2 * hidden,
                                     inklingLoopKvResQuery_.data() +
-                                            static_cast<size_t>(2 * i + 1) * hidden,
+                                            (static_cast<size_t>(i) * 2 + 1) * hidden,
                                     hidden * sizeof(float));
                         std::memcpy(legacy.data() + 3 * hidden,
                                     inklingLoopResQuery_.data() +
-                                            static_cast<size_t>(2 * i + 1) * hidden,
+                                            (static_cast<size_t>(i) * 2 + 1) * hidden,
                                     hidden * sizeof(float));
                         mq = legacy.data();
                     }

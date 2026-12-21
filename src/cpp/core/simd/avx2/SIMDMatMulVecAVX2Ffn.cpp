@@ -48,8 +48,8 @@ namespace tinycoder::simd {
             // |x| is non-negative so it is safe in the unsigned slot, and |x| *
             // (w*sign(x)) == x*w exactly. Per-byte products are bounded by
             // 127*127, so the int16 intermediate in maddubs cannot saturate.
-            __m256i xv = _mm256_loadu_si256((const __m256i *) &x->qs[i]);
-            __m256i wv = _mm256_loadu_si256((const __m256i *) &w->qs[i]);
+            __m256i xv = loadu256(&x->qs[i]);
+            __m256i wv = loadu256(&w->qs[i]);
             __m256i xabs = _mm256_sign_epi8(xv, xv);
             __m256i wsig = _mm256_sign_epi8(wv, xv);
             __m256i p = _mm256_maddubs_epi16(xabs, wsig);
@@ -270,12 +270,12 @@ namespace tinycoder::simd {
             }
             // Sign resolution (first element achieving max |x|).
             for (uint32_t k = 0; k < n; ++k) {
-                if (std::fabs(src[k]) == amaxVal) {
+                if (!(std::fabs(src[k]) < amaxVal) && !(amaxVal < std::fabs(src[k]))) {
                     maxVal = src[k];
                     break;
                 }
             }
-            if (amaxVal == 0.0f) {
+            if (amaxVal <= 0.0f) {
                 q8actBuf[b].d = 0.0f;
                 std::memset(qs, 0, BLOCK_SIZE);
                 std::memset(q8actBuf[b].bsums, 0, sizeof(q8actBuf[b].bsums));
@@ -321,8 +321,7 @@ namespace tinycoder::simd {
             // reference (parity checked).
             int j = 0;
             for (; j + 2 <= 16; j += 2) {
-                const __m256i v = _mm256_loadu_si256(
-                        (const __m256i *) (qs + j * 16));
+                const __m256i v = loadu256(qs + j * 16);
                 const __m256i p = _mm256_maddubs_epi16(
                         _mm256_set1_epi8(1), v);
                 const __m256i s32 = _mm256_madd_epi16(
@@ -542,7 +541,7 @@ namespace tinycoder::simd {
                             st.ndmin = -halfToFloat(*(const uint16_t *) (blockData + 82));
                             const uint8_t *scales = blockData;
                             // Min term mins (high nibbles).
-                            __m128i ms = _mm_loadu_si128((const __m128i *) scales);
+                            __m128i ms = loadu128(scales);
                             __m128i mins8 = _mm_and_si128(_mm_srli_epi16(ms, 4), _mm_set1_epi8(0xF));
                             st.mins = _mm256_cvtepi8_epi16(mins8);
                             // Scales (low nibbles) -> shuffled scale vectors.
@@ -560,7 +559,7 @@ namespace tinycoder::simd {
                             // scale/min shuffle math stays valid.
                             for (int h = 0; h < 2; ++h) {
                                 const uint8_t *qsrc = blockData + 16 + h * 32;
-                                __m256i b = _mm256_loadu_si256((const __m256i *) qsrc);
+                                __m256i b = loadu256(qsrc);
                                 st.q2[h * 4 + 0] = _mm256_and_si256(b, mask3);
                                 __m256i s2 = _mm256_srli_epi16(b, 2);
                                 st.q2[h * 4 + 1] = _mm256_and_si256(s2, mask3);
@@ -575,10 +574,10 @@ namespace tinycoder::simd {
                         // Hoist the shuffle table out of the per-row loop (the §3
                         // pattern): identical for every (block, row) of both matrices.
                         __m256i k_shuf[4] = {
-                                _mm256_loadu_si256((const __m256i *) (k_shuffle + 0)),
-                                _mm256_loadu_si256((const __m256i *) (k_shuffle + 32)),
-                                _mm256_loadu_si256((const __m256i *) (k_shuffle + 64)),
-                                _mm256_loadu_si256((const __m256i *) (k_shuffle + 96)),
+                                loadu256(k_shuffle + 0),
+                                loadu256(k_shuffle + 32),
+                                loadu256(k_shuffle + 64),
+                                loadu256(k_shuffle + 96),
                         };
 
                         // Compute the block contribution for one matrix row block.
@@ -588,7 +587,7 @@ namespace tinycoder::simd {
                             // of per-lane products so the store-time horizontal sum
                             // counts it exactly once (scalar broadcast would count 8x).
                             __m256i prod = _mm256_madd_epi16(
-                                    st.mins, _mm256_loadu_si256((const __m256i *) bsums));
+                                    st.mins, loadu256(bsums));
                             __m256 minTerm = _mm256_fmadd_ps(
                                     _mm256_set1_ps(st.ndmin * d), _mm256_cvtepi32_ps(prod),
                                     _mm256_setzero_ps());
@@ -632,9 +631,9 @@ namespace tinycoder::simd {
                         // matrix), so the sequential row-outer streaming is kept.
                         for (uint32_t r = 0; r < batchSize; ++r) {
                             const uint8_t *gateRow = gateData +
-                                                     static_cast<uint64_t>(rowStart + r) * gRowStride;
+                                                     (static_cast<uint64_t>(rowStart) + r) * gRowStride;
                             const uint8_t *upRow = upData +
-                                                   static_cast<uint64_t>(rowStart + r) * gRowStride;
+                                                   (static_cast<uint64_t>(rowStart) + r) * gRowStride;
 
                             for (uint32_t b = 0; b < gBlocksPerRow; ++b) {
                                 // Prefetch one block ahead (sequential stream).
@@ -656,8 +655,7 @@ namespace tinycoder::simd {
                                 const float d = q8.d;
                                 __m256i q8_ymm[8];
                                 for (int i = 0; i < 8; ++i) {
-                                    q8_ymm[i] = _mm256_loadu_si256(
-                                            (const __m256i *) (q8.qs + i * 32));
+                                    q8_ymm[i] = loadu256(q8.qs + i * 32);
                                 }
                                 const uint8_t *gateBlock = gateRow +
                                                            static_cast<uint64_t>(b) * Q2K_COMPACT_BLOCK_BYTES;
@@ -782,12 +780,12 @@ namespace tinycoder::simd {
                             }
                             // Sign resolution (first element achieving max |x|).
                             for (uint32_t k = 0; k < n; ++k) {
-                                if (std::fabs(src[k]) == amaxVal) {
+                                if (!(std::fabs(src[k]) < amaxVal) && !(amaxVal < std::fabs(src[k]))) {
                                     maxVal = src[k];
                                     break;
                                 }
                             }
-                            if (amaxVal == 0.0f) {
+                            if (amaxVal <= 0.0f) {
                                 q8actBuf[b].d = 0.0f;
                                 std::memset(qs, 0, BLOCK_SIZE);
                                 std::memset(q8actBuf[b].bsums, 0, sizeof(q8actBuf[b].bsums));
@@ -833,8 +831,7 @@ namespace tinycoder::simd {
                             // identical to the scalar reference (parity checked).
                             int j = 0;
                             for (; j + 2 <= 16; j += 2) {
-                                const __m256i v = _mm256_loadu_si256(
-                                        (const __m256i *) (qs + j * 16));
+                                const __m256i v = loadu256(qs + j * 16);
                                 const __m256i p = _mm256_maddubs_epi16(
                                         _mm256_set1_epi8(1), v);
                                 const __m256i s32 = _mm256_madd_epi16(
@@ -1020,10 +1017,10 @@ namespace tinycoder::simd {
                         // Hoist the Q3K shuffle table out of the per-row loop (the §3
                         // pattern): identical for every (block, row) of the down matrix.
                         __m256i k_shuf[4] = {
-                                _mm256_loadu_si256((const __m256i *) (k_shuffle3k + 0)),
-                                _mm256_loadu_si256((const __m256i *) (k_shuffle3k + 32)),
-                                _mm256_loadu_si256((const __m256i *) (k_shuffle3k + 64)),
-                                _mm256_loadu_si256((const __m256i *) (k_shuffle3k + 96)),
+                                loadu256(k_shuffle3k + 0),
+                                loadu256(k_shuffle3k + 32),
+                                loadu256(k_shuffle3k + 64),
+                                loadu256(k_shuffle3k + 96),
                         };
 
                         // Q2_K down-path (Lever C): inlined block dot of one COMPACT
@@ -1038,7 +1035,7 @@ namespace tinycoder::simd {
                                     const int16_t *bsums, float xd) -> __m256 {
                             const float dq = halfToFloat(*(const uint16_t *) (dB + 80));
                             const float ndmin = -halfToFloat(*(const uint16_t *) (dB + 82));
-                            const __m128i ms = _mm_loadu_si128((const __m128i *) dB);
+                            const __m128i ms = loadu128(dB);
                             __m256i mins = _mm256_cvtepi8_epi16(
                                     _mm_and_si128(_mm_srli_epi16(ms, 4),
                                                   _mm_set1_epi8(0xF)));
@@ -1050,7 +1047,7 @@ namespace tinycoder::simd {
                                     _mm256_set_m128i(slo, slo),
                                     _mm256_set_m128i(shi, shi)};
                             __m256i prod = _mm256_madd_epi16(
-                                    mins, _mm256_loadu_si256((const __m256i *) bsums));
+                                    mins, loadu256(bsums));
                             __m256 minTerm = _mm256_fmadd_ps(
                                     _mm256_set1_ps(ndmin * xd),
                                     _mm256_cvtepi32_ps(prod),
@@ -1059,7 +1056,7 @@ namespace tinycoder::simd {
                             // 2 qs quarters (128 elems each), 4 planes per quarter.
                             for (int h = 0; h < 2; ++h) {
                                 const __m256i bq =
-                                        _mm256_loadu_si256((const __m256i *) (dB + 16 + h * 32));
+                                        loadu256(dB + 16 + h * 32);
                                 __m256i q2[4];
                                 q2[0] = _mm256_and_si256(bq, mask3);
                                 __m256i s2 = _mm256_srli_epi16(bq, 2);
@@ -1115,15 +1112,14 @@ namespace tinycoder::simd {
                                     // far cheaper than the strided-stream stalls avoided.
                                     __m256i q8[8];
                                     for (int i = 0; i < 8; ++i) {
-                                        q8[i] = _mm256_loadu_si256(
-                                                (const __m256i *) (q8actBuf[b].qs + i * 32));
+                                        q8[i] = loadu256(q8actBuf[b].qs + i * 32);
                                     }
                                     const float dq =
                                             halfToFloat(*(const uint16_t *) (dB + 80));
                                     const float ndmin =
                                             -halfToFloat(*(const uint16_t *) (dB + 82));
                                     const __m128i ms =
-                                            _mm_loadu_si128((const __m128i *) dB);
+                                            loadu128(dB);
                                     const __m256i mins = _mm256_cvtepi8_epi16(
                                             _mm_and_si128(_mm_srli_epi16(ms, 4),
                                                           _mm_set1_epi8(0xF)));
@@ -1136,8 +1132,7 @@ namespace tinycoder::simd {
                                     const __m256i ssc[2] = {
                                             _mm256_set_m128i(slo, slo),
                                             _mm256_set_m128i(shi, shi)};
-                                    const __m256i bsumsV = _mm256_loadu_si256(
-                                            (const __m256i *) q8actBuf[b].bsums);
+                                    const __m256i bsumsV = loadu256(q8actBuf[b].bsums);
                                     const __m256 gminT = _mm256_fmadd_ps(
                                             _mm256_set1_ps(ndmin * q8actBuf[b].d),
                                             _mm256_cvtepi32_ps(
@@ -1145,8 +1140,7 @@ namespace tinycoder::simd {
                                             _mm256_setzero_ps());
                                     __m256 pacc = _mm256_setzero_ps();
                                     for (int h = 0; h < 2; ++h) {
-                                        const __m256i bq = _mm256_loadu_si256(
-                                                (const __m256i *) (dB + 16 + h * 32));
+                                        const __m256i bq = loadu256(dB + 16 + h * 32);
                                         __m256i q2[4];
                                         q2[0] = _mm256_and_si256(bq, mask3);
                                         __m256i s2 = _mm256_srli_epi16(bq, 2);
@@ -1206,7 +1200,9 @@ namespace tinycoder::simd {
                                     // Unpack the 16 6-bit scales into 16 signed int8
                                     // (0..63), then subtract 32 to match dl = d_all*(sc-32).
                                     uint32_t aux[4];
-                                    std::memcpy(aux, dB + 96, 12);
+                                    aux[0] = loadU32(dB + 96);
+                                    aux[1] = loadU32(dB + 100);
+                                    aux[2] = loadU32(dB + 104);
                                     uint32_t tmp32 = aux[2];
                                     aux[2] = ((aux[0] >> 4) & kmask2) | (((tmp32 >> 4) & kmask1) << 4);
                                     aux[3] = ((aux[1] >> 4) & kmask2) | (((tmp32 >> 6) & kmask1) << 4);
@@ -1215,7 +1211,7 @@ namespace tinycoder::simd {
                                     const int8_t *sc = reinterpret_cast<const int8_t *>(aux);
 
                                     __m256i s16v = _mm256_cvtepi8_epi16(
-                                            _mm_loadu_si128((const __m128i *) sc));
+                                            loadu128(sc));
                                     s16v = _mm256_sub_epi16(s16v, thirtytwo);
                                     __m128i slo = _mm256_extracti128_si256(s16v, 0);
                                     __m128i shi = _mm256_extracti128_si256(s16v, 1);
@@ -1227,9 +1223,9 @@ namespace tinycoder::simd {
                                     // two fixed-source loops so the compiler never needs a
                                     // register-select for qb0/qb1 and every vpsrlw uses an
                                     // immediate shift.
-                                    __m256i qb0 = _mm256_loadu_si256((const __m256i *) q3k);
-                                    __m256i qb1 = _mm256_loadu_si256((const __m256i *) (q3k + 32));
-                                    __m256i hb = _mm256_loadu_si256((const __m256i *) hm);
+                                    __m256i qb0 = loadu256(q3k);
+                                    __m256i qb1 = loadu256(q3k + 32);
+                                    __m256i hb = loadu256(hm);
                                     __m256i w[8];
                                     for (int sp = 0; sp < 4; ++sp) {
                                         __m256i q2sp = _mm256_and_si256(
@@ -1250,11 +1246,9 @@ namespace tinycoder::simd {
                                     // (reloaded per row — L1-resident, ~6 KB).
                                     __m256i q8[8];
                                     for (int i = 0; i < 8; ++i) {
-                                        q8[i] = _mm256_loadu_si256(
-                                                (const __m256i *) (q8actBuf[b].qs + i * 32));
+                                        q8[i] = loadu256(q8actBuf[b].qs + i * 32);
                                     }
-                                    __m256i bsumsV = _mm256_loadu_si256(
-                                            (const __m256i *) q8actBuf[b].bsums);
+                                    __m256i bsumsV = loadu256(q8actBuf[b].bsums);
 
                                     // Offset term (folds the -4 of w_eff = w' - 4 through
                                     // the bsums): -4*d_all*d*sum_g (sc[g]-32)*bsum[g]. Kept

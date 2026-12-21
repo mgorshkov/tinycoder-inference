@@ -347,7 +347,8 @@ namespace tinycoder {
                              numaCpus_.size(), numThreads_);
             if (numaNode_ >= 0 && numThreads_ > 1 && !numaCpus_.empty()) {
                 bool smt = false;
-                if (FILE *f = std::fopen("/sys/devices/system/cpu/smt/active", "r")) {
+                // Fixed kernel sysfs path; not a hard-coded /tmp/style path.
+                if (FILE *f = std::fopen("/sys/devices/system/cpu/smt/active", "r")) {//-V631
                     int v = 0;
                     if (std::fscanf(f, "%d", &v) == 1) smt = v != 0;
                     std::fclose(f);

@@ -88,8 +88,8 @@ namespace tinycoder {
                         static constexpr uint32_t BLOCK = 256;
                         static constexpr uint32_t PREPACKED_BLOCK_BYTES = 276;
                         uint32_t blocksPerRow = (cols + BLOCK - 1) / BLOCK;
-                        std::vector<float> xCopy(cols +
-                                                 (blocksPerRow * BLOCK - cols));
+                        std::vector<float> xCopy(
+                                static_cast<size_t>(blocksPerRow) * BLOCK);
                         std::memcpy(xCopy.data(), x, cols * sizeof(float));
                         std::memset(xCopy.data() + cols, 0,
                                     (xCopy.size() - cols) * sizeof(float));
@@ -153,8 +153,8 @@ namespace tinycoder {
                         static constexpr uint32_t BLOCK = 256;
                         static constexpr uint32_t PREPACKED_BLOCK_BYTES = 276;
                         uint32_t blocksPerRow = (cols + BLOCK - 1) / BLOCK;
-                        std::vector<float> xCopy(cols +
-                                                 (blocksPerRow * BLOCK - cols));
+                        std::vector<float> xCopy(
+                                static_cast<size_t>(blocksPerRow) * BLOCK);
                         std::memcpy(xCopy.data(), x, cols * sizeof(float));
                         std::memset(xCopy.data() + cols, 0,
                                     (xCopy.size() - cols) * sizeof(float));

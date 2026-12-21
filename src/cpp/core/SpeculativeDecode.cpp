@@ -84,7 +84,7 @@ namespace tinycoder::spec {
             // earlier occurrence of the same n-gram has more continuation to
             // offer, so prefer the match with the longest available continuation
             // and keep the most recent one on ties.
-            size_t bestP = 0;
+            size_t bestP = std::string::npos;
             size_t bestAvail = 0;
             for (size_t p = patStart; p > 0;) {
                 --p;
@@ -105,7 +105,7 @@ namespace tinycoder::spec {
                     if (bestAvail >= maxDraft) break;
                 }
             }
-            if (bestAvail > 0) {
+            if (bestP != std::string::npos) {
                 const size_t from = bestP + m;
                 const size_t take = std::min<size_t>(
                         {static_cast<size_t>(maxDraft), bestAvail});

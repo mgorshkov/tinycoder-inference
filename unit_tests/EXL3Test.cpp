@@ -487,15 +487,16 @@ TEST(EXL3TokenizerTest, LoadsHuggingFaceTokenizerJson) {
                        "\"model\":{\"type\":\"BPE\",\"vocab\":{";
     for (int b = 0; b < 256; ++b) {
         // bytes_to_unicode()
-        const bool good = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) ||
-                          (b >= 174 && b <= 255);
+        auto printableByte = [](int c) {
+            return (c >= 33 && c <= 126) || (c >= 161 && c <= 172) ||
+                   (c >= 174 && c <= 255);
+        };
+        const bool good = printableByte(b);
         int cp = b;
         if (!good) {
             int n = 0;
             for (int x = 0; x < b; ++x) {
-                const bool gx = (x >= 33 && x <= 126) || (x >= 161 && x <= 172) ||
-                                (x >= 174 && x <= 255);
-                if (!gx) ++n;
+                if (!printableByte(x)) ++n;
             }
             cp = 256 + n;
         }

@@ -110,8 +110,9 @@ namespace tinycoder {
             // full hidden vector from RAM for every vocab row.
             // P7: reusable grow-only scratch (shared buffer, written by the calling
             // thread before parallelFor, only read by workers) so steady-state
-            // generation performs no heap allocation here.
-            static std::vector<Q8KBlock> q8Hidden;
+            // generation performs no heap allocation here.  An inline static
+            // data member (not a function-local static) keeps the header-only
+            // struct ODR-clean.
             q8Hidden.resize(blocksPerRow);
             GGMLDequantize::quantizeQ8K(hidden, hiddenSize, q8Hidden.data());
 
@@ -129,6 +130,9 @@ namespace tinycoder {
                 logits[i] = static_cast<float>(dot);
             });
         }
+        /// Reusable grow-only Q8_K scratch for computeCPUQ8K.
+        inline static std::vector<Q8KBlock> q8Hidden;
+
         /// @brief Compute LM head logits using pre‑quantized Q8_K embedding matrix for a single token.
         /// This thin wrapper forwards to computeCPUQ8K, which performs the actual computation.
         static void matMulVecQ8K_Single(const float *hidden, const Q8KBlock *embedData,

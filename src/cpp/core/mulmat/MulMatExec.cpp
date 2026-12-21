@@ -40,8 +40,8 @@ namespace tinycoder::mulmat {
                 std::min<uint32_t>(1024, 4u * static_cast<uint32_t>(
                                                       ThreadPool::current().numThreads())));
         // M1: every shape delegates to the existing tile; M2/M3 add the
-        // tile-resident microkernels.
-        p.fallback = true;
+        // tile-resident microkernels.  p.fallback stays the MulMatPlan
+        // default (true).
         return p;
     }
 

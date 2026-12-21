@@ -95,7 +95,8 @@ namespace tinycoder {
         uint32_t pairs = headDim / 2;
 
         // Rebuild if the model's geometry changed (new model load).
-        if (ropeHeadDim_ != headDim || ropeTheta_ != theta) {
+        if (ropeHeadDim_ != headDim ||
+            std::memcmp(&ropeTheta_, &theta, sizeof(float)) != 0) {
             ropeHeadDim_ = headDim;
             ropeTheta_ = theta;
             ropePairs_ = pairs;
@@ -213,8 +214,8 @@ namespace tinycoder {
                                   static_cast<size_t>(p) * pairs;
             const float *ks = kSrc + static_cast<size_t>(s) * kvSize;
             const float *vs = vSrc + static_cast<size_t>(s) * kvSize;
-            float *kd = kDst + static_cast<size_t>(cachePos + s) * kvSize;
-            float *vd = vDst + static_cast<size_t>(cachePos + s) * kvSize;
+            float *kd = kDst + (static_cast<size_t>(cachePos) + s) * kvSize;
+            float *vd = vDst + (static_cast<size_t>(cachePos) + s) * kvSize;
             // (Interleaved (2j,2j+1) was wrong for pos>0.)
             for (uint32_t h = 0; h < kHeads; ++h) {
                 const float *kh = ks + static_cast<size_t>(h) * headDim;
@@ -350,7 +351,7 @@ namespace tinycoder {
                     }
                     float mNew = std::max(m, blockMax);
                     float alpha = std::exp2f((m - mNew) * LOG2E);
-                    if (alpha != 1.0f) {
+                    if (alpha < 1.0f) {
                         // o = o * alpha, implemented as o += (alpha - 1) * o
                         accumulateFMA(o, o, alpha - 1.0f, headDim);
                     }
@@ -376,7 +377,7 @@ namespace tinycoder {
                     if (score > m) {
                         float mNew = score;
                         float alpha = std::exp2f((m - mNew) * LOG2E);
-                        if (alpha != 1.0f) {
+                        if (alpha < 1.0f) {
                             accumulateFMA(o, o, alpha - 1.0f, headDim);
                         }
                         l *= alpha;

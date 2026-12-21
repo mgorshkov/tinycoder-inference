@@ -27,6 +27,7 @@
 #include "CpuFeatures.hpp"
 #include "GGMLDequantize.hpp"
 #include "SIMDMatMulVecInternal.hpp"
+#include "../SimdUnalignedLoad.hpp"
 #include "ThreadPool.hpp"
 
 #include <atomic>

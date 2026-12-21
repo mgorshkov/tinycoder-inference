@@ -109,17 +109,30 @@ namespace {
         return q8k;
     }
 
+    // Bit-identity check for Q8_K block vectors.  memcmp over the whole
+    // struct would compare the float `d` member byte-wise (PVS-Studio V1014,
+    // and it would also treat distinct NaN payloads as different); compare d
+    // as bits explicitly and the integer members byte-for-byte.
+    auto expectBlocksEqual = [](const std::vector<tinycoder::Q8KBlock> &a,
+                                const std::vector<tinycoder::Q8KBlock> &b) {
+        ASSERT_EQ(a.size(), b.size());
+        for (size_t i = 0; i < a.size(); ++i) {
+            EXPECT_EQ(std::memcmp(&a[i].d, &b[i].d, sizeof(float)), 0)
+                    << "block " << i << " scale";
+            EXPECT_EQ(std::memcmp(a[i].qs, b[i].qs, sizeof(a[i].qs)), 0)
+                    << "block " << i << " qs";
+            EXPECT_EQ(std::memcmp(a[i].bsums, b[i].bsums, sizeof(a[i].bsums)), 0)
+                    << "block " << i << " bsums";
+        }
+    };
+
     TEST(EmbeddingTable, StreamedQ8KMatchesWholeMatrix) {
         // Row-streamable geometry: 5120 = 160 whole Q8_0 blocks.
         const uint32_t rows = 8, hidden = 5120;
         const auto src = makeQ8_0Matrix(rows, hidden, 3u);
         const auto full = buildFull(src, rows, hidden);
         const auto streamed = buildStreamed(src, rows, hidden);
-        ASSERT_EQ(full.size(), streamed.size());
-        EXPECT_EQ(std::memcmp(full.data(), streamed.data(),
-                              full.size() * sizeof(tinycoder::Q8KBlock)),
-                  0)
-                << "row-streamed Q8_K must be byte-identical to slice-of-whole-matrix";
+        expectBlocksEqual(full, streamed);
     }
 
     TEST(EmbeddingTable, StreamedQ8KIgnoresStaleRowBytes) {
@@ -129,10 +142,7 @@ namespace {
         auto src = makeQ8_0Matrix(rows, hidden, 11u);
         const auto full = buildFull(src, rows, hidden);
         const auto streamed = buildStreamed(src, rows, hidden);
-        ASSERT_EQ(full.size(), streamed.size());
-        EXPECT_EQ(std::memcmp(full.data(), streamed.data(),
-                              full.size() * sizeof(tinycoder::Q8KBlock)),
-                  0);
+        expectBlocksEqual(full, streamed);
     }
 
     TEST(EmbeddingTable, StreamedQ8KMatchesWholeMatrixForSmallHidden) {
@@ -145,10 +155,7 @@ namespace {
         const auto src = makeQ8_0Matrix(rows, hidden, 7u);
         const auto full = buildFull(src, rows, hidden);
         const auto streamed = buildStreamed(src, rows, hidden);
-        ASSERT_EQ(full.size(), streamed.size());
-        EXPECT_EQ(std::memcmp(full.data(), streamed.data(),
-                              full.size() * sizeof(tinycoder::Q8KBlock)),
-                  0);
+        expectBlocksEqual(full, streamed);
     }
 
 }// namespace
