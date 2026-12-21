@@ -634,6 +634,17 @@ output) vs `gemvStream`'s host `tc.mix`, or the `qwen4GdnQkvDev` buffer's
 rows/layout.  GDN wiring reverted; `gemvDevice` keeps the `launchQGemv` fix
 (now matches `gemvStream`, unused until the input/buffer path is aligned).
 
+## Round 63: gemvMulti uses the int8 path
+
+`gemvMulti` (GPUComputeQwen4Decode.cu) takes the int8 branch when any item is
+Q8_0/Q4_K/Q5_K (`anyInt8`), so the host GDN `mmMulti` (QKVGate Q8_0/Q4_K +
+betaAlpha) used `int8Gemv`, not the single `gemvStream`'s `launchQGemv`.  The
+round-61 `gemvDevice` (int8Gemv) should therefore have matched; the gates still
+failed, so the remaining difference is the device activation (`q4MixDev_`
+device hc_mix vs the host `tc.mix`) or the `qwen4GdnQkvDev` buffer rows/layout.
+Next: restore `gemvDevice` to the `int8Gemv` path (to match `gemvMulti`) and
+compare the activation values/buffer.
+
 ## Falsified attempts
 
 The int8 prefill GEMM does support Q8_0 weights (`Int8Gemm.hpp`: Q4_K / Q5_K
