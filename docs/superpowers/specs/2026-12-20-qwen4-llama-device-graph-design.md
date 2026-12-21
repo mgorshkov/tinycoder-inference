@@ -624,6 +624,16 @@ path uses the row GEMV (`launchQGemm`/`ggRowGemv`), so the QKV numerics differ
 and the qwen4 answers flip.  Reverted.  `gemvDevice` must mirror the
 `gemvStream` row-GEMV path (not `int8Gemv`) before the GDN/device-front wiring.
 
+## Round 62: gemvDevice launch path matched; GDN wiring still fails
+
+Switched `gemvDevice` from `int8Gemv` to `launchQGemv` (the `gemvStream` path)
+and re-applied the GDN QKV device projection: the text gates still failed
+(single 3/4, two-card 4/4).  The QKV numerics therefore differ in the device
+input/buffer path, not the launch: the `q4MixDev_` activation (device hc_mix
+output) vs `gemvStream`'s host `tc.mix`, or the `qwen4GdnQkvDev` buffer's
+rows/layout.  GDN wiring reverted; `gemvDevice` keeps the `launchQGemv` fix
+(now matches `gemvStream`, unused until the input/buffer path is aligned).
+
 ## Falsified attempts
 
 The int8 prefill GEMM does support Q8_0 weights (`Int8Gemm.hpp`: Q4_K / Q5_K

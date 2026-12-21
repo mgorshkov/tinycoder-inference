@@ -1635,11 +1635,12 @@ namespace tinycoder::gpu {
             streamCache_[key] = {wDev, wBytes, ++streamClock_, {}};
             streamCacheBytes_ += wBytes;
         }
-        if (!int8Gemv(static_cast<int>(ggmlType), wDev, devX, devOut, 1u,
-                      rows, cols, reinterpret_cast<void *>(g_stream))) {
-            errMsg = "gemvDevice: int8Gemv refused the shape or type";
-            return false;
-        }
+        const uint32_t blockSize = ggmlBlockSize(ggmlType);
+        const uint64_t blocksPerRow =
+                (static_cast<uint64_t>(cols) + blockSize - 1) / blockSize;
+        launchQGemv(static_cast<int>(ggmlType), wDev, devX, devOut, rows, cols,
+                    rowBytes, static_cast<uint32_t>(blocksPerRow), q8k_,
+                    q8kBytes_);
         return true;
     }
 
