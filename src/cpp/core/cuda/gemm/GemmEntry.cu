@@ -315,6 +315,7 @@ DEFINE_INT8_MOE(TC_TYPE_Q8_0, Q80, 128)
 // (the prefill experts average ~20 routed tokens), matching the Q8_0 MoE
 // kernel; the same int8MatmulImpl MoE path handles the other quant types.
 DEFINE_INT8_MOE(TC_TYPE_Q4_K, Q4K, 32)
+DEFINE_INT8_MOE(TC_TYPE_Q4_K, Q4K, 64)
 DEFINE_INT8_MOE(TC_TYPE_IQ4_XS, IQ4XS, 32)
 
 #endif// USE_CUDA

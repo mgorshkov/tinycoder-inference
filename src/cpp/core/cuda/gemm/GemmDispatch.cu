@@ -131,6 +131,14 @@ __global__ void tcInt8Moe_Q4K_x32(
         const int ncols_dst, const int stride_row_x, const int ncols_y,
         const int stride_col_dst, const int n_experts,
         const int stride_channel_x, const int ncols_max);
+__global__ void tcInt8Moe_Q4K_x64(
+        const unsigned long long x_addr, const int *__restrict__ y,
+        const int32_t *__restrict__ ids_dst,
+        const int32_t *__restrict__ expert_bounds,
+        float *__restrict__ dst, const int ncols_x, const int nrows_x,
+        const int ncols_dst, const int stride_row_x, const int ncols_y,
+        const int stride_col_dst, const int n_experts,
+        const int stride_channel_x, const int ncols_max);
 __global__ void tcInt8Moe_IQ4XS_x32(
         const unsigned long long x_addr, const int *__restrict__ y,
         const int32_t *__restrict__ ids_dst,
@@ -1721,7 +1729,7 @@ namespace tinycoder::gpu {
         // columns multiple as the dense stream-k kernels.
         if ((cols & 255u) != 0u) return false;
         const Int8Ctx &c = ctx();
-        const uint32_t tileX = 32;
+        const uint32_t tileX = type == kTypeQ4K_ ? 64u : 32u;
         const uint32_t tileY = c.cc >= 750 ? 128u : 64u;
         const uint32_t qk = type == kTypeQ8_0_ ? 32u : 256u;
         const uint32_t yRowBytes = (cols / 128u) * 144u;
@@ -1757,11 +1765,11 @@ namespace tinycoder::gpu {
         const dim3 block(32, 8, 1);
         if (type == kTypeQ4K_) {
             if (cudaFuncSetAttribute(
-                        tcInt8Moe_Q4K_x32,
+                        tcInt8Moe_Q4K_x64,
                         cudaFuncAttributeMaxDynamicSharedMemorySize,
                         static_cast<int>(smem)) != cudaSuccess)
                 return false;
-            tcInt8Moe_Q4K_x32<<<grid, block, smem, s>>>(
+            tcInt8Moe_Q4K_x64<<<grid, block, smem, s>>>(
                     reinterpret_cast<unsigned long long>(w),
                     reinterpret_cast<const int *>(g_yq), idsDst, expertBounds,
                     out, static_cast<int>(cols),
