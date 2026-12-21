@@ -160,6 +160,13 @@ table gather 0.6 ms, key/value `bmm` 36.2 ms, tail+conv 23.5 ms, residual
 upload 3.1 ms (total 74.0 ms).  The gather is already negligible; the next PLE
 levers are the key/value batched projection and the host tail/conv.
 
+The PLE key/value Q8_0 copies (BF16 -> Q8_0 weight blocks, BF16 kept for the
+token GEMV) move the warm PLE 73.5 -> 45.8 ms (bmm 36.2 -> 18.8, tail+conv 23.5
+-> 13.1); the canonical row moved pp512 376.2 -> 392.5 and tg128 32.46 -> 32.58
+(the prefill-only change; current mean is noise; llama.cpp re-measured at
+2319.1 / 90.47).  The Q8_0 blocks are quantized once at load; the int8 prefill
+GEMM path accepts them.
+
 After that parallel gather the PLE's 73.5 ms is therefore not the gather:
 the remaining time is the key/value `bmm` device projection over the prompt
 (512 tokens), the parallel gate/norm tail and the sequential dilated conv

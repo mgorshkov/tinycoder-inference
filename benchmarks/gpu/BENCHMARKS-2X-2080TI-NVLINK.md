@@ -10,18 +10,18 @@ Protocol: `tinycoder_bench --model <part1> --gpu --n-prompts 512 --n-gen 128
 build `79513e8f`, all layers and experts on the GPUs). Three serial repetitions
 per arm, alternating arms, default environment, text gate PASS on the same
 tree and checkpoint before the row was written. The current three interleaved
-pairs measured TinyCoder pp512 373.7 / 381.4 / 372.0 and tg128 32.61 / 32.46 /
-32.31; llama.cpp pp512 2306.40 / 2196.85 / 2131.57 and tg128 90.86 / 90.88 /
-90.61. The table reports the means (spread: TinyCoder ±4.9 / ±0.15, llama.cpp
-±87.4 / ±0.15). The pp512 row keeps 376.2 from the previous three-pair
-protocol: the new parallel PLE table gather is a small prefill change (PLE
-75.0 -> 73.5 ms) and the current pp mean (375.7) is inside that row's spread.
-The GDN state-resident stays as before: short batches upload at batch start,
-long prompts upload per layer; each layer downloads once at batch end, and the
-state/conv cache is reused across prompt and draft shapes.
+pairs measured TinyCoder pp512 390.9 / 389.8 / 396.8 and tg128 32.69 / 32.51 /
+32.54; llama.cpp pp512 2356.18 / 2279.16 / 2322.09 and tg128 90.46 / 90.41 /
+90.54. The table reports the means (spread: TinyCoder ±3.5 / ±0.075, llama.cpp
+±38.5 / ±0.065). The pp512 gain is the Q8_0 copies of the PLE key/value matrices
+for the batched int8 GEMM (the BF16 originals stay for the token GEMV); the
+tg128 path is unchanged and its current 32.58 mean is noise around the 32.46
+row. The GDN state-resident stays as before: short batches upload at batch
+start, long prompts upload per layer; each layer downloads once at batch end,
+and the state/conv cache is reused across prompt and draft shapes.
 
 ## GPU Comparison (TinyCoder vs llama.cpp)
 
 | Model | File size | GPU mode TinyCoder | **TinyCoder pp512** | **TinyCoder tg128** | Baseline engine | **Baseline pp512** | **Baseline tg128** |
 |---|---|---|---|---|---|---|---|
-| Qwen4-35B-A3B `UD-IQ4_XS` (2-part split), part 1 | 29.8 GB | 2-card expert split (`TINYCODER_GPUS=2`, NVLink); batched prefill split, grouped int8 MoE for expert groups >= 8 tokens and exact grouped Q8_K MoE for smaller groups, full-attention prefill on device (Q/K/V projections, qwen35 Q/K RMSNorm+MRoPE, KV-cache store, GQA attention and sigmoid gate), qwen35 fp32 shared-memory GDN scan, GDN state-resident for all batches (short batches upload at batch start, long prompts per layer; one end-of-batch download, state/conv cache reused across prompt and draft shapes), device router, device-fused shared expert, token-decode hc_mix on the device front, token-decode GDN on the shared device state, parallel PLE table gather | 376.2 | 32.46 | llama.cpp (2 cards, `-ngl 99`) | **2211.6** | **90.78** |
+| Qwen4-35B-A3B `UD-IQ4_XS` (2-part split), part 1 | 29.8 GB | 2-card expert split (`TINYCODER_GPUS=2`, NVLink); batched prefill split, grouped int8 MoE for expert groups >= 8 tokens and exact grouped Q8_K MoE for smaller groups, full-attention prefill on device (Q/K/V projections, qwen35 Q/K RMSNorm+MRoPE, KV-cache store, GQA attention and sigmoid gate), qwen35 fp32 shared-memory GDN scan, GDN state-resident for all batches (short batches upload at batch start, long prompts per layer; one end-of-batch download, state/conv cache reused across prompt and draft shapes), device router, device-fused shared expert, token-decode hc_mix on the device front, token-decode GDN on the shared device state, parallel PLE table gather, PLE Q8_0 copies for the batched key/value int8 GEMM (BF16 kept for token GEMV) | 392.5 | 32.58 | llama.cpp (2 cards, `-ngl 99`) | **2319.1** | **90.47** |
