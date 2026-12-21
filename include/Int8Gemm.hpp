@@ -95,6 +95,13 @@ namespace tinycoder::gpu {
     /// Used by the uploader to decide whether an fp16 twin can be skipped.
     bool int8GemmTypeUsable(uint32_t type);
 
+    /// @brief True when the per-token Q6_K int8 GEMV is actually enabled: the
+    /// int8 kernel is usable on this device and TINYCODER_INT8_Q6K is not
+    /// "0".  int8Gemv refuses those gates before launching, so a caller that
+    /// cannot fall back (the shared qwen4 head) preflights this and returns
+    /// Refused instead of poisoning the qwen4 session.
+    bool int8GemvQ6KUsable();
+
     bool int8GemmPreferred(uint32_t type, uint32_t rows, uint32_t cols);
 
     /// @brief Small-batch (1..8 tokens) quantized mat-vec (Q8_1 activations,

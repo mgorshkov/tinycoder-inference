@@ -32,7 +32,9 @@
 #ifdef USE_CUDA
 
 #include "GPUCompute.hpp"
+#include "Model.hpp"
 #include "../src/cpp/core/Qwen4Peer.hpp"
+#include "gpu/Qwen4Head.hpp"
 #include "gpu/Qwen4Attn.hpp"
 #include "gpu/Qwen4GdnState.hpp"
 #include "gpu/Qwen4Runtime.hpp"
@@ -94,7 +96,88 @@ namespace {
     using TokenRuntimeReset = void (*)();
     using TokenRuntimePoison = void (*)();
     using TokenRuntimePoisoned = bool (*)();
+    using GpuHeadMarkPrepared = void (*)();
+    using GpuHeadPrepared = bool (*)();
+
+    using Qwen4LmHead = gpu::Qwen4LmHeadStatus (gpu::GPUModel::*)(
+            uint32_t, const float *, uint32_t, const uint8_t *, uint32_t,
+            uint32_t, uint32_t, float *, std::string &, bool);
+    using Qwen4LmHeadHost = gpu::Qwen4LmHeadStatus (gpu::GPUModel::*)(
+            uint32_t, const float *, uint32_t, const uint8_t *, uint32_t,
+            uint32_t, uint32_t, float *, std::string &);
+    using Qwen4GraphScratchSignature = uint64_t (gpu::GPUModel::*)() const;
+    using Qwen4HeadRelease = void (gpu::GPUModel::*)();
+    using ModelQwen4LmHead = gpu::Qwen4LmHeadStatus (tinycoder::Model::*)(
+            const float *, uint32_t, float *, std::string &);
+    using Qwen4HeadRequested = bool (tinycoder::Model::*)() const;
 }// namespace
+
+TEST(Qwen4GpuHeadPolicy, EnvAndGate) {
+    using tinycoder::gpu::qwen4GpuHeadEnvEnabled;
+    using tinycoder::gpu::qwen4GpuHeadUsable;
+    EXPECT_FALSE(qwen4GpuHeadEnvEnabled(nullptr));
+    EXPECT_FALSE(qwen4GpuHeadEnvEnabled(""));
+    EXPECT_FALSE(qwen4GpuHeadEnvEnabled("0"));
+    EXPECT_TRUE(qwen4GpuHeadEnvEnabled("1"));
+    EXPECT_FALSE(qwen4GpuHeadEnvEnabled("2"));
+    EXPECT_FALSE(qwen4GpuHeadUsable(false, true, false, false, true));
+    EXPECT_FALSE(qwen4GpuHeadUsable(true, false, false, false, true));
+    EXPECT_FALSE(qwen4GpuHeadUsable(true, true, true, false, true));
+    EXPECT_FALSE(qwen4GpuHeadUsable(true, true, false, true, true));
+    EXPECT_FALSE(qwen4GpuHeadUsable(true, true, false, false, false));
+    EXPECT_TRUE(qwen4GpuHeadUsable(true, true, false, false, true));
+}
+
+TEST(Qwen4GpuHeadPolicy, PreparedPoisonRowsAndSignature) {
+    using namespace tinycoder::gpu;
+    qwen4TokenRuntimeReset();
+    EXPECT_FALSE(qwen4GpuHeadPrepared());
+    EXPECT_FALSE(qwen4TokenRuntimePoisoned());
+    qwen4GpuHeadMarkPrepared();
+    EXPECT_TRUE(qwen4GpuHeadPrepared());
+    qwen4TokenRuntimeReset();
+    EXPECT_FALSE(qwen4GpuHeadPrepared());
+    qwen4TokenRuntimePoison();
+    EXPECT_TRUE(qwen4TokenRuntimePoisoned());
+    qwen4TokenRuntimeReset();
+    EXPECT_FALSE(qwen4TokenRuntimePoisoned());
+
+    const auto all = qwen4GpuHeadRows(true, 4u);
+    EXPECT_EQ(all.count, 4u);
+    EXPECT_EQ(all.firstRow, 0u);
+    const auto last = qwen4GpuHeadRows(false, 4u);
+    EXPECT_EQ(last.count, 1u);
+    EXPECT_EQ(last.firstRow, 3u);
+
+    const void *p1 = reinterpret_cast<const void *>(uintptr_t(0x1000));
+    const void *p2 = reinterpret_cast<const void *>(uintptr_t(0x2000));
+    const void *p3 = reinterpret_cast<const void *>(uintptr_t(0x3000));
+    EXPECT_NE(qwen4ScratchSignatureMix({p1, p2}),
+              qwen4ScratchSignatureMix({p1, p3}));
+}
+
+TEST(Qwen4TokenFrontApi, GpuHeadSignaturesExist) {
+    static_assert(std::is_enum_v<gpu::Qwen4LmHeadStatus>);
+    static_assert(std::is_same_v<decltype(&gpu::GPUModel::qwen4LmHeadDev),
+                                 Qwen4LmHead>);
+    static_assert(std::is_same_v<decltype(&gpu::GPUModel::qwen4LmHeadHost),
+                                 Qwen4LmHeadHost>);
+    static_assert(
+            std::is_same_v<decltype(&gpu::GPUModel::qwen4GraphScratchSignature),
+                           Qwen4GraphScratchSignature>);
+    static_assert(std::is_same_v<decltype(&gpu::GPUModel::qwen4HeadRelease),
+                                 Qwen4HeadRelease>);
+    static_assert(
+            std::is_same_v<decltype(&tinycoder::Model::qwen4GpuLmHeadDev),
+                           ModelQwen4LmHead>);
+    static_assert(
+            std::is_same_v<decltype(&tinycoder::Model::qwen4GpuLmHeadHost),
+                           ModelQwen4LmHead>);
+    static_assert(
+            std::is_same_v<decltype(&tinycoder::Model::qwen4GpuHeadRequested),
+                           Qwen4HeadRequested>);
+    SUCCEED();
+}
 
 TEST(Qwen4LayerRange, TwoCardsKeepTheEstablishedSplit) {
     EXPECT_EQ(tinycoder::qwen4LayerRange(0u, 2u, 41u),
@@ -205,6 +288,10 @@ TEST(Qwen4TokenFrontApi, GraphAttentionAndFrontEpochSignaturesExist) {
                                  TokenRuntimePoison>);
     static_assert(std::is_same_v<decltype(&gpu::qwen4TokenRuntimePoisoned),
                                  TokenRuntimePoisoned>);
+    static_assert(std::is_same_v<decltype(&gpu::qwen4GpuHeadMarkPrepared),
+                                 GpuHeadMarkPrepared>);
+    static_assert(std::is_same_v<decltype(&gpu::qwen4GpuHeadPrepared),
+                                 GpuHeadPrepared>);
     SUCCEED();
 }
 

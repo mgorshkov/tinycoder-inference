@@ -26,9 +26,18 @@
 
 namespace tinycoder::gpu {
 
-    /// @brief Clear the qwen4 CUDA-graph runtime poison and the calling
-    /// thread's token-graph state.  Called on a fresh model/session.
+    /// @brief Clear the qwen4 CUDA-graph runtime poison, the calling thread's
+    /// token-graph state and the shared GPU-head prepared gate.  Called on a
+    /// fresh model/session.
     void qwen4TokenRuntimeReset();
+
+    /// @brief Record that a shared qwen4 GPU head settled its first decision
+    /// (a successful read or a deterministic refusal).  The token graph waits
+    /// for this before its first capture when the head is enabled; a refusal
+    /// allocates nothing, so settling it keeps the graph alive in a
+    /// cache-tight run.
+    void qwen4GpuHeadMarkPrepared();
+    bool qwen4GpuHeadPrepared();
 
     /// @brief Mark the qwen4 device state as inconsistent after a graph launch
     /// or post-launch state update failed.  Subsequent qwen4 forwards refuse

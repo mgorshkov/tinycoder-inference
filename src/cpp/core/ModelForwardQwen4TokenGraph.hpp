@@ -369,12 +369,14 @@ auto runCardRange = [&](uint32_t begin, uint32_t end,
     const uint64_t modelGeneration =
             gQ4TokenModelGeneration.load(std::memory_order_acquire);
     const uint64_t epoch = model->qwen4FrontEpoch();
+    const uint64_t scratchSig = model->qwen4GraphScratchSignature();
     if (gQ4TokenGraph.model != model ||
         gQ4TokenGraph.owner != owner ||
         gQ4TokenGraph.modelGeneration != modelGeneration ||
         gQ4TokenGraph.begin != graphBegin ||
         gQ4TokenGraph.end != end ||
-        gQ4TokenGraph.frontEpoch != epoch) {
+        gQ4TokenGraph.frontEpoch != epoch ||
+        gQ4TokenGraph.q4GraphScratchSignature != scratchSig) {
         q4TokenGraphReset();
         gQ4TokenGraph.model = model;
         gQ4TokenGraph.owner = owner;
@@ -382,6 +384,7 @@ auto runCardRange = [&](uint32_t begin, uint32_t end,
         gQ4TokenGraph.begin = graphBegin;
         gQ4TokenGraph.end = end;
         gQ4TokenGraph.frontEpoch = epoch;
+        gQ4TokenGraph.q4GraphScratchSignature = scratchSig;
     }
     if (gQ4TokenGraph.failed) {
         return runTokenLayers(begin, end, false);
@@ -423,6 +426,12 @@ auto runCardRange = [&](uint32_t begin, uint32_t end,
     }
     if (!gQ4TokenGraph.warm) {
         gQ4TokenGraph.warm = true;
+        return runTokenLayers(graphBegin, end, false);
+    }
+    if (qwen4GpuHeadRequested() && !gpu::qwen4GpuHeadPrepared()) {
+        // The head is enabled but has not completed a read on this model yet;
+        // keep warming eagerly instead of capturing over a head that may still
+        // allocate its stream-cache/scratch entries on the next token.
         return runTokenLayers(graphBegin, end, false);
     }
     uint64_t baselineMask = 0;

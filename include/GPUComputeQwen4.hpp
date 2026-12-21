@@ -181,6 +181,38 @@ int qwen4MoeGroupedExact(uint32_t gateType, const uint8_t *gateW,
 /// not initialized for the current prompt).
 const float *qwen4HcMixDevPtr() const { return q4MixDev_; }
 
+/// @brief Shared qwen4 Q6_K LM head on device.  hostLogits receives
+/// nRows*rows floats; the caller must provide the correct storage.  Returns
+/// Refused for an unsupported type/shape or a matrix that cannot fit the
+/// stream cache (the head does not use implicit whole-matrix streaming), and
+/// Error for any CUDA operation that failed after the preflight.
+/// @param q8kPath Use the Q8_K integer path (Q6_K weights against Q8_K
+///        activations) instead of the target's int8 Q8_1 GEMV.  The MTP host
+///        head uses Q8_K arithmetic, so its GPU counterpart passes true; the
+///        target heads keep the default false so they reproduce gemvStream.
+Qwen4LmHeadStatus qwen4LmHeadDev(uint32_t nRows, const float *devHidden,
+                                 uint32_t type, const uint8_t *hostW,
+                                 uint32_t rowBytes, uint32_t rows,
+                                 uint32_t cols, float *hostLogits,
+                                 std::string &errMsg, bool q8kPath = false);
+
+/// @brief Same, taking the hidden row(s) from host memory.  Used by the MTP
+/// CPU block, whose nextn head mixer still runs on the host.
+Qwen4LmHeadStatus qwen4LmHeadHost(uint32_t nRows, const float *hostHidden,
+                                  uint32_t type, const uint8_t *hostW,
+                                  uint32_t rowBytes, uint32_t rows,
+                                  uint32_t cols, float *hostLogits,
+                                  std::string &errMsg);
+
+/// @brief Read-only fingerprint of the shared scratch buffers whose pointers
+/// the token CUDA graph captures.  The token graph compares it on every
+/// launch; a change drops and re-warms the graph.
+uint64_t qwen4GraphScratchSignature() const;
+
+/// @brief Free the qwen4 LM-head staging buffers.  Called from the stream
+/// cache cleanup; does not touch the stream-cache LM-head weight entry.
+void qwen4HeadRelease();
+
 /// @brief Copy the device MoE accumulator written by qwen4MoeExpert
 /// back to hostAcc[nTok][hidden] and wait for the queued expert work.
 bool qwen4MoeAccDownload(float *hostAcc, uint32_t nTok, uint32_t hidden,

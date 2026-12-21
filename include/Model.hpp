@@ -44,6 +44,7 @@
 #include "ModelConfig.hpp"
 #include "PrismHadamard.hpp"
 #include "Tokenizer.hpp"
+#include "gpu/Qwen4Head.hpp"
 
 namespace tinycoder {
 
@@ -722,6 +723,21 @@ namespace tinycoder {
         /// @brief Debug: get the quantized separate LM head matrix (empty if tied).
         const QuantizedMatrix &debugGetLMHead() const { return lmHead_; }
 
+        /// @brief Shared qwen4 Q6_K LM head on the device.  The target token and
+        /// verification-batch heads and the native MTP draft head use this.
+        gpu::Qwen4LmHeadStatus qwen4GpuLmHeadDev(const float *devHidden,
+                                                 uint32_t nRows,
+                                                 float *hostLogits,
+                                                 std::string &errMsg);
+        gpu::Qwen4LmHeadStatus qwen4GpuLmHeadHost(const float *hostHidden,
+                                                  uint32_t nRows,
+                                                  float *hostLogits,
+                                                  std::string &errMsg);
+        /// @brief True when the Stage 1 GPU head is enabled and the qwen4 GPU
+        /// path has run for this model.  The target call sites additionally
+        /// require their own device front and no host dump/trace.
+        bool qwen4GpuHeadRequested() const;
+
         /// @brief Debug: gemma4 per-layer-input tensors (empty when the
         /// checkpoint has no per-layer inputs).
         const QuantizedMatrix &debugPerLayerTokEmbd() const { return perLayerTokEmbd; }
@@ -949,7 +965,8 @@ namespace tinycoder {
         void mtpStepQwen35(int32_t token, const float *hIn, size_t pos,
                            float *hOut, float *logitsOut, bool computeLogits);
         void mtpStepQwen4(int32_t token, const float *hIn, size_t pos,
-                          float *hOut, float *logitsOut, bool computeLogits);
+                          float *hOut, float *logitsOut, bool computeLogits,
+                          float *headMixOut = nullptr);
         void computeLmHeadRow(const float *hiddenRow, float *logitOut);
         /// @brief Record tokens accepted by a successful forward for the
         /// hybrid recurrent-state history used by truncateKVCache().
