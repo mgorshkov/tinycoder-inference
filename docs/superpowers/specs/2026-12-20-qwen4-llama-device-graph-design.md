@@ -160,6 +160,11 @@ table gather 0.6 ms, key/value `bmm` 36.2 ms, tail+conv 23.5 ms, residual
 upload 3.1 ms (total 74.0 ms).  The gather is already negligible; the next PLE
 levers are the key/value batched projection and the host tail/conv.
 
+The Q8_0 `bmm` is on the int8 path (`int8GemmPreferred` returns true for
+Q8_0); its 18.8 ms for 21.5 GFLOP (~1.1 TFLOPS, against the 53.8 TFLOPS int8
+peak) is the small-m/two-projection dispatch and tile, not the weight format or
+path selection.
+
 After the Q8_0 copies the warm PLE breaks down as residual download 10.2 ms,
 table gather 0.6 ms, key/value Q8_0 bmm 18.8 ms, host tail+conv 13.1 ms and
 residual upload 3.1 ms.  The remaining PLE levers are the Q8_0 bmm (the two
