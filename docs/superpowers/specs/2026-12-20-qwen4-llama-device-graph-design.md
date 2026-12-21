@@ -645,6 +645,18 @@ device hc_mix vs the host `tc.mix`) or the `qwen4GdnQkvDev` buffer rows/layout.
 Next: restore `gemvDevice` to the `int8Gemv` path (to match `gemvMulti`) and
 compare the activation values/buffer.
 
+## Round 65: QKV activation is the remaining difference
+
+Restored `gemvDevice` to `int8Gemv` (matching `gemvMulti`'s int8 branch) and
+kept betaAlpha on a one-item `mmMulti` (same int8 numerics); the GDN QKV
+device wiring still failed the single-card gate (3/4).  Since the QKV launch
+and betaAlpha now match the host paths, the remaining difference is the
+activation: `gemvDevice` uses the device hc_mix buffer (`q4MixDev_`) while the
+host `mmMulti` feeds the host `tc.mix`.  GDN wiring reverted; `gemvDevice`
+keeps `int8Gemv` (the match for `gemvMulti`).  Next: verify `q4MixDev_` equals
+the host `tc.mix` at the GDN point (or feed the device GEMV from a host-to-
+device `tc.mix` copy) before re-wiring.
+
 ## Falsified attempts
 
 The int8 prefill GEMM does support Q8_0 weights (`Int8Gemm.hpp`: Q4_K / Q5_K
