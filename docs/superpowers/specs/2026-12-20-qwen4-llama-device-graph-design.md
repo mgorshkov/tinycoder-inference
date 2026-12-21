@@ -555,6 +555,17 @@ decode therefore needs a device-output token GEMV (and device-side attention/
 router/PLE) first; the layer split's per-token peer handoff is separate and
 also forces a host round trip per token.
 
+## Round 50: device-output token GEMV already exists
+
+The dense qwen35 decode uses `int8Gemv`/`int8GemvQ8` (one warp per row, Q8_1
+activations) with **device** outputs into its decode state (`s.norm`,
+`s.qkv`, ...), so a device-output small-batch GEMV is already present in the
+tree.  The qwen4 token front instead calls `gemvStream`/`GemvMultiDesc`, whose
+outputs are host pointers.  Wiring the qwen4 `mm`/`mmMulti` to the `int8Gemv`
+path needs the qwen4's resident device weights (the `gemvStream` cache already
+resolves them) and the activation Q8_1 quantize; that is the device-output
+token GEMV the CUDA-graph decode needs.
+
 ## Falsified attempts
 
 The int8 prefill GEMM does support Q8_0 weights (`Int8Gemm.hpp`: Q4_K / Q5_K
