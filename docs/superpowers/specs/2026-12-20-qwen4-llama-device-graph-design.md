@@ -276,6 +276,18 @@ combine), stage 6 layer split and stage 7 CUDA-graph decode remain; the
 decode's next local targets are the hcMix device path and the two-card MoE, not
 the host attention (0.13 ms/token).
 
+## Remaining-gap assessment (round 27)
+
+The row is 392.5 / 32.58 against llama.cpp's 2319.1 / 90.47.  The measured
+remaining prefill items are expert-gemm ~421 ms (grouped int8 MoE), route
+~254 ms, shared expert ~167 ms, PLE ~46 ms (key/value bmm 18.8, host tail+conv
+13.1, residual round trip 13.3, gather 0.6), and front ~258 ms; the decode is
+MoE 13.4 ms (two-card host combine ~3.4), 164 `gemvStream` calls 12.1 ms,
+hcMix 6.5 ms and PLE 0.42 ms.  The local stages left cannot close a 5.9x
+prefill / 2.8x decode gap; the required work is the layer split (whole layers
+per card, one boundary transfer) and the CUDA-graph decode over device-side
+token ops, plus the two-card MoE host-combine removal.  The goal stays active.
+
 ## Falsified attempts
 
 The int8 prefill GEMM does support Q8_0 weights (`Int8Gemm.hpp`: Q4_K / Q5_K
