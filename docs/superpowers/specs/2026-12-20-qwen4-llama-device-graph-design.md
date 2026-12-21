@@ -854,6 +854,18 @@ CUDA-graph/sync elimination are.  The dense-run timers in
 `TINYCODER_QWEN4_GPU_PROF` are event-based (gpu gemv/moe-decode) vs the
 host-wall layer-major counters -- trust the event ones.
 
+## Round 140/141: token attention, PLE, shexp gate/up are still host-staged
+
+The token full-attention layer is host: `mmMulti` for attnQ/attnK/attnV
+(ModelForwardQwen4.cpp:1834), host o, CPU attention loop; the device attention
+kernels (qwen4AttnFull / qwen4AttnPrefill in GPUComputeQwen4Attn.cu) are used
+by the batch path only.  PLE is host `mmMulti` (:1486); shexp gate/up are host
+(only the down is device, qwen4ShexpDownDev).  These host `gemvStream` calls
+are the profile's `gpu gemv` term: 377.5 ms / 143 calls (prefill) and 12.3 ms /
+164 calls (decode).  Next: wire the token attention to qwen4AttnFull (nTok=1,
+same host K/V cache append), then PLE/shexp via gemvDevice with device
+activations, then CUDA-graph decode replay.
+
 ## Falsified attempts
 
 The int8 prefill GEMM does support Q8_0 weights (`Int8Gemm.hpp`: Q4_K / Q5_K
