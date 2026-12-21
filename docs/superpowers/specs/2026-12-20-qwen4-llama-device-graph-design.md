@@ -804,6 +804,40 @@ the MoE gather kernel (tcInt8Moe_Q4K_x64), not the Q4_K loader.  Next: reduce
 the gather kernel's per-block overhead (expert_bounds/ids_dst_shared) or a
 flattened expert-window layout that runs dense tiles.
 
+## Handoff (round 136): flattened Q4_K MoE is the next implementation
+
+State: branch `qwen4-two-card`, rebased on `main` (ad4c727). Compute commit
+eec32e2 (Q4_K MoE down tileX=64). Row: pp 401.4, tg 32.72; text gates 4/4
+(single and two-card), parity PASS, warning-free build, CPU 161/27. Targets:
+pp > 2206.7, tg > 90.76.
+
+Bottleneck: prefill is expert-gemm 3456.8 ms = 96% Q4_K down.  Dense Q4_K on
+the same shapes reaches 18.2-29.8 TFLOPS (`int8_gemm_parity --bench`:
+ffn_down_exps 524288x512 m=24 0.709 ms 18.2 TFLOPS, m=128 2.309 ms 29.8
+TFLOPS); the MoE down does 8.6 GFLOP in 27.8 ms = ~0.3 TFLOPS.  The gather
+kernel's tiling is structurally fine; the loss is per-expert tile/gather
+layout (tile_x=64 vs ~16 tokens/expert, need_check, ids_dst/expert_bounds).
+
+Next implementation (the lever): flattened/token-major Q4_K MoE down in
+`int8GemmMoE`/`int8MatmulImpl<TC_TYPE_Q4_K,.,true>`:
+- After the router sort, all routed token-expert rows are already contiguous
+  in `g_yq` (mTotal rows, per-expert `expert_bounds`).
+- Run dense-style full-M tiles over the concatenated rows, e.g. one block per
+  (sorted-row tile, output tile), selecting the weight rows by expert from
+  the row's expert id; alternatively process each expert's token slice with
+  a persistent block loop so K=512 (2 blocks/row) and dequant are amortized.
+- The dense tiling/stream-k kernel (`launchSk`/`int8MatmulImpl<.,.,false>`)
+  is the performance reference; reuse its MMA/dequant path and add the
+  expert-row gather only at the weight-offset level.
+- Verify with `moe_parity`/text gates (single and two-card), then measure the
+  120-call expert-gemm stage and pp row; keep `--bench` numbers as the
+  ceiling.  Next target after that: the decode MoE (same kernel, m=1) and
+  the host-staged hcMix/GEMV.
+
+Rules: rebuild `tinycoder_core` explicitly; canonical header on new files;
+English comments; <=2000 lines/file; zero warnings; one-line commit message
+<=255 chars; no push; run text gate before trust; a row may not get slower.
+
 ## Falsified attempts
 
 The int8 prefill GEMM does support Q8_0 weights (`Int8Gemm.hpp`: Q4_K / Q5_K
