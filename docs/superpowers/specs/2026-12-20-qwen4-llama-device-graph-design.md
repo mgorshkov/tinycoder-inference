@@ -657,6 +657,17 @@ keeps `int8Gemv` (the match for `gemvMulti`).  Next: verify `q4MixDev_` equals
 the host `tc.mix` at the GDN point (or feed the device GEMV from a host-to-
 device `tc.mix` copy) before re-wiring.
 
+## Round 66: activation matches; remaining difference is the QKV launch gate
+
+A one-shot debug compared `q4MixDev_` against the host `tc.mix` at the token
+hcMix point: **maxdiff 0**, so the activation is identical.  The remaining
+difference must be the QKV launch: the host `mmMulti` runs `gemvMulti`'s int8
+branch (`anyInt8` is set by Q8_0/Q4_K/Q5_K items; the Q6_K item itself is not
+in that test but the group has the Q8_0 betaAlpha) and the QKV then goes
+through `int8GemvQ8` with the Q6_K `q6kInt8Enabled` gate, while `gemvDevice`
+calls `int8Gemv` directly.  Next: make `gemvDevice` take `gemvMulti`'s exact
+int8/Q6_K route (or mirror its Q6_K gate), then re-wire the GDN QKV.
+
 ## Falsified attempts
 
 The int8 prefill GEMM does support Q8_0 weights (`Int8Gemm.hpp`: Q4_K / Q5_K
