@@ -1593,6 +1593,56 @@ namespace tinycoder::gpu {
         q4ShexpPinCap_ = 0;
     }
 
+    bool GPUModel::gemvDevice(uint32_t ggmlType, const uint8_t *hostW,
+                              uint32_t rowBytes, uint32_t rows, uint32_t cols,
+                              const float *devX, float *devOut,
+                              std::string &errMsg) {
+        if (hostW == nullptr || devX == nullptr || devOut == nullptr ||
+            rows == 0 || cols == 0 || rowBytes == 0) {
+            errMsg = "gemvDevice: null buffer or empty shape";
+            return false;
+        }
+        if (ggmlBlockSize(ggmlType) == 0 || ggmlTypeSize(ggmlType) == 0) {
+            errMsg = "gemvDevice: unmapped GGML type";
+            return false;
+        }
+        const uint64_t wBytes =
+                static_cast<uint64_t>(rows) * static_cast<uint64_t>(rowBytes);
+        const uint64_t key = streamCacheKey(hostW, ggmlType, 0, rows, cols);
+        void *wDev = nullptr;
+        auto it = streamCache_.find(key);
+        if (it != streamCache_.end() && it->second.bytes >= wBytes) {
+            wDev = it->second.dev;
+            it->second.lastUse = ++streamClock_;
+        } else {
+            ensureStreamCacheBudget();
+            if (streamCacheBytes_ + wBytes > streamCacheBudget_) {
+                errMsg = "gemvDevice: stream cache budget";
+                return false;
+            }
+            cudaError_t e = cudaMalloc(&wDev, wBytes);
+            if (e == cudaSuccess) {
+                e = cudaMemcpy(wDev, hostW, wBytes, cudaMemcpyHostToDevice);
+            }
+            if (e != cudaSuccess) {
+                errMsg = std::string("gemvDevice: weight upload: ") +
+                         cudaGetErrorString(e);
+                if (wDev != nullptr) {
+                    cudaFree(wDev);
+                }
+                return false;
+            }
+            streamCache_[key] = {wDev, wBytes, ++streamClock_, {}};
+            streamCacheBytes_ += wBytes;
+        }
+        if (!int8Gemv(static_cast<int>(ggmlType), wDev, devX, devOut, 1u,
+                      rows, cols, reinterpret_cast<void *>(g_stream))) {
+            errMsg = "gemvDevice: int8Gemv refused the shape or type";
+            return false;
+        }
+        return true;
+    }
+
     bool GPUModel::gemvStream(uint32_t ggmlType, const uint8_t *hostW,
                               uint32_t rowBytes, uint32_t rowStart, uint32_t rows,
                               uint32_t cols, const float *hostX, float *hostOut,
