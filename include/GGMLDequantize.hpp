@@ -893,6 +893,45 @@ namespace tinycoder {
             }
         }
 
+        /// @brief Quantize BF16 rows to Q8_0 weight blocks (32 weights, 34 B:
+        /// fp16 d + 32 int8).  cols must be a multiple of 32.
+        static std::vector<uint8_t> quantizeQ8_0(const uint16_t *bf16,
+                                                 uint64_t rows, uint64_t cols) {
+            static constexpr uint32_t BLOCK_SIZE = 32;
+            static constexpr uint32_t BLOCK_BYTES = 34;
+            const uint64_t blocksPerRow = cols / BLOCK_SIZE;
+            std::vector<uint8_t> out(rows * blocksPerRow * BLOCK_BYTES);
+            for (uint64_t r = 0; r < rows; ++r) {
+                for (uint64_t b = 0; b < blocksPerRow; ++b) {
+                    float vals[BLOCK_SIZE];
+                    float amax = 0.0f;
+                    for (uint32_t i = 0; i < BLOCK_SIZE; ++i) {
+                        const uint64_t idx = r * cols + b * BLOCK_SIZE + i;
+                        vals[i] = bf16ToFloat(bf16[idx]);
+                        amax = std::max(amax, std::fabs(vals[i]));
+                    }
+                    const float d = amax / 127.0f;
+                    uint8_t *blk =
+                            out.data() +
+                            (r * blocksPerRow + b) * BLOCK_BYTES;
+                    const uint16_t dh = floatToHalf(d);
+                    blk[0] = static_cast<uint8_t>(dh & 0xFFu);
+                    blk[1] = static_cast<uint8_t>((dh >> 8) & 0xFFu);
+                    for (uint32_t i = 0; i < BLOCK_SIZE; ++i) {
+                        int q = 0;
+                        if (d > 0.0f) {
+                            q = static_cast<int>(
+                                    std::lroundf(vals[i] / d));
+                            q = std::max(-127, std::min(127, q));
+                        }
+                        blk[2 + i] = static_cast<uint8_t>(
+                                static_cast<int8_t>(q));
+                    }
+                }
+            }
+            return out;
+        }
+
         static std::vector<float> dequantizeQ8_0(const uint8_t *data,
                                                  uint64_t numElements) {
             constexpr uint32_t BLOCK_SIZE = 32;

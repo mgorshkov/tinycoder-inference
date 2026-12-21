@@ -80,8 +80,13 @@ for (uint32_t layer = 0; layer + 1 < nLayer; ++layer) {
             // history is pre-appended), so gather all N rows, run
             // one GEMM per matrix, then finish the per-token gate
             // and sequential conv window.
-            const uint32_t pleKeyRows = w.qwen4PleKey.rows;
-            const uint32_t pleValueRows = w.qwen4PleValue.rows;
+            const QuantizedMatrix &pleKeyM =
+                    !w.qwen4PleKeyQ8.empty() ? w.qwen4PleKeyQ8 : w.qwen4PleKey;
+            const QuantizedMatrix &pleValueM =
+                    !w.qwen4PleValueQ8.empty() ? w.qwen4PleValueQ8
+                                               : w.qwen4PleValue;
+            const uint32_t pleKeyRows = pleKeyM.rows;
+            const uint32_t pleValueRows = pleValueM.rows;
             std::vector<float> pleEmbAll(
                     N * static_cast<size_t>(pleWidth), 0.0f);
             ThreadPool::current().parallelFor(0, nTok, [&](uint32_t ti) {
@@ -95,9 +100,9 @@ for (uint32_t layer = 0; layer + 1 < nLayer; ++layer) {
                     N * static_cast<size_t>(pleKeyRows), 0.0f);
             std::vector<float> pleValueAll(
                     N * static_cast<size_t>(pleValueRows), 0.0f);
-            if (!bmm(w.qwen4PleKey, pleEmbAll.data(),
+            if (!bmm(pleKeyM, pleEmbAll.data(),
                      pleKeyAll.data(), nTok, gerr) ||
-                !bmm(w.qwen4PleValue, pleEmbAll.data(),
+                !bmm(pleValueM, pleEmbAll.data(),
                      pleValueAll.data(), nTok, gerr)) {
                 std::fprintf(stderr,
                              "[qwen4] batched PLE projection "

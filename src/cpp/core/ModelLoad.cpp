@@ -2027,6 +2027,25 @@ namespace tinycoder {
                     // would spend 134 MB to reach the slower scalar CPU path.
                     layers_[i].qwen4PleKey = loadQuantized(prefix + "ple_key.weight");
                     layers_[i].qwen4PleValue = loadQuantized(prefix + "ple_value.weight");
+                    for (const auto *ple: {&layers_[i].qwen4PleKey,
+                                           &layers_[i].qwen4PleValue}) {
+                        if (ple->type == GGML_TYPE_BF16 &&
+                            (ple->cols % 32u) == 0u) {
+                            QuantizedMatrix q8;
+                            q8.rows = ple->rows;
+                            q8.cols = ple->cols;
+                            q8.type = GGML_TYPE_Q8_0;
+                            q8.data = GGMLDequantize::quantizeQ8_0(
+                                    reinterpret_cast<const uint16_t *>(
+                                            ple->data.data()),
+                                    ple->rows, ple->cols);
+                            if (ple == &layers_[i].qwen4PleKey) {
+                                layers_[i].qwen4PleKeyQ8 = std::move(q8);
+                            } else {
+                                layers_[i].qwen4PleValueQ8 = std::move(q8);
+                            }
+                        }
+                    }
                     layers_[i].qwen4PleConv1d =
                             loadQuantized(prefix + "ple_conv1d.weight");
                     layers_[i].qwen4PleNormConv =

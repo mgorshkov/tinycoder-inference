@@ -484,8 +484,12 @@ namespace tinycoder {
             tinycoder::Array<float> qwen4IndexerKNorm;// indexerKeyLength
             // Per-layer embedding (PLE) block: n-gram tables and a short conv
             // over the injected stream.
-            QuantizedMatrix qwen4PleKey;   // hiddenSize -> pleKeyWidth (8192)
-            QuantizedMatrix qwen4PleValue; // hiddenSize -> hiddenSize
+            QuantizedMatrix qwen4PleKey;  // hiddenSize -> pleKeyWidth (8192)
+            QuantizedMatrix qwen4PleValue;// hiddenSize -> hiddenSize
+            // Q8_0 copies for the batched prefill int8 GEMM (the BF16 originals
+            // stay for the token decode's kQGemvBF16 path).
+            QuantizedMatrix qwen4PleKeyQ8;
+            QuantizedMatrix qwen4PleValueQ8;
             QuantizedMatrix qwen4PleConv1d;// pleConvKernel x pleKeyWidth (F16 stored as-is)
             tinycoder::Array<float> qwen4PleNormConv;
             tinycoder::Array<float> qwen4PleNormKey;
