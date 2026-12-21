@@ -23,6 +23,7 @@
 */
 
 #include "Qwen4Peer.hpp"
+#include "ThreadPool.hpp"
 
 #ifdef USE_CUDA
 
@@ -127,6 +128,7 @@ namespace tinycoder {
             // A throw in the job must still signal completion, or the
             // caller waits forever; carry it to join() instead.
             std::exception_ptr err;
+            ThreadPoolBinding poolBinding(pool_.load());
             try {
                 fn();
             } catch (...) {

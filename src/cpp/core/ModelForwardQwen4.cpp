@@ -187,6 +187,9 @@ namespace tinycoder {
         // gated-delta-net recurrence below runs one value head per parallel
         // task.
         ThreadPoolBinding poolBinding(pool_.get());
+#ifdef USE_CUDA
+        Qwen4Peer::instance().setPool(pool_.get());
+#endif
         const ModelConfig &c = config_;
         const uint32_t H = c.hiddenSize;    // 2048
         const uint32_t hc = c.hcCount;      // 4

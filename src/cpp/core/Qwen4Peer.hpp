@@ -33,12 +33,15 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <atomic>
 #include <exception>
 #include <functional>
 #include <mutex>
 #include <thread>
 
 namespace tinycoder {
+    class ThreadPool;
+
     class Qwen4Peer {
     public:
         static Qwen4Peer &instance() {
@@ -60,6 +63,10 @@ namespace tinycoder {
         ///        the caller never blocks on a failed job.
         void join();
 
+        /// @brief Bind a model's thread pool on the peer worker so the
+        ///        card-1 kernels run on the same pool as card 0.
+        void setPool(ThreadPool *pool) { pool_.store(pool); }
+
     private:
         enum class State { Unknown,
                            Ready,
@@ -80,6 +87,7 @@ namespace tinycoder {
         bool ready_ = false;
         bool peerOk_ = false;
         State state_ = State::Unknown;
+        std::atomic<ThreadPool *> pool_{nullptr};
     };
 
     /// @brief True when the expert split is requested (TINYCODER_GPUS=2) and
