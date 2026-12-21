@@ -469,6 +469,18 @@ peer handoff is still slower than the expert split's parallel halves.  The
 default stays 390.9 / 32.63 until the decode's per-token overhead and kernels
 are addressed; the layer split now exists end-to-end.
 
+## Correction (round 46): the peer pool binding did fix the attention
+
+The 4.0 ms peer `attn-loop` measured in round 41 was the pre-binding profile.
+After the round-41 `ThreadPoolBinding` on the peer worker, the layer-split
+decode's `attn-loop` is **0.24 ms** (five full-attention layers, vs the
+default's 0.14); the round-42/43 inference that it persisted was based on the
+old profile.  Current layer-split decode profile: hcMix 5.9 ms, MoE wall 8.9
+ms (5.8 device), attention 0.24 ms, PLE 0.43 ms, head 0.08 ms.  The remaining
+layer-split decode gap to the default (tg 27.32 vs 32.63) is not the
+attention; check the per-token peer handoff and the remaining host-staged
+token ops.
+
 ## Round 41: layer-split decode profile and peer pool
 
 Layer-split decode profile (env, warm): MoE 40 calls 5.8 ms device (wall 9.4
