@@ -716,6 +716,18 @@ GDN wiring reverted; `gemvDevice` keeps the plain-launch mirror.  Next: dump
 `qkvzDev` vs `streamO_` for the same QKVGate in isolation and compare the
 `qwen4GdnQkvDev` buffer row count/layout.
 
+## Round 96: GDN-point probe -- q4MixDev_ is zero at the GDN
+
+At the GDN QKV call the host `tc.mix` holds the real activation
+(host=(-1.41001,-0.808725,-0.45868,0.230621)) while the device
+`q4MixDev_` is (0,0,0,0).  `gemvDevice` therefore projects a zero activation,
+giving a zero QKV; the "24.688 at 3512" dev-vs-host diff is simply the host
+QKV's maximum value.  The earlier hcMix-point debug (maxdiff 0) was taken
+right after the hcMix; by the GDN point the device mix buffer is zero, so the
+hcMix's device-mix lifetime/path (or `qwen4FrontResUpload` / the device-mix
+clear between hcMix and the GDN) must be fixed, or the GDN QKV must feed
+`gemvDevice` from the host `tc.mix` (H2D) instead of `q4MixDev_`.
+
 ## Falsified attempts
 
 The int8 prefill GEMM does support Q8_0 weights (`Int8Gemm.hpp`: Q4_K / Q5_K
