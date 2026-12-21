@@ -739,6 +739,18 @@ Single-card and two-card text gates pass (4/4 each).  Row: default 388.0 /
 H2D is cheap.  Deeper: the hcMix device mix (`q4MixDev_`) should persist to
 the GDN point instead of requiring the H2D; that lifetime is the next cleanup.
 
+## Lever 1 (round 101): grouped IQ4_XS exists; split shows GPU-bound
+
+`int8GemmMoE` already handles IQ4_XS (`tcInt8Moe_IQ4XS_x32`) and Q4_K
+(`tcInt8Moe_Q4K_x32`) for `qwen4MoeGrouped`; no missing type.  Per-GEMM CPU-side
+launch timers over the 120 calls: gate 16.6 ms, up 1.1 ms, down 1.6 ms -- the
+gate's first-call cold cost dominates, steady launches ~10 us.  So the 3480 ms
+expert-gemm stage is GPU kernel time.  Launch: tileX 32, tileY 128 (sm_75),
+block (32,8), grid nExperts*ceil(maxExpertRows/32)*ceil(rowsPerExpert/128);
+gate/up rowsPerExpert=512, down rowsPerExpert=2048.  Effective ~296 GFLOP/s
+(0.5% of 53.8 TFLOPS peak) -> the lever is the tcInt8Moe_IQ4XS_x32 kernel
+utilization (tiny per-expert M tiles / dequant staging), not dispatch.
+
 ## Falsified attempts
 
 The int8 prefill GEMM does support Q8_0 weights (`Int8Gemm.hpp`: Q4_K / Q5_K
