@@ -55,6 +55,9 @@ MODELS=(
   # Qwen4-35B-A3B (qwen4exp, split GGUF: pass part 1, the loader maps part 2).
   # Its CPU row is in benchmarks/cpu/BENCHMARKS-2X-XEON-E5-2686-V4.md.
   "/data/models/qwen/qwen4/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf|Paris|qwen4-35b-a3b"
+  # The combined layer+expert split row uses the same checkpoint; gate its
+  # opt-in environment too so the published row is not ungated.
+  "/data/models/qwen/qwen4/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf|Paris|qwen4-35b-a3b combined|TINYCODER_GPUS=2 TINYCODER_QWEN4_LAYER_SPLIT=1 TINYCODER_QWEN4_EXPERT_SPLIT=1"
   # Inkling-2-Mini (looped MoE, 24 physical blocks run 3x).  Both checkpoints
   # are downloaded from
   #   https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/Inkling-2-Mini-UD-IQ2_XXS.gguf

@@ -69,6 +69,7 @@
 #include "gpu/Qwen4Runtime.hpp"
 #include "gpu/Qwen4Router.hpp"
 #include "gpu/Qwen4Shexp.hpp"
+#include "gpu/Qwen4Ple.hpp"
 #include "GPUCompute.hpp"
 #include "Qwen4Peer.hpp"
 #include <cuda_runtime.h>
@@ -571,10 +572,16 @@ namespace tinycoder {
                 std::getenv("TINYCODER_QWEN4_EXPERT_SPLIT"));
         const bool tokenLayerSplit = tokenPeerReady && tokenSplitPolicy.layerSplit &&
                                      (tokenPeerCards > 2u || nLayer > 23u);
+        const bool combinedTokenSplit =
+                tokenPeerReady && tokenSplitPolicy.layerSplit &&
+                tokenSplitPolicy.expertSplit;
         const uint32_t tokenSplitCards = tokenLayerSplit ? tokenPeerCards : 1u;
         const auto tokenMainRange =
                 qwen4LayerRange(0u, tokenSplitCards, nLayer);
         const uint32_t tokenLayerSplitAt = tokenMainRange.second;
+        // Card 0's main thread serves card 1's low expert halves while card 1
+        // runs its own layer range.
+        Q4CombinedCard0Service *combinedTokenService = nullptr;
         if (tokenLayerSplit) {
             static bool reportedTokenLayerSplit = false;
             if (!reportedTokenLayerSplit) {
@@ -897,11 +904,16 @@ namespace tinycoder {
                 const uint32_t ts = ggmlTypeSize(m.type);
                 const uint64_t bpr =
                         (static_cast<uint64_t>(m.cols) + bs - 1) / bs;
+                const bool syncProf =
+                        gpuProf &&
+                        std::getenv("TINYCODER_QWEN4_STAGE_SYNC") != nullptr;
+                if (syncProf) cudaStreamSynchronize(gpu::currentStream());
                 const auto t0 = std::chrono::steady_clock::now();
                 const bool ok = qwen4GpuModel()->gemmGrouped(
                         m.type, m.data.data(), static_cast<uint32_t>(bpr * ts), 0,
                         m.rows, m.cols, mRows, xAll, nullptr, gerr, devX,
                         devOut);
+                if (syncProf) cudaStreamSynchronize(gpu::currentStream());
                 if (gpuProf) {
                     gpuMsTotal += std::chrono::duration<double, std::milli>(
                                           std::chrono::steady_clock::now() - t0)
@@ -936,6 +948,10 @@ namespace tinycoder {
         // resident.  The two-card expert split keeps the host MoE branch.
         auto canUseDeviceFfn = [&](uint32_t layer, const LayerWeights &w) -> bool {
 #ifdef USE_CUDA
+            // The combined layout holds only one expert half per card; the
+            // token decode splits the routed experts across the cards, so the
+            // full-expert device path is not available.
+            if (combinedTokenSplit) return false;
             if (!tokenDevFront || layer + 1u >= nLayer) return false;
             if (tokenPeerReady && !tokenLayerSplit) return false;
             const uint32_t E = c.expertCount;
@@ -1163,7 +1179,9 @@ namespace tinycoder {
                 tc.res[i] += pleGated[i] + pleConv[i];
             }
             if (qw4Trace) std::fprintf(stderr, "[qw4] PLE conv+add ok\n"); };
-        auto pleBlock = [&](const LayerWeights &w, TokenCtx &tc) {
+        bool tokenPleDev = false;
+        auto pleBlock = [&](const LayerWeights &w, TokenCtx &tc,
+                            bool graphMode) {
             if (qw4Trace) {
                 std::fprintf(stderr, "[qw4] PLE begin: key %ux%u type=%u value %ux%u type=%u conv %ux%u type=%u hist=%zu\n",
                              w.qwen4PleKey.rows, w.qwen4PleKey.cols, w.qwen4PleKey.type,
@@ -1171,14 +1189,66 @@ namespace tinycoder {
                              w.qwen4PleConv1d.rows, w.qwen4PleConv1d.cols, w.qwen4PleConv1d.type,
                              qwen4PleConvHist_.size());
             }
-            pleEmbedding(static_cast<int64_t>(tc.pos), tc.tok);
-            if (qw4Trace) std::fprintf(stderr, "[qw4] PLE emb ok emb0=%f\n", pleEmb[0]);
+            if (!graphMode) {
+                pleEmbedding(static_cast<int64_t>(tc.pos), tc.tok);
+                if (qw4Trace)
+                    std::fprintf(stderr, "[qw4] PLE emb ok emb0=%f\n",
+                                 pleEmb[0]);
+            }
 
-            mmMulti(pleEmb.data(),
-                    {{&w.qwen4PleKey, pleKey.data()},
-                     {&w.qwen4PleValue, pleValue.data()}});
-            if (qw4Trace) std::fprintf(stderr, "[qw4] PLE key ok key0=%f\n", pleKey[0]);
-            pleBlockRest(w, tc, pleKey.data(), pleValue.data());
+            bool pleDevOk = false;
+#ifdef USE_CUDA
+            if (tokenDevFront) {
+                std::string perr;
+                float *embDev = nullptr;
+                float *keyDev = nullptr;
+                float *valueDev = nullptr;
+                float *resDev = qwen4GpuModel()->qwen4FrontResDevPtr();
+                if (resDev != nullptr &&
+                    gpu::qwen4PleEmbDev(pleWidth, &embDev, perr) &&
+                    (graphMode ||
+                     cudaMemcpyAsync(embDev, pleEmb.data(),
+                                     static_cast<size_t>(pleWidth) *
+                                             sizeof(float),
+                                     cudaMemcpyHostToDevice,
+                                     gpu::currentStream()) == cudaSuccess) &&
+                    gpu::qwen4PleKeyValueDev(
+                            1u, w.qwen4PleKey.rows, w.qwen4PleValue.rows,
+                            &keyDev, &valueDev, perr) &&
+                    qwen4GpuModel()->gemvDevice(
+                            w.qwen4PleKey.type, w.qwen4PleKey.data.data(),
+                            qw4RowBytes(w.qwen4PleKey), w.qwen4PleKey.rows,
+                            w.qwen4PleKey.cols, embDev, keyDev, perr) &&
+                    qwen4GpuModel()->gemvDevice(
+                            w.qwen4PleValue.type,
+                            w.qwen4PleValue.data.data(),
+                            qw4RowBytes(w.qwen4PleValue),
+                            w.qwen4PleValue.rows, w.qwen4PleValue.cols, embDev,
+                            valueDev, perr) &&
+                    gpu::qwen4PleBatchDev(
+                            1u, H, hc, w.qwen4PleKey.rows,
+                            w.qwen4PleValue.rows, keyDev, valueDev, resDev,
+                            w.qwen4PleNormKey.data(),
+                            w.qwen4PleNormQuery.data(),
+                            w.qwen4PleNormConv.data(),
+                            w.qwen4PleConv1d.data.data(),
+                            w.qwen4PleConv1d.type, pleKernel, pleDil, pleHist,
+                            qwen4PleConvHist_.data(), qwen4PleConvHist_.data(),
+                            perr)) {
+                    pleDevOk = true;
+                }
+            }
+#endif
+            tokenPleDev = pleDevOk;
+            if (!pleDevOk && !graphMode) {
+                mmMulti(pleEmb.data(),
+                        {{&w.qwen4PleKey, pleKey.data()},
+                         {&w.qwen4PleValue, pleValue.data()}});
+                if (qw4Trace)
+                    std::fprintf(stderr, "[qw4] PLE key ok key0=%f\n",
+                                 pleKey[0]);
+                pleBlockRest(w, tc, pleKey.data(), pleValue.data());
+            }
         };
 
         // One value head's gated-delta-net step, shared by both prefill paths so
@@ -1269,7 +1339,7 @@ namespace tinycoder {
             const auto fPleT = std::chrono::steady_clock::now();
             if (layer == c.pleLayer) {
 #ifdef USE_CUDA
-                if (tokenDevFront) {
+                if (tokenDevFront && !graphMode) {
                     std::string perr;
                     if (!qwen4GpuModel()->qwen4FrontResDownload(tc.res, perr)) {
                         std::fprintf(stderr,
@@ -1281,9 +1351,9 @@ namespace tinycoder {
                     }
                 }
 #endif
-                pleBlock(w, tc);
+                pleBlock(w, tc, graphMode);
 #ifdef USE_CUDA
-                if (tokenDevFront) {
+                if (tokenDevFront && !graphMode && !tokenPleDev) {
                     std::string perr;
                     if (!qwen4GpuModel()->qwen4FrontResUpload(tc.res, perr)) {
                         std::fprintf(stderr,
@@ -1772,42 +1842,7 @@ namespace tinycoder {
                 const int32_t tok = tokens[ti];
                 const size_t pos = kvCache_.pos + ti;
 
-                // ---- token embedding, broadcast over the hc streams ----
-                if (tok < 0 ||
-                    tok >= static_cast<int32_t>(quantizedEmbeddings_.vocabSize)) {
-                    std::cerr << "[TinyCoder] qwen4exp: token " << tok
-                              << " outside the embedding table" << std::endl;
-                    return tinycoder::Array<float>{};
-                }
-                const auto embRow = quantizedEmbeddings_.getRow(tok);
-                for (uint32_t s = 0; s < hc; ++s) {
-                    std::memcpy(res.data() + static_cast<size_t>(s) * H,
-                                embRow.data(), H * sizeof(float));
-                }
-#ifdef USE_CUDA
-                tokenDevFront = false;
-                if (useGpu && tokenFrontWanted && !qw4Trace && qw4Dump.empty()) {
-                    std::string ferr;
-                    if (qwen4GpuModel()->qwen4FrontResInit(
-                                1, hc, H, hcLR, res.data(), ferr)) {
-                        tokenDevFront = true;
-                    } else {
-                        static bool reportedTokenFront = false;
-                        if (!reportedTokenFront) {
-                            reportedTokenFront = true;
-                            std::fprintf(stderr,
-                                         "[qwen4] token device front init "
-                                         "failed, using host hcMix: %s\n",
-                                         ferr.c_str());
-                        }
-                    }
-                }
-#endif
-                if (!qw4Dump.empty()) {
-                    std::memcpy(qw4DumpInit.data() + ti * hcDim, res.data(),
-                                hcDim * sizeof(float));
-                }
-                if (qw4Trace) std::fprintf(stderr, "[qw4] tok=%d pos=%zu emb ok\n", tok, pos);
+#include "ModelForwardQwen4TokenEmbed.hpp"
 
 #ifdef USE_CUDA
                 if (gpuFailed) break;
@@ -1893,13 +1928,30 @@ namespace tinycoder {
                                  static_cast<double>(gpuGatheredCalls));
         }
         if (gpuProf && gpuMoeDecodeCalls > 0) {
+            const double moeGpuMs = qwen4GpuModel()->qwen4MoeDecodeGpuMsTake();
             std::fprintf(stderr,
-                         "[qwen4] gpu moe-decode: %llu calls in %.1f ms "
-                         "(%.0f us/call)\n",
+                         "[qwen4] gpu moe-decode: %llu calls in %.1f ms host, "
+                         "%.1f ms gpu (%.0f us/call)\n",
                          static_cast<unsigned long long>(gpuMoeDecodeCalls),
-                         gpuMsMoeDecode,
-                         gpuMsMoeDecode * 1000.0 /
+                         gpuMsMoeDecode, moeGpuMs,
+                         moeGpuMs * 1000.0 /
                                  static_cast<double>(gpuMoeDecodeCalls));
+        }
+        if (gpuProf && tokens.size() == 1) {
+            std::fprintf(stderr,
+                         "[qwen4] decode gpu: gdn-front %.2f ms, attn %.2f ms, "
+                         "gemv %.2f ms, gemv-multi %.2f ms, hcmix %.2f ms, "
+                         "token %.2f ms, gemm-grouped %.2f ms, ple %.2f ms, "
+                         "gdn-beta %.2f ms\n",
+                         qwen4GpuModel()->qwen4GdnFrontGpuMsTake(),
+                         qwen4GpuModel()->qwen4AttnGpuMsTake(),
+                         qwen4GpuModel()->qwen4GemvGpuMsTake(),
+                         qwen4GpuModel()->qwen4GemvMultiGpuMsTake(),
+                         qwen4GpuModel()->qwen4HcMixGpuMsTake(),
+                         qwen4GpuModel()->qwen4TokenGpuMsTake(),
+                         qwen4GpuModel()->qwen4GemmGroupedGpuMsTake(),
+                         gpu::qwen4PleGpuMsTake(),
+                         qwen4GpuModel()->qwen4GdnBetaGpuMsTake());
         }
         if (gpuProf && tokens.size() == 1 && gpuCalls > 0) {
             std::fprintf(stderr,

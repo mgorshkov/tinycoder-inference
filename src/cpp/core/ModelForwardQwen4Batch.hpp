@@ -53,15 +53,19 @@
 
 #ifdef USE_CUDA
 #include "GPUCompute.hpp"
+#include "Qwen4CombinedService.hpp"
 #include "Qwen4Peer.hpp"
 #include "gpu/Qwen4Attn.hpp"
 #include "gpu/Qwen4Shexp.hpp"
+#include "gpu/Qwen4Ple.hpp"
 #include "gpu/Qwen4Router.hpp"
+#include "ModelForwardQwen4PromptGraph.hpp"
 #include "gpu/Qwen4GdnState.hpp"
 #include <cuda_runtime.h>
 #endif
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
@@ -69,6 +73,7 @@
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -129,6 +134,7 @@ namespace tinycoder {
         std::vector<float> hcGateAll(N * hcDim, 0.0f);
         std::vector<float> qkvzAll(N * (qkvDim + valueDim), 0.0f);
         std::vector<float> betaAlphaAll(N * 2 * nVHeads, 0.0f);
+        std::vector<float> betaAlphaPadAll(N * 4 * nVHeads, 0.0f);
         Q4PinnedF32 gdnGatedAll;
         std::vector<float> qgAll(
                 N * static_cast<size_t>(nHeads) * 2 * headDim, 0.0f);
@@ -174,6 +180,10 @@ namespace tinycoder {
         // batched down projection, silu, batched up projection, then the
         // gated per-stream mean.  Identical arithmetic to hcMix, hoisted so
         // its two GEMMs batch across the prompt.
+        const bool hcMixProf =
+                std::getenv("TINYCODER_QWEN4_HCMIX_PROF") != nullptr;
+        double hcMixMs = 0.0;
+        uint64_t hcMixCalls = 0;
         auto hcMixBatch = [&](const tinycoder::Array<float> &normW,
                               const QuantizedMatrix &down,
                               const QuantizedMatrix &up, std::string &gerr,
@@ -194,6 +204,8 @@ namespace tinycoder {
                 // mixAll on the host, and the GPU fallback / dump paths
                 // require the host mirror.
                 const bool keepHost = needHost || dumpThis || gpuFallback;
+                if (hcMixProf) cudaStreamSynchronize(gpu::currentStream());
+                const auto hcMixT0 = std::chrono::steady_clock::now();
                 if (!qwen4GpuModel()->qwen4HcMixBatchDev(
                             nTok, hc, H, hcLR, normW.data(), down.type,
                             down.data.data(), rowBytesOf(down), down.rows,
@@ -205,6 +217,14 @@ namespace tinycoder {
                             dumpThis ? loInjAll.data() : nullptr,
                             dumpThis ? hcGateAll.data() : nullptr, gerr)) {
                     return false;
+                }
+                if (hcMixProf) {
+                    cudaStreamSynchronize(gpu::currentStream());
+                    hcMixMs += std::chrono::duration<double, std::milli>(
+                                       std::chrono::steady_clock::now() -
+                                       hcMixT0)
+                                       .count();
+                    ++hcMixCalls;
                 }
                 if (dumpThis) {
                     dumpMix(dumpMixTag, xnAll.data(), loInjAll.data(),

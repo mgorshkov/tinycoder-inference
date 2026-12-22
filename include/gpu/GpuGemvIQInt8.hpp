@@ -724,33 +724,33 @@ __global__ void kDequantF16(const uint8_t *__restrict__ w,
             }
         }
         constexpr uint32_t SZ = (TYPE == kTypeQ5_0 || TYPE == kTypeQ8_0 ||
-                                        TYPE == kTypeIQ4NL)
-                                               ? (TYPE == kTypeQ5_0
-                                                          ? kQ5_0_BYTES
-                                                  : TYPE == kTypeQ8_0
-                                                          ? kQ8_0_BYTES
-                                                          : kIQ4NL_BYTES)
-                                               : (TYPE == kTypeQ2K
-                                                          ? kQ2K_BYTES
-                                                  : TYPE == kTypeQ3K
-                                                          ? kQ3K_BYTES
-                                                  : TYPE == kTypeQ4K
-                                                          ? kQ4K_BYTES
-                                                  : TYPE == kTypeQ6K
-                                                          ? kQ6K_BYTES
-                                                  : TYPE == kTypeIQ2XS
-                                                          ? kIQ2XS_BYTES
-                                                  : TYPE == kTypeIQ3_XXS
-                                                          ? kIQ3XXS_BYTES
-                                                  : TYPE == kTypeIQ3S
-                                                          ? kIQ3S_BYTES
-                                                  : TYPE == kTypeIQ2S
-                                                          ? kIQ2S_BYTES
-                                                  : TYPE == kTypeIQ2XXS
-                                                          ? kIQ2XXS_BYTES
-                                                  : TYPE == kTypeIQ4XS
-                                                          ? kIQ4XS_BYTES
-                                                          : kQ5K_BYTES);
+                                 TYPE == kTypeIQ4NL)
+                                        ? (TYPE == kTypeQ5_0
+                                                   ? kQ5_0_BYTES
+                                           : TYPE == kTypeQ8_0
+                                                   ? kQ8_0_BYTES
+                                                   : kIQ4NL_BYTES)
+                                        : (TYPE == kTypeQ2K
+                                                   ? kQ2K_BYTES
+                                           : TYPE == kTypeQ3K
+                                                   ? kQ3K_BYTES
+                                           : TYPE == kTypeQ4K
+                                                   ? kQ4K_BYTES
+                                           : TYPE == kTypeQ6K
+                                                   ? kQ6K_BYTES
+                                           : TYPE == kTypeIQ2XS
+                                                   ? kIQ2XS_BYTES
+                                           : TYPE == kTypeIQ3_XXS
+                                                   ? kIQ3XXS_BYTES
+                                           : TYPE == kTypeIQ3S
+                                                   ? kIQ3S_BYTES
+                                           : TYPE == kTypeIQ2S
+                                                   ? kIQ2S_BYTES
+                                           : TYPE == kTypeIQ2XXS
+                                                   ? kIQ2XXS_BYTES
+                                           : TYPE == kTypeIQ4XS
+                                                   ? kIQ4XS_BYTES
+                                                   : kQ5K_BYTES);
         rp += SZ;
     }
 }
@@ -812,7 +812,7 @@ bool launchQGemm(int type, const void *wq, const float *x, float *out,
     if ((type == kTypeQ4K || type == kTypeQ5K || type == kTypeQ6K ||
          type == kTypeQ8_0 || type == kTypeIQ2S ||
          type == kTypeIQ3_XXS || type == kTypeIQ4XS) &&
-        seqLen >= 8 && (cols & 511u) == 0u &&
+        seqLen >= 8 && (cols & 127u) == 0u &&
         int8Gemm(type, wq, x, out, seqLen, rows, cols, blocksPerRow,
                  reinterpret_cast<void *>(g_stream))) {
         return true;

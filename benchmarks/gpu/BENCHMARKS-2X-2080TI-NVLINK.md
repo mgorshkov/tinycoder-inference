@@ -6,9 +6,9 @@ Build: Release, sm_75.
 
 The box has two cards; TinyCoder's only multi-card path is Qwen4, so every
 other row is single-device.  Those rows run both TinyCoder and their baseline
-on card 0 only (`CUDA_VISIBLE_DEVICES=0`); only the two Qwen4 rows use both
+on card 0 only (`CUDA_VISIBLE_DEVICES=0`); only the Qwen4 rows use both
 cards, for both engines (TinyCoder: `TINYCODER_GPUS` default `0` = all detected
-cards; baseline: `llama-bench -ngl 99`).  Keeping the device count the same on
+cards; baseline: the paired llama.cpp runner with all layers offloaded).  Keeping the device count the same on
 each row is what makes the two columns comparable; the page is all models *on*
 the two-card box, not all models *using* two cards.
 
@@ -25,7 +25,19 @@ means; the spread table below reports half of (max - min) for the three
 measured pairs.  `scripts/twocard_bench_all.sh` is the runnable method and
 writes the per-run logs and `results.tsv`.
 
-Baseline engines: llama.cpp CUDA build `79513e8f`; PrismML llama.cpp fork
+The Qwen4 rows use the aligned pair (`scripts/qwen4_pair_bench.sh`): both
+engines read the same 512-token prompt file, run a 1024-token context, use
+greedy sampling with the argmax inside the timed decode, have speculation off,
+and use the installed llama.cpp build `de66854b`.  The old llama-bench rows
+(2,321.5/91.0 and 2,348.9/90.8) used random full-vocab prompt/decode tokens,
+a 640-token context and no timed sampling; the current llama-bench reference
+is 2,427.3/90.86.  The paired llama baseline is 2,355.9/84.32 (default row),
+2,371.7/84.21 (legacy row) and 2,359.0/84.21 (combined row, this session).  The two engines' greedy continuations diverge at
+the first token on this random prompt; the speed rows compare the same prompt,
+context and timed sampling, while the text gate uses a natural prompt.
+
+Baseline engines: llama.cpp CUDA build `79513e8f` for the non-Qwen4 llama
+rows; the Qwen4 rows use current `de66854b` via the paired runner; PrismML llama.cpp fork
 `43f31f4` for Bonsai; the Unsloth `inkling2-loop-legacy-layout` fork `7c941b255`
 with `LLAMA_ARG_CTX_SIZE=2048` for Inkling (the single-card page's Inkling
 baseline used the older `dd330cc` fork, so its numbers are not the same
@@ -54,9 +66,10 @@ the Qwen4 entry were run on the final build.
 | [GigaChat3.1-10B-A1.8B `q6_K`](https://huggingface.co/ai-sage/GigaChat3.1-10B-A1.8B-GGUF) | 8.17 GB | resident GPU (`deepseek2`, opt-in) | 2,891.0 tok/s | 169.8 tok/s | llama.cpp CUDA (card 0) | **4,541.9 tok/s** | **191.4 tok/s** |
 | [GigaChat3.1-10B-A1.8B `q4_K_M`](https://huggingface.co/ai-sage/GigaChat3.1-10B-A1.8B-GGUF) | 6.03 GB | resident GPU path (typed Q4_K/Q5_0 weights; opt-in, chunk 128) | 1,314.2 tok/s | 188.5 tok/s | llama.cpp CUDA (card 0) | **4,712.2 tok/s** | **209.8 tok/s** |
 | [NVIDIA-Nemotron-3.5-Bolt-E4B `Q4_K_M`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB) | 5.8 GB | resident GPU path (gemma4) | 3,131.4 tok/s | **156.6 tok/s** | llama.cpp CUDA (card 0) | **5,836.0 tok/s** | 106.3 tok/s |
-| [Qwen4-35B-A3B `UD-IQ4_XS` (default two-card layer split), part 1](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf) · [part 2](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf) | 29.8 GB | 2-card layer split (`TINYCODER_GPUS=0`, NVLink); device token front, per-card token CUDA graph | 389.1 tok/s | 28.4 tok/s | llama.cpp (2 cards, `-ngl 99`) | **2,321.5 tok/s** | **91.0 tok/s** |
-| [Qwen4-35B-A3B `UD-IQ4_XS` (legacy two-card expert split), part 1](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf) · [part 2](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf) | 29.8 GB | 2-card expert split (`TINYCODER_GPUS=2 TINYCODER_QWEN4_EXPERT_SPLIT=1 TINYCODER_QWEN4_TOKEN_FRONT_DEV=0`) | 379.9 tok/s | 32.4 tok/s | llama.cpp (2 cards, `-ngl 99`) | **2,348.9 tok/s** | **90.8 tok/s** |
+| [Qwen4-35B-A3B `UD-IQ4_XS` (default two-card layer split), part 1](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf) · [part 2](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf) | 29.8 GB | 2-card layer split (`TINYCODER_GPUS=0`, NVLink); device token front, two-card token graph off (card-1 replay overhead; `TINYCODER_QWEN4_GRAPH=1` re-enables; single-card keeps it), device batch route/PLE/shared gate, 8-lane batch GDN scan, block-per-token GDN L2 norm, cuBLAS batch router, float Qwen4 router select, prompt CUDA graph, no speculation | 1025.9 tok/s | 55.93 tok/s | llama.cpp paired (2 cards, same prompt/ctx/greedy) | **2,367.8 tok/s** | **87.00 tok/s** |
+| [Qwen4-35B-A3B `UD-IQ4_XS` (legacy two-card expert split), part 1](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf) · [part 2](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf) | 29.8 GB | 2-card expert split (`TINYCODER_GPUS=2 TINYCODER_QWEN4_EXPERT_SPLIT=1 TINYCODER_QWEN4_TOKEN_FRONT_DEV=0`); no speculation | 406.8 tok/s | 21.92 tok/s | llama.cpp paired (2 cards, same prompt/ctx/greedy) | **2,371.7 tok/s** | **84.21 tok/s** |
 
+| [Qwen4-35B-A3B `UD-IQ4_XS` (combined two-card layer+expert split), part 1](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf) · [part 2](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf) | 29.8 GB | 2-card layer+expert combined split (`TINYCODER_GPUS=2 TINYCODER_QWEN4_LAYER_SPLIT=1 TINYCODER_QWEN4_EXPERT_SPLIT=1`); device batch router/grouping on both cards, card-0 low-expert service for card-1's layers (batch and token), layer-split token decode with per-layer expert split, 8-lane batch GDN scan, block-per-token GDN L2 norm, cuBLAS batch router, float Qwen4 router select, no speculation | 608.4 tok/s | 39.54 tok/s | llama.cpp paired (2 cards, same prompt/ctx/greedy) | **2,358.9 tok/s** | **84.37 tok/s** |
 ### Three-run spread (half of max-min)
 
 | Model | TinyCoder pp512 | TinyCoder tg128 | Baseline pp512 | Baseline tg128 |
@@ -75,23 +88,89 @@ the Qwen4 entry were run on the final build.
 | GigaChat3.1-10B-A1.8B `q6_K` | ±2.65 | ±0.08 | ±7.73 | ±0.48 |
 | GigaChat3.1-10B-A1.8B `q4_K_M` | ±2.45 | ±0.29 | ±13.16 | ±0.42 |
 | NVIDIA-Nemotron-3.5-Bolt-E4B `Q4_K_M` | ±4.50 | ±6.12 | ±24.07 | ±0.19 |
-| Qwen4-35B-A3B `UD-IQ4_XS` (default two-card layer split), part 1 | ±4.70 | ±0.05 | ±69.16 | ±0.08 |
-| Qwen4-35B-A3B `UD-IQ4_XS` (legacy two-card expert split), part 1 | ±21.40 | ±0.01 | ±20.67 | ±0.16 |
+| Qwen4-35B-A3B `UD-IQ4_XS` (default two-card layer split), part 1 | ±10.3 | ±0.06 | ±25.2 | ±2.30 |
+| Qwen4-35B-A3B `UD-IQ4_XS` (legacy two-card expert split), part 1 | ±2.60 | ±0.03 | ±22.00 | ±0.12 |
 
+| Qwen4-35B-A3B `UD-IQ4_XS` (combined two-card layer+expert split), part 1 | ±4.7 | ±0.38 | ±38.8 | ±0.10 |
 ### Row notes
 
 - **Qwen4, default vs legacy.** The default two-card split is the layer split
-  (`TINYCODER_GPUS=0`).  It is slightly ahead on prefill and behind on decode
-  against the legacy two-card expert split, which is still available through
+  (`TINYCODER_GPUS=0`) and is the number to use for the shipped tree; the
+  legacy two-card expert split remains available through
   `TINYCODER_QWEN4_EXPERT_SPLIT=1` and `TINYCODER_QWEN4_TOKEN_FRONT_DEV=0`.
-  The legacy row's prefill mean sits inside its three-run spread around the
-  previously published 392.5; its decode is 32.4 against 32.58 (0.2 tok/s).
-  The default row is the number to use for the shipped tree.  Both Qwen4 rows
-  keep the GPU LM head off (the default); `TINYCODER_QWEN4_GPU_HEAD=1` is a
-  separate opt-in diagnostic and has no published row.
-  `scripts/qwen4_two_card_parity.sh` passes on this tree (full-result check
-  maxAbsDiff 2.98e-08; the token gates skip only at their documented near-tie
-  cutoffs).  The legacy mode also answers the text-gate question with its
+  The default is ahead on both prefill (1025.9 vs 406.8) and decode (55.93 vs
+  21.92).  Qwen4 speculation is disabled on every path: the old 29.20/33.23
+  decode rows came from a speculative path that fails the greedy parity test,
+  not from the verified decode path.  The prompt pad from the prefill task
+  moved the default prefill 410.4 -> 440.7; the device batch route then moved
+  it 440.7 -> 572.9 (host CSR removed, device shared expert/combine), and the
+  fully device PLE and device shared-expert gate input moved it to 697.2, and
+  the prompt CUDA graph (post-PLE layer range, warmed once) moved it to 733.8,
+  and the device PLE key/value/tail/residual path moved it to 741.3.
+  Re-admitting the PLE layer to the token CUDA graph (embedding pre-uploaded
+  outside the graph) moved the default to 752.2/46.98 against llama
+  2,369.4/84.49.  Switching the batch prefill's GDN recurrence to the
+  8-lane-per-row scan (`kQ35GdnWarpScan8`, already used by the Qwen35 path)
+  and replacing the batch router logits with cuBLAS SGEMM (`nTok >= 8`; the
+  token decode keeps the warp kernel) measures 777.4/46.84 against llama
+  2,366.0/84.20.  The Qwen4 router select now uses a float softmax/top-k for
+  both batch and token decode, keeping the Qwen35 select kernel unchanged; the
+  float select measures 796.1/55.29 against llama 2,360.2/85.73.  The token
+  decode still uses the warp logits kernel.  The batch GDN L2 norm now uses
+  one block per token with one norm thread per value head (the same double
+  accumulation order); the single-token decode keeps the block-per-head
+  layout.  That measures 839.3/55.34 against llama 2,324.4/84.17; the llama
+  prefill spread is ±87.1, including one 2,224.5 outlier, while the TinyCoder
+  spread is ±3.1.  The two-card layer split's token graph now defaults off:
+  after the float select the card-1 graph replay measured 55.59 on vs 55.82 off
+  in a direct A/B, and the canonical pair is 1025.9/55.93 against llama
+  2367.8/87.00.  Fusing the token decode gate/up into one launch
+  (kQwen4ExpertRowsQ8K4WFused, the llama.cpp ffn_gate_up_exps layout) moved
+  decode 55.54 -> 55.93 (default) and 39.24 -> 39.54 (combined), with
+  prefill within noise.  Selecting the 32-row int8Gemm activation tile for Q8_0
+  shapes whose 128/64 tile leaves fewer than nSM tiles moved the prefill
+  in a same-box A/B; padding the hcMix up projection from [8192 x 256] to
+  [8192 x 512] columns (and the activation to 512) put the up on the int8
+  tensor-core instead of 512 per-token launches, moving the canonical rows
+  from 856.5/55.74 to 995.7/55.59 (default) and 536.8/38.97 to 600.1/38.79
+  (combined); native 256 moves the combined to 604.2/39.24.  Relaxing launchQGemm's old 512-column gate to the int8Gemm
+  128-column contract and dropping the pad then runs the native 256-column up
+  as one int8Gemm (the llama.cpp route): the default row moves to
+  1035.8/55.54 (+4.0% over 995.7, +20.9% over 856.5); decode is unchanged.  The single-card token graph stays on;
+  `TINYCODER_QWEN4_GRAPH=1` re-enables the two-card graph and `=0` disables the
+  graph on all paths.  The PLE/post-PLE token-graph A/B
+  (`TINYCODER_QWEN4_PLE_TOKEN_GRAPH=0`, captures [2,22) with 990 nodes)
+  measured 46.71 vs 47.02 tok/s before the float select and is superseded by
+  the off default.
+  The
+  legacy prefill moved 411.5 -> 403.8 -> 406.8; that row still uses the host
+  CSR path (a known regression, not accepted for the legacy row).  Both
+  Qwen4 rows keep the GPU LM head off (the default);
+  `TINYCODER_QWEN4_GPU_HEAD=1` is a separate opt-in diagnostic and has no
+  published row.  `scripts/qwen4_two_card_parity.sh` passes on this tree
+  (full-result check maxAbsDiff 2.98e-08; the token gates skip only at their
+  documented near-tie cutoffs).  The legacy mode also answers the text-gate
+  question with its environment.  The paired greedy continuations diverge at
+  the first token on the fixed random prompt; this is an engine numeric
+  difference, not a timing difference, and the text gate is the correctness
+  gate.  The single-card/3090 Qwen4 decode rows used the same broken
+  speculative default and need remeasurement.
+- **Qwen4, combined layer+expert split.** The opt-in mode
+  (`TINYCODER_QWEN4_LAYER_SPLIT=1 TINYCODER_QWEN4_EXPERT_SPLIT=1`) keeps the
+  layer-split batch prefill and token decode (card 0 layers [0,22), card 1
+  layers [22,40)) and additionally splits every trunk layer's 256 experts
+  across the cards.  The batch prefill runs the device router and grouping on
+  both cards (no per-layer host CSR); card 0's layers post their high expert
+  half to the card-1 worker, and card 1's layers run the low half through the
+  card-0 service.  The token decode keeps the same layer ranges and expert
+  ownership; its CUDA graph is off because the per-layer peer handoff is not
+  graph-capturable.  The shipped default remains the layer split.  Measured
+  527.7/38.88 against the default's 839.3/55.34 and llama.cpp's
+  2,359.0/84.21; the combined mode is slower than the default and is not
+  recommended as a default.  Its split math is gated by
+  `scripts/qwen4_combined_gate.sh` (batch and both token directions against the
+  full-expert reference) and `scripts/qwen4_batch_route_gate.sh` (no host CSR
+  segment, default and combined); the text gate passes with the combined
   environment.
 - **Ornith-35B.** The TinyCoder row is the hybrid path (card 0 + host RAM),
   not a two-card split.  Its llama.cpp `-ncmoe 99` baseline is host-memory

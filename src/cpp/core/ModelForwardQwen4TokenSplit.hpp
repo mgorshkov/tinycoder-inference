@@ -73,9 +73,16 @@ if (tokenLayerSplit) {
         const uint32_t srcCard = peerSourceCard;
         const cudaEvent_t srcEvent = peerSourceEvent;
         const bool savedTokenDevFront = tokenDevFront;
+        Q4CombinedCard0Service svc;
+        Q4CombinedCard0Service *svcForJob = nullptr;
+        if (combinedTokenSplit) {
+            svcForJob = &svc;
+            combinedTokenService = svcForJob;
+        }
         Qwen4Peer::instance().post(
                 card, [&, range, savedTokenDevFront, useP2P,
-                       srcModel, srcCard, srcEvent] {
+                       srcModel, srcCard, srcEvent, svcForJob] {
+                    Q4CombinedServiceFinish finishGuard{svcForJob};
                     tokenDevFront = savedTokenDevFront;
                     if (tokenDevFront) {
                         std::string ferr;
@@ -176,6 +183,10 @@ if (tokenLayerSplit) {
                     }
                     tokenDevFront = savedTokenDevFront;
                 });
+        if (svcForJob != nullptr) {
+            q4ServeCombinedCard0(svc);
+            combinedTokenService = nullptr;
+        }
         try {
             Qwen4Peer::instance().join(card);
         } catch (const std::exception &ex) {

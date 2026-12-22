@@ -44,6 +44,11 @@ namespace tinycoder::gpu {
     ///        the device that will execute the copy.
     cudaStream_t currentStream();
 
+    /// @brief Replace the calling thread's current CUDA stream.  The Qwen4
+    /// combined split uses this so a peer worker can run card 0's low-expert
+    /// grouping on card 0's stream and device, then restore its own.
+    void setCurrentStream(cudaStream_t s);
+
     /// @brief Maximum batch (tokens) the split-KV attention partials are
     /// sized for.  Decode uses 1 row; a speculative verification batch (the
     /// dense qwen2 path) can use up to this many rows so the same tiled
@@ -1257,6 +1262,20 @@ namespace tinycoder::gpu {
         float *q4DecDown_ = nullptr;
         uint64_t q4DecDownCap_ = 0;
         float *q4DecAcc_ = nullptr;
+        // Accumulated wall time of the profiled qwen4 decode MoE GPU pass.
+        double qwen4MoeDecodeGpuMs_ = 0.0;
+        // Profiled decode GDN-front and full-attention GPU milliseconds.
+        double qwen4GdnFrontGpuMs_ = 0.0;
+        double qwen4AttnGpuMs_ = 0.0;
+        // Profiled decode dense GEMV / shared-expert GEMV / hcMix GPU ms.
+        double qwen4GemvGpuMs_ = 0.0;
+        double qwen4GemvMultiGpuMs_ = 0.0;
+        double qwen4HcMixGpuMs_ = 0.0;
+        double qwen4TokenGpuMs_ = 0.0;
+        double qwen4GemmGroupedGpuMs_ = 0.0;
+        double qwen4GdnBetaGpuMs_ = 0.0;
+        void *qwen4TokenEv0_ = nullptr;
+        void *qwen4TokenEv1_ = nullptr;
         uint64_t q4DecAccCap_ = 0;
         float *q4DecAccPin_ = nullptr;
         uint64_t q4DecAccPinCap_ = 0;
@@ -1303,6 +1322,8 @@ namespace tinycoder::gpu {
         int32_t *q4gIdDev_ = nullptr;
         uint64_t q4gIdCap_ = 0;
         uint64_t q4gIdInitialized_ = 0;
+        int32_t *q4gExpertDev_ = nullptr;
+        uint64_t q4gExpertCap_ = 0;
         void *q4gRoutePin_ = nullptr;
         uint64_t q4gRoutePinCap_ = 0;
         cudaEvent_t q4gRouteEvt_ = nullptr;
@@ -1333,6 +1354,8 @@ namespace tinycoder::gpu {
         float *q4LoInjDev_ = nullptr;
         uint64_t q4LoInjCapF_ = 0;
         float *q4LoDev_ = nullptr;
+        float *q4LoPadDev_ = nullptr;
+        uint64_t q4LoPadCapF_ = 0;
         float *q4GateDev_ = nullptr;
         float *q4MixDev_ = nullptr;
         float *q4InjectDev_ = nullptr;
@@ -1341,6 +1364,7 @@ namespace tinycoder::gpu {
         void *q4StreamW_ = nullptr;
         uint64_t q4StreamWCap_ = 0;
         std::unordered_map<uint64_t, void *> q4PadW_;
+        std::unordered_map<uint64_t, void *> q4PadWCols_;
         std::unordered_map<uint64_t, void *> q4NormW_;
         float *q4PinRes_ = nullptr;
         uint64_t q4PinResCap_ = 0;

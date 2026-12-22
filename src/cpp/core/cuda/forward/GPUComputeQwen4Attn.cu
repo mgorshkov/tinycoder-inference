@@ -245,6 +245,33 @@ namespace tinycoder::gpu {
             errMsg = "qwen4AttnFull: unsupported geometry or null buffer";
             return false;
         }
+        struct Q4AttnProfScope {
+            bool on = false;
+            cudaStream_t s = nullptr;
+            cudaEvent_t e0 = nullptr, e1 = nullptr;
+            double *acc = nullptr;
+            Q4AttnProfScope(bool enable, cudaStream_t stream, double *a)
+                : on(enable), s(stream), acc(a) {
+                if (on) {
+                    cudaEventCreate(&e0);
+                    cudaEventCreate(&e1);
+                    cudaEventRecord(e0, s);
+                }
+            }
+            ~Q4AttnProfScope() {
+                if (!on) return;
+                if (cudaEventRecord(e1, s) == cudaSuccess &&
+                    cudaEventSynchronize(e1) == cudaSuccess) {
+                    float ms = 0.0f;
+                    if (cudaEventElapsedTime(&ms, e0, e1) == cudaSuccess)
+                        *acc += static_cast<double>(ms);
+                }
+                cudaEventDestroy(e0);
+                cudaEventDestroy(e1);
+            }
+        } attnProf(std::getenv("TINYCODER_QWEN4_GPU_PROF") != nullptr &&
+                           nTok == 1u,
+                   g_stream, gpu->qwen4AttnGpuMsPtr());
         const uint32_t group = nHeads / nKVHeads;
         if (group == 0u || group > 32u) {
             errMsg = "qwen4AttnFull: unsupported head group";

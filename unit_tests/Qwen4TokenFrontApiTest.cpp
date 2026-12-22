@@ -52,7 +52,7 @@ namespace {
                                                     std::string &);
     using BetaDecayDev = bool (gpu::GPUModel::*)(
             uint32_t, uint32_t, const float *, const float *, const float *,
-            std::string &, const float *&, const float *&);
+            std::string &, const float *&, const float *&, uint32_t);
     using MoeDecodeDev = bool (gpu::GPUModel::*)(
             uint32_t, const uint8_t *, uint32_t, uint32_t, uint32_t,
             const uint8_t *, uint32_t, uint32_t, uint32_t, const uint8_t *,

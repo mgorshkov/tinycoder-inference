@@ -37,6 +37,7 @@
 
 #include "GPUComputeInternal.hpp"
 
+#include <cublas_v2.h>
 #include <cuda_runtime.h>
 
 #include <string>
@@ -44,6 +45,50 @@
 
 namespace tinycoder::gpu {
     namespace {
+        // Qwen4 uses F32 router weights; the double-precision exp/sum of the
+        // shared Qwen35 select kernel dominates the 512-token batch route.
+        // This variant keeps the same index-order top-k selection and the same
+        // renormalisation, in float.
+        __global__ void kQwen4MoeRouterSelect(const float *__restrict__ logits,
+                                              int32_t *__restrict__ idx,
+                                              float *__restrict__ wgt,
+                                              uint32_t E, uint32_t K) {
+            extern __shared__ float sh[];
+            const uint32_t s = blockIdx.x;
+            if (threadIdx.x != 0) return;
+            const float *lg = logits + static_cast<size_t>(s) * E;
+            float maxL = -3.4e38f;
+            for (uint32_t i = 0; i < E; ++i) maxL = fmaxf(maxL, lg[i]);
+            float sumExp = 0.0f;
+            for (uint32_t i = 0; i < E; ++i) {
+                const float v = expf(lg[i] - maxL);
+                sh[i] = v;
+                sumExp += v;
+            }
+            const float invSum = 1.0f / sumExp;
+            for (uint32_t i = 0; i < E; ++i) sh[i] *= invSum;
+            int32_t *io = idx + static_cast<size_t>(s) * K;
+            float *wo = wgt + static_cast<size_t>(s) * K;
+            float wsum = 0.0f;
+            for (uint32_t r = 0; r < K; ++r) {
+                float best = -1.0f;
+                uint32_t bi = 0;
+                for (uint32_t i = 0; i < E; ++i) {
+                    if (sh[i] > best) {
+                        best = sh[i];
+                        bi = i;
+                    }
+                }
+                io[r] = static_cast<int32_t>(bi);
+                wo[r] = best;
+                wsum += best;
+                sh[bi] = -1.0f;
+            }
+            const float wsumClamped =
+                    fmaxf(wsum, 6.103515625e-5f);
+            for (uint32_t r = 0; r < K; ++r) wo[r] /= wsumClamped;
+        }
+
         struct RouterWeight {
             const float *host = nullptr;
             float *dev = nullptr;
@@ -151,15 +196,37 @@ namespace tinycoder::gpu {
             rw->bytes = wBytes;
         }
         const uint32_t nLogU = static_cast<uint32_t>(nLog);
-        kQ35MoeRouterLogits<<<(nLogU + 7u) / 8u, 256, 0, g_stream>>>(
-                mixDev, rw->dev, st.logits, hidden, nExp, nLogU);
-        cudaError_t ce = cudaGetLastError();
+        cudaError_t ce = cudaSuccess;
+        bool logitsReady = false;
+        // Batch prefill: the router is a 512x256x2048 F32 GEMM.  The warp-dot
+        // kernel rereads the 2 MiB F32 router weights once per token; cuBLAS
+        // SGEMM reuses them across the batch.  The token decode (nTok < 8)
+        // keeps the warp kernel, and it remains the fallback.
+        if (nTok >= 8u && g_cublas != nullptr &&
+            cublasSetStream(g_cublas, g_stream) == CUBLAS_STATUS_SUCCESS) {
+            const float alpha = 1.0f, beta = 0.0f;
+            const cublasStatus_t bs = cublasSgemm(
+                    g_cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                    static_cast<int>(nExp), static_cast<int>(nTok),
+                    static_cast<int>(hidden), &alpha, rw->dev,
+                    static_cast<int>(hidden), mixDev, static_cast<int>(hidden),
+                    &beta, st.logits, static_cast<int>(nExp));
+            if (bs == CUBLAS_STATUS_SUCCESS) {
+                ce = cudaGetLastError();
+                logitsReady = ce == cudaSuccess;
+            }
+        }
+        if (!logitsReady) {
+            kQ35MoeRouterLogits<<<(nLogU + 7u) / 8u, 256, 0, g_stream>>>(
+                    mixDev, rw->dev, st.logits, hidden, nExp, nLogU);
+            ce = cudaGetLastError();
+        }
         if (ce != cudaSuccess) {
             errMsg = std::string("qwen4MoeRouter: logits launch: ") +
                      cudaGetErrorString(ce);
             return false;
         }
-        kQ35MoeRouterSelect<<<nTok, 32u, nExp * sizeof(float), g_stream>>>(
+        kQwen4MoeRouterSelect<<<nTok, 32u, nExp * sizeof(float), g_stream>>>(
                 st.logits, st.idx, st.wgt, nExp, k);
         ce = cudaGetLastError();
         if (ce != cudaSuccess) {

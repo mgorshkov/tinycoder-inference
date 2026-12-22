@@ -147,6 +147,21 @@ __global__ void tcInt8Moe_IQ4XS_x32(
         const int ncols_dst, const int stride_row_x, const int ncols_y,
         const int stride_col_dst, const int n_experts,
         const int stride_channel_x, const int ncols_max);
+__global__ void tcInt8MoeCompact_Q80_x32(
+        const char *x, const int *y, const int32_t *ids_dst,
+        const int32_t *expert_bounds, float *dst, int ncols_x, int nrows_x,
+        int stride_row_x, int ncols_y, int stride_col_dst, int n_experts,
+        int stride_channel_x);
+__global__ void tcInt8MoeCompact_Q4K_x64(
+        const char *x, const int *y, const int32_t *ids_dst,
+        const int32_t *expert_bounds, float *dst, int ncols_x, int nrows_x,
+        int stride_row_x, int ncols_y, int stride_col_dst, int n_experts,
+        int stride_channel_x);
+__global__ void tcInt8MoeCompact_IQ4XS_x32(
+        const char *x, const int *y, const int32_t *ids_dst,
+        const int32_t *expert_bounds, float *dst, int ncols_x, int nrows_x,
+        int stride_row_x, int ncols_y, int stride_col_dst, int n_experts,
+        int stride_channel_x);
 
 __global__ void int8GemmStreamKIQ2STile32(const char *, const int *, float *, float *, int, int, int, int, int, int, int);
 __global__ void int8GemmStreamKIQ2STile64(const char *, const int *, float *, float *, int, int, int, int, int, int, int);
@@ -319,7 +334,13 @@ namespace tinycoder::gpu {
 
         bool ensure(void *&p, size_t &cap, size_t need) {
             if (cap >= need) return true;
-            if (p != nullptr) cudaFree(p);
+            if (p != nullptr) {
+                // The scratch is shared by asynchronous int8 GEMMs on this
+                // thread.  Growing it while a previous GEMM still reads the
+                // old buffer corrupts that GEMM; serialize the rare resize.
+                (void) cudaDeviceSynchronize();
+                cudaFree(p);
+            }
             p = nullptr;
             cap = 0;
             if (cudaMalloc(&p, need) != cudaSuccess) {
@@ -1041,6 +1062,18 @@ namespace tinycoder::gpu {
         }
         if (seqLen < 32 || gemmSmemBytes(64, type) > static_cast<size_t>(c.smpbo))
             tileX = 32;
+        // Q8_0 underfilled shapes: 512x512 is only 16 tiles at tileX=128 on a
+        // 68-SM card.  A smaller activation tile raises the block count without
+        // the fill-grid fixup traffic; measured 818.2 vs 790.3 pp512 on the
+        // Qwen4 dense at tileX=32 versus 128 (tileX=64 neutral).  The explicit
+        // TINYCODER_INT8_GEMM_X override still wins.
+        if (type == kTypeQ8_0_ &&
+            std::getenv("TINYCODER_INT8_GEMM_X") == nullptr && tileX > 32) {
+            const int nty = (static_cast<int>(rows) + 127) / 128;
+            const int nt =
+                    ((static_cast<int>(seqLen) + tileX - 1) / tileX) * nty;
+            if (nt < c.nsm) tileX = 32;
+        }
         if (!setSmemAttr(tileX, type)) {
             noteInt8Fallback("cannot raise the dynamic-smem limit", type, rows, cols, seqLen);
             return false;
@@ -1715,11 +1748,54 @@ namespace tinycoder::gpu {
         return checkCudaLaunch("int8 gemm/gemv launch") == cudaSuccess;
     }
 
+    uint32_t int8GemmMoECompactTiles(const int32_t *hostBounds,
+                                     uint32_t nExperts, uint32_t tileX,
+                                     uint32_t nTok) {
+        // The compact schedule skips empty expert tiles, but its indirect
+        // mapping costs more per tile than the Cartesian grid.  Use it only
+        // when it removes at least (ratio-1)/ratio of the Cartesian tiles
+        // (default 8: at least 7/8 fewer).  That keeps the sparse speculative
+        // verification batches and one-expert routes fast while broad prompt
+        // routes stay on the Cartesian grid.  The default was calibrated with
+        // tools/qwen4_moe_bench on the power-law, uniform and one-expert
+        // routes across nTok=1..512; the old nTok<64 cutoff hid the gain on
+        // the 8-expert token batches.
+        static const bool compactWanted = [] {
+            const char *e = std::getenv("TINYCODER_QWEN4_COMPACT");
+            return e == nullptr || e[0] == '\0' || e[0] != '0';
+        }();
+        static const uint32_t ratioDenom = [] {
+            const char *e = std::getenv("TINYCODER_QWEN4_COMPACT_RATIO");
+            if (e == nullptr || e[0] == '\0') return 8u;
+            const int v = std::atoi(e);
+            return v > 0 ? static_cast<uint32_t>(v) : 8u;
+        }();
+        if (!compactWanted || hostBounds == nullptr || nExperts == 0u ||
+            tileX == 0u || nTok == 0u) {
+            return 0u;
+        }
+        uint64_t tiles = 0u;
+        uint32_t maxRows = 0u;
+        for (uint32_t e = 0; e < nExperts; ++e) {
+            const uint32_t count = static_cast<uint32_t>(
+                    hostBounds[e + 1] - hostBounds[e]);
+            tiles += (static_cast<uint64_t>(count) + tileX - 1u) / tileX;
+            if (count > maxRows) maxRows = count;
+        }
+        if (tiles == 0u) return 0u;
+        const uint64_t cartTiles =
+                static_cast<uint64_t>(nExperts) *
+                ((static_cast<uint64_t>(maxRows) + tileX - 1u) / tileX);
+        if (tiles * ratioDenom > cartTiles) return 0u;
+        return static_cast<uint32_t>(tiles);
+    }
+
     bool int8GemmMoE(int type, const void *w, const float *x,
                      const int32_t *xRowIds, const int32_t *idsDst,
                      const int32_t *expertBounds, float *out,
                      uint32_t nExperts, uint32_t rowsPerExpert, uint32_t cols,
-                     uint32_t mTotal, uint32_t maxExpertRows, void *stream) {
+                     uint32_t mTotal, uint32_t maxExpertRows, void *stream,
+                     uint32_t totalTokenTiles) {
         if (!int8GemmAvailable()) return false;
         if (type != kTypeQ8_0_ && type != kTypeQ4K_ &&
             type != kTypeIQ4XS_)
@@ -1759,8 +1835,47 @@ namespace tinycoder::gpu {
         }
         if (cudaGetLastError() != cudaSuccess) return false;
         const size_t smem = gemmSmemBytes(tileX, type);
-        const uint32_t ntx = (maxExpertRows + tileX - 1u) / tileX;
         const uint32_t nty = (rowsPerExpert + tileY - 1u) / tileY;
+        if (totalTokenTiles > 0u && type != kTypeQ8_0_) {
+            const dim3 grid(totalTokenTiles, nty, 1);
+            const dim3 block(32, 8, 1);
+            const int blocksPerRow = static_cast<int>(cols / qk);
+            const int strideChannelX =
+                    static_cast<int>(rowsPerExpert * blocksPerRow);
+            const char *wc = static_cast<const char *>(w);
+            if (type == kTypeQ4K_) {
+                if (cudaFuncSetAttribute(
+                            tcInt8MoeCompact_Q4K_x64,
+                            cudaFuncAttributeMaxDynamicSharedMemorySize,
+                            static_cast<int>(smem)) != cudaSuccess)
+                    return false;
+                tcInt8MoeCompact_Q4K_x64<<<grid, block, smem, s>>>(
+                        wc, reinterpret_cast<const int *>(g_yq), idsDst,
+                        expertBounds, out, static_cast<int>(cols),
+                        static_cast<int>(rowsPerExpert), blocksPerRow,
+                        static_cast<int>(mTotal),
+                        static_cast<int>(rowsPerExpert),
+                        static_cast<int>(nExperts), strideChannelX);
+            } else if (type == kTypeIQ4XS_) {
+                if (cudaFuncSetAttribute(
+                            tcInt8MoeCompact_IQ4XS_x32,
+                            cudaFuncAttributeMaxDynamicSharedMemorySize,
+                            static_cast<int>(smem)) != cudaSuccess)
+                    return false;
+                tcInt8MoeCompact_IQ4XS_x32<<<grid, block, smem, s>>>(
+                        wc, reinterpret_cast<const int *>(g_yq), idsDst,
+                        expertBounds, out, static_cast<int>(cols),
+                        static_cast<int>(rowsPerExpert), blocksPerRow,
+                        static_cast<int>(mTotal),
+                        static_cast<int>(rowsPerExpert),
+                        static_cast<int>(nExperts), strideChannelX);
+            } else {
+                return false;
+            }
+            if (cudaGetLastError() != cudaSuccess) return false;
+            return checkCudaLaunch("int8 gemm/gemv launch") == cudaSuccess;
+        }
+        const uint32_t ntx = (maxExpertRows + tileX - 1u) / tileX;
         const uint32_t gridBlocks = nExperts * ntx * nty;
         const int blocksPerRow = static_cast<int>(cols / qk);
         const int strideChannelX =

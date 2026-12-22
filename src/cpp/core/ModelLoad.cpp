@@ -24,6 +24,7 @@
 
 #include "MemHints.hpp"
 #include "Model.hpp"
+#include "Qwen4BetaAlphaPad.hpp"
 
 #include <sys/mman.h>
 
@@ -1931,6 +1932,9 @@ namespace tinycoder {
                             loadQuantized(prefix + "attn_qkv_gate.weight");
                     layers_[i].qwen4SsmBetaAlpha =
                             loadQuantized(prefix + "ssm_beta_alpha.weight");
+                    layers_[i].qwen4SsmBetaAlphaPad =
+                            qwen4BuildBetaAlphaPad(layers_[i].qwen4SsmBetaAlpha,
+                                                   128u);
                     layers_[i].ssmConv1d = loadQuantized(prefix + "ssm_conv1d.weight");
                     layers_[i].ssmABroadcast = loadF32_1D(prefix + "ssm_a");
                     layers_[i].ssmDtBiasFull = loadF32_1D(prefix + "ssm_dt.bias");
@@ -2922,8 +2926,7 @@ namespace tinycoder {
 
     bool Model::speculativeDefaultEnabled() const {
         return config_.architecture == ARCH_QWEN2 ||
-               config_.architecture == ARCH_GEMMA4 ||
-               config_.architecture == ARCH_QWEN4EXP;
+               config_.architecture == ARCH_GEMMA4;
     }
 
     bool Model::speculativeSupported() const {
@@ -2932,13 +2935,14 @@ namespace tinycoder {
         // (qwen35, qwen35moe, qwen4exp) additionally restore their conv +
         // gated-delta-net state through the snapshot/replay path in
         // truncateKVCache().  Inkling has its own short-conv state and stays
-        // out until that state is snapshotted too.
+        // out until that state is snapshotted too.  Qwen4 is out on the
+        // default, legacy and single-card paths: the explicit speculative path
+        // fails the greedy parity test even with the token CUDA graph disabled.
         if (config_.architecture != ARCH_QWEN2 &&
             config_.architecture != ARCH_GEMMA4 &&
             config_.architecture != ARCH_DEEPSEEK2 &&
             config_.architecture != ARCH_QWEN35 &&
-            config_.architecture != ARCH_QWEN35MOE &&
-            config_.architecture != ARCH_QWEN4EXP) {
+            config_.architecture != ARCH_QWEN35MOE) {
             return false;
         }
         // The gemma4 CUDA resident path now runs a small verification batch

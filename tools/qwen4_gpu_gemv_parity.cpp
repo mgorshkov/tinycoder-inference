@@ -44,6 +44,7 @@
 // Build: cmake --build build --target qwen4_gpu_gemv_parity
 // Run:   ./build/qwen4_gpu_gemv_parity <part-1.gguf>
 // Exit 0 only when every supported tensor is within tolerance.
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -54,7 +55,10 @@
 #include "GGMLDequantize.hpp"
 #include "GGUFLoader.hpp"
 #include "GPUCompute.hpp"
+#include "Int8Gemm.hpp"
 #include "Model.hpp"
+
+#include "../src/cpp/core/Qwen4BetaAlphaPad.hpp"
 
 using namespace tinycoder;
 
@@ -322,6 +326,84 @@ int main(int argc, char **argv) {
     };
     checkGathered("blk.0.ffn_gate_exps.weight");
     checkGathered("blk.0.ffn_up_exps.weight");
+    // The two-card prefill pads the 64-row Q8_0 ssm_beta_alpha to 128 rows so
+    // the int8 tensor-core GEMM accepts it.  Compare that padded path against
+    // the per-token int8Gemv fallback it replaces, on the first 64 rows.
+    {
+        const TensorInfo *info =
+                loader.getTensorInfo("blk.0.ssm_beta_alpha.weight");
+        if (info == nullptr) {
+            std::printf("[qwen4-gpu] SKIP  ssm_beta_alpha_padded_q8_0 (tensor absent)\n");
+            ++gaps;
+        } else {
+            const uint8_t *w = loader.getTensor("blk.0.ssm_beta_alpha.weight");
+            const uint32_t rows =
+                    info->shape.size() >= 2 ? info->shape[1] : 1;
+            const uint32_t cols = info->shape.empty() ? 1 : info->shape[0];
+            const uint32_t bs = ggmlBlockSize(info->type);
+            const uint32_t ts = ggmlTypeSize(info->type);
+            const uint64_t bpr =
+                    (static_cast<uint64_t>(cols) + bs - 1) / bs;
+            QuantizedMatrix m;
+            m.rows = rows;
+            m.cols = cols;
+            m.type = info->type;
+            m.data.setExternal(w, static_cast<size_t>(bpr * rows * ts));
+            const QuantizedMatrix pad = qwen4BuildBetaAlphaPad(m, 128u);
+
+            constexpr uint32_t mTokens = 512;
+            std::vector<float> x8(static_cast<size_t>(mTokens) * cols);
+            for (uint32_t t = 0; t < mTokens; ++t) {
+                for (uint32_t i = 0; i < cols; ++i) {
+                    x8[static_cast<size_t>(t) * cols + i] =
+                            std::sin(0.01f * static_cast<float>(i)) +
+                            0.5f * std::cos(0.003f * static_cast<float>(i));
+                }
+            }
+            std::vector<float> oldOut(static_cast<size_t>(mTokens) * rows);
+            std::vector<float> newOut(static_cast<size_t>(mTokens) * 128u);
+            std::string oldErr;
+            std::string newErr;
+            const bool oldOk = gpu.gemmGrouped(
+                    static_cast<uint32_t>(info->type), w,
+                    static_cast<uint32_t>(bpr * ts), 0u, rows, cols, mTokens,
+                    x8.data(), oldOut.data(), oldErr);
+            gpu::int8GemmSetQ8Enabled(true);
+            const bool newOk = gpu.gemmGrouped(
+                    static_cast<uint32_t>(info->type), pad.data.data(),
+                    static_cast<uint32_t>(bpr * ts), 0u, 128u, cols, mTokens,
+                    x8.data(), newOut.data(), newErr);
+            if (!oldOk || !newOk) {
+                std::printf("[qwen4-gpu] FAIL  ssm_beta_alpha_padded_q8_0 "
+                            "oldOk=%d newOk=%d\n",
+                            oldOk ? 1 : 0, newOk ? 1 : 0);
+                std::fprintf(stderr, "[qwen4-gpu] oldErr=%s newErr=%s\n",
+                             oldErr.c_str(), newErr.c_str());
+                ++failed;
+            } else {
+                double num = 0.0, den = 0.0;
+                for (uint32_t t = 0; t < mTokens; ++t) {
+                    for (uint32_t r = 0; r < rows; ++r) {
+                        const double oldV = oldOut[static_cast<size_t>(t) * rows + r];
+                        const double newV = newOut[static_cast<size_t>(t) * 128u + r];
+                        const double d = newV - oldV;
+                        num += d * d;
+                        den += oldV * oldV;
+                    }
+                }
+                const double relRms = std::sqrt(num / std::max(den, 1e-30));
+                const bool ok = relRms <= 6e-3;
+                std::printf("[qwen4-gpu] %-5s ssm_beta_alpha_padded_q8_0 "
+                            "rows=%u cols=%u old-vs-new relRMS=%.3e (gate 6.0e-03)\n",
+                            ok ? "PASS" : "FAIL", rows, cols, relRms);
+                if (ok) {
+                    ++verified;
+                } else {
+                    ++failed;
+                }
+            }
+        }
+    }
 
     std::printf("[qwen4-gpu] %d verified, %d failed, %d gaps\n", verified, failed,
                 gaps);

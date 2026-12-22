@@ -58,6 +58,69 @@ bool qwen4MoeDecode(uint32_t gateType, const uint8_t *gateW,
 /// device.  Requires the routed expert slices to be resident (the
 /// batched prefill warms the same cache entries) and the accumulator to
 /// have been reset with qwen4MoeAccReset(1, hidden, ...).
+/// @brief Take (and reset) the accumulated GSM-front GPU milliseconds.
+double qwen4GdnFrontGpuMsTake() {
+    const double v = qwen4GdnFrontGpuMs_;
+    qwen4GdnFrontGpuMs_ = 0.0;
+    return v;
+}
+/// @brief Take (and reset) the accumulated attention GPU milliseconds.
+double qwen4AttnGpuMsTake() {
+    const double v = qwen4AttnGpuMs_;
+    qwen4AttnGpuMs_ = 0.0;
+    return v;
+}
+/// @brief Take (and reset) the dense GEMV GPU milliseconds.
+double qwen4GemvGpuMsTake() {
+    const double v = qwen4GemvGpuMs_;
+    qwen4GemvGpuMs_ = 0.0;
+    return v;
+}
+/// @brief Take (and reset) the shared-expert GEMV GPU milliseconds.
+double qwen4GemvMultiGpuMsTake() {
+    const double v = qwen4GemvMultiGpuMs_;
+    qwen4GemvMultiGpuMs_ = 0.0;
+    return v;
+}
+/// @brief Take (and reset) the hcMix GPU milliseconds.
+double qwen4HcMixGpuMsTake() {
+    const double v = qwen4HcMixGpuMs_;
+    qwen4HcMixGpuMs_ = 0.0;
+    return v;
+}
+/// @brief Take (and reset) the whole-token-layer-loop GPU milliseconds.
+double qwen4TokenGpuMsTake() {
+    const double v = qwen4TokenGpuMs_;
+    qwen4TokenGpuMs_ = 0.0;
+    return v;
+}
+/// @brief Start/end the whole-token GPU timing scope.
+void qwen4TokenGpuBegin();
+void qwen4TokenGpuEnd();
+/// @brief Take (and reset) the GDN beta/decay GPU milliseconds.
+double qwen4GdnBetaGpuMsTake() {
+    const double v = qwen4GdnBetaGpuMs_;
+    qwen4GdnBetaGpuMs_ = 0.0;
+    return v;
+}
+/// @brief Take (and reset) the gemmGrouped GPU milliseconds.
+double qwen4GemmGroupedGpuMsTake() {
+    const double v = qwen4GemmGroupedGpuMs_;
+    qwen4GemmGroupedGpuMs_ = 0.0;
+    return v;
+}
+/// @brief Mutable accumulator for the whole-token GPU time.
+double *qwen4TokenGpuMsRef() { return &qwen4TokenGpuMs_; }
+/// @brief Accumulator pointer for the profiled full-attention GPU time.
+double *qwen4AttnGpuMsPtr() { return &qwen4AttnGpuMs_; }
+/// @brief Take (and reset) the accumulated GPU milliseconds of the
+/// profiled qwen4 decode MoE pass (TINYCODER_QWEN4_GPU_PROF=1).
+double qwen4MoeDecodeGpuMsTake() {
+    const double v = qwen4MoeDecodeGpuMs_;
+    qwen4MoeDecodeGpuMs_ = 0.0;
+    return v;
+}
+
 bool qwen4MoeDecodeDev(uint32_t gateType, const uint8_t *gateW,
                        uint32_t gateRowBytes, uint32_t gateRows,
                        uint32_t upType, const uint8_t *upW,
@@ -161,7 +224,11 @@ int qwen4MoeGrouped(uint32_t gateType, const uint8_t *gateW,
                     const int32_t *hostBounds, const float *hostWgt,
                     uint32_t mTotal, uint32_t maxRows, uint32_t nTok,
                     uint32_t K, const float *mixDev,
-                    std::string &errMsg);
+                    std::string &errMsg,
+                    const int32_t *devTok = nullptr,
+                    const int32_t *devDst = nullptr,
+                    const int32_t *devBounds = nullptr,
+                    const float *devWgt = nullptr);
 /// @brief Exact grouped Q8_K pass for groups below the int8 floor
 /// (returns 0 on success, 1 to keep the per-expert loop, -1 on error).
 int qwen4MoeGroupedExact(uint32_t gateType, const uint8_t *gateW,
@@ -174,7 +241,13 @@ int qwen4MoeGroupedExact(uint32_t gateType, const uint8_t *gateW,
                          const int32_t *hostBounds, const float *hostWgt,
                          uint32_t mTotal, uint32_t maxRows,
                          uint32_t nTok, uint32_t K,
-                         const float *mixDev, std::string &errMsg);
+                         const float *mixDev, std::string &errMsg,
+                         const int32_t *devTok = nullptr,
+                         const int32_t *devDst = nullptr,
+                         const int32_t *devBounds = nullptr,
+                         const int32_t *devTailOff = nullptr,
+                         const int32_t *devTailList = nullptr,
+                         const float *devWgt = nullptr);
 
 /// @brief Device pointer to the hc_mix output from the last
 /// qwen4HcMixBatchDev call (nullptr when the device front is off or
@@ -314,7 +387,8 @@ bool qwen4GdnBetaDecayDev(uint32_t nTok, uint32_t nVHeads,
                           const float *hostDtBias,
                           const float *hostSsmA, std::string &errMsg,
                           const float *&betaDev,
-                          const float *&decayDev);
+                          const float *&decayDev,
+                          uint32_t betaAlphaStride = 0);
 
 /// @brief Device-only qwen4exp GDN front: conv+silu, L2 norm of q/k/v,
 /// gated-delta-net recurrence and gated RMSNorm+sigmoid(z) gate all run

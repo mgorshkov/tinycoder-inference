@@ -52,10 +52,12 @@ of staging expert slices per call. The row is a reporter figure for the tree
 with that decode path (393-396 / 35.6 against 392-398 / 8.95 on the tree
 without it, and 78 / 8.59 before the device front), with the Qwen4 and GigaChat
 text gates passing; the package carries no per-run spread and no session log.
-This repository has not measured it on a 3090. The same tree is measured on
-the 2080 Ti: [BENCHMARKS-2080TI.md](BENCHMARKS-2080TI.md) (pp512 203.5, tg128
-6.0, text gate PASS), where the expert set does not fit and the fused pass is
-not taken. `n/r` = not run on this card.
+This repository has not measured it on a 3090.  The Qwen4 row predates the
+Qwen4 speculation disable (the old decode default was not parity-verified), so
+it needs a 3090 remeasurement.  The 2080 Ti single-card row has been remeasured
+as pp512 215.9, tg128 15.77 (verified no-spec path), and the two-card 2080 Ti
+rows are in [BENCHMARKS-2X-2080TI-NVLINK.md](BENCHMARKS-2X-2080TI-NVLINK.md).
+`n/r` = not run on this card.
 
 ## Where TinyCoder is slower
 

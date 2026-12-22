@@ -33,6 +33,9 @@
  * locals and runLayer lambda remain in scope.
  */
 if (layerSplit) {
+    // Record card 0's model/stream so the peer workers can run the combined
+    // split's reciprocal expert half on card 0.
+    Qwen4Peer::instance().setMain(qwen4GpuModel(), gpu::currentStream());
     // llama.cpp-style layer split: the default for every multi-card run.
     // Card 0 owns the first range and each peer owns the next contiguous
     // range.  With peer access the residual moves directly from card to card
@@ -70,8 +73,36 @@ if (layerSplit) {
             gpu::GPUModel *srcModel = peerSourceModel;
             const uint32_t srcCard = peerSourceCard;
             const cudaEvent_t srcEvent = peerSourceEvent;
+            Q4CombinedCard0Service svc;
+            Q4CombinedCard0Service *svcForJob = nullptr;
+            if (batchSplitPolicy.layerSplit && batchSplitPolicy.expertSplit &&
+                kQwen4CombinedSplitEnabled) {
+                svc.idsBytes =
+                        static_cast<uint64_t>(N) * c.expertUsedCount * sizeof(int32_t);
+                svc.wgtBytes =
+                        static_cast<uint64_t>(N) * c.expertUsedCount * sizeof(float);
+                svc.mixBytes =
+                        static_cast<uint64_t>(N) * H * sizeof(float);
+                if (cudaMalloc(reinterpret_cast<void **>(&svc.idsDev),
+                               svc.idsBytes) != cudaSuccess ||
+                    cudaMalloc(reinterpret_cast<void **>(&svc.wgtDev),
+                               svc.wgtBytes) != cudaSuccess ||
+                    cudaMalloc(reinterpret_cast<void **>(&svc.mixDev),
+                               svc.mixBytes) != cudaSuccess) {
+                    std::fprintf(stderr,
+                                 "[qwen4] combined split: card-0 service "
+                                 "allocation failed\n");
+                    gpuFailed = true;
+                    break;
+                }
+                svc.lowAcc.assign(static_cast<size_t>(N) * H, 0.0f);
+                svcForJob = &svc;
+                combinedCard0Service = svcForJob;
+            }
             Qwen4Peer::instance().post(
-                    card, [&, range, useP2P, srcModel, srcCard, srcEvent] {
+                    card, [&, range, useP2P, srcModel, srcCard, srcEvent,
+                           svcForJob] {
+                        Q4CombinedServiceFinish finishGuard{svcForJob};
                         if (devFront) {
                             std::string ferr;
                             const float *hostRes =
@@ -220,6 +251,10 @@ if (layerSplit) {
                             }
                         }
                     });
+            if (svcForJob != nullptr) {
+                q4ServeCombinedCard0(svc);
+                combinedCard0Service = nullptr;
+            }
             try {
                 Qwen4Peer::instance().join(card);
             } catch (const std::exception &ex) {
@@ -240,6 +275,7 @@ if (layerSplit) {
                 peerSourceEvent = Qwen4Peer::instance().event(card);
             }
         }
+        combinedCard0Service = nullptr;
     }
     if (useP2P && !gpuFailed && peerSourceCard != 0u) {
         cudaStream_t st = gpu::currentStream();

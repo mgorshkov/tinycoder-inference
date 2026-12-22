@@ -111,7 +111,11 @@ namespace tinycoder {
                  expertSplitEnv[1] == '\0') ||
                 (layerSplitEnv != nullptr && layerSplitEnv[0] == '0' &&
                  layerSplitEnv[1] == '\0');
-        policy.layerSplit = !expertRequested;
+        const bool layerRequested =
+                layerSplitEnv != nullptr && layerSplitEnv[0] == '1' &&
+                layerSplitEnv[1] == '\0';
+        policy.expertSplit = expertRequested;
+        policy.layerSplit = layerRequested ? true : !expertRequested;
         return policy;
     }
 
@@ -245,7 +249,14 @@ namespace tinycoder {
         if (err != nullptr) std::rethrow_exception(err);
     }
 
+    namespace {
+        thread_local uint32_t gQwen4CurrentCard = 0;
+    }
+
+    uint32_t Qwen4Peer::currentCard() { return gQwen4CurrentCard; }
+
     void Qwen4Peer::workerLoop(Worker *worker, uint32_t card) {
+        gQwen4CurrentCard = card;
         bool ok = cudaSetDevice(static_cast<int>(card)) == cudaSuccess;
         if (ok) ok = gpu::ensureThreadCuda();
         gpu::GPUModel *model = ok ? new gpu::GPUModel() : nullptr;
