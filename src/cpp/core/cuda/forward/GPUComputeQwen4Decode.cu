@@ -823,6 +823,36 @@ namespace tinycoder::gpu {
         return true;
     }
 
+    void GPUModel::qwen4TokenGpuBegin() {
+        cudaEvent_t e0 = static_cast<cudaEvent_t>(qwen4TokenEv0_);
+        cudaEvent_t e1 = static_cast<cudaEvent_t>(qwen4TokenEv1_);
+        if (e0 == nullptr) {
+            if (cudaEventCreate(&e0) != cudaSuccess) return;
+            qwen4TokenEv0_ = e0;
+        }
+        if (e1 == nullptr) {
+            if (cudaEventCreate(&e1) != cudaSuccess) {
+                cudaEventDestroy(e0);
+                qwen4TokenEv0_ = nullptr;
+                return;
+            }
+            qwen4TokenEv1_ = e1;
+        }
+        cudaEventRecord(e0, g_stream);
+    }
+
+    void GPUModel::qwen4TokenGpuEnd() {
+        cudaEvent_t e0 = static_cast<cudaEvent_t>(qwen4TokenEv0_);
+        cudaEvent_t e1 = static_cast<cudaEvent_t>(qwen4TokenEv1_);
+        if (e0 == nullptr || e1 == nullptr) return;
+        if (cudaEventRecord(e1, g_stream) == cudaSuccess &&
+            cudaEventSynchronize(e1) == cudaSuccess) {
+            float ms = 0.0f;
+            if (cudaEventElapsedTime(&ms, e0, e1) == cudaSuccess)
+                qwen4TokenGpuMs_ += static_cast<double>(ms);
+        }
+    }
+
     bool GPUModel::gemvMulti(const GemvMultiDesc *items, uint32_t count,
                              const float *hostX, std::string &errMsg) {
         if (items == nullptr || count == 0 || hostX == nullptr) {
@@ -834,6 +864,34 @@ namespace tinycoder::gpu {
             errMsg = "gemvMulti: zero cols";
             return false;
         }
+        struct Q4GpuProfScope {
+            bool on = false;
+            cudaStream_t s = nullptr;
+            cudaEvent_t e0 = nullptr, e1 = nullptr;
+            double *acc = nullptr;
+            Q4GpuProfScope(bool enable, cudaStream_t stream, double *a)
+                : on(enable), s(stream), acc(a) {
+                if (on) {
+                    cudaEventCreate(&e0);
+                    cudaEventCreate(&e1);
+                    cudaEventRecord(e0, s);
+                }
+            }
+            ~Q4GpuProfScope() {
+                if (!on) return;
+                if (cudaEventRecord(e1, s) == cudaSuccess &&
+                    cudaEventSynchronize(e1) == cudaSuccess) {
+                    float ms = 0.0f;
+                    if (cudaEventElapsedTime(&ms, e0, e1) == cudaSuccess)
+                        *acc += static_cast<double>(ms);
+                }
+                cudaEventDestroy(e0);
+                cudaEventDestroy(e1);
+            }
+        };
+        Q4GpuProfScope multiProf(
+                std::getenv("TINYCODER_QWEN4_GPU_PROF") != nullptr,
+                g_stream, &qwen4GemvMultiGpuMs_);
         const uint64_t xBytes = static_cast<uint64_t>(cols) * sizeof(float);
         ensureStreamCacheBudget();
         if (g_stream == nullptr) cudaStreamCreate(&g_stream);
@@ -1449,6 +1507,14 @@ namespace tinycoder::gpu {
         const int *idsDev = useDevIds ? devExpertIds : streamRowIdxDev_;
         const float *wgtDev = useDevWgt ? devExpertWeights : streamMoeWgtDev_;
         float *outDev = useDevOut ? devOut : q4DecAcc_;
+        const bool profGpu =
+                std::getenv("TINYCODER_QWEN4_GPU_PROF") != nullptr;
+        cudaEvent_t profEv0 = nullptr, profEv1 = nullptr;
+        if (profGpu) {
+            cudaEventCreate(&profEv0);
+            cudaEventCreate(&profEv1);
+            cudaEventRecord(profEv0, g_stream);
+        }
         const uint32_t qStrideUp =
                 static_cast<uint32_t>(blocksGate * kQ8K_STRIDE);
         dim3 qGrid(static_cast<uint32_t>(blocksGate), 1);
@@ -1484,6 +1550,15 @@ namespace tinycoder::gpu {
         const uint32_t accBlocks = (hidden + 255u) / 256u;
         kQwen4DecodeWeightedSum<<<accBlocks, 256, 0, g_stream>>>(
                 q4DecDown_, wgtDev, outDev, K, hidden);
+        if (profGpu) {
+            cudaEventRecord(profEv1, g_stream);
+            cudaEventSynchronize(profEv1);
+            float pms = 0.0f;
+            cudaEventElapsedTime(&pms, profEv0, profEv1);
+            qwen4MoeDecodeGpuMs_ += static_cast<double>(pms);
+            cudaEventDestroy(profEv0);
+            cudaEventDestroy(profEv1);
+        }
         const cudaError_t le = cudaGetLastError();
         if (le != cudaSuccess) {
             errMsg = std::string("qwen4MoeDecode: launch: ") +

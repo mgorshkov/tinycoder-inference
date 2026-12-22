@@ -751,6 +751,14 @@ if(ENABLE_CUDA)
     )
     find_package(CUDAToolkit REQUIRED)
     target_link_libraries(qwen4_gpu_gemv_parity PRIVATE CUDA::cudart)
+
+    add_executable(qwen4_batch_route_parity tools/qwen4_batch_route_parity.cpp)
+    target_link_libraries(qwen4_batch_route_parity PRIVATE tinycoder_core)
+    set_target_properties(qwen4_batch_route_parity PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+    )
+    target_link_libraries(qwen4_batch_route_parity PRIVATE CUDA::cudart)
 endif()
 
 # ---- GLM-5.3-Flash reference CPU path ----

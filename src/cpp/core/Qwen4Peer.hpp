@@ -69,9 +69,13 @@ namespace tinycoder {
     /// card the layer split is the default; the legacy two-card expert split
     /// stays available through TINYCODER_QWEN4_EXPERT_SPLIT=1 or
     /// TINYCODER_QWEN4_LAYER_SPLIT=0.  Three or more cards always use the layer
-    /// split because the expert split is only defined for two cards.
+    /// split because the expert split is only defined for two cards.  Setting
+    /// both TINYCODER_QWEN4_LAYER_SPLIT=1 and TINYCODER_QWEN4_EXPERT_SPLIT=1
+    /// selects the combined layer+expert split (layerSplit and expertSplit);
+    /// its execution is added incrementally and is not the default.
     struct Qwen4SplitPolicy {
         bool layerSplit = false;
+        bool expertSplit = false;
     };
 
     Qwen4SplitPolicy qwen4ResolveSplitPolicy(bool peerReady, uint32_t cards,
@@ -98,6 +102,25 @@ namespace tinycoder {
         /// form is card 1, retained for the two-card expert-split callers.
         gpu::GPUModel *model(uint32_t card);
         gpu::GPUModel *model() { return model(1u); }
+
+        /// @brief The calling thread's card in the split (0 = main/card 0,
+        /// 1.. = the peer workers).  Used by the combined split to choose the
+        /// reciprocal peer (card 0) on a peer worker.
+        static uint32_t currentCard();
+
+        /// @brief Register the card-0 model and stream so a peer worker can
+        /// run the reciprocal expert half on card 0.  Set by the card-0 main
+        /// before the layer-split peer work; read by the peer workers.
+        void setMain(gpu::GPUModel *model, cudaStream_t stream) {
+            mainModel_.store(model, std::memory_order_release);
+            mainStream_.store(stream, std::memory_order_release);
+        }
+        gpu::GPUModel *mainModel() const {
+            return mainModel_.load(std::memory_order_acquire);
+        }
+        cudaStream_t mainStream() const {
+            return mainStream_.load(std::memory_order_acquire);
+        }
 
         /// @brief Queue one job on a peer card.  Pair with join(card).  The
         /// no-card forms target card 1 (the two-card expert split).
@@ -149,6 +172,8 @@ namespace tinycoder {
         std::atomic<ThreadPool *> pool_{nullptr};
         std::atomic<bool> p2p_{false};
         cudaEvent_t mainEvent_ = nullptr;
+        std::atomic<gpu::GPUModel *> mainModel_{nullptr};
+        std::atomic<cudaStream_t> mainStream_{nullptr};
         uint32_t cards_ = 1;
         State state_ = State::Unknown;
     };

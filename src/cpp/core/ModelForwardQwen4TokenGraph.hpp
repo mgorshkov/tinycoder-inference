@@ -32,14 +32,46 @@
  * so the token-loop locals and the layer helpers remain in scope.
  */
 #ifdef USE_CUDA
-const bool tokenGraphWanted = [] {
+// After the float Qwen4 router select, the card-1 token graph's per-replay
+// overhead exceeds the host-launch time it saves (55.82 vs 55.59 tok/s off vs
+// on in an A/B).  The two-card layer split therefore defaults off; the
+// single-card path keeps its graph.  TINYCODER_QWEN4_GRAPH=1 re-enables it and
+// =0 disables it on all paths.
+const bool tokenGraphModeUnset = [] {
+    return std::getenv("TINYCODER_QWEN4_GRAPH") == nullptr;
+}();
+const bool tokenGraphExplicitOn = [] {
     const char *e = std::getenv("TINYCODER_QWEN4_GRAPH");
+    return e != nullptr && e[0] != '0';
+}();
+// A/B switch: the PLE-in-graph path currently fails its host-synchronizing PLE
+// tail capture on card 0.  Set to 0 to capture only the post-PLE range and run
+// the PLE layer eagerly, as the previous graph did.
+const bool pleTokenGraphEnabled = [] {
+    const char *e = std::getenv("TINYCODER_QWEN4_PLE_TOKEN_GRAPH");
     return e == nullptr || e[0] != '0';
 }();
+// The graph is verified only without speculation (the host GDN snapshot for
+// speculative rollback is not graph-safe).  Qwen4 speculation is currently
+// disabled entirely; the env guard is kept so a re-enabled spec path cannot
+// capture the graph until that snapshot is fixed.
+const bool specRequested = [] {
+    const char *s = std::getenv("TINYCODER_SPEC");
+    if (s != nullptr && s[0] != '\0' && s[0] != '0') return true;
+    const char *d = std::getenv("TINYCODER_SPEC_DRAFTER");
+    if (d == nullptr) return false;
+    const std::string drafter(d);
+    return drafter == "mtp" || drafter == "2";
+}();
 const bool tokenGraphAllowed =
-        tokenGraphWanted && tokenDevFront && !qw4Trace &&
+        (tokenGraphExplicitOn ||
+         (tokenGraphModeUnset &&
+          !(tokenPeerReady && tokenLayerSplit))) &&
+        tokenDevFront && !qw4Trace &&
         qw4Dump.empty() && !gpuProf &&
         !(tokenPeerReady && !tokenLayerSplit) &&
+        !combinedTokenSplit &&
+        !specRequested &&
         std::getenv("TINYCODER_QWEN4_ROUTE_HASH") == nullptr &&
         std::getenv("TINYCODER_QWEN4_ROUTE_GAP") == nullptr;
 auto setGraphPos = [&](uint32_t curPos) -> bool {
@@ -87,10 +119,23 @@ auto syncGraphHostKv = [&](uint32_t begin,
 
 auto runTokenLayers = [&](uint32_t begin, uint32_t end,
                           bool graphMode) -> bool {
+#ifdef USE_CUDA
+    struct Q4TokenGpuScope {
+        bool on;
+        explicit Q4TokenGpuScope(bool enable) : on(enable) {
+            if (on) qwen4GpuModel()->qwen4TokenGpuBegin();
+        }
+        ~Q4TokenGpuScope() {
+            if (on) qwen4GpuModel()->qwen4TokenGpuEnd();
+        }
+    };
+    Q4TokenGpuScope tokenProf(gpuProf);
+#endif
     for (uint32_t layer = begin; layer < end; ++layer) {
         const LayerWeights &w = layers_[layer];
         if (graphMode) {
-            if (!tokenDevFront || layer == c.pleLayer ||
+            if (!tokenDevFront ||
+                (layer == c.pleLayer && !pleTokenGraphEnabled) ||
                 !qw4Dump.empty() || qw4Trace || gpuProf ||
                 !canUseDeviceFfn(layer, w)) {
                 return false;
@@ -104,6 +149,7 @@ auto runTokenLayers = [&](uint32_t begin, uint32_t end,
                     blockOut.data(), pos, tok, ti};
         runFront(layer, tc, graphMode);
         if (gpuFailed) return false;
+        if (graphMode && layer == c.pleLayer && !tokenPleDev) return false;
         const bool ffnDev = tc.ffnDev;
         if (!moeFfn(w, mix.data(), ffnOut.data(), layer, pos,
                     ffnDev)) {
@@ -354,6 +400,23 @@ auto launchGraphVariant = [&](uint32_t variant,
 auto runCardRange = [&](uint32_t begin, uint32_t end,
                         bool allowGraph) -> bool {
     if (begin >= end) return true;
+#ifdef USE_CUDA
+    if (pleTokenGraphEnabled && allowGraph && tokenDevFront &&
+        c.pleLayer >= begin && c.pleLayer < end) {
+        pleEmbedding(static_cast<int64_t>(pos), tok);
+        float *embDev = nullptr;
+        std::string perr;
+        if (!gpu::qwen4PleEmbDev(pleWidth, &embDev, perr) ||
+            cudaMemcpyAsync(embDev, pleEmb.data(),
+                            static_cast<size_t>(pleWidth) * sizeof(float),
+                            cudaMemcpyHostToDevice,
+                            gpu::currentStream()) != cudaSuccess) {
+            std::fprintf(stderr, "[qwen4] token PLE embedding upload failed\n");
+            gpuFailed = true;
+            return false;
+        }
+    }
+#endif
     if (!tokenDevFront) {
         // The host fallback advances the host GDN state and the
         // host K/V cache.  Drop the device graph and its frozen
@@ -365,7 +428,8 @@ auto runCardRange = [&](uint32_t begin, uint32_t end,
     }
     if (!allowGraph) return runTokenLayers(begin, end, false);
     uint32_t graphBegin = begin;
-    if (c.pleLayer >= begin && c.pleLayer < end) {
+    if (!pleTokenGraphEnabled && c.pleLayer >= begin &&
+        c.pleLayer < end) {
         graphBegin = c.pleLayer + 1u;
     }
     if (graphBegin >= end) {

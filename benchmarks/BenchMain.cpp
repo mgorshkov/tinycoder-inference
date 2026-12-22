@@ -42,6 +42,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -73,9 +74,15 @@ namespace {
         // --prompt-text: tokenise this text instead of the deterministic random
         // prompt (the canonical protocol leaves it empty).  Exists so the
         // speculative-decoding speedup can be measured on code-like text with
-        // repeated n-grams; with the random prompt the drafter finds no match
-        // and the decode loop is the original single-token path.
+        // repeated n-grams.  The random prompt can also produce N-gram matches;
+        // Qwen4 speculation is disabled until its greedy parity is fixed, so its
+        // decode is single-token.
         std::string promptText;
+        // --prompt-ids: read whitespace-separated token ids instead of the
+        // deterministic random prompt or --prompt-text.  --dump-prompt writes
+        // the current default prompt and exits before loading a model.
+        std::string promptIdsPath;
+        std::string dumpPromptPath;
         // --active-b: bytes (GB) streamed per token.  For an MoE, only the routed
         // experts are read, so the checkpoint size overstates decode traffic by the
         // expert ratio and the bandwidth ceiling then reads as "IMPOSSIBLE" on a
@@ -537,6 +544,8 @@ namespace {
                      "                   as one machine-readable line, then exit\n"
                      "  --prompt-text T  tokenise T as the prompt (for measuring speculative\n"
                      "                   decoding on repetitive/code-like text)\n"
+                     "  --prompt-ids F   read whitespace-separated token ids from F as the prompt\n"
+                     "  --dump-prompt F  write the default prompt token ids to F and exit\n"
                      "  --gpu            use the CUDA offload engine (the default in a CUDA\n"
                      "                   build; overrides TINYCODER_GPU=0)\n"
                      "  --cpu, --no-gpu  force the CPU path (CPU baseline of the same run)\n"
@@ -581,6 +590,10 @@ int main(int argc, char **argv) {
             opt.printCaps = true;
         } else if (std::strcmp(argv[i], "--prompt-text") == 0) {
             opt.promptText = next();
+        } else if (std::strcmp(argv[i], "--prompt-ids") == 0) {
+            opt.promptIdsPath = next();
+        } else if (std::strcmp(argv[i], "--dump-prompt") == 0) {
+            opt.dumpPromptPath = next();
         } else if (std::strcmp(argv[i], "--params-b") == 0) {
             opt.paramsB = std::atof(next().c_str());
         } else if (std::strcmp(argv[i], "--active-gb") == 0) {
@@ -635,6 +648,32 @@ int main(int argc, char **argv) {
         setenv("TINYCODER_GPU", "0", 1);
     }
     if (opt.reps < 1) opt.reps = 1;
+
+    if (!opt.dumpPromptPath.empty()) {
+        if (!opt.promptIdsPath.empty() || !opt.promptText.empty()) {
+            std::fprintf(stderr,
+                         "--dump-prompt cannot be combined with --prompt-ids or "
+                         "--prompt-text\n");
+            return 2;
+        }
+        std::ofstream f(opt.dumpPromptPath);
+        if (!f) {
+            std::fprintf(stderr, "cannot write prompt file: %s\n",
+                         opt.dumpPromptPath.c_str());
+            return 2;
+        }
+        const std::vector<int32_t> prompt = buildPrompt(opt.nPrompts);
+        for (const int32_t t: prompt) f << t << '\n';
+        std::fprintf(stderr, "[bench] wrote %d prompt tokens to %s\n",
+                     static_cast<int>(prompt.size()),
+                     opt.dumpPromptPath.c_str());
+        return 0;
+    }
+    if (!opt.promptIdsPath.empty() && !opt.promptText.empty()) {
+        std::fprintf(stderr,
+                     "--prompt-ids and --prompt-text are mutually exclusive\n");
+        return 2;
+    }
 
     // What card is this, and what may it do differently?  A benchmark that does
     // not say is a number nobody can reproduce: sm_75 alone is a 616 GB/s 2080 Ti
@@ -735,7 +774,30 @@ int main(int argc, char **argv) {
 #endif
 
     std::vector<int32_t> prompt;
-    if (!opt.promptText.empty()) {
+    if (!opt.promptIdsPath.empty()) {
+        std::ifstream f(opt.promptIdsPath);
+        if (!f) {
+            std::fprintf(stderr, "FATAL: cannot read prompt file: %s\n",
+                         opt.promptIdsPath.c_str());
+            return 2;
+        }
+        int64_t t = 0;
+        while (f >> t) {
+            if (t < 0 || t >= static_cast<int64_t>(model.config().vocabSize)) {
+                std::fprintf(stderr,
+                             "FATAL: prompt token %lld outside the model vocab\n",
+                             static_cast<long long>(t));
+                return 2;
+            }
+            prompt.push_back(static_cast<int32_t>(t));
+        }
+        if (prompt.empty()) {
+            std::fprintf(stderr, "FATAL: empty prompt file: %s\n",
+                         opt.promptIdsPath.c_str());
+            return 2;
+        }
+        opt.nPrompts = static_cast<int32_t>(prompt.size());
+    } else if (!opt.promptText.empty()) {
         prompt = model.tokenizer().encode(opt.promptText);
         if (prompt.empty()) {
             std::fprintf(stderr, "FATAL: --prompt-text produced no tokens\n");

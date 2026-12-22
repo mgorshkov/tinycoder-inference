@@ -318,4 +318,88 @@ DEFINE_INT8_MOE(TC_TYPE_Q4_K, Q4K, 32)
 DEFINE_INT8_MOE(TC_TYPE_Q4_K, Q4K, 64)
 DEFINE_INT8_MOE(TC_TYPE_IQ4_XS, IQ4XS, 32)
 
+// Compact gather GEMM: only non-empty (expert, token-tile) pairs are launched.
+// The Cartesian nExperts x ceil(maxRows/tile_x) grid was dominated by empty
+// tiles when a few experts received hundreds of the prompt's routed rows
+// (Qwen4's router does exactly that: maxRows 118-496 over 512 tokens).
+// expert_bounds is walked once per block to map a compact tile id to its
+// expert and local token-tile index, so no extra device schedule is needed.
+template<tc_type type, int tile_x>
+static __device__ __forceinline__ void
+tcInt8MoeCompactImpl(const char *__restrict__ x,
+                     const int *__restrict__ y,
+                     const int32_t *__restrict__ ids_dst,
+                     const int32_t *__restrict__ expert_bounds,
+                     float *__restrict__ dst,
+                     const int ncols_x, const int nrows_x,
+                     const int stride_row_x, const int ncols_y,
+                     const int stride_col_dst, const int n_experts,
+                     const int stride_channel_x) {
+    const int tid = blockIdx.x;
+    const int it = blockIdx.y;
+    constexpr int nwarps = int8_get_nwarps_device();
+    constexpr int warp_size = tc_warp_size();
+    const int tile_y = get_tile_y_device();
+
+    int e = 0;
+    int base = 0;
+    int jt = 0;
+    for (; e < n_experts; ++e) {
+        const int c = expert_bounds[e + 1] - expert_bounds[e];
+        const int nt = (c + tile_x - 1) / tile_x;
+        if (tid < base + nt) {
+            jt = tid - base;
+            break;
+        }
+        base += nt;
+    }
+    if (e >= n_experts) return;
+    const int col_low = expert_bounds[e];
+    const int col_high = expert_bounds[e + 1];
+    const int col_diff = col_high - col_low;
+    if (jt * tile_x >= col_diff) return;
+
+    extern __shared__ int ids_dst_shared[];
+    const int ids_n = tile_x;
+    for (int j0 = 0; j0 < ids_n; j0 += nwarps * warp_size) {
+        const int j = j0 + threadIdx.y * warp_size + threadIdx.x;
+        if (j0 + nwarps * warp_size > ids_n && j >= ids_n) break;
+        ids_dst_shared[j] = (j < col_diff - jt * tile_x)
+                                    ? ids_dst[col_low + jt * tile_x + j]
+                                    : 0;
+    }
+    __syncthreads();
+
+    const int offset_y = (col_low + jt * tile_x) *
+                         (sizeof(block_q8_1_int8) / sizeof(int));
+    const int offset_x = e * stride_channel_x + it * tile_y * stride_row_x;
+    const int offset_dst = it * tile_y;
+    const int tile_x_max_i = nrows_x - it * tile_y - 1;
+    const int tile_y_max_j = col_diff - jt * tile_x - 1;
+    constexpr int qk = tc_type_traits<type>::qk;
+    int8MatmulProcessTile<type, tile_x, 0, true, false>(
+            x, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst,
+            nullptr, stride_row_x, ncols_y, stride_col_dst, tile_x_max_i,
+            tile_y_max_j, 0, ncols_x / qk);
+}
+
+#define DEFINE_INT8_MOE_COMPACT(tc_type_const, tag, INT8_X)                              \
+    extern "C" __global__ void __launch_bounds__(256)                                    \
+            tcInt8MoeCompact_##tag##_x##INT8_X(                                          \
+                    const char *__restrict__ x, const int *__restrict__ y,               \
+                    const int32_t *__restrict__ ids_dst,                                 \
+                    const int32_t *__restrict__ expert_bounds,                           \
+                    float *__restrict__ dst, const int ncols_x, const int nrows_x,       \
+                    const int stride_row_x, const int ncols_y, const int stride_col_dst, \
+                    const int n_experts, const int stride_channel_x) {                   \
+        tcInt8MoeCompactImpl<tc_type_const, INT8_X>(                                     \
+                x, y, ids_dst, expert_bounds, dst, ncols_x, nrows_x, stride_row_x,       \
+                ncols_y, stride_col_dst, n_experts, stride_channel_x);                   \
+    }
+
+DEFINE_INT8_MOE_COMPACT(TC_TYPE_Q4_K, Q4K, 64)
+DEFINE_INT8_MOE_COMPACT(TC_TYPE_IQ4_XS, IQ4XS, 32)
+DEFINE_INT8_MOE_COMPACT(TC_TYPE_Q8_0, Q80, 32)
+
+
 #endif// USE_CUDA

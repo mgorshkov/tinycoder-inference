@@ -30,9 +30,12 @@ with the old and new path in the same binary.
 | [GigaChat3.1-10B-A1.8B `q6_K`](https://huggingface.co/ai-sage/GigaChat3.1-10B-A1.8B-GGUF) | 8.17 GB | resident GPU graph (`deepseek2`, opt-in) | **2,508.8 tok/s** | **178.91 tok/s** | llama.cpp CUDA | 2,491.0 tok/s | 174.54 tok/s |
 | [GigaChat3.1-10B-A1.8B `q4_K_M`](https://huggingface.co/ai-sage/GigaChat3.1-10B-A1.8B-GGUF) | 6.03 GB | resident GPU path (typed Q4_K/Q5_0 weights; opt-in, chunk 128) | 1,225.6 tok/s | **197.8 tok/s** | llama.cpp CUDA | **2,647.2 tok/s** | 188.1 tok/s |
 | [NVIDIA-Nemotron-3.5-Bolt-E4B `Q4_K_M`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB) | 5.8 GB | resident GPU path (gemma4) | 2,988.9 tok/s | 96.33 tok/s | llama.cpp CUDA | **5,602.18 tok/s** | **108.35 tok/s** |
-| [Qwen4-35B-A3B `UD-IQ4_XS` (2-part split), part 1](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf) · [part 2](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf) | 29.8 GB | hybrid streamed: layer-major batched prefill (device front, GDN recurrence and experts); decode with dense groups (`gemvMulti`) and a resident expert-slice cache | **203.5** | **6.0** | llama.cpp `-ncmoe 99` | 31.86 | 2.02 |
+| [Qwen4-35B-A3B `UD-IQ4_XS` (2-part split), part 1](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf) · [part 2](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf) | 29.8 GB | hybrid streamed: layer-major batched prefill (device front, GDN recurrence and experts); decode with dense groups (`gemvMulti`) and a resident expert-slice cache | **215.9** | **15.77** | llama.cpp `-ncmoe 99` | 31.86 | 2.02 |
 
-Qwen4-35B-A3B (`qwen4exp`) row method. The engine's GPU path for it is
+Qwen4-35B-A3B (`qwen4exp`) row method. The 215.9/15.77 row was remeasured after
+Qwen4 speculation was disabled on every path (the old 203.5/6.0 decode came
+from the invalidated speculative default; the verified no-spec decode is
+15.77). The engine's GPU path for it is
 **host-orchestrated, not a device graph**: every GEMV runs on the card through
 the decode kernel, whole matrices are cached resident up to a 7 GiB budget, and
 the routed experts' row slices are staged through pinned memory per call, so a

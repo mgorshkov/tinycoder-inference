@@ -103,14 +103,15 @@ namespace tinycoder::gpu {
                 const float *__restrict__ dtBias,
                 const float *__restrict__ ssmA,
                 float *__restrict__ beta, float *__restrict__ logDecay,
-                uint32_t nTok, uint32_t nVHeads) {
+                uint32_t nTok, uint32_t nVHeads, uint32_t rowStride) {
             const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
             const uint32_t total = nTok * nVHeads;
             const uint32_t stride = gridDim.x * blockDim.x;
             for (uint32_t idx = i; idx < total; idx += stride) {
                 const uint32_t t = idx / nVHeads;
                 const uint32_t hv = idx % nVHeads;
-                const uint32_t base = t * 2u * nVHeads;
+                const uint32_t base = t * (rowStride == 0u ? 2u * nVHeads
+                                                           : rowStride);
                 const float baBeta = betaAlpha[base + hv];
                 const float baAlpha = betaAlpha[base + nVHeads + hv];
                 beta[idx] = 1.0f / (1.0f + expf(-baBeta));
@@ -454,13 +455,15 @@ namespace tinycoder::gpu {
             }
         }
 
-        __global__ void kQwen4GdnNormL2(const float *__restrict__ convOut,
-                                        float *__restrict__ qN,
-                                        float *__restrict__ kN,
-                                        float *__restrict__ vN, uint32_t nTok,
-                                        uint32_t nVHeads, uint32_t nKHeads,
-                                        uint32_t headV, uint32_t channels,
-                                        float eps) {
+        // Single-token decode: one block per value head keeps 32 blocks on the
+        // SMs, which is faster than one block with 32 lazy norm threads.
+        __global__ void kQwen4GdnNormL2Heads(const float *__restrict__ convOut,
+                                             float *__restrict__ qN,
+                                             float *__restrict__ kN,
+                                             float *__restrict__ vN,
+                                             uint32_t nTok, uint32_t nVHeads,
+                                             uint32_t nKHeads, uint32_t headV,
+                                             uint32_t channels, float eps) {
             const uint32_t idx = blockIdx.x;
             if (idx >= nTok * nVHeads) return;
             const uint32_t ti = idx / nVHeads;
@@ -496,6 +499,60 @@ namespace tinycoder::gpu {
                 qDst[d] = __fmul_rn(qSrc[d], shIQ);
                 kDst[d] = __fmul_rn(kSrc[d], shIK);
                 vDst[d] = vSrc[d];
+            }
+        }
+
+        // One block per token, one thread per value head for the q/k L2 norms
+        // (the same j=0..headV-1 double-add order as the old thread-0 loop,
+        // so the result is bit-identical), then all threads copy/scale the
+        // q/k/v rows.  The old one-block-per-head shape launched 32x more
+        // blocks and left 127 of 128 threads waiting for the norm.
+        __global__ void kQwen4GdnNormL2(const float *__restrict__ convOut,
+                                        float *__restrict__ qN,
+                                        float *__restrict__ kN,
+                                        float *__restrict__ vN, uint32_t nTok,
+                                        uint32_t nVHeads, uint32_t nKHeads,
+                                        uint32_t headV, uint32_t channels,
+                                        float eps) {
+            extern __shared__ float smem[];
+            const uint32_t ti = blockIdx.x;
+            if (ti >= nTok) return;
+            const uint32_t keyDim = nKHeads * headV;
+            const float *row =
+                    convOut + static_cast<size_t>(ti) * channels;
+            float *siq = smem;
+            float *sik = smem + nVHeads;
+            for (uint32_t hv = threadIdx.x; hv < nVHeads; hv += blockDim.x) {
+                const uint32_t hk = hv % nKHeads;
+                const float *qSrc = row + static_cast<size_t>(hk) * headV;
+                const float *kSrc =
+                        row + static_cast<size_t>(keyDim) + hk * headV;
+                double sq = 0.0, sk = 0.0;
+                for (uint32_t d = 0; d < headV; ++d) {
+                    const double qv = static_cast<double>(qSrc[d]);
+                    const double kv = static_cast<double>(kSrc[d]);
+                    sq = fma(qv, qv, sq);
+                    sk = fma(kv, kv, sk);
+                }
+                const double epsd = static_cast<double>(eps);
+                siq[hv] = static_cast<float>(1.0 / sqrt(sq > epsd ? sq : epsd));
+                sik[hv] = static_cast<float>(1.0 / sqrt(sk > epsd ? sk : epsd));
+            }
+            __syncthreads();
+            const uint32_t total = nVHeads * headV;
+            const size_t vbase = static_cast<size_t>(ti) * total;
+            for (uint32_t p = threadIdx.x; p < total; p += blockDim.x) {
+                const uint32_t hv = p / headV;
+                const uint32_t d = p - hv * headV;
+                const uint32_t hk = hv % nKHeads;
+                const float *qSrc = row + static_cast<size_t>(hk) * headV;
+                const float *kSrc =
+                        row + static_cast<size_t>(keyDim) + hk * headV;
+                const float *vSrc =
+                        row + static_cast<size_t>(2u * keyDim) + hv * headV;
+                qN[vbase + p] = __fmul_rn(qSrc[d], siq[hv]);
+                kN[vbase + p] = __fmul_rn(kSrc[d], sik[hv]);
+                vN[vbase + p] = vSrc[d];
             }
         }
     }// namespace
@@ -551,6 +608,34 @@ namespace tinycoder::gpu {
             cap = bytes;
             return true;
         };
+        struct Q4GpuProfScope {
+            bool on = false;
+            cudaStream_t s = nullptr;
+            cudaEvent_t e0 = nullptr, e1 = nullptr;
+            double *acc = nullptr;
+            Q4GpuProfScope(bool enable, cudaStream_t stream, double *a)
+                : on(enable), s(stream), acc(a) {
+                if (on) {
+                    cudaEventCreate(&e0);
+                    cudaEventCreate(&e1);
+                    cudaEventRecord(e0, s);
+                }
+            }
+            ~Q4GpuProfScope() {
+                if (!on) return;
+                if (cudaEventRecord(e1, s) == cudaSuccess &&
+                    cudaEventSynchronize(e1) == cudaSuccess) {
+                    float ms = 0.0f;
+                    if (cudaEventElapsedTime(&ms, e0, e1) == cudaSuccess)
+                        *acc += static_cast<double>(ms);
+                }
+                cudaEventDestroy(e0);
+                cudaEventDestroy(e1);
+            }
+        };
+        Q4GpuProfScope hcProf(
+                std::getenv("TINYCODER_QWEN4_GPU_PROF") != nullptr,
+                g_stream, &qwen4HcMixGpuMs_);
         const uint64_t hcDim = static_cast<uint64_t>(hc) * hidden;
         // Grow-only: the token decode reuses the prompt's larger buffers, so
         // the device pointers frozen into its CUDA graph survive a later
@@ -851,6 +936,53 @@ namespace tinycoder::gpu {
             return true;
         };
 
+        auto resolvePaddedCols = [&](uint32_t type, const uint8_t *hostW,
+                                     uint32_t rowBytes, uint32_t rows,
+                                     uint32_t cols, uint32_t padCols,
+                                     void **wDevOut) -> bool {
+            const uint32_t bs = ggmlBlockSize(type);
+            const uint32_t ts = ggmlTypeSize(type);
+            if (hostW == nullptr || rows == 0 || cols == 0 || rowBytes == 0 ||
+                bs == 0 || ts == 0 || padCols == 0 || (padCols % bs) != 0) {
+                return false;
+            }
+            const uint32_t padRowBytes = (padCols / bs) * ts;
+            const uint64_t key = (reinterpret_cast<uint64_t>(hostW) ^
+                                  (static_cast<uint64_t>(type) << 56) ^
+                                  (static_cast<uint64_t>(rows) << 24) ^
+                                  (static_cast<uint64_t>(cols) << 8) ^
+                                  (static_cast<uint64_t>(padCols) << 32) ^
+                                  0x9E3779B97F4A7C15ull);
+            auto it = q4PadWCols_.find(key);
+            if (it != q4PadWCols_.end()) {
+                *wDevOut = it->second;
+                return true;
+            }
+            const uint64_t bytes = static_cast<uint64_t>(rows) * padRowBytes;
+            void *dev = nullptr;
+            cudaError_t ce = cudaMalloc(&dev, bytes);
+            if (ce != cudaSuccess) return false;
+            ce = cudaMemsetAsync(dev, 0, bytes, g_stream);
+            if (ce == cudaSuccess) {
+                ce = cudaMemcpy2DAsync(dev, padRowBytes, hostW, rowBytes,
+                                       rowBytes, rows,
+                                       cudaMemcpyHostToDevice, g_stream);
+            }
+            if (ce != cudaSuccess) {
+                cudaFree(dev);
+                return false;
+            }
+            q4PadWCols_[key] = dev;
+            *wDevOut = dev;
+            return true;
+        };
+        static const bool hcStageProf =
+                std::getenv("TINYCODER_QWEN4_HCMIX_STAGE") != nullptr;
+        auto stageTick = [&]() {
+            if (hcStageProf) (void) cudaStreamSynchronize(g_stream);
+            return std::chrono::steady_clock::now();
+        };
+        const auto hcStage0 = stageTick();
         // Norm gamma: keep each layer's gamma resident on device, keyed by the
         // host weight pointer and byte size, instead of copying it through
         // pinned memory on every hc_mix call.
@@ -885,6 +1017,7 @@ namespace tinycoder::gpu {
                      cudaGetErrorString(ke);
             return false;
         }
+        const auto hcNormEnd = stageTick();
 
         // Down projection: the Q8_0 [260 x 8192] shape is not a multiple of
         // the 128-row int8 tile and has no launchQGemm path, so the old host
@@ -941,6 +1074,7 @@ namespace tinycoder::gpu {
                      cudaGetErrorString(ke);
             return false;
         }
+        const auto hcDownEnd = stageTick();
 
         const float invHc = 1.0f / static_cast<float>(hc);
         kQwen4HcScaleSplit<<<nTok, 256, 0, g_stream>>>(
@@ -952,26 +1086,88 @@ namespace tinycoder::gpu {
                      cudaGetErrorString(ke);
             return false;
         }
+        const auto hcSplitEnd = stageTick();
 
+        auto ensureLoPad = [&](uint64_t needFloats) -> bool {
+            if (q4LoPadDev_ != nullptr && q4LoPadCapF_ >= needFloats) return true;
+            cudaError_t ce = cudaStreamSynchronize(g_stream);
+            if (ce != cudaSuccess) {
+                errMsg = std::string("qwen4HcMixBatchDev: sync(pad): ") +
+                         cudaGetErrorString(ce);
+                return false;
+            }
+            if (q4LoPadDev_) cudaFree(q4LoPadDev_);
+            q4LoPadDev_ = nullptr;
+            q4LoPadCapF_ = 0;
+            ce = cudaMalloc(&q4LoPadDev_, needFloats * sizeof(float));
+            if (ce != cudaSuccess) {
+                errMsg = std::string("qwen4HcMixBatchDev: cudaMalloc(pad): ") +
+                         cudaGetErrorString(ce);
+                return false;
+            }
+            q4LoPadCapF_ = needFloats;
+            return true;
+        };
         void *upDev = nullptr;
-        if (!resolveWeight(upType, upW, upRowBytes, upRows, upCols, &upDev)) {
+        const float *upX = q4LoDev_;
+        uint32_t upColsRun = upCols;
+        uint32_t upRowBytesRun = upRowBytes;
+        const uint32_t ubs = ggmlBlockSize(upType);
+        // The hcMix up projection is [8192 x hcLR] (hcLR=256) and is not a
+        // multiple of the 512-column int8 tile, so launchQGemm falls back to
+        // per-token GEMV (512 launches per call).  Pad both the weights and the
+        // activation to 512 columns with zero columns and run the one tensor
+        // core GEMM; the zero columns do not change the 8192 outputs.
+        // int8Gemm already accepts k multiples of 128, so the native 256-column
+        // up (the llama.cpp route) needs no padding now that launchQGemm's old
+        // 512-column gate is relaxed.
+        const uint32_t padCols = upCols;
+        if (nTok >= 8u && padCols != upCols && int8GemmTypeUsable(upType)) {
+            const uint32_t padRowBytes = static_cast<uint32_t>(
+                    (static_cast<uint64_t>(padCols) / ubs) * ggmlTypeSize(upType));
+            void *padW = nullptr;
+            if (resolvePaddedCols(upType, upW, upRowBytes, upRows, upCols,
+                                  padCols, &padW) &&
+                ensureLoPad(static_cast<uint64_t>(nTok) * padCols)) {
+                cudaError_t ce = cudaMemsetAsync(
+                        q4LoPadDev_, 0,
+                        static_cast<size_t>(nTok) * padCols * sizeof(float),
+                        g_stream);
+                if (ce == cudaSuccess) {
+                    ce = cudaMemcpy2DAsync(
+                            q4LoPadDev_,
+                            static_cast<size_t>(padCols) * sizeof(float),
+                            q4LoDev_,
+                            static_cast<size_t>(upCols) * sizeof(float),
+                            static_cast<size_t>(upCols) * sizeof(float), nTok,
+                            cudaMemcpyDeviceToDevice, g_stream);
+                }
+                if (ce == cudaSuccess) {
+                    upDev = padW;
+                    upX = q4LoPadDev_;
+                    upColsRun = padCols;
+                    upRowBytesRun = padRowBytes;
+                }
+            }
+        }
+        if (upDev == nullptr &&
+            !resolveWeight(upType, upW, upRowBytes, upRows, upCols, &upDev)) {
             return false;
         }
-        const uint32_t ubs = ggmlBlockSize(upType);
         const uint32_t uBlocks =
-                static_cast<uint32_t>((static_cast<uint64_t>(upCols) + ubs - 1) /
+                static_cast<uint32_t>((static_cast<uint64_t>(upColsRun) + ubs - 1) /
                                       ubs);
         const uint64_t upQ8kNeed =
                 static_cast<uint64_t>(nTok) * uBlocks * kQ8K_STRIDE;
         if (!ensureQ8k(upQ8kNeed)) return false;
-        if (!launchQGemm(static_cast<int>(upType), upDev, q4LoDev_, q4GateDev_,
-                         nTok, upRows, upCols, upRowBytes, uBlocks, q8kBatch_,
-                         q8kBatchBytes_)) {
+        if (!launchQGemm(static_cast<int>(upType), upDev, upX, q4GateDev_,
+                         nTok, upRows, upColsRun, upRowBytesRun, uBlocks,
+                         q8kBatch_, q8kBatchBytes_)) {
             for (uint32_t i = 0; i < nTok; ++i) {
                 launchQGemv(static_cast<int>(upType), upDev,
-                            q4LoDev_ + static_cast<size_t>(i) * upCols,
+                            upX + static_cast<size_t>(i) * upColsRun,
                             q4GateDev_ + static_cast<size_t>(i) * upRows,
-                            upRows, upCols, upRowBytes, uBlocks, q8k_,
+                            upRows, upColsRun, upRowBytesRun, uBlocks, q8k_,
                             q8kBytes_);
             }
         }
@@ -981,6 +1177,7 @@ namespace tinycoder::gpu {
                      cudaGetErrorString(ke);
             return false;
         }
+        const auto hcUpEnd = stageTick();
 
         const uint32_t mixTotal = nTok * hidden;
         const uint32_t gblocks = (mixTotal + 255u) / 256u;
@@ -992,6 +1189,7 @@ namespace tinycoder::gpu {
                      cudaGetErrorString(ke);
             return false;
         }
+        const auto hcMeanEnd = stageTick();
 
         const uint64_t mixBytes = static_cast<uint64_t>(mixTotal) * sizeof(float);
         const uint64_t injBytes =
@@ -1051,6 +1249,18 @@ namespace tinycoder::gpu {
                          cudaGetErrorString(e);
                 return false;
             }
+        }
+        if (hcStageProf) {
+            const auto hcEnd = std::chrono::steady_clock::now();
+            const auto ms = [](const auto &a, const auto &b) {
+                return std::chrono::duration<double, std::milli>(b - a).count();
+            };
+            std::fprintf(stderr,
+                         "[qwen4] hcMix stage: norm=%.3f down=%.3f "
+                         "split=%.3f up=%.3f mean=%.3f copy=%.3f ms\n",
+                         ms(hcStage0, hcNormEnd), ms(hcNormEnd, hcDownEnd),
+                         ms(hcDownEnd, hcSplitEnd), ms(hcSplitEnd, hcUpEnd),
+                         ms(hcUpEnd, hcMeanEnd), ms(hcMeanEnd, hcEnd));
         }
         return true;
     }
@@ -1273,13 +1483,39 @@ namespace tinycoder::gpu {
             uint32_t nTok, uint32_t nVHeads, const float *betaAlphaDev,
             const float *hostDtBias, const float *hostSsmA,
             std::string &errMsg, const float *&betaDev,
-            const float *&decayDev) {
+            const float *&decayDev, uint32_t betaAlphaStride) {
         if (nTok == 0u || nVHeads == 0u || betaAlphaDev == nullptr ||
             hostDtBias == nullptr || hostSsmA == nullptr ||
             g_stream == nullptr) {
             errMsg = "qwen4GdnBetaDecayDev: null buffer or empty shape";
             return false;
         }
+        struct Q4BetaGpuScope {
+            bool on = false;
+            cudaStream_t s = nullptr;
+            cudaEvent_t e0 = nullptr, e1 = nullptr;
+            double *acc = nullptr;
+            Q4BetaGpuScope(bool enable, cudaStream_t stream, double *a)
+                : on(enable), s(stream), acc(a) {
+                if (on) {
+                    cudaEventCreate(&e0);
+                    cudaEventCreate(&e1);
+                    cudaEventRecord(e0, s);
+                }
+            }
+            ~Q4BetaGpuScope() {
+                if (!on) return;
+                if (cudaEventRecord(e1, s) == cudaSuccess &&
+                    cudaEventSynchronize(e1) == cudaSuccess) {
+                    float ms = 0.0f;
+                    if (cudaEventElapsedTime(&ms, e0, e1) == cudaSuccess)
+                        *acc += static_cast<double>(ms);
+                }
+                cudaEventDestroy(e0);
+                cudaEventDestroy(e1);
+            }
+        } betaProf(std::getenv("TINYCODER_QWEN4_GPU_PROF") != nullptr,
+                   g_stream, &qwen4GdnBetaGpuMs_);
         const uint64_t bytes =
                 static_cast<uint64_t>(nTok) * nVHeads * sizeof(float);
         auto ensureOut = [&](float *&p, uint64_t &cap) -> bool {
@@ -1331,7 +1567,7 @@ namespace tinycoder::gpu {
         kQwen4GdnBetaDecay<<<blocks, 256, 0, g_stream>>>(
                 betaAlphaDev, static_cast<const float *>(dtBiasDev),
                 static_cast<const float *>(ssmADev), q4GdnBetaDev_,
-                q4GdnDecayDev_, nTok, nVHeads);
+                q4GdnDecayDev_, nTok, nVHeads, betaAlphaStride);
         cudaError_t ce = cudaGetLastError();
         if (ce != cudaSuccess) {
             errMsg = std::string("qwen4GdnBetaDecayDev: kernel: ") +
@@ -1375,6 +1611,33 @@ namespace tinycoder::gpu {
             errMsg = "qwen4GdnFrontDev: null buffer or unsupported shape";
             return false;
         }
+        struct Q4GdnProfScope {
+            bool on = false;
+            cudaStream_t s = nullptr;
+            cudaEvent_t e0 = nullptr, e1 = nullptr;
+            double *acc = nullptr;
+            Q4GdnProfScope(bool enable, cudaStream_t stream, double *a)
+                : on(enable), s(stream), acc(a) {
+                if (on) {
+                    cudaEventCreate(&e0);
+                    cudaEventCreate(&e1);
+                    cudaEventRecord(e0, s);
+                }
+            }
+            ~Q4GdnProfScope() {
+                if (!on) return;
+                if (cudaEventRecord(e1, s) == cudaSuccess &&
+                    cudaEventSynchronize(e1) == cudaSuccess) {
+                    float ms = 0.0f;
+                    if (cudaEventElapsedTime(&ms, e0, e1) == cudaSuccess)
+                        *acc += static_cast<double>(ms);
+                }
+                cudaEventDestroy(e0);
+                cudaEventDestroy(e1);
+            }
+        } gdnProf(std::getenv("TINYCODER_QWEN4_GPU_PROF") != nullptr &&
+                          nTok == 1u,
+                  g_stream, &qwen4GdnFrontGpuMs_);
         const uint32_t convHist = convKernel - 1u;
         auto align256 = [](uint64_t v) { return (v + 255ull) & ~255ull; };
         const uint64_t betaBytes =
@@ -1555,9 +1818,16 @@ namespace tinycoder::gpu {
                 qkvzDev, qkvzStride, dHist,
                 static_cast<const float *>(convWDev), dConvOut, nTok,
                 convChannels, convKernel, convHist);
-        kQwen4GdnNormL2<<<nTok * nVHeads, headV, 0, g_stream>>>(
-                dConvOut, dQ, dK, dV, nTok, nVHeads, nKHeads, headV,
-                convChannels, eps);
+        if (nTok > 1u) {
+            kQwen4GdnNormL2<<<nTok, 256, 2u * nVHeads * sizeof(float),
+                              g_stream>>>(
+                    dConvOut, dQ, dK, dV, nTok, nVHeads, nKHeads, headV,
+                    convChannels, eps);
+        } else {
+            kQwen4GdnNormL2Heads<<<nTok * nVHeads, headV, 0, g_stream>>>(
+                    dConvOut, dQ, dK, dV, nTok, nVHeads, nKHeads, headV,
+                    convChannels, eps);
+        }
         const uint32_t decN = nTok * nVHeads;
         kQwen4GdnDecay<<<(decN + 255u) / 256u, 256, 0, g_stream>>>(
                 dDecayLog, dDecayExp, decN);
@@ -1567,24 +1837,51 @@ namespace tinycoder::gpu {
         // headV/headK=128 geometry as the qwen35 GDN; other shapes keep the
         // exact double-double qwen4 recurrence.
         if (headV == 128u) {
-            static const bool q4GdnSmemOk = [] {
-                cudaError_t e = cudaFuncSetAttribute(
-                        kQ35GdnScanSmem<128, 32>,
-                        cudaFuncAttributeMaxDynamicSharedMemorySize,
-                        static_cast<int>(128u * 32u * sizeof(float)));
-                if (e != cudaSuccess) (void) cudaGetLastError();
-                return e == cudaSuccess;
+            static const bool q4GdnWarp = [] {
+                const char *e = std::getenv("TINYCODER_QWEN4_GDN_WARP");
+                return e == nullptr || e[0] != '0';
             }();
-            if (q4GdnSmemOk) {
-                kQ35GdnScanSmem<128, 32>
-                        <<<nVHeads * 4u, 32, 128u * 32u * sizeof(float),
-                           g_stream>>>(
-                                dQ, dK, dV, dBeta, dDecayLog, dState, dRecOut,
-                                nVHeads, nVHeads * headV, nTok, gdnScale);
+            if (q4GdnWarp) {
+                // Batch prefill uses the 8-lane-per-row scan: 4 rows per warp,
+                // 16 rows per block, and 3 shuffles per dot instead of 5.  The
+                // token decode (nTok=1) keeps the 32-lane row-per-warp scan
+                // with the larger grid; both are deterministic fp32
+                // reassociations of the same recurrence and are covered by the
+                // qwen4 short gate and the two-card parity gate.
+                if (nTok > 1u) {
+                    kQ35GdnWarpScan8<128, 4u>
+                            <<<nVHeads * 8u, 128, 0, g_stream>>>(
+                                    dQ, dK, dV, dBeta, dDecayLog, dState,
+                                    dRecOut, nVHeads, nVHeads * headV, nTok,
+                                    gdnScale);
+                } else {
+                    kQ35GdnWarpScan<128, 4u, 1u, true, false, 8u>
+                            <<<nVHeads * 32u, 128, 0, g_stream>>>(
+                                    dQ, dK, dV, dBeta, dDecayLog, dState,
+                                    dRecOut, nVHeads, nVHeads * headV, nTok,
+                                    gdnScale);
+                }
             } else {
-                kQ35GdnScanExact<128><<<nVHeads * 32u, 128, 0, g_stream>>>(
-                        dQ, dK, dV, dBeta, dDecayLog, dState, dRecOut,
-                        nVHeads, nVHeads * headV, nTok, gdnScale);
+                static const bool q4GdnSmemOk = [] {
+                    cudaError_t e = cudaFuncSetAttribute(
+                            kQ35GdnScanSmem<128, 32>,
+                            cudaFuncAttributeMaxDynamicSharedMemorySize,
+                            static_cast<int>(128u * 32u * sizeof(float)));
+                    if (e != cudaSuccess) (void) cudaGetLastError();
+                    return e == cudaSuccess;
+                }();
+                if (q4GdnSmemOk) {
+                    kQ35GdnScanSmem<128, 32>
+                            <<<nVHeads * 4u, 32,
+                               128u * 32u * sizeof(float), g_stream>>>(
+                                    dQ, dK, dV, dBeta, dDecayLog, dState,
+                                    dRecOut, nVHeads, nVHeads * headV, nTok,
+                                    gdnScale);
+                } else {
+                    kQ35GdnScanExact<128><<<nVHeads * 32u, 128, 0, g_stream>>>(
+                            dQ, dK, dV, dBeta, dDecayLog, dState, dRecOut,
+                            nVHeads, nVHeads * headV, nTok, gdnScale);
+                }
             }
         } else {
             const uint32_t nBlkPerHead = (headV + 3u) / 4u;

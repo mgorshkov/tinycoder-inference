@@ -68,6 +68,7 @@
 namespace tinycoder::gpu {
 
     cudaStream_t currentStream() { return g_stream; }
+    void setCurrentStream(cudaStream_t s) { g_stream = s; }
     namespace {
         // qwen4exp batched-MoE device path: reduce the fused [gate|up] grouped
         // GEMM output [m][2*ff] to the SwiGLU activation [m][ff] on device.
@@ -244,15 +245,49 @@ namespace tinycoder::gpu {
         const uint64_t oBytes = static_cast<uint64_t>(m) * rows * sizeof(float);
         cudaError_t e = cudaSuccess;
         const bool ggProf = std::getenv("TINYCODER_QWEN4_GPU_PROF") != nullptr;
+        struct Q4GemmGpuScope {
+            bool on = false;
+            cudaStream_t s = nullptr;
+            cudaEvent_t e0 = nullptr, e1 = nullptr;
+            double *acc = nullptr;
+            Q4GemmGpuScope(bool enable, cudaStream_t stream, double *a)
+                : on(enable), s(stream), acc(a) {
+                if (on) {
+                    cudaEventCreate(&e0);
+                    cudaEventCreate(&e1);
+                    cudaEventRecord(e0, s);
+                }
+            }
+            ~Q4GemmGpuScope() {
+                if (!on) return;
+                if (cudaEventRecord(e1, s) == cudaSuccess &&
+                    cudaEventSynchronize(e1) == cudaSuccess) {
+                    float ms = 0.0f;
+                    if (cudaEventElapsedTime(&ms, e0, e1) == cudaSuccess)
+                        *acc += static_cast<double>(ms);
+                }
+                cudaEventDestroy(e0);
+                cudaEventDestroy(e1);
+            }
+        } gemmProf(std::getenv("TINYCODER_QWEN4_GPU_PROF") != nullptr,
+                   g_stream, &qwen4GemmGroupedGpuMs_);
         static double ggStageMs = 0.0, ggGemmMs = 0.0, ggDownMs = 0.0;
         static uint64_t ggCalls = 0;
         const auto ggT0 = std::chrono::steady_clock::now();
+        auto syncFree = [&](auto *&p) {
+            if (p != nullptr) {
+                if (g_stream != nullptr) cudaStreamSynchronize(g_stream);
+                cudaFree(p);
+                p = nullptr;
+            }
+        };
 
         // A whole-matrix request (rowStart == 0) is served from the resident
         // cache under the same key and byte budget gemvStream uses: the
         // layer-major front applies each of its matrices once per layer, so
         // without this the front would be re-staged once per layer per pass.
         // A row slice (an expert) is consumed once per layer and stays streamed.
+        if (g_stream == nullptr) cudaStreamCreate(&g_stream);
         void *wDev = nullptr;
         bool resident = false;
         if (rowStart == 0) {
@@ -269,7 +304,8 @@ namespace tinycoder::gpu {
                     void *dev = nullptr;
                     e = cudaMalloc(&dev, wBytes);
                     if (e == cudaSuccess) {
-                        e = cudaMemcpy(dev, hostW, wBytes, cudaMemcpyHostToDevice);
+                        e = cudaMemcpyAsync(dev, hostW, wBytes,
+                                            cudaMemcpyHostToDevice, g_stream);
                         if (e == cudaSuccess) {
                             streamCache_[key] = {dev, wBytes, ++streamClock_, {}};
                             streamCacheBytes_ += wBytes;
@@ -298,8 +334,7 @@ namespace tinycoder::gpu {
         if (!resident) {
             // Weight slice: device scratch + pinned staging.
             if (streamWCap_ < wBytes) {
-                if (streamW_) cudaFree(streamW_);
-                streamW_ = nullptr;
+                syncFree(streamW_);
                 streamWCap_ = 0;
                 e = cudaMalloc(&streamW_, wBytes);
                 if (e != cudaSuccess) {
@@ -330,8 +365,7 @@ namespace tinycoder::gpu {
         // caller already has the rows resident on the device (devX).
         if (devX == nullptr) {
             if (streamXCap_ < xBytes) {
-                if (streamX_) cudaFree(streamX_);
-                streamX_ = nullptr;
+                syncFree(streamX_);
                 streamXCap_ = 0;
                 e = cudaMalloc(&streamX_, xBytes);
                 if (e != cudaSuccess) {
@@ -361,8 +395,7 @@ namespace tinycoder::gpu {
         // it and stays asynchronous on g_stream.
         if (devOut == nullptr) {
             if (streamOCap_ < oBytes) {
-                if (streamO_) cudaFree(streamO_);
-                streamO_ = nullptr;
+                syncFree(streamO_);
                 streamOCap_ = 0;
                 e = cudaMalloc(&streamO_, oBytes);
                 if (e != cudaSuccess) {
@@ -397,8 +430,7 @@ namespace tinycoder::gpu {
                 static_cast<uint64_t>(m) * blocksPerRow * kQ8K_STRIDE;
         if (ggmlType != 0u &&
             (q8kBatch_ == nullptr || q8kBatchBytes_ < q8kNeed)) {
-            if (q8kBatch_) cudaFree(q8kBatch_);
-            q8kBatch_ = nullptr;
+            syncFree(q8kBatch_);
             q8kBatchBytes_ = 0;
             e = cudaMalloc(&q8kBatch_, q8kNeed);
             if (e != cudaSuccess) {
@@ -409,7 +441,6 @@ namespace tinycoder::gpu {
             q8kBatchBytes_ = q8kNeed;
         }
 
-        if (g_stream == nullptr) cudaStreamCreate(&g_stream);
         if (!resident) {
             e = cudaMemcpyAsync(streamW_, streamPinW_, wBytes,
                                 cudaMemcpyHostToDevice, g_stream);
@@ -1116,10 +1147,19 @@ namespace tinycoder::gpu {
             const int32_t *hostTok, const int32_t *hostDst,
             const int32_t *hostBounds, const float *hostWgt, uint32_t mTotal,
             uint32_t maxRows, uint32_t nTok, uint32_t K, const float *mixDev,
-            std::string &errMsg) {
+            std::string &errMsg, const int32_t *devTok, const int32_t *devDst,
+            const int32_t *devBounds, const float *devWgt) {
+        const bool devRoute = devTok != nullptr || devDst != nullptr ||
+                              devBounds != nullptr || devWgt != nullptr;
+        if (devRoute && (devTok == nullptr || devDst == nullptr ||
+                         devBounds == nullptr || devWgt == nullptr)) {
+            errMsg = "qwen4MoeGrouped: incomplete device route";
+            return -1;
+        }
         if (gateW == nullptr || upW == nullptr || downW == nullptr ||
-            hostTok == nullptr || hostDst == nullptr || hostBounds == nullptr ||
-            hostWgt == nullptr || mixDev == nullptr || nExperts == 0 ||
+            (!devRoute && (hostTok == nullptr || hostDst == nullptr ||
+                           hostBounds == nullptr || hostWgt == nullptr)) ||
+            mixDev == nullptr || nExperts == 0 ||
             ff == 0 || hidden == 0 || mTotal == 0 || maxRows == 0 ||
             nTok == 0 || K == 0 || gateRowBytes == 0 || upRowBytes == 0 ||
             downRowBytes == 0) {
@@ -1303,48 +1343,58 @@ namespace tinycoder::gpu {
                 return -1;
             }
         }
-        if (q4gRouteBusy_) {
-            cudaError_t ce = cudaEventSynchronize(q4gRouteEvt_);
+        cudaError_t ce = cudaSuccess;
+        if (!devRoute) {
+            if (q4gRouteBusy_) {
+                ce = cudaEventSynchronize(q4gRouteEvt_);
+                if (ce != cudaSuccess) {
+                    errMsg = std::string("qwen4MoeGrouped: route fence: ") +
+                             cudaGetErrorString(ce);
+                    return -1;
+                }
+                q4gRouteBusy_ = false;
+            }
+            uint8_t *pin = static_cast<uint8_t *>(q4gRoutePin_);
+            std::memcpy(pin + offTok, hostTok, idxBytes);
+            std::memcpy(pin + offDst, hostDst, idxBytes);
+            std::memcpy(pin + offBounds, hostBounds, boundsBytes);
+            std::memcpy(pin + offWgt, hostWgt, wgtBytes);
+            ce = cudaMemcpyAsync(q4gTokDev_, pin + offTok, idxBytes,
+                                 cudaMemcpyHostToDevice, g_stream);
+            if (ce == cudaSuccess)
+                ce = cudaMemcpyAsync(q4gDstDev_, pin + offDst, idxBytes,
+                                     cudaMemcpyHostToDevice, g_stream);
+            if (ce == cudaSuccess)
+                ce = cudaMemcpyAsync(q4gBoundsDev_, pin + offBounds, boundsBytes,
+                                     cudaMemcpyHostToDevice, g_stream);
+            if (ce == cudaSuccess)
+                ce = cudaMemcpyAsync(q4gWgtDev_, pin + offWgt, wgtBytes,
+                                     cudaMemcpyHostToDevice, g_stream);
+            if (ce == cudaSuccess) ce = cudaEventRecord(q4gRouteEvt_, g_stream);
             if (ce != cudaSuccess) {
-                errMsg = std::string("qwen4MoeGrouped: route fence: ") +
+                errMsg = std::string("qwen4MoeGrouped: route upload: ") +
                          cudaGetErrorString(ce);
                 return -1;
             }
-            q4gRouteBusy_ = false;
+            q4gRouteBusy_ = true;
         }
-        uint8_t *pin = static_cast<uint8_t *>(q4gRoutePin_);
-        std::memcpy(pin + offTok, hostTok, idxBytes);
-        std::memcpy(pin + offDst, hostDst, idxBytes);
-        std::memcpy(pin + offBounds, hostBounds, boundsBytes);
-        std::memcpy(pin + offWgt, hostWgt, wgtBytes);
-        cudaError_t ce = cudaMemcpyAsync(q4gTokDev_, pin + offTok, idxBytes,
-                                         cudaMemcpyHostToDevice, g_stream);
-        if (ce == cudaSuccess)
-            ce = cudaMemcpyAsync(q4gDstDev_, pin + offDst, idxBytes,
-                                 cudaMemcpyHostToDevice, g_stream);
-        if (ce == cudaSuccess)
-            ce = cudaMemcpyAsync(q4gBoundsDev_, pin + offBounds, boundsBytes,
-                                 cudaMemcpyHostToDevice, g_stream);
-        if (ce == cudaSuccess)
-            ce = cudaMemcpyAsync(q4gWgtDev_, pin + offWgt, wgtBytes,
-                                 cudaMemcpyHostToDevice, g_stream);
-        if (ce == cudaSuccess) ce = cudaEventRecord(q4gRouteEvt_, g_stream);
-        if (ce != cudaSuccess) {
-            errMsg = std::string("qwen4MoeGrouped: route upload: ") +
-                     cudaGetErrorString(ce);
-            return -1;
-        }
-        q4gRouteBusy_ = true;
-
-        if (!int8GemmMoE(gateType, gEnt->dev, mixDev, q4gTokDev_, q4gIdDev_,
-                         q4gBoundsDev_, q4gGuA_, nExperts, ff, hidden, mTotal,
-                         maxRows, g_stream)) {
+        const int32_t *pTok = devRoute ? devTok : q4gTokDev_;
+        const int32_t *pDst = devRoute ? devDst : q4gDstDev_;
+        const int32_t *pBounds = devRoute ? devBounds : q4gBoundsDev_;
+        const float *pWgt = devRoute ? devWgt : q4gWgtDev_;
+        const uint32_t gateTiles =
+                devRoute ? 0u : int8GemmMoECompactTiles(hostBounds, nExperts, 32u, nTok);
+        const uint32_t downTiles =
+                devRoute ? 0u : int8GemmMoECompactTiles(hostBounds, nExperts, 64u, nTok);
+        if (!int8GemmMoE(gateType, gEnt->dev, mixDev, pTok, q4gIdDev_,
+                         pBounds, q4gGuA_, nExperts, ff, hidden, mTotal,
+                         maxRows, g_stream, gateTiles)) {
             errMsg = "qwen4MoeGrouped: gate grouped GEMM failed";
             return -1;
         }
-        if (!int8GemmMoE(upType, uEnt->dev, mixDev, q4gTokDev_, q4gIdDev_,
-                         q4gBoundsDev_, q4gGuB_, nExperts, ff, hidden, mTotal,
-                         maxRows, g_stream)) {
+        if (!int8GemmMoE(upType, uEnt->dev, mixDev, pTok, q4gIdDev_,
+                         pBounds, q4gGuB_, nExperts, ff, hidden, mTotal,
+                         maxRows, g_stream, gateTiles)) {
             errMsg = "qwen4MoeGrouped: up grouped GEMM failed";
             return -1;
         }
@@ -1363,15 +1413,15 @@ namespace tinycoder::gpu {
                      cudaGetErrorString(ce);
             return -1;
         }
-        if (!int8GemmMoE(downType, dEnt->dev, q4gAct_, nullptr, q4gDstDev_,
-                         q4gBoundsDev_, q4gDown_, nExperts, hidden, ff, mTotal,
-                         maxRows, g_stream)) {
+        if (!int8GemmMoE(downType, dEnt->dev, q4gAct_, nullptr, pDst,
+                         pBounds, q4gDown_, nExperts, hidden, ff, mTotal,
+                         maxRows, g_stream, downTiles)) {
             errMsg = "qwen4MoeGrouped: down grouped GEMM failed";
             return -1;
         }
         kQwen4MoeWeightedSum<<<nTok, 256, 0, g_stream>>>(
-                q4gDown_, q4gWgtDev_, static_cast<float *>(moeAccDev_), nTok,
-                K, hidden);
+                q4gDown_, pWgt, static_cast<float *>(moeAccDev_), nTok, K,
+                hidden);
         ke = cudaGetLastError();
         if (ke != cudaSuccess) {
             errMsg = std::string("qwen4MoeGrouped: weighted sum: ") +
@@ -1507,6 +1557,7 @@ namespace tinycoder::gpu {
         freeQ4g(q4gBoundsDev_);
         freeQ4g(q4gWgtDev_);
         freeQ4g(q4gIdDev_);
+        freeQ4g(q4gExpertDev_);
         freeQ4g(q4gGuA_);
         freeQ4g(q4gGuB_);
         freeQ4g(q4gAct_);
@@ -1521,6 +1572,7 @@ namespace tinycoder::gpu {
         q4gWgtCap_ = 0;
         q4gIdCap_ = 0;
         q4gIdInitialized_ = 0;
+        q4gExpertCap_ = 0;
         q4gRoutePinCap_ = 0;
         q4gGuACap_ = 0;
         q4gGuBCap_ = 0;
@@ -1652,6 +1704,34 @@ namespace tinycoder::gpu {
             errMsg = "gemvDevice: unmapped GGML type";
             return false;
         }
+        struct Q4GpuProfScope {
+            bool on = false;
+            cudaStream_t s = nullptr;
+            cudaEvent_t e0 = nullptr, e1 = nullptr;
+            double *acc = nullptr;
+            Q4GpuProfScope(bool enable, cudaStream_t stream, double *a)
+                : on(enable), s(stream), acc(a) {
+                if (on) {
+                    cudaEventCreate(&e0);
+                    cudaEventCreate(&e1);
+                    cudaEventRecord(e0, s);
+                }
+            }
+            ~Q4GpuProfScope() {
+                if (!on) return;
+                if (cudaEventRecord(e1, s) == cudaSuccess &&
+                    cudaEventSynchronize(e1) == cudaSuccess) {
+                    float ms = 0.0f;
+                    if (cudaEventElapsedTime(&ms, e0, e1) == cudaSuccess)
+                        *acc += static_cast<double>(ms);
+                }
+                cudaEventDestroy(e0);
+                cudaEventDestroy(e1);
+            }
+        };
+        Q4GpuProfScope gemvProf(
+                std::getenv("TINYCODER_QWEN4_GPU_PROF") != nullptr,
+                g_stream, &qwen4GemvGpuMs_);
         const uint64_t wBytes =
                 static_cast<uint64_t>(rows) * static_cast<uint64_t>(rowBytes);
         const uint64_t key = streamCacheKey(hostW, ggmlType, 0, rows, cols);

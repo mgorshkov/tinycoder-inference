@@ -240,6 +240,22 @@ if(ENABLE_CUDA)
         CXX_STANDARD_REQUIRED ON
     )
 
+    # Synthetic Qwen4 grouped-MoE timing probe (diagnostic; not a gtest).
+    add_executable(qwen4_moe_bench
+        ../tools/qwen4_moe_bench.cpp
+    )
+
+    target_link_libraries(qwen4_moe_bench
+        PRIVATE
+        tinycoder_core
+        CUDA::cudart
+    )
+
+    set_target_properties(qwen4_moe_bench PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+    )
+
     # ---- Synthetic int8 GEMM shape probe (diagnostic; not a gtest) ----
     # Builds Q6_K shapes no checkpoint in this tree has (k=2048/6144, the ones
     # the rented 3090 run logged as `int8 launch failed`), from a real block run

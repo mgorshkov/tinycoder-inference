@@ -92,6 +92,13 @@ namespace tinycoder::gpu {
             }
         }
 
+        __global__ void kQ4FillGroupIds(int32_t *ids, uint32_t n) {
+            for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n;
+                 i += blockDim.x * gridDim.x) {
+                ids[i] = static_cast<int32_t>(i);
+            }
+        }
+
         // Grouped kQGemmKxQ8K: bound per expert, Q8_K activation rows already
         // gathered in expert order, output at the assignment row (or at
         // outDst[assignment] for the down projection into token*K+rank rows).
@@ -99,12 +106,19 @@ namespace tinycoder::gpu {
         __global__ void kQGemmKxQ8KGrouped(
                 const uint8_t *__restrict__ w, const uint8_t *__restrict__ x,
                 float *__restrict__ out, const int32_t *__restrict__ bounds,
-                const int32_t *__restrict__ outDst, uint32_t rows,
+                const int32_t *__restrict__ outDst,
+                const int32_t *__restrict__ expertIds, uint32_t rows,
                 uint32_t blocksPerRow, uint32_t rowBytes,
                 uint32_t actStride) {
-            const uint32_t expert = blockIdx.z;
-            const uint32_t b0 = static_cast<uint32_t>(bounds[expert]);
-            const uint32_t b1 = static_cast<uint32_t>(bounds[expert + 1u]);
+            // bounds are compact over the active tail experts; expertIds maps
+            // the group back to the resident full matrix's expert row.
+            const uint32_t group = blockIdx.z;
+            const uint32_t expert = expertIds != nullptr
+                                            ? static_cast<uint32_t>(
+                                                      expertIds[group])
+                                            : group;
+            const uint32_t b0 = static_cast<uint32_t>(bounds[group]);
+            const uint32_t b1 = static_cast<uint32_t>(bounds[group + 1u]);
             const uint32_t m = b1 - b0;
             const uint32_t rr = threadIdx.x >> 3u;
             const uint32_t Iid = threadIdx.x & 7u;
@@ -179,10 +193,22 @@ namespace tinycoder::gpu {
             const int32_t *hostTok, const int32_t *hostDst,
             const int32_t *hostBounds, const float *hostWgt, uint32_t mTotal,
             uint32_t maxRows, uint32_t nTok, uint32_t K, const float *mixDev,
-            std::string &errMsg) {
+            std::string &errMsg, const int32_t *devTok, const int32_t *devDst,
+            const int32_t *devBounds, const int32_t *devTailOff,
+            const int32_t *devTailList, const float *devWgt) {
+        const bool devRoute = devTok != nullptr || devDst != nullptr ||
+                              devBounds != nullptr || devTailOff != nullptr ||
+                              devTailList != nullptr || devWgt != nullptr;
+        if (devRoute && (devTok == nullptr || devDst == nullptr ||
+                         devBounds == nullptr || devTailOff == nullptr ||
+                         devTailList == nullptr || devWgt == nullptr)) {
+            errMsg = "qwen4MoeGroupedExact: incomplete device route";
+            return -1;
+        }
         if (gateW == nullptr || upW == nullptr || downW == nullptr ||
-            hostTok == nullptr || hostDst == nullptr || hostBounds == nullptr ||
-            hostWgt == nullptr || mixDev == nullptr || nExperts == 0 ||
+            (!devRoute && (hostTok == nullptr || hostDst == nullptr ||
+                           hostBounds == nullptr || hostWgt == nullptr)) ||
+            mixDev == nullptr || nExperts == 0 ||
             ff == 0 || hidden == 0 || mTotal == 0 || maxRows == 0 ||
             nTok == 0 || K == 0 || gateRowBytes == 0 || upRowBytes == 0 ||
             downRowBytes == 0) {
@@ -279,6 +305,37 @@ namespace tinycoder::gpu {
             !ensureFull(dEnt, downW, downRows, hidden, downRowBytes)) {
             return -1;
         }
+        // Only the experts with a non-empty tail group are part of the Q8_K
+        // grid.  The compact bounds preserve the original expert order; the
+        // active id list still addresses the full resident weight matrices.
+        std::vector<int32_t> activeBounds;
+        std::vector<int32_t> activeExperts;
+        uint32_t activeCount = 0;
+        if (devRoute) {
+            activeCount = nExperts;
+        } else {
+            activeBounds.reserve(nExperts + 1u);
+            activeExperts.reserve(nExperts);
+            activeBounds.push_back(0);
+            for (uint32_t e = 0; e < nExperts; ++e) {
+                const int32_t b0 = hostBounds[e];
+                const int32_t b1 = hostBounds[e + 1u];
+                if (b1 > b0) {
+                    activeExperts.push_back(static_cast<int32_t>(e));
+                    activeBounds.push_back(b1);
+                }
+            }
+            if (activeExperts.empty()) return 0;
+            activeCount = static_cast<uint32_t>(activeExperts.size());
+        }
+        const uint64_t boundsBytes =
+                (devRoute ? (static_cast<uint64_t>(nExperts) + 1u)
+                          : activeBounds.size()) *
+                sizeof(int32_t);
+        const uint64_t expertBytes =
+                (devRoute ? static_cast<uint64_t>(nExperts)
+                          : activeExperts.size()) *
+                sizeof(int32_t);
 
         auto ensureDev = [&](auto *&p, uint64_t &cap, uint64_t need) -> bool {
             if (p != nullptr && cap >= need) return true;
@@ -295,8 +352,6 @@ namespace tinycoder::gpu {
         };
         const uint64_t idxBytes =
                 static_cast<uint64_t>(mTotal) * sizeof(int32_t);
-        const uint64_t boundsBytes =
-                static_cast<uint64_t>(nExperts + 1u) * sizeof(int32_t);
         const uint64_t wgtBytes =
                 static_cast<uint64_t>(nTok) * K * sizeof(float);
         const uint64_t offBytes =
@@ -310,6 +365,7 @@ namespace tinycoder::gpu {
         if (!ensureDev(q4gTokDev_, q4gTokCap_, idxBytes) ||
             !ensureDev(q4gDstDev_, q4gDstCap_, idxBytes) ||
             !ensureDev(q4gBoundsDev_, q4gBoundsCap_, boundsBytes) ||
+            !ensureDev(q4gExpertDev_, q4gExpertCap_, expertBytes) ||
             !ensureDev(q4gWgtDev_, q4gWgtCap_, wgtBytes) ||
             !ensureDev(q4gGuA_, q4gGuACap_, guBytes) ||
             !ensureDev(q4gGuB_, q4gGuBCap_, guBytes) ||
@@ -339,98 +395,123 @@ namespace tinycoder::gpu {
             q8kBatchBytes_ = q8kNeed;
         }
 
-        std::vector<int32_t> hostOff(nTok + 1u, 0);
-        for (uint32_t i = 0; i < mTotal; ++i) {
-            ++hostOff[static_cast<size_t>(hostTok[i]) + 1u];
-        }
-        for (uint32_t ti = 0; ti < nTok; ++ti) {
-            hostOff[ti + 1u] += hostOff[ti];
-        }
-        std::vector<int32_t> hostList(mTotal);
-        std::vector<int32_t> cursor(hostOff.begin(), hostOff.end() - 1);
-        for (uint32_t i = 0; i < mTotal; ++i) {
-            const int32_t ti = hostTok[i];
-            hostList[cursor[ti]++] = static_cast<int32_t>(i);
-        }
-        auto align16 = [](uint64_t v) { return (v + 15ull) & ~15ull; };
-        const uint64_t offTok = 0;
-        const uint64_t offDst = align16(offTok + idxBytes);
-        const uint64_t offBounds = align16(offDst + idxBytes);
-        const uint64_t offWgt = align16(offBounds + boundsBytes);
-        const uint64_t offOff = align16(offWgt + wgtBytes);
-        const uint64_t offList = align16(offOff + offBytes);
-        const uint64_t routeBytes = align16(offList + listBytes);
-        if (q4gRoutePinCap_ < routeBytes) {
-            if (q4gRouteEvt_ != nullptr && q4gRouteBusy_) {
-                cudaEventSynchronize(q4gRouteEvt_);
+        cudaError_t ce = cudaSuccess;
+        if (!devRoute) {
+            std::vector<int32_t> hostOff(nTok + 1u, 0);
+            for (uint32_t i = 0; i < mTotal; ++i) {
+                ++hostOff[static_cast<size_t>(hostTok[i]) + 1u];
+            }
+            for (uint32_t ti = 0; ti < nTok; ++ti) {
+                hostOff[ti + 1u] += hostOff[ti];
+            }
+            std::vector<int32_t> hostList(mTotal);
+            std::vector<int32_t> cursor(hostOff.begin(), hostOff.end() - 1);
+            for (uint32_t i = 0; i < mTotal; ++i) {
+                const int32_t ti = hostTok[i];
+                hostList[cursor[ti]++] = static_cast<int32_t>(i);
+            }
+            auto align16 = [](uint64_t v) { return (v + 15ull) & ~15ull; };
+            const uint64_t offTok = 0;
+            const uint64_t offDst = align16(offTok + idxBytes);
+            const uint64_t offBounds = align16(offDst + idxBytes);
+            const uint64_t offWgt = align16(offBounds + boundsBytes);
+            const uint64_t offOff = align16(offWgt + wgtBytes);
+            const uint64_t offList = align16(offOff + offBytes);
+            const uint64_t offExpert = align16(offList + listBytes);
+            const uint64_t routeBytes = align16(offExpert + expertBytes);
+            if (q4gRoutePinCap_ < routeBytes) {
+                if (q4gRouteEvt_ != nullptr && q4gRouteBusy_) {
+                    cudaEventSynchronize(q4gRouteEvt_);
+                    q4gRouteBusy_ = false;
+                }
+                if (q4gRoutePin_ != nullptr) cudaFreeHost(q4gRoutePin_);
+                q4gRoutePin_ = nullptr;
+                q4gRoutePinCap_ = 0;
+                cudaError_t ce = cudaHostAlloc(&q4gRoutePin_, routeBytes,
+                                               cudaHostAllocDefault);
+                if (ce != cudaSuccess) {
+                    errMsg = std::string("qwen4MoeGroupedExact: cudaHostAlloc: ") +
+                             cudaGetErrorString(ce);
+                    return -1;
+                }
+                q4gRoutePinCap_ = routeBytes;
+            }
+            if (q4gRouteEvt_ == nullptr) {
+                cudaError_t ce = cudaEventCreateWithFlags(
+                        &q4gRouteEvt_, cudaEventDisableTiming);
+                if (ce != cudaSuccess) {
+                    errMsg = std::string("qwen4MoeGroupedExact: event create: ") +
+                             cudaGetErrorString(ce);
+                    return -1;
+                }
+            }
+            if (q4gRouteBusy_) {
+                cudaError_t ce = cudaEventSynchronize(q4gRouteEvt_);
+                if (ce != cudaSuccess) {
+                    errMsg = std::string("qwen4MoeGroupedExact: route fence: ") +
+                             cudaGetErrorString(ce);
+                    return -1;
+                }
                 q4gRouteBusy_ = false;
             }
-            if (q4gRoutePin_ != nullptr) cudaFreeHost(q4gRoutePin_);
-            q4gRoutePin_ = nullptr;
-            q4gRoutePinCap_ = 0;
-            cudaError_t ce = cudaHostAlloc(&q4gRoutePin_, routeBytes,
-                                           cudaHostAllocDefault);
+            uint8_t *pin = static_cast<uint8_t *>(q4gRoutePin_);
+            std::memcpy(pin + offTok, hostTok, idxBytes);
+            std::memcpy(pin + offDst, hostDst, idxBytes);
+            std::memcpy(pin + offBounds, activeBounds.data(), boundsBytes);
+            std::memcpy(pin + offWgt, hostWgt, wgtBytes);
+            std::memcpy(pin + offOff, hostOff.data(), offBytes);
+            std::memcpy(pin + offList, hostList.data(), listBytes);
+            std::memcpy(pin + offExpert, activeExperts.data(), expertBytes);
+            cudaError_t ce = cudaMemcpyAsync(q4gTokDev_, pin + offTok, idxBytes,
+                                             cudaMemcpyHostToDevice, g_stream);
+            if (ce == cudaSuccess)
+                ce = cudaMemcpyAsync(q4gDstDev_, pin + offDst, idxBytes,
+                                     cudaMemcpyHostToDevice, g_stream);
+            if (ce == cudaSuccess)
+                ce = cudaMemcpyAsync(q4gBoundsDev_, pin + offBounds, boundsBytes,
+                                     cudaMemcpyHostToDevice, g_stream);
+            if (ce == cudaSuccess)
+                ce = cudaMemcpyAsync(q4gExpertDev_, pin + offExpert, expertBytes,
+                                     cudaMemcpyHostToDevice, g_stream);
+            if (ce == cudaSuccess)
+                ce = cudaMemcpyAsync(q4gWgtDev_, pin + offWgt, wgtBytes,
+                                     cudaMemcpyHostToDevice, g_stream);
+            if (ce == cudaSuccess)
+                ce = cudaMemcpyAsync(q4gTailOffDev_, pin + offOff, offBytes,
+                                     cudaMemcpyHostToDevice, g_stream);
+            if (ce == cudaSuccess)
+                ce = cudaMemcpyAsync(q4gTailListDev_, pin + offList, listBytes,
+                                     cudaMemcpyHostToDevice, g_stream);
+            if (ce == cudaSuccess) ce = cudaEventRecord(q4gRouteEvt_, g_stream);
             if (ce != cudaSuccess) {
-                errMsg = std::string("qwen4MoeGroupedExact: cudaHostAlloc: ") +
+                errMsg = std::string("qwen4MoeGroupedExact: route upload: ") +
                          cudaGetErrorString(ce);
                 return -1;
             }
-            q4gRoutePinCap_ = routeBytes;
-        }
-        if (q4gRouteEvt_ == nullptr) {
-            cudaError_t ce = cudaEventCreateWithFlags(
-                    &q4gRouteEvt_, cudaEventDisableTiming);
+            q4gRouteBusy_ = true;
+            q4gRouteBusy_ = true;
+        } else {
+            kQ4FillGroupIds<<<(nExperts + 255u) / 256u, 256, 0, g_stream>>>(
+                    q4gExpertDev_, nExperts);
+            ce = cudaGetLastError();
             if (ce != cudaSuccess) {
-                errMsg = std::string("qwen4MoeGroupedExact: event create: ") +
+                errMsg = std::string("qwen4MoeGroupedExact: identity: ") +
                          cudaGetErrorString(ce);
                 return -1;
             }
         }
-        if (q4gRouteBusy_) {
-            cudaError_t ce = cudaEventSynchronize(q4gRouteEvt_);
-            if (ce != cudaSuccess) {
-                errMsg = std::string("qwen4MoeGroupedExact: route fence: ") +
-                         cudaGetErrorString(ce);
-                return -1;
-            }
-            q4gRouteBusy_ = false;
-        }
-        uint8_t *pin = static_cast<uint8_t *>(q4gRoutePin_);
-        std::memcpy(pin + offTok, hostTok, idxBytes);
-        std::memcpy(pin + offDst, hostDst, idxBytes);
-        std::memcpy(pin + offBounds, hostBounds, boundsBytes);
-        std::memcpy(pin + offWgt, hostWgt, wgtBytes);
-        std::memcpy(pin + offOff, hostOff.data(), offBytes);
-        std::memcpy(pin + offList, hostList.data(), listBytes);
-        cudaError_t ce = cudaMemcpyAsync(q4gTokDev_, pin + offTok, idxBytes,
-                                         cudaMemcpyHostToDevice, g_stream);
-        if (ce == cudaSuccess)
-            ce = cudaMemcpyAsync(q4gDstDev_, pin + offDst, idxBytes,
-                                 cudaMemcpyHostToDevice, g_stream);
-        if (ce == cudaSuccess)
-            ce = cudaMemcpyAsync(q4gBoundsDev_, pin + offBounds, boundsBytes,
-                                 cudaMemcpyHostToDevice, g_stream);
-        if (ce == cudaSuccess)
-            ce = cudaMemcpyAsync(q4gWgtDev_, pin + offWgt, wgtBytes,
-                                 cudaMemcpyHostToDevice, g_stream);
-        if (ce == cudaSuccess)
-            ce = cudaMemcpyAsync(q4gTailOffDev_, pin + offOff, offBytes,
-                                 cudaMemcpyHostToDevice, g_stream);
-        if (ce == cudaSuccess)
-            ce = cudaMemcpyAsync(q4gTailListDev_, pin + offList, listBytes,
-                                 cudaMemcpyHostToDevice, g_stream);
-        if (ce == cudaSuccess) ce = cudaEventRecord(q4gRouteEvt_, g_stream);
-        if (ce != cudaSuccess) {
-            errMsg = std::string("qwen4MoeGroupedExact: route upload: ") +
-                     cudaGetErrorString(ce);
-            return -1;
-        }
-        q4gRouteBusy_ = true;
 
+        const int32_t *pTok = devRoute ? devTok : q4gTokDev_;
+        const int32_t *pDst = devRoute ? devDst : q4gDstDev_;
+        const int32_t *pBounds = devRoute ? devBounds : q4gBoundsDev_;
+        const int32_t *pExpert = q4gExpertDev_;
+        const int32_t *pTailOff = devRoute ? devTailOff : q4gTailOffDev_;
+        const int32_t *pTailList = devRoute ? devTailList : q4gTailListDev_;
+        const float *pWgt = devRoute ? devWgt : q4gWgtDev_;
         const uint32_t hiddenBlocks = (hidden + 255u) / 256u;
         kQwen4MoeGatherXGrouped<<<dim3(hiddenBlocks, mTotal), 256, 0,
                                   g_stream>>>(
-                mixDev, q4gTokDev_, q4gDown_, mTotal, hidden);
+                mixDev, pTok, q4gDown_, mTotal, hidden);
         ce = cudaGetLastError();
         if (ce != cudaSuccess) {
             errMsg = std::string("qwen4MoeGroupedExact: gather: ") +
@@ -446,11 +527,12 @@ namespace tinycoder::gpu {
                      cudaGetErrorString(ce);
             return -1;
         }
-        const dim3 guGrid((ff + 7u) / 8u, (maxRows + 3u) / 4u, nExperts);
+        const dim3 guGrid((ff + 7u) / 8u, (maxRows + 3u) / 4u, activeCount);
         kQGemmKxQ8KGrouped<kTypeIQ4XS><<<guGrid, dim3(32u, 8u), 0,
                                          g_stream>>>(
                 static_cast<const uint8_t *>(gEnt->dev), q8kBatch_, q4gGuA_,
-                q4gBoundsDev_, nullptr, ff, gBpr, gateRowBytes, gStride);
+                pBounds, nullptr, pExpert, ff, gBpr, gateRowBytes,
+                gStride);
         ce = cudaGetLastError();
         if (ce != cudaSuccess) {
             errMsg = std::string("qwen4MoeGroupedExact: gate grouped: ") +
@@ -460,7 +542,8 @@ namespace tinycoder::gpu {
         kQGemmKxQ8KGrouped<kTypeIQ4XS><<<guGrid, dim3(32u, 8u), 0,
                                          g_stream>>>(
                 static_cast<const uint8_t *>(uEnt->dev), q8kBatch_, q4gGuB_,
-                q4gBoundsDev_, nullptr, ff, gBpr, upRowBytes, gStride);
+                pBounds, nullptr, pExpert, ff, gBpr, upRowBytes,
+                gStride);
         ce = cudaGetLastError();
         if (ce != cudaSuccess) {
             errMsg = std::string("qwen4MoeGroupedExact: up grouped: ") +
@@ -486,12 +569,12 @@ namespace tinycoder::gpu {
             return -1;
         }
         const dim3 downGrid((hidden + 7u) / 8u, (maxRows + 3u) / 4u,
-                            nExperts);
+                            activeCount);
         kQGemmKxQ8KGrouped<kTypeQ4K><<<downGrid, dim3(32u, 8u), 0,
                                        g_stream>>>(
                 static_cast<const uint8_t *>(dEnt->dev), q8kBatch_, q4gDown_,
-                q4gBoundsDev_, q4gDstDev_, hidden, dBpr, downRowBytes,
-                dStride);
+                pBounds, pDst, pExpert, hidden, dBpr,
+                downRowBytes, dStride);
         ce = cudaGetLastError();
         if (ce != cudaSuccess) {
             errMsg = std::string("qwen4MoeGroupedExact: down grouped: ") +
@@ -499,8 +582,8 @@ namespace tinycoder::gpu {
             return -1;
         }
         kQwen4MoeTailScatter<<<nTok, 256, 0, g_stream>>>(
-                q4gDown_, q4gWgtDev_, q4gDstDev_, q4gTailOffDev_,
-                q4gTailListDev_, static_cast<float *>(moeAccDev_), nTok,
+                q4gDown_, pWgt, pDst, pTailOff, pTailList,
+                static_cast<float *>(moeAccDev_), nTok,
                 hidden);
         ce = cudaGetLastError();
         if (ce != cudaSuccess) {

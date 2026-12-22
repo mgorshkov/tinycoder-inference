@@ -174,6 +174,27 @@ for row in "${ROWS[@]}"; do
     fi
   fi
 
+  # The Qwen4 rows use the aligned pair: the same prompt file, a 1024-token
+  # context, greedy sampling in the timed decode, no speculation and one
+  # installed llama.cpp build.  The pair script replaces both the per-row
+  # TinyCoder and llama-bench runs for these two rows only.
+  if [[ "$key" == qwen4-* ]]; then
+    mkdir -p "$OUT/$key"
+    mode=default
+    [[ "$key" == *-legacy ]] && mode=legacy
+    if ! PAIRS="$PAIRS" MODEL="$model" BENCH="$BENCH" \
+         LLAMA_SRC="${LLAMA_SRC:-/home/mike/git/llama.cpp}" \
+         OUT="$OUT/$key" ./scripts/qwen4_pair_bench.sh "$mode" \
+         > "$OUT/$key/pair.log" 2>&1; then
+      echo "$key: aligned pair benchmark failed" >&2
+      exit 1
+    fi
+    cat "$OUT/$key/pair.log"
+    awk -F'\t' -v k="$key" '$2 != "warm" {print k "\t" $2 "\t" $3 "\t" $4 "\t" $5 "\t" $6}' \
+        "$OUT/$key/results.tsv" >> "$OUT/results.tsv"
+    continue
+  fi
+
   mkdir -p "$OUT/$key"
   # Pair 0 is an unrecorded warmup of both engines: the first process after a
   # large model load can still see cold page cache / CUDA JIT and low clocks.

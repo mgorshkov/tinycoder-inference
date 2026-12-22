@@ -37,7 +37,9 @@ namespace tinycoder::gpu {
     /// runs in a device kernel, the down projection reads the device product,
     /// and only the down result is downloaded.  The caller's host accumulator
     /// receives sigmoid(hostGateInp[ti]) * hostDown[ti] (hostGateInp is the
-    /// already-computed shared-expert gate input, one value per token).  Returns
+    /// already-computed shared-expert gate input, one value per token).  With
+    /// deviceAccum the down result is added to the device MoE accumulator
+    /// instead and nothing is downloaded.  Returns
     /// false on a CUDA failure or an unsupported argument; the caller then keeps
     /// its existing host staged shared expert.
     bool qwen4ShexpBatch(GPUModel *gpu, uint32_t nTok, uint32_t hidden,

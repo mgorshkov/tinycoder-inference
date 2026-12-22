@@ -203,7 +203,16 @@ namespace tinycoder::gpu {
                      const int32_t *xRowIds, const int32_t *idsDst,
                      const int32_t *expertBounds, float *out,
                      uint32_t nExperts, uint32_t rowsPerExpert, uint32_t cols,
-                     uint32_t mTotal, uint32_t maxExpertRows, void *stream);
+                     uint32_t mTotal, uint32_t maxExpertRows, void *stream,
+                     uint32_t totalTokenTiles = 0);
+
+    /// @brief Number of non-empty (expert, token-tile) pairs for the compact
+    ///        MoE schedule, or 0 when the compact path is disabled for this
+    ///        batch size.  The grid must cover these pairs and no empty
+    ///        Cartesian tiles.
+    uint32_t int8GemmMoECompactTiles(const int32_t *hostBounds,
+                                     uint32_t nExperts, uint32_t tileX,
+                                     uint32_t nTok);
 
 }// namespace tinycoder::gpu
 #endif

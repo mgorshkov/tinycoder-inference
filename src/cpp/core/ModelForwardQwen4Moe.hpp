@@ -124,17 +124,26 @@ auto moeFfn = [&](const LayerWeights &lw, const float *x, float *out,
                          "min=%.3e\n",
                          static_cast<unsigned>(layer), pos, gap);
         }
-        if (!qwen4GpuModel()->qwen4MoeDecodeDev(
-                    lw.ffnGateExps.type,
-                    lw.ffnGateExps.data.data(),
-                    qw4RowBytes(lw.ffnGateExps), lw.ffnGateExps.rows,
-                    lw.ffnUpExps.type, lw.ffnUpExps.data.data(),
-                    qw4RowBytes(lw.ffnUpExps), lw.ffnUpExps.rows,
-                    lw.ffnDownExpsMoe.type,
-                    lw.ffnDownExpsMoe.data.data(),
-                    qw4RowBytes(lw.ffnDownExpsMoe),
-                    lw.ffnDownExpsMoe.rows, H, FF, H, devIds, K,
-                    devWgt, mixDev, rerr)) {
+        const auto devT0 = std::chrono::steady_clock::now();
+        const bool devOk = qwen4GpuModel()->qwen4MoeDecodeDev(
+                lw.ffnGateExps.type,
+                lw.ffnGateExps.data.data(),
+                qw4RowBytes(lw.ffnGateExps), lw.ffnGateExps.rows,
+                lw.ffnUpExps.type, lw.ffnUpExps.data.data(),
+                qw4RowBytes(lw.ffnUpExps), lw.ffnUpExps.rows,
+                lw.ffnDownExpsMoe.type,
+                lw.ffnDownExpsMoe.data.data(),
+                qw4RowBytes(lw.ffnDownExpsMoe),
+                lw.ffnDownExpsMoe.rows, H, FF, H, devIds, K,
+                devWgt, mixDev, rerr);
+        if (gpuProf) {
+            gpuMsMoeDecode +=
+                    std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - devT0)
+                            .count();
+            ++gpuMoeDecodeCalls;
+        }
+        if (!devOk) {
             std::fprintf(stderr,
                          "[qwen4] token device MoE failed: %s\n",
                          rerr.c_str());
@@ -341,9 +350,12 @@ auto moeFfn = [&](const LayerWeights &lw, const float *x, float *out,
         // A failed split disables it for the process: retrying a shape
         // that does not fit on every layer would only re-pay the cost.
         static bool epFellBack = false;
+        const bool combinedTokenLayers =
+                combinedTokenSplit && tokenLayerSplit;
         const bool splittable =
                 !epFellBack && (E % 2u) == 0u && half > 0u &&
-                qwen4PeerEnabled() && !tokenLayerSplit &&
+                qwen4PeerEnabled() &&
+                (!tokenLayerSplit || combinedTokenLayers) &&
                 lw.ffnGateExps.rows == E * FF &&
                 lw.ffnUpExps.rows == E * FF &&
                 lw.ffnDownExpsMoe.rows == E * H;
@@ -386,149 +398,327 @@ auto moeFfn = [&](const LayerWeights &lw, const float *x, float *out,
                     static_cast<uint64_t>(half) * FF * upRowBytes;
             const uint64_t downOff =
                     static_cast<uint64_t>(half) * H * downRowBytes;
-            // Post card 1's half, run card 0's half, then join: the
-            // two cards must overlap, so join is not part of post.
-            static const bool epTiming =
-                    std::getenv("TINYCODER_QWEN4_EP_TIMING") != nullptr;
-            const auto tPost = std::chrono::steady_clock::now();
-            bool hiOk = true;
-            bool hiPosted = !idsHi.empty();
-            // The scratch is thread_local and a lambda does not capture
-            // statics (it reads the executing thread's own instance),
-            // so hand the worker plain pointers into card 0's vectors.
-            const uint32_t nHi = static_cast<uint32_t>(idsHi.size());
-            const uint32_t *idsHiPtr = idsHi.data();
-            const float *wHiPtr = wHi.data();
-            float *accHiPtr = accHi.data();
-            // Declared outside the if: the job runs asynchronously and
-            // must not reference a variable whose scope has ended.
-            gpu::GPUModel *peer = Qwen4Peer::instance().model();
-            if (hiPosted) {
-                Qwen4Peer::instance().post([&] {
-                    hiOk = peer->qwen4MoeDecode(
-                            lw.ffnGateExps.type, gateBase + gateOff,
-                            gateRowBytes, (E - half) * FF,
-                            lw.ffnUpExps.type, upBase + upOff, upRowBytes,
-                            (E - half) * FF, lw.ffnDownExpsMoe.type,
-                            downBase + downOff, downRowBytes,
-                            (E - half) * H, H, FF, H, idsHiPtr, nHi,
-                            wHiPtr, x, accHiPtr, hiErr);
-                });
-            }
-            const auto tLo0 = std::chrono::steady_clock::now();
-            bool loOk = true;
-            if (!idsLo.empty()) {
-                loOk = qwen4GpuModel()->qwen4MoeDecode(
-                        lw.ffnGateExps.type, lw.ffnGateExps.data.data(),
-                        gateRowBytes, half * FF, lw.ffnUpExps.type,
-                        lw.ffnUpExps.data.data(), upRowBytes, half * FF,
-                        lw.ffnDownExpsMoe.type,
-                        lw.ffnDownExpsMoe.data.data(), downRowBytes,
-                        half * H, H, FF, H, idsLo.data(),
-                        static_cast<uint32_t>(idsLo.size()), wLo.data(), x,
-                        accLo.data(), loErr);
-            }
-            const auto tLo1 = std::chrono::steady_clock::now();
-            if (hiPosted) {
-                try {
-                    Qwen4Peer::instance().join();
-                } catch (const std::exception &ex) {
-                    hiOk = false;
-                    hiErr = std::string("card 1 threw: ") + ex.what();
-                } catch (...) {
-                    hiOk = false;
-                    hiErr = "card 1 threw a non-standard exception";
+            const bool ownHigh =
+                    combinedTokenLayers &&
+                    layer >= tokenLayerSplitAt;
+            if (!ownHigh) {
+                // Post card 1's half, run card 0's half, then join: the
+                // two cards must overlap, so join is not part of post.
+                static const bool epTiming =
+                        std::getenv("TINYCODER_QWEN4_EP_TIMING") != nullptr;
+                const auto tPost = std::chrono::steady_clock::now();
+                bool hiOk = true;
+                bool hiPosted = !idsHi.empty();
+                // The scratch is thread_local and a lambda does not capture
+                // statics (it reads the executing thread's own instance),
+                // so hand the worker plain pointers into card 0's vectors.
+                const uint32_t nHi = static_cast<uint32_t>(idsHi.size());
+                const uint32_t *idsHiPtr = idsHi.data();
+                const float *wHiPtr = wHi.data();
+                float *accHiPtr = accHi.data();
+                // Declared outside the if: the job runs asynchronously and
+                // must not reference a variable whose scope has ended.
+                gpu::GPUModel *peer = Qwen4Peer::instance().model();
+                if (hiPosted) {
+                    Qwen4Peer::instance().post([&] {
+                        hiOk = peer->qwen4MoeDecode(
+                                lw.ffnGateExps.type, gateBase + gateOff,
+                                gateRowBytes, (E - half) * FF,
+                                lw.ffnUpExps.type, upBase + upOff, upRowBytes,
+                                (E - half) * FF, lw.ffnDownExpsMoe.type,
+                                downBase + downOff, downRowBytes,
+                                (E - half) * H, H, FF, H, idsHiPtr, nHi,
+                                wHiPtr, x, accHiPtr, hiErr);
+                    });
                 }
-            }
-            const auto tJoin = std::chrono::steady_clock::now();
-            if (epTiming) {
-                static int shown = 0;
-                ++shown;
-                // Skip the first token's layers: their first-use staging
-                // is not the steady state the split is measured on.
-                if (shown > 40 && shown < 45) {
-                    const auto ms = [](const auto &a, const auto &b) {
-                        return std::chrono::duration<double, std::milli>(
-                                       b - a)
-                                .count();
-                    };
-                    std::fprintf(stderr,
-                                 "[qwen4] ep: timing post_to_lo=%.3f "
-                                 "lo=%.3f join_wait=%.3f total=%.3f ms\n",
-                                 ms(tPost, tLo0), ms(tLo0, tLo1),
-                                 ms(tLo1, tJoin), ms(tPost, tJoin));
-                }
-            }
-            expertsFused = loOk && hiOk;
-            // Full-result check (TINYCODER_QWEN4_EP_CHECK=1): the split
-            // sum must match the single-card call over the full
-            // pointers, full rows and the original ids.  The cross-card
-            // recompute this replaces used the same offsets and ids as
-            // the peer call, so it could not catch a wrong offset or
-            // rebase; this can.  Once per process, on the first split
-            // layer.  The reference allocates one layer of full expert
-            // matrices in card 0's cache (the log line says so).
-            static const bool epCheck =
-                    std::getenv("TINYCODER_QWEN4_EP_CHECK") != nullptr;
-            if (epCheck && expertsFused) {
-                static bool checked = false;
-                if (!checked) {
-                    checked = true;
-                    std::vector<float> accFull(H, 0.0f);
-                    std::string refErr;
-                    const bool refOk = qwen4GpuModel()->qwen4MoeDecode(
+                const auto tLo0 = std::chrono::steady_clock::now();
+                bool loOk = true;
+                if (!idsLo.empty()) {
+                    loOk = qwen4GpuModel()->qwen4MoeDecode(
                             lw.ffnGateExps.type, lw.ffnGateExps.data.data(),
-                            gateRowBytes, lw.ffnGateExps.rows,
-                            lw.ffnUpExps.type, lw.ffnUpExps.data.data(),
-                            upRowBytes, lw.ffnUpExps.rows,
+                            gateRowBytes, half * FF, lw.ffnUpExps.type,
+                            lw.ffnUpExps.data.data(), upRowBytes, half * FF,
                             lw.ffnDownExpsMoe.type,
                             lw.ffnDownExpsMoe.data.data(), downRowBytes,
-                            lw.ffnDownExpsMoe.rows, H, FF, H,
-                            moeExpertIds.data(), K, moeExpertW.data(), x,
-                            accFull.data(), refErr);
-                    if (refOk) {
-                        float maxAbs = 0.0f;
-                        double sq = 0.0;
-                        for (uint32_t i = 0; i < H; ++i) {
-                            const float split = accLo[i] + accHi[i];
-                            const float d = std::fabs(split - accFull[i]);
-                            if (d > maxAbs) maxAbs = d;
-                            sq += static_cast<double>(d) * d;
-                        }
-                        std::fprintf(stderr,
-                                     "[qwen4] ep: full-result check "
-                                     "maxAbsDiff=%.3e rms=%.3e "
-                                     "(reference adds one layer of full "
-                                     "experts to card 0's cache)\n",
-                                     static_cast<double>(maxAbs),
-                                     std::sqrt(sq / static_cast<double>(H)));
-                    } else {
-                        std::fprintf(stderr,
-                                     "[qwen4] ep: full-result check "
-                                     "reference failed: %s\n",
-                                     refErr.c_str());
+                            half * H, H, FF, H, idsLo.data(),
+                            static_cast<uint32_t>(idsLo.size()), wLo.data(), x,
+                            accLo.data(), loErr);
+                }
+                const auto tLo1 = std::chrono::steady_clock::now();
+                if (hiPosted) {
+                    try {
+                        Qwen4Peer::instance().join();
+                    } catch (const std::exception &ex) {
+                        hiOk = false;
+                        hiErr = std::string("card 1 threw: ") + ex.what();
+                    } catch (...) {
+                        hiOk = false;
+                        hiErr = "card 1 threw a non-standard exception";
                     }
                 }
-            }
-            if (expertsFused) {
-                for (uint32_t i = 0; i < H; ++i)
-                    moeAcc[i] = accLo[i] + accHi[i];
-                static uint64_t epCalls = 0;
-                if (++epCalls == 1 || (epCalls % 4096u) == 0u) {
+                const auto tJoin = std::chrono::steady_clock::now();
+                if (epTiming) {
+                    static int shown = 0;
+                    ++shown;
+                    // Skip the first token's layers: their first-use staging
+                    // is not the steady state the split is measured on.
+                    if (shown > 40 && shown < 45) {
+                        const auto ms = [](const auto &a, const auto &b) {
+                            return std::chrono::duration<double, std::milli>(
+                                           b - a)
+                                    .count();
+                        };
+                        std::fprintf(stderr,
+                                     "[qwen4] ep: timing post_to_lo=%.3f "
+                                     "lo=%.3f join_wait=%.3f total=%.3f ms\n",
+                                     ms(tPost, tLo0), ms(tLo0, tLo1),
+                                     ms(tLo1, tJoin), ms(tPost, tJoin));
+                    }
+                }
+                expertsFused = loOk && hiOk;
+                // Full-result check (TINYCODER_QWEN4_EP_CHECK=1): the split
+                // sum must match the single-card call over the full
+                // pointers, full rows and the original ids.  The cross-card
+                // recompute this replaces used the same offsets and ids as
+                // the peer call, so it could not catch a wrong offset or
+                // rebase; this can.  Once per process, on the first split
+                // layer.  The reference allocates one layer of full expert
+                // matrices in card 0's cache (the log line says so).
+                static const bool epCheck =
+                        std::getenv("TINYCODER_QWEN4_EP_CHECK") != nullptr;
+                if (epCheck && expertsFused) {
+                    static bool checked = false;
+                    if (!checked) {
+                        checked = true;
+                        std::vector<float> accFull(H, 0.0f);
+                        std::string refErr;
+                        const bool refOk = qwen4GpuModel()->qwen4MoeDecode(
+                                lw.ffnGateExps.type, lw.ffnGateExps.data.data(),
+                                gateRowBytes, lw.ffnGateExps.rows,
+                                lw.ffnUpExps.type, lw.ffnUpExps.data.data(),
+                                upRowBytes, lw.ffnUpExps.rows,
+                                lw.ffnDownExpsMoe.type,
+                                lw.ffnDownExpsMoe.data.data(), downRowBytes,
+                                lw.ffnDownExpsMoe.rows, H, FF, H,
+                                moeExpertIds.data(), K, moeExpertW.data(), x,
+                                accFull.data(), refErr);
+                        if (refOk) {
+                            float maxAbs = 0.0f;
+                            double sq = 0.0;
+                            for (uint32_t i = 0; i < H; ++i) {
+                                const float split = accLo[i] + accHi[i];
+                                const float d = std::fabs(split - accFull[i]);
+                                if (d > maxAbs) maxAbs = d;
+                                sq += static_cast<double>(d) * d;
+                            }
+                            std::fprintf(stderr,
+                                         "[qwen4] ep: full-result check "
+                                         "maxAbsDiff=%.3e rms=%.3e "
+                                         "(reference adds one layer of full "
+                                         "experts to card 0's cache)\n",
+                                         static_cast<double>(maxAbs),
+                                         std::sqrt(sq / static_cast<double>(H)));
+                        } else {
+                            std::fprintf(stderr,
+                                         "[qwen4] ep: full-result check "
+                                         "reference failed: %s\n",
+                                         refErr.c_str());
+                        }
+                    }
+                }
+                if (expertsFused) {
+                    for (uint32_t i = 0; i < H; ++i)
+                        moeAcc[i] = accLo[i] + accHi[i];
+                    static uint64_t epCalls = 0;
+                    if (++epCalls == 1 || (epCalls % 4096u) == 0u) {
+                        std::fprintf(stderr,
+                                     "[qwen4] ep: split k0=%u k1=%u\n",
+                                     static_cast<unsigned>(idsLo.size()),
+                                     static_cast<unsigned>(idsHi.size()));
+                    }
+                } else {
+                    epFellBack = true;
                     std::fprintf(stderr,
-                                 "[qwen4] ep: split k0=%u k1=%u\n",
-                                 static_cast<unsigned>(idsLo.size()),
-                                 static_cast<unsigned>(idsHi.size()));
+                                 "[qwen4] ep: split unavailable "
+                                 "(lo=%d hi=%d E=%u FF=%u H=%u loErr=%s "
+                                 "hiErr=%s); single-card fallback\n",
+                                 static_cast<int>(loOk),
+                                 static_cast<int>(hiOk), E, FF, H,
+                                 loErr.c_str(), hiErr.c_str());
                 }
             } else {
-                epFellBack = true;
-                std::fprintf(stderr,
-                             "[qwen4] ep: split unavailable "
-                             "(lo=%d hi=%d E=%u FF=%u H=%u loErr=%s "
-                             "hiErr=%s); single-card fallback\n",
-                             static_cast<int>(loOk),
-                             static_cast<int>(hiOk), E, FF, H,
-                             loErr.c_str(), hiErr.c_str());
+                // Card 1's layer: the current card owns the high half and
+                // card 0's main thread serves the low half while the high
+                // half runs here.
+                Q4CombinedCard0Service *svc = combinedTokenService;
+                if (svc == nullptr) {
+                    expertsFused = false;
+                    epFellBack = true;
+                    std::fprintf(stderr,
+                                 "[qwen4] ep: combined token service "
+                                 "unavailable\n");
+                } else {
+                    svc->tokenX.assign(x, x + H);
+                    svc->tokenIds = idsLo;
+                    svc->tokenWgt = wLo;
+                    svc->lowAcc.assign(H, 0.0f);
+                    bool loQueued = false;
+                    bool loOk = true;
+                    bool hiOk = true;
+                    if (!idsLo.empty()) {
+                        auto lowJob = [&, svc]() {
+                            std::string err;
+                            if (!qwen4GpuModel()->qwen4MoeDecode(
+                                        lw.ffnGateExps.type,
+                                        lw.ffnGateExps.data.data(),
+                                        gateRowBytes, half * FF,
+                                        lw.ffnUpExps.type,
+                                        lw.ffnUpExps.data.data(),
+                                        upRowBytes, half * FF,
+                                        lw.ffnDownExpsMoe.type,
+                                        lw.ffnDownExpsMoe.data.data(),
+                                        downRowBytes, half * H, H, FF, H,
+                                        svc->tokenIds.data(),
+                                        static_cast<uint32_t>(
+                                                svc->tokenIds.size()),
+                                        svc->tokenWgt.data(),
+                                        svc->tokenX.data(),
+                                        svc->lowAcc.data(), err)) {
+                                throw std::runtime_error(
+                                        err.empty()
+                                                ? "combined token low expert "
+                                                  "failed"
+                                                : err);
+                            }
+                        };
+                        {
+                            std::lock_guard<std::mutex> lk(svc->m);
+                            if (svc->hasJob) {
+                                loOk = false;
+                                loErr = "combined token: service request "
+                                        "already pending";
+                            } else {
+                                svc->errorText.clear();
+                                svc->job = std::move(lowJob);
+                                svc->hasJob = true;
+                                svc->done = false;
+                                loQueued = true;
+                            }
+                        }
+                        if (loQueued) svc->cv.notify_all();
+                    }
+                    if (!idsHi.empty()) {
+                        hiOk = qwen4GpuModel()->qwen4MoeDecode(
+                                lw.ffnGateExps.type, gateBase + gateOff,
+                                gateRowBytes, (E - half) * FF,
+                                lw.ffnUpExps.type, upBase + upOff, upRowBytes,
+                                (E - half) * FF, lw.ffnDownExpsMoe.type,
+                                downBase + downOff, downRowBytes,
+                                (E - half) * H, H, FF, H, idsHi.data(),
+                                static_cast<uint32_t>(idsHi.size()),
+                                wHi.data(), x, accHi.data(), hiErr);
+                    }
+                    if (loQueued) {
+                        std::unique_lock<std::mutex> lk(svc->m);
+                        svc->cv.wait(lk, [&] { return svc->done; });
+                        if (!svc->errorText.empty()) {
+                            loOk = false;
+                            loErr = svc->errorText;
+                        }
+                        if (loOk) {
+                            if (svc->lowAcc.size() < H) {
+                                loOk = false;
+                                loErr = "combined token: low accumulator "
+                                        "missing";
+                            } else {
+                                std::memcpy(accLo.data(), svc->lowAcc.data(),
+                                            H * sizeof(float));
+                            }
+                        }
+                        svc->done = false;
+                    }
+                    expertsFused = loOk && hiOk;
+                    if (expertsFused) {
+                        for (uint32_t i = 0; i < H; ++i) {
+                            moeAcc[i] = accLo[i] + accHi[i];
+                        }
+                        // The swapped direction's full-expert reference: the
+                        // low half ran on card 0, so the reference runs on
+                        // card 1 and streams the other half's slices in.
+                        static const bool combinedCheck =
+                                std::getenv("TINYCODER_QWEN4_EP_CHECK") !=
+                                nullptr;
+                        if (combinedCheck) {
+                            static bool checked = false;
+                            if (!checked) {
+                                checked = true;
+                                std::vector<float> accFull(H, 0.0f);
+                                std::string refErr;
+                                const bool refOk =
+                                        qwen4GpuModel()->qwen4MoeDecode(
+                                                lw.ffnGateExps.type,
+                                                lw.ffnGateExps.data.data(),
+                                                gateRowBytes,
+                                                lw.ffnGateExps.rows,
+                                                lw.ffnUpExps.type,
+                                                lw.ffnUpExps.data.data(),
+                                                upRowBytes,
+                                                lw.ffnUpExps.rows,
+                                                lw.ffnDownExpsMoe.type,
+                                                lw.ffnDownExpsMoe.data.data(),
+                                                downRowBytes,
+                                                lw.ffnDownExpsMoe.rows, H, FF,
+                                                H, moeExpertIds.data(), K,
+                                                moeExpertW.data(), x,
+                                                accFull.data(), refErr);
+                                if (refOk) {
+                                    float maxAbs = 0.0f;
+                                    double sq = 0.0;
+                                    for (uint32_t i = 0; i < H; ++i) {
+                                        const float split =
+                                                accLo[i] + accHi[i];
+                                        const float d =
+                                                std::fabs(split - accFull[i]);
+                                        if (d > maxAbs) maxAbs = d;
+                                        sq += static_cast<double>(d) * d;
+                                    }
+                                    std::fprintf(
+                                            stderr,
+                                            "[qwen4] ep: combined token "
+                                            "full-result check maxAbsDiff=%.3e "
+                                            "rms=%.3e\n",
+                                            static_cast<double>(maxAbs),
+                                            std::sqrt(sq /
+                                                      static_cast<double>(H)));
+                                } else {
+                                    std::fprintf(
+                                            stderr,
+                                            "[qwen4] ep: combined token "
+                                            "full-result check reference "
+                                            "failed: %s\n",
+                                            refErr.c_str());
+                                }
+                            }
+                        }
+                        static uint64_t epCalls = 0;
+                        if (++epCalls == 1 || (epCalls % 4096u) == 0u) {
+                            std::fprintf(stderr,
+                                         "[qwen4] ep: combined split "
+                                         "k0=%u k1=%u\n",
+                                         static_cast<unsigned>(idsLo.size()),
+                                         static_cast<unsigned>(idsHi.size()));
+                        }
+                    } else {
+                        epFellBack = true;
+                        std::fprintf(stderr,
+                                     "[qwen4] ep: combined token split "
+                                     "unavailable (lo=%d hi=%d loErr=%s "
+                                     "hiErr=%s)\n",
+                                     static_cast<int>(loOk),
+                                     static_cast<int>(hiOk),
+                                     loErr.c_str(), hiErr.c_str());
+                    }
+                }
             }
         }
         if (!expertsFused && !splittable) {

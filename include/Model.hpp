@@ -461,8 +461,9 @@ namespace tinycoder {
             // beta/alpha in one (ssm_beta_alpha: beta | alpha), unlike qwen35moe
             // which keeps them separate.  Sliced with matMulVecRows, never
             // copied: 12288 rows of IQ-family blocks is 25 MB per block.
-            QuantizedMatrix qwen4AttnQKVGate; // hiddenSize -> 12288
-            QuantizedMatrix qwen4SsmBetaAlpha;// hiddenSize -> 64 (32 beta + 32 alpha)
+            QuantizedMatrix qwen4AttnQKVGate;    // hiddenSize -> 12288
+            QuantizedMatrix qwen4SsmBetaAlpha;   // hiddenSize -> 64 (32 beta + 32 alpha)
+            QuantizedMatrix qwen4SsmBetaAlphaPad;// Q8_0 128 rows (64 real + 64 zero) for the two-card prefill
             // Hyper-connection mixes around attention and around the FFN.  The
             // residual stream is hcCount*hiddenSize wide.  `up` EXPANDS the
             // low-rank mix back into the streams (hcLowRank ->
@@ -644,19 +645,24 @@ namespace tinycoder {
         ///
         /// Full-attention architectures (qwen2, gemma4) whose cache is purely
         /// position-indexed, plus hybrid linear-attention models (qwen35,
-        /// qwen35moe, qwen4exp) with a recurrent-state snapshot wired, and
-        /// deepseek2 whose MLA latent cache is position-indexed.  Also false
-        /// when the CUDA dense path fell back to a one-row logits scratch
-        /// (computeAllLogits over a batch could not fill every row).
+        /// qwen35moe) with a recurrent-state snapshot wired, and deepseek2
+        /// whose MLA latent cache is position-indexed.  Also false when the
+        /// CUDA dense path fell back to a one-row logits scratch
+        /// (computeAllLogits over a batch could not fill every row).  Qwen4 is
+        /// excluded on every path until its explicit speculative path passes
+        /// the greedy parity test (it fails on the default, legacy and
+        /// single-card paths even with the token CUDA graph disabled).
         bool speculativeSupported() const;
 
         /// @brief True when speculative decoding is on by default for this
         /// architecture (verified faster or neutral on its canonical path:
-        /// qwen2, gemma4, qwen4exp).  qwen35 / qwen35moe / deepseek2 support
-        /// it (speculativeSupported() is true) but their multi-token
-        /// verification path measured slower than single-token decode on the
-        /// benchmark protocol, so they require an explicit opt-in
-        /// (TINYCODER_SPEC=1 or DraftConfig::explicitlyEnabled).
+        /// qwen2, gemma4).  qwen35 / qwen35moe / deepseek2 support it
+        /// (speculativeSupported() is true) but their multi-token verification
+        /// path measured slower than single-token decode on the benchmark
+        /// protocol, so they require an explicit opt-in.  Qwen4 is currently
+        /// excluded: its speculative row is slower and its explicit path fails
+        /// the greedy parity test on the default, legacy and single-card paths
+        /// even with the token CUDA graph disabled.
         bool speculativeDefaultEnabled() const;
 
         /// @brief True when the checkpoint carries a native MTP head
