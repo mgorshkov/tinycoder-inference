@@ -1070,3 +1070,44 @@ initialise.  The two-card text gates, the N-card text gate, the parity script
 and the canonical benchmark were also not run.  No benchmark row's numbers were changed
 and no speed claim is made here; those gates and the canonical row must run on
 the two-card box before this is treated as a measured result.
+
+## Two-card box verification and all-model benchmark
+
+The branch was built and verified on the two-card box (2 x RTX 2080 Ti 22 GB,
+sm_75).  The paragraph above records the earlier compile-only session; this is
+the hardware result.
+
+- Qwen4 text gate PASS on the two-card default; `scripts/qwen4_two_card_parity.sh`
+  PASS (full-result check maxAbsDiff 2.98e-08; the token gates skip only at
+  their documented near-tie cutoffs).  The `qwen4` gate was re-run on the final
+  build, and the legacy expert-split environment also answers the gate question.
+- The GPU LM head unit tests (`Qwen4GpuHead.*`) pass on the real checkpoint.
+  The head now reproduces the head-off arithmetic: the target token path
+  (`gemvDevice`) and target batch path (`int8Gemv` in chunks of at most four
+  rows) are bit-identical to `gemvStream` (the new
+  `TargetBatchHeadMatchesGemvStream` test asserts maxAbsDiff 0 for nRows=1 and
+  nRows=7), and the MTP host head uses the Q8_K grouped GEMM instead of the
+  int8 Q8_1 GEMV.
+- `scripts/qwen4_gpu_head_parity.sh` remains red on its native-MTP arm.  This is
+  not a target-head arithmetic difference: the target token and batch paths are
+  bit-identical.  The native-MTP path itself is nondeterministic on this tree:
+  two head-off runs with the same environment produced different cold-warmup
+  token lines (for example `271 32 4475 ...` and `198 760 ...`), and the head-on
+  and head-off rep lines diverge because different drafts change the target
+  verification batch.  The GPU head is off by default and no published row uses
+  it; the canonical and N-gram parity arms pass.
+- The full `scripts/text_gate.sh` run exited 0 (all entries present then).  A
+  `gigachat q6_K gpu` entry was added so the resident GPU path is gated as well
+  as the CPU loop, and the `gigachat` filter passes on it.
+- Verification after the changes: clean Release warning build in
+  `/tmp/warn-build-q4` (exit 0, 0 warnings); CPU suite 204 tests, 173 passed,
+  31 skipped, 0 failed; the GPU head tests pass 4/4 with the checkpoint.
+- The all-model two-card benchmark (`scripts/twocard_bench_all.sh`) measured all
+  15 GPU-table checkpoints plus the legacy Qwen4 expert-split mode on this box.
+  Rows other than Qwen4 use card 0 for both engines; Qwen4 rows use both cards.
+  The page records means and three-run spreads.  The Qwen4 default layer split
+  measured pp512 389.1 / tg128 28.4 against the legacy expert split's
+  379.9 / 32.4: the new default is ahead on prefill and behind on decode.  The
+  previously published row was the legacy mode at 392.5 / 32.58, so the default
+  decode is a regression against that row; the legacy row is still supported and
+  is kept in the page beside the default.
