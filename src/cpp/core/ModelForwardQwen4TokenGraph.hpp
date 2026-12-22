@@ -31,6 +31,7 @@
  * 2,000-line rule.  It is included inside forwardQwen4 after runFront/moeFfn,
  * so the token-loop locals and the layer helpers remain in scope.
  */
+#ifdef USE_CUDA
 const bool tokenGraphWanted = [] {
     const char *e = std::getenv("TINYCODER_QWEN4_GRAPH");
     return e == nullptr || e[0] != '0';
@@ -82,6 +83,8 @@ auto syncGraphHostKv = [&](uint32_t begin,
     }
     return true;
 };
+#endif
+
 auto runTokenLayers = [&](uint32_t begin, uint32_t end,
                           bool graphMode) -> bool {
     for (uint32_t layer = begin; layer < end; ++layer) {
@@ -108,6 +111,7 @@ auto runTokenLayers = [&](uint32_t begin, uint32_t end,
             return false;
         }
         if (gpuFailed) return false;
+#ifdef USE_CUDA
         if (ffnDev) {
             std::string cerr;
             if (!qwen4GpuModel()->qwen4FrontCombine(
@@ -131,7 +135,9 @@ auto runTokenLayers = [&](uint32_t begin, uint32_t end,
                 gpuFailed = true;
                 return false;
             }
-        } else {
+        } else
+#endif
+        {
             hcCombine(ffnOut.data(), inject.data());
         }
         if (!graphMode) {
@@ -154,6 +160,7 @@ auto runTokenLayers = [&](uint32_t begin, uint32_t end,
     }
     return true;
 };
+#ifdef USE_CUDA
 auto gdnRangeMasks = [&](uint32_t graphBegin,
                          uint32_t graphEnd, uint64_t &gdnMaskOut,
                          uint64_t &convMaskOut) -> bool {
@@ -468,3 +475,9 @@ if (!runCardRange(
             tokenGraphAllowed)) {
     gpuFailed = true;
 }
+#else
+// CPU-only build: no CUDA graph and no layer split, run every layer eagerly.
+if (!runTokenLayers(0u, nLayer - 1u, false)) {
+    gpuFailed = true;
+}
+#endif

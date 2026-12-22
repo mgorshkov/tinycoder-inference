@@ -239,6 +239,7 @@ namespace tinycoder {
         };
     }// namespace
 
+#ifdef USE_CUDA
     namespace gpu {
         void qwen4TokenRuntimeReset() {
             gQ4TokenRuntimePoisoned.store(false, std::memory_order_release);
@@ -263,6 +264,7 @@ namespace tinycoder {
             return gQ4TokenRuntimePoisoned.load(std::memory_order_acquire);
         }
     }// namespace gpu
+#endif
 
 }// namespace tinycoder
 
@@ -542,8 +544,11 @@ namespace tinycoder {
         double dMoeWallMs = 0.0, dMoeGpuMs = 0.0;
         double dHeadWallMs = 0.0, dHeadGpuMs = 0.0;
         [[maybe_unused]] uint64_t bgGemmCalls = 0;
-#ifdef USE_CUDA
+        // Device-front state shared with the token loop; on a CPU-only build
+        // there is no device front and no device failure.
         bool gpuFailed = false;
+        bool tokenDevFront = false;
+#ifdef USE_CUDA
         // Token decode's N=1 device front: lets hcMix use the batch's device
         // hc_mix path (residual upload, device RMSNorm/down/up/gated mean,
         // host mix/inject download) instead of the two host GEMVs.
@@ -553,7 +558,6 @@ namespace tinycoder {
             const char *e = std::getenv("TINYCODER_QWEN4_TOKEN_FRONT_DEV");
             return !(e != nullptr && e[0] == '0');
         }();
-        bool tokenDevFront = false;
         // Token decode uses the same llama.cpp-style layer split as the batch
         // path: the default for any multi-card run, with the legacy two-card
         // expert split behind TINYCODER_QWEN4_EXPERT_SPLIT=1 (or
@@ -1271,10 +1275,12 @@ namespace tinycoder {
             }
         };
 
-        auto runFront = [&](uint32_t layer, TokenCtx &tc, bool graphMode) {
+        auto runFront = [&](uint32_t layer, TokenCtx &tc,
+                            [[maybe_unused]] bool graphMode) {
             const LayerWeights &w = layers_[layer];
             const auto fPleT = std::chrono::steady_clock::now();
             if (layer == c.pleLayer) {
+#ifdef USE_CUDA
                 if (tokenDevFront) {
                     std::string perr;
                     if (!qwen4GpuModel()->qwen4FrontResDownload(tc.res, perr)) {
@@ -1286,7 +1292,9 @@ namespace tinycoder {
                         return;
                     }
                 }
+#endif
                 pleBlock(w, tc);
+#ifdef USE_CUDA
                 if (tokenDevFront) {
                     std::string perr;
                     if (!qwen4GpuModel()->qwen4FrontResUpload(tc.res, perr)) {
@@ -1298,6 +1306,7 @@ namespace tinycoder {
                         return;
                     }
                 }
+#endif
             }
             if (gpuProf) {
                 fPleMs += std::chrono::duration<double, std::milli>(
@@ -1335,6 +1344,7 @@ namespace tinycoder {
                 // ---- gated delta net ----
                 auto &convState = kvCache_.q35ConvState[layer];
                 auto &gdnState = kvCache_.q35GdnState[layer];
+#ifdef USE_CUDA
                 if (tokenDevFront) {
                     std::string gerr;
                     const float *mixDev =
@@ -1443,7 +1453,9 @@ namespace tinycoder {
                         return;
                     }
                     blockOnDevice = true;
-                } else {
+                } else
+#endif
+                {
                     mmMulti(tc.mix,
                             {{&w.qwen4AttnQKVGate, qkvz.data()},
                              {&w.qwen4SsmBetaAlpha, betaAlpha.data()}});
@@ -1576,6 +1588,7 @@ namespace tinycoder {
                 }
             } else {
                 bool attnDone = false;
+#ifdef USE_CUDA
                 if (tokenDevFront && headDim == 256u && tokenAttnSlots > 0u) {
                     const uint32_t maxSeq = c.maxSeqLen;
                     const uint32_t slot = hostKvSlot(layer);
@@ -1624,6 +1637,7 @@ namespace tinycoder {
                     attnDone = true;
                     blockOnDevice = true;
                 }
+#endif
                 if (!attnDone) {
                     // ---- full attention with the Q+gated projection ----
                     mmMulti(tc.mix,
@@ -1686,6 +1700,7 @@ namespace tinycoder {
             if (qw4Trace && (layer < 3 || layer == nLayer - 2)) {
                 std::fprintf(stderr, "[qw4] L%u block rms=%.6f\n", layer, l2(tc.blockOut, blockOut.size()));
             }
+#ifdef USE_CUDA
             if (blockOnDevice) {
                 std::string cerr;
                 if (!qwen4GpuModel()->qwen4FrontCombine(
@@ -1709,7 +1724,9 @@ namespace tinycoder {
                     gpuFailed = true;
                     return;
                 }
-            } else {
+            } else
+#endif
+            {
                 hcCombineInto(tc.res, tc.blockOut, tc.inject);
             }
 
@@ -1813,7 +1830,9 @@ namespace tinycoder {
 
             // The token layer-split handoff is a section fragment so
             // ModelForwardQwen4.cpp stays within the 2,000-line rule.
+#ifdef USE_CUDA
 #include "ModelForwardQwen4TokenSplit.hpp"
+#endif
 
                 // Native MTP drafter: the nextn head consumes the flat hc-stream
                 // residual (before the head mixer).  Only this consumer still
@@ -1823,6 +1842,7 @@ namespace tinycoder {
                         mtpCaptureRequested_ && mtpHeadCandidate() &&
                         lastFwdHidden_.size() >=
                                 (ti + 1) * static_cast<size_t>(hcDim);
+#ifdef USE_CUDA
                 if (mtpWanted && !gpuFailed && tokenDevFront) {
                     std::string derr;
                     if (!qwen4GpuModel()->qwen4FrontResDownload(
@@ -1834,6 +1854,7 @@ namespace tinycoder {
                         gpuFailed = true;
                     }
                 }
+#endif
 #ifdef USE_CUDA
                 if (gpuFailed) break;
 #endif

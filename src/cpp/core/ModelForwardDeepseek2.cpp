@@ -209,15 +209,25 @@ namespace tinycoder {
             return {};
         }
 
-        // On a small hyperthreaded pool the decode thread count is capped to
-        // the physical-core count (see ThreadPool::decodeThreadCount); the
-        // 36-thread Xeon sweep that lost with a 28-of-36 cap left the full
-        // pool there, while this 8-thread SMT box measures 4 faster than 8.
+        // On a small hyperthreaded pool short-context decode is capped to the
+        // physical-core count (see ThreadPool::decodeThreadCount): on the
+        // 8-thread Haswell box tg1 (16-token context) measures 16.1 tok/s with
+        // 4 threads against 15.0 with 8.  At a 512-token context the same cap
+        // loses: tg128 is 11.5 (q6_K) and 13.7 (q4_K_M) with 4 threads against
+        // 12.0 and 14.1 with 8, because the attention and expert work has
+        // enough parallelism to use the extra threads.  The 36-thread Xeon
+        // sweep also lost on GigaChat with a 28-of-36 cap, so the cap is
+        // applied only to small SMT pools and short contexts; the env override
+        // still selects an explicit count everywhere.
+        const uint32_t poolThreads = ThreadPool::current().numThreads();
+        const bool smallSmtShortContext =
+                poolThreads <= 16 && kvCache_.pos < 128u;
+        const bool decodeThreadsOverride =
+                std::getenv("TINYCODER_DECODE_THREADS") != nullptr;
         std::optional<ThreadPool::ActiveThreadCap> decodeCap;
-        if (n == 1) {
+        if (n == 1 && (smallSmtShortContext || decodeThreadsOverride)) {
             decodeCap.emplace(ThreadPool::current(),
-                              ThreadPool::decodeThreadCount(
-                                      ThreadPool::current().numThreads()));
+                              ThreadPool::decodeThreadCount(poolThreads));
         }
 
         // Latent K/V cache: per layer per position (lora latent + rope key).

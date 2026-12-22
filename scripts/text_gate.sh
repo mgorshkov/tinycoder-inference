@@ -125,7 +125,7 @@ for entry in "${MODELS[@]}"; do
   ran=$((ran + 1))
   read -r -a extraEnvArr <<<"$extraEnv"
   out="$(env TINYCODER_MODEL_PATH="$model" "${extraEnvArr[@]}" timeout "$GATE_TIMEOUT" "$TEST_BIN" \
-      --gtest_filter='FullQuestions/SampleQuestionTest.AnswersQuestion/1' 2>&1 | tr -d '\000')"
+      --gtest_filter='FullQuestions/SampleQuestionTest.AnswersQuestion/1:LongPromptQuestionTest.AnswersLongPrompt' 2>&1 | tr -d '\000')"
   if grep -qa "Skipped" <<<"$out"; then
     printf '%-14s FAIL (no text gate: shape missing from the FullQuestions allow-list)\n' "$label"
     fail=1

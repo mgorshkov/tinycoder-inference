@@ -479,7 +479,9 @@ What moved the numbers, each measured on its own:
   re-allocated and zeroed ~2.5 MB of scratch per token and ran 12 separate
   expert GEMV launches per layer.
 - **Small-SMT decode cap** — `decodeThreadCount` now returns the physical core
-  count when the pool is a small SMT pool (4 on this i7, measured faster than 8).
+  count when the pool is a small SMT pool (4 on this i7, measured faster than 8
+  at tg1). Long-context decode is the exception: see the regression check below;
+  GigaChat now caps only `kvCache_.pos < 128`.
 
 Falsified and reverted:
 
@@ -496,3 +498,39 @@ Falsified and reverted:
   tok/s `q4_K_M` tg1), matching the existing cap result.
 - `attn_k_b` kept in Q5_0 with an expanded int8 cache would be 1.55x bytes; the
   Q8_0 transcode (same 544 B/row) has the same memory floor without a new format.
+
+## Long-prompt regression check (reporter report of 2026-12-21)
+
+The reporter measured GigaChat `q6_K` tg128 at 9.9 tok/s on ad4c727 against
+11.5 on 12-11 and asked for a look between `75e3363` and `ad4c727`. Bisect on
+this i7-4790K with the canonical protocol (`--n-prompts 512 --n-gen 128
+--threads 8`, `TINYCODER_GPU=0 TINYCODER_NUMA=off`, one run per build; the
+within-build spread is small next to the movement):
+
+| commit | date | pp512 | tg128 |
+|---|---|---|---|
+| 75e3363 | 12-11 | 24.0 | 10.22 |
+| d9a7608 (two commits before 7d25f6c) | 12-19 | 24.9 | 10.82 |
+| 7d25f6c | 12-21 | 34.4 | 11.64 |
+| ad4c727 | 12-21 | 34.9 | 11.54 |
+
+There is no regression on this box: ad4c727 is 13% faster at tg128 than
+75e3363 and 6% faster than d9a7608. The one change inside 7d25f6c that costs
+tg128 is the small-SMT decode cap. On ad4c727, forced
+`TINYCODER_DECODE_THREADS=8` measured 11.93 / 12.07 / 12.01 against 11.80 /
+11.49 / 11.59 default for q6_K, and 14.20 / 14.10 against 13.68 / 13.66 for
+q4_K_M. The same cap wins tg1 (q6_K 16.09 / 16.27 against 14.43 / 15.79 /
+14.69 at 8 threads; q4_K_M 20.53 against 20.00). So the cap now applies only
+to short-context decode (`kvCache_.pos < 128`) in `ModelForwardDeepseek2.cpp`;
+the 36-thread Xeon sweep and long-context decode both keep the full pool.
+After the change tg128 is 12.45 on q6_K while tg1 stays 16.25. The reporter's
+9.9 could not be reproduced here and may include the VM's thread topology or
+memory pressure; their script and log were requested.
+
+Long-prompt content is now gated too: `LongPromptQuestionTest.AnswersLongPrompt`
+asks the factual question at the end of a >=45-token chat prompt, and
+`scripts/text_gate.sh` runs it together with the short `FullQuestions` question.
+The i7 page gained the pp512 / tg128 rows measured with the same interleaved
+script; on this box llama.cpp is ahead on both GigaChat long-prompt rows, while
+Nemotron's default tg128 advantage is the speculative decoder (5.77 with
+`TINYCODER_SPEC=0` against llama.cpp's 6.18).

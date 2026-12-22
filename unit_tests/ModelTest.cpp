@@ -723,6 +723,99 @@ static constexpr const char *kFactualQuestion =
 static_assert(std::string_view(kFactualQuestion) ==
               "What is the capital of France?");
 
+namespace {
+    // Shape flags shared by the short question gate (AnswersQuestion) and the
+    // long-prompt gate (LongPromptQuestionTest.AnswersLongPrompt).  One
+    // classifier keeps the two allow-lists from drifting apart: a new shape
+    // added here gets both gates, and a skip from a missing shape still reads
+    // as a failure in scripts/text_gate.sh.
+    struct GateShape {
+        bool gptQwen025B = false;
+        bool qwen25Coder7B = false;
+        bool qwen25Coder15B = false;
+        bool qwen3527B = false;
+        bool qwen354B = false;
+        bool bonsai = false;
+        bool qwen35Moe = false;
+        bool ornith9B = false;
+        bool inkling = false;
+        bool gigaChat = false;
+        bool nemotronBolt = false;
+        bool glm5Next = false;
+        bool qwen4 = false;
+
+        bool any() const {
+            return gptQwen025B || qwen25Coder7B || qwen25Coder15B ||
+                   qwen3527B || qwen354B || bonsai || qwen35Moe ||
+                   ornith9B || inkling || gigaChat || nemotronBolt ||
+                   glm5Next || qwen4;
+        }
+    };
+
+    GateShape classifyGateShape(const tinycoder::ModelConfig &cfg) {
+        GateShape s;
+        // Qwen2-0.5B reference shape.
+        s.gptQwen025B = (cfg.architecture == "qwen2" &&
+                         cfg.hiddenSize == 1024 && cfg.numLayers == 24);
+        // Qwen2.5-Coder-7B reference shape.
+        s.qwen25Coder7B = (cfg.architecture == "qwen2" &&
+                           cfg.hiddenSize == 3584 && cfg.numLayers == 28);
+        // 1.5B IQ3_XXS-imat: same quant family the keyword assertions were
+        // originally validated against (IQ3_XXS).
+        s.qwen25Coder15B = (cfg.architecture == "qwen2" &&
+                            cfg.hiddenSize == 1536 && cfg.numLayers == 28);
+        // Qwen3.6-27B (qwen35 arch, dense gated-delta-net + full-attention
+        // hybrid, hidden 5120, 65 layers): content-based assertions carry over.
+        s.qwen3527B = (cfg.architecture == ARCH_QWEN35 &&
+                       cfg.hiddenSize == 5120 && cfg.numLayers == 65);
+        // Ternary-Bonsai-2-27B: qwen35 dense hybrid, 64-layer trunk.
+        s.bonsai = (cfg.architecture == ARCH_QWEN35 &&
+                    cfg.hiddenSize == 5120 && cfg.numLayers == 64);
+        // Qwen3.6-35B-A3B (qwen35moe): Ornith 35B-A3B Q8_0 (40 layers) and
+        // Q4_K_M (41 layers) are the same shape family.
+        s.qwen35Moe = (cfg.architecture == ARCH_QWEN35MOE &&
+                       cfg.hiddenSize == 2048 &&
+                       (cfg.numLayers == 40 || cfg.numLayers == 41));
+        // Ornith-1.5-9B (qwen35 dense hybrid, hidden 4096, 32 layers).
+        s.ornith9B = (cfg.architecture == ARCH_QWEN35 &&
+                      cfg.hiddenSize == 4096 && cfg.numLayers == 32);
+        // Qwen3.5-4B (qwen35 dense hybrid, hidden 2560, 32 layers).
+        s.qwen354B = (cfg.architecture == ARCH_QWEN35 &&
+                      cfg.hiddenSize == 2560 && cfg.numLayers == 32);
+        // Inkling-2-Mini (looped MoE, 24 physical blocks, hidden 2304).
+        s.inkling = ((cfg.architecture == ARCH_INKLING2 ||
+                      cfg.architecture == ARCH_INKLING2_LOOP) &&
+                     cfg.hiddenSize == 2304 && cfg.numLayers == 24);
+        // GigaChat3.1-10B-A1.8B: deepseek2 (MLA + MoE), hidden 1536, 26 blocks.
+        s.gigaChat = (cfg.architecture == ARCH_DEEPSEEK2 &&
+                      cfg.hiddenSize == 1536 && cfg.numLayers == 26);
+        // NVIDIA-Nemotron-3.5-Bolt-E4B (gemma4): hidden 2560, 42 blocks.
+        s.nemotronBolt = (cfg.architecture == ARCH_GEMMA4 &&
+                          cfg.hiddenSize == 2560 && cfg.numLayers == 42);
+        // GLM-5.3-Flash (glm5-next): 45 text blocks + MTP, hidden 4096.
+        s.glm5Next = (cfg.architecture == ARCH_GLM5_NEXT &&
+                      cfg.hiddenSize == 4096 && cfg.numLayers == 46);
+        // Qwen4-35B-A3B (qwen4exp): 41 blocks (40 trunk + the MTP head).
+        s.qwen4 = (cfg.architecture == ARCH_QWEN4EXP &&
+                   cfg.hiddenSize == 2048 && cfg.numLayers == 41);
+        return s;
+    }
+
+    uint32_t gateMaxGenTokens(const GateShape &s) {
+        // On the 7B model the sampled output is longer and may include a
+        // trailing code block; cap the token budget so the Paris keyword is
+        // not cut off.  The 27B model can emit a full snippet with a preamble.
+        // Reasoning checkpoints (Ornith-9B emits a <think> block) need room
+        // for the deliberation before the factual answer appears.
+        if (s.glm5Next) return 16u;
+        if (s.qwen25Coder7B) return 96u;
+        if (s.ornith9B) return 384u;
+        if (s.qwen3527B || s.qwen354B || s.bonsai || s.qwen35Moe || s.inkling)
+            return 160u;
+        return 64u;
+    }
+}// namespace
+
 class SampleQuestionTest
     : public ModelTest,
       public ::testing::WithParamInterface<QuestionAnswer> {
@@ -751,107 +844,15 @@ TEST_P(SampleQuestionTest, AnswersQuestion) {
     // assertions below are robust: they check the keyword is PRESENT anywhere
     // in the generated text (not position-locked).
     const auto &cfg = SharedTestEnv::config;
-    const bool isGptQwen025B = (cfg.architecture == "qwen2" &&
-                                cfg.hiddenSize == 1024 && cfg.numLayers == 24);
-    const bool isQwen25Coder7B = (cfg.architecture == "qwen2" &&
-                                  cfg.hiddenSize == 3584 &&
-                                  cfg.numLayers == 28);
-    // 1.5B IQ3_XXS-imat (qwen2.5-coder-1.5b-iq3_xxs-imat.gguf) is the same
-    // quant family the keyword assertions were originally validated against
-    // (IQ3_XXS); run them here too instead of skipping.
-    const bool isQwen25Coder15B = (cfg.architecture == "qwen2" &&
-                                   cfg.hiddenSize == 1536 &&
-                                   cfg.numLayers == 28);
-    // Qwen3.6-27B (qwen35 arch, dense gated-delta-net + full-attention hybrid,
-    // hidden 5120, 65 layers) is far more capable than the original 0.5B/1.5B
-    // reference models, so the same keyword assertions (which are content-based,
-    // not position-locked) carry over; the token floors are trivially met.
-    const bool isQwen3527B = (cfg.architecture == ARCH_QWEN35 &&
-                              cfg.hiddenSize == 5120 && cfg.numLayers == 65);
-    // Ternary-Bonsai-2-27B is a qwen35 (dense hybrid) Prism checkpoint with a
-    // 64-layer trunk (hidden 5120, 24 q-heads x 256) and a folded PQ2_0 export.
-    // It answers the same content-based keyword questions as the other >7B
-    // models, so accept it here (the token floor is trivially met and the
-    // C++/Python language guards still apply).
-    const bool isBonsai = (cfg.architecture == ARCH_QWEN35 &&
-                           cfg.hiddenSize == 5120 && cfg.numLayers == 64);
-    // Qwen3.6-35B-A3B (qwen35moe arch, MoE gated-delta-net hybrid, hidden 2048)
-    // is a sparse MoE of comparable intelligence; the same keyword assertions
-    // carry over (content-based, not position-locked).  Both the
-    // Ornith-1.5-35B-A3B-Q8_0 (40 layers) and the Ornith-1.5-35B-Q4_K_M
-    // (41-layer variant) checkpoints are qwen35moe, so accept either.
-    const bool isQwen35MoE = (cfg.architecture == ARCH_QWEN35MOE &&
-                              cfg.hiddenSize == 2048 &&
-                              (cfg.numLayers == 40 || cfg.numLayers == 41));
-    // Ornith-1.5-9B (qwen35 dense hybrid, hidden 4096, 32 layers) was missing
-    // from this list, so the only 9B checkpoint in the benchmark table never
-    // had a text gate at all: its rows were published from throughput numbers
-    // while the engine could not answer a factual question on it.  It is the
-    // same architecture family as the 27B above, so the same content-based
-    // assertions apply; the token floor is trivially met.  Any new GGUF shape
-    // that gets a benchmark row must be added here in the same change.
-    const bool isOrnith9B = (cfg.architecture == ARCH_QWEN35 &&
-                             cfg.hiddenSize == 4096 && cfg.numLayers == 32);
-    // Qwen3.5-4B (qwen35 dense hybrid, hidden 2560, 32 layers).  Same
-    // architecture family as the 27B above, so the same content-based
-    // assertions apply.
-    const bool isQwen354B = (cfg.architecture == ARCH_QWEN35 &&
-                             cfg.hiddenSize == 2560 && cfg.numLayers == 32);
-    // Inkling-2-Mini (looped MoE, 24 physical blocks, hidden 2304).  It answers
-    // the same content-based question ("What is the capital of France?" ->
-    // "The capital of France is Paris."), so it joins the gate instead of
-    // silently skipping the only checkpoint in its benchmark row.
-    const bool isInkling = ((cfg.architecture == ARCH_INKLING2 ||
-                             cfg.architecture == ARCH_INKLING2_LOOP) &&
-                            cfg.hiddenSize == 2304 && cfg.numLayers == 24);
-    // GigaChat3.1-10B-A1.8B: deepseek2 (MLA + MoE), hidden 1536, 26 blocks.
-    // Its question test must actually run rather than skip, or the row would
-    // have no gate at all.
-    const bool isGigaChat = (cfg.architecture == ARCH_DEEPSEEK2 &&
-                             cfg.hiddenSize == 1536 && cfg.numLayers == 26);
-    // NVIDIA-Nemotron-3.5-Bolt-E4B (gemma4 with per-layer input embeddings,
-    // per-block SWA/full head widths and shared-KV blocks): hidden 2560, 42
-    // blocks.  It answers "The capital of France is **Paris**." on the CPU path,
-    // so it joins the gate rather than skipping.
-    const bool isNemotronBolt = (cfg.architecture == ARCH_GEMMA4 &&
-                                 cfg.hiddenSize == 2560 && cfg.numLayers == 42);
-    // GLM-5.3-Flash (glm5-next): 45 text blocks + MTP, hidden 4096. It has a
-    // CPU benchmark diagnostic and will have a row once this gate runs on the
-    // 101.8 GB IQ2_XXS checkpoint.
-    const bool isGlm5Next = (cfg.architecture == ARCH_GLM5_NEXT &&
-                             cfg.hiddenSize == 4096 && cfg.numLayers == 46);
-    // Qwen4-35B-A3B (qwen4exp): 41 blocks (40 trunk + the MTP head), hidden
-    // 2048.  Its CPU forward answers "The capital of France is Paris ...", so
-    // it joins the gate instead of skipping the checkpoint its benchmark row
-    // is measured on.
-    const bool isQwen4 = (cfg.architecture == ARCH_QWEN4EXP &&
-                          cfg.hiddenSize == 2048 && cfg.numLayers == 41);
-    if (!isGptQwen025B && !isQwen25Coder7B && !isQwen25Coder15B &&
-        !isQwen3527B && !isQwen354B && !isBonsai && !isQwen35MoE &&
-        !isOrnith9B && !isInkling && !isGigaChat && !isNemotronBolt &&
-        !isGlm5Next && !isQwen4) {
+    const GateShape shape = classifyGateShape(cfg);
+    if (!shape.any()) {
         GTEST_SKIP() << "generation keyword assertions validated against the "
                         "IQ3_XXS Qwen2-0.5B and Qwen2.5-Coder-7B reference "
                         "models plus the Qwen3.6-27B (qwen35) model; loaded "
                      << cfg.modelName << " (" << cfg.architecture << ", hidden "
                      << cfg.hiddenSize << ", layers " << cfg.numLayers << ")";
     }
-    // On the 7B model the sampled output is longer and may include a trailing
-    // code block; cap the token budget so the Paris keyword is not cut off.
-    // On the 27B model answers can include a full C++ snippet with a preamble,
-    // which needs a larger budget than the 64-token cap used for the small
-    // reference models.
-    // Reasoning checkpoints (Ornith-9B emits a <think> block) need room for the
-    // deliberation before the factual answer appears; 160 tokens truncates
-    // mid-thought and looks like an incoherent model.
-    const uint32_t maxGenTokens =
-            isGlm5Next        ? 16u
-            : isQwen25Coder7B ? 96u
-                              : (isOrnith9B ? 384u
-                                            : ((isQwen3527B || isQwen354B || isBonsai ||
-                                                isQwen35MoE || isInkling)
-                                                       ? 160u
-                                                       : 64u));
+    const uint32_t maxGenTokens = gateMaxGenTokens(shape);
 
     // Use formatChat() to build the prompt in an architecture-aware way
     std::string prompt = SharedTestEnv::model->formatChat(
@@ -926,7 +927,7 @@ TEST_P(SampleQuestionTest, AnswersQuestion) {
     // concise behaviour as the two cases above.  The keyword assertion below
     // remains the substantive check on both Bonsai checkpoints.
     const int minTokensEffective =
-            (isQwen25Coder7B || conciseExl3 || isBonsai) ? 1 : qa.minTokens;
+            (shape.qwen25Coder7B || conciseExl3 || shape.bonsai) ? 1 : qa.minTokens;
     EXPECT_GE(tokenCount, minTokensEffective);
 
     // Check keyword presence (case-insensitive).
@@ -1013,6 +1014,73 @@ static const QuestionAnswer fullQuestions[] = {
 
 INSTANTIATE_TEST_SUITE_P(FullQuestions, SampleQuestionTest,
                          ::testing::ValuesIn(fullQuestions));
+
+// ---------------------------------------------------------------------------
+// Test: a long prompt still answers the factual question
+//
+// FullQuestions runs ~20-token chat prompts, and LongPromptLogitsFinite only
+// checks that a >=45-token prompt produces finite logits and does not loop.
+// The long-prompt regime (the canonical pp512/tg128 protocol, and the prompt
+// length the reporter cares about) therefore had no content gate: a model that
+// emits finite logits but stops reading the question past 40 tokens passed
+// both.  This test asks the same factual question at the end of a >=45-token
+// chat prompt and requires "Paris" in the output.
+// ---------------------------------------------------------------------------
+class LongPromptQuestionTest : public ModelTest {};
+
+TEST_F(LongPromptQuestionTest, AnswersLongPrompt) {
+    const auto &cfg = SharedTestEnv::config;
+    const GateShape shape = classifyGateShape(cfg);
+    if (!shape.any()) {
+        GTEST_SKIP() << "long-prompt keyword gate not enabled for "
+                     << cfg.modelName << " (" << cfg.architecture << ", hidden "
+                     << cfg.hiddenSize << ", layers " << cfg.numLayers << ")";
+    }
+    const std::string question =
+            "Context: France is a country in Western Europe. Its capital and "
+            "largest city lies on the Seine river. The city is known for its "
+            "museums, architecture and food, and it attracts many visitors "
+            "every year. Question: What is the capital of France? Answer in "
+            "one short sentence.";
+    std::string prompt = SharedTestEnv::model->formatChat(
+            {{"system", "You are TinyCoder, an AI coding assistant. Be concise."},
+             {"user", question}},
+            true);
+    const auto tokens = SharedTestEnv::model->tokenizer().encode(prompt);
+    ASSERT_GE(tokens.size(), 45u)
+            << "long prompt tokenized to only " << tokens.size()
+            << " tokens; this test exists to reach the long-prompt regime";
+
+    InferenceParams params;
+    params.maxTokens = gateMaxGenTokens(shape);
+    params.temperature = 0.7f;
+    params.topP = 0.9f;
+    params.topK = 40;
+    params.repeatPenalty = 1.1f;
+    params.seed = 42;
+
+    SharedTestEnv::model->clearKVCache();
+    std::string generatedText;
+    int tokenCount = 0;
+    SharedTestEnv::model->generate(
+            prompt, params,
+            [&](int32_t /*token*/, const std::string &text) -> bool {
+                generatedText += text;
+                tokenCount++;
+                return true;
+            });
+    std::cout << "  Long prompt: " << tokens.size() << " tokens" << std::endl;
+    std::cout << "  Output: \"" << generatedText << "\"" << std::endl;
+
+    std::string lowerOutput = generatedText;
+    std::transform(lowerOutput.begin(), lowerOutput.end(), lowerOutput.begin(),
+                   ::tolower);
+    EXPECT_TRUE(lowerOutput.find("paris") != std::string::npos)
+            << "long prompt did not answer the factual question; output was \""
+            << generatedText << "\"";
+    EXPECT_GT(tokenCount, 0);
+    SharedTestEnv::model->clearKVCache();
+}
 
 // ===========================================================================
 // Diagnostic test: Process Paris prompt tokens one by one and track how
