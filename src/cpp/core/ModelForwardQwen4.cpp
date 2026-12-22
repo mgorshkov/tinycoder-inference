@@ -714,20 +714,8 @@ namespace tinycoder {
                 std::fprintf(stderr,
                              "[qwen4] GPU path: device GEMV, host orchestration "
                              "(resident cache + streamed expert slices)\n");
-
-                // Log the cache budget for debugging
-                const char *cacheEnv = std::getenv("TINYCODER_QWEN4_GPU_CACHE_MB");
-                if (cacheEnv != nullptr) {
-                    std::fprintf(stderr,
-                                 "[qwen4] Cache budget: %s MB (from environment)\n",
-                                 cacheEnv);
-                } else {
-                    // Query the actual budget that was set
-                    // The budget is set in ensureStreamCacheBudget() which is called
-                    // on first use. We'll log a message about adaptive selection.
-                    std::fprintf(stderr,
-                                 "[qwen4] Cache budget: adaptive (set on first GPU use)\n");
-                }
+                // ensureStreamCacheBudget() logs the actual budget in MiB on
+                // first GPU use, once it has queried the device.
             }
         }
 #endif

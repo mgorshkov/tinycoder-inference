@@ -174,29 +174,43 @@ namespace tinycoder::gpu {
     }
 
     void GPUModel::ensureStreamCacheBudget() {
-        if (streamCacheBudget_ != 0) return;
+        if (streamCacheBudgetSet_) return;
+        streamCacheBudgetSet_ = true;
         const char *be = std::getenv("TINYCODER_QWEN4_GPU_CACHE_MB");
+        size_t freeB = 0, totalB = 0;
+        const bool memInfo =
+                cudaMemGetInfo(&freeB, &totalB) == cudaSuccess && totalB != 0;
         if (be != nullptr) {
-            streamCacheBudget_ = static_cast<uint64_t>(std::atoll(be)) *
-                                 1024ull * 1024ull;
+            const long long mb = std::atoll(be);
+            streamCacheBudget_ = static_cast<uint64_t>(mb > 0 ? mb : 0) << 20;
+            std::fprintf(stderr,
+                         "[qwen4] Cache budget: %llu MiB (env %s)\n",
+                         static_cast<unsigned long long>(streamCacheBudget_ >> 20),
+                         be);
+            if (memInfo && streamCacheBudget_ + (1ull << 30) > totalB) {
+                std::fprintf(stderr,
+                             "[qwen4] warning: leaves under 1 GiB for "
+                             "activations; expect OOM (default %llu MiB)\n",
+                             static_cast<unsigned long long>(
+                                     qwen4ResidentCacheBudget(totalB, freeB) >>
+                                     20));
+            }
             return;
         }
-
-        size_t freeBytes = 0, totalBytes = 0;
-        if (cudaMemGetInfo(&freeBytes, &totalBytes) != cudaSuccess ||
-            totalBytes == 0) {
-            // Fallback if CUDA query fails: use conservative 4 GiB
-            streamCacheBudget_ = 4096ull * 1024ull * 1024ull;
+        if (!memInfo) {
+            streamCacheBudget_ = 4096ull << 20;
+            std::fprintf(stderr,
+                         "[qwen4] Cache budget: %llu MiB (CUDA query failed)\n",
+                         static_cast<unsigned long long>(streamCacheBudget_ >> 20));
             return;
         }
-
-        // The bands live in one pure function so they can be unit-tested: the
-        // 20-22.5 GiB band exists because a 22 GB card (21999 MiB reported)
-        // used to cap at 7 GiB and leave half of itself idle, while the
-        // 10-20 GiB band must keep its 7 GiB or the 11 GB reference rows move.
-        streamCacheBudget_ = qwen4ResidentCacheBudget(
-                static_cast<uint64_t>(totalBytes),
-                static_cast<uint64_t>(freeBytes));
+        streamCacheBudget_ = qwen4ResidentCacheBudget(totalB, freeB);
+        std::fprintf(stderr,
+                     "[qwen4] Cache budget: %llu MiB (adaptive; total %llu "
+                     "MiB, free %llu MiB)\n",
+                     static_cast<unsigned long long>(streamCacheBudget_ >> 20),
+                     static_cast<unsigned long long>(totalB >> 20),
+                     static_cast<unsigned long long>(freeB >> 20));
     }
 
 

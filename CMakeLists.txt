@@ -42,18 +42,26 @@ include(CheckLanguage)
 # discovered only from "no GPU. RAM path" at run time.  Look where NVIDIA
 # installs it, and say clearly when CUDA is off for that reason.
 if(NOT CMAKE_CUDA_COMPILER)
-    foreach(_tc_nvcc IN ITEMS
-            "/usr/local/cuda/bin/nvcc"
-            "/usr/local/cuda-12.9/bin/nvcc"
-            "/usr/local/cuda-12.6/bin/nvcc"
-            "/opt/nvidia/cuda/bin/nvcc")
-        if(EXISTS "${_tc_nvcc}")
-            set(CMAKE_CUDA_COMPILER "${_tc_nvcc}" CACHE FILEPATH
-                "nvcc discovered outside PATH" FORCE)
-            message(STATUS "tinycoder: nvcc not on PATH; using ${_tc_nvcc}")
-            break()
-        endif()
-    endforeach()
+    # Prefer an nvcc that is actually on PATH: the distro wrapper at
+    # /usr/bin/nvcc and a newer /usr/local/cuda can coexist, and forcing the
+    # latter compiles against its headers while the linker can still pick the
+    # distro's older libcudart.  A mismatched cudaDeviceProp layout made
+    # tinycoder_bench print "1 SMs" for a 68-SM card.
+    find_program(TINYCODER_NVCC_ON_PATH nvcc)
+    if(NOT TINYCODER_NVCC_ON_PATH)
+        foreach(_tc_nvcc IN ITEMS
+                "/usr/local/cuda/bin/nvcc"
+                "/usr/local/cuda-12.9/bin/nvcc"
+                "/usr/local/cuda-12.6/bin/nvcc"
+                "/opt/nvidia/cuda/bin/nvcc")
+            if(EXISTS "${_tc_nvcc}")
+                set(CMAKE_CUDA_COMPILER "${_tc_nvcc}" CACHE FILEPATH
+                    "nvcc discovered outside PATH" FORCE)
+                message(STATUS "tinycoder: nvcc not on PATH; using ${_tc_nvcc}")
+                break()
+            endif()
+        endforeach()
+    endif()
 endif()
 check_language(CUDA)
 if(CMAKE_CUDA_COMPILER)

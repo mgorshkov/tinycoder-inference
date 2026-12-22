@@ -85,7 +85,8 @@ namespace {
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        std::fprintf(stderr, "usage: %s <part-1.gguf>\n", argv[0]);
+        std::fprintf(stderr,
+                     "usage: %s <part-1.gguf> [--gathered-only]\n", argv[0]);
         return 2;
     }
     GGUFLoader loader;
@@ -98,8 +99,11 @@ int main(int argc, char **argv) {
     int verified = 0;
     int failed = 0;
     int gaps = 0;
+    const bool gatheredOnly =
+            argc > 2 && std::strcmp(argv[2], "--gathered-only") == 0;
 
     for (const Case &c: kCases) {
+        if (gatheredOnly) break;
         const TensorInfo *info = loader.getTensorInfo(c.name);
         if (info == nullptr) {
             std::printf("[qwen4-gpu] SKIP  %-38s (tensor absent)\n", c.name);
@@ -202,6 +206,122 @@ int main(int argc, char **argv) {
             ++failed;
         }
     }
+
+    // The gathered IQ4_XS expert path has several layouts: resident fast path
+    // (whole matrix cached), per-slice cache, mixed cache/scratch, and the
+    // 4-rows-per-warp all-scratch path.  The per-matrix loop above only reaches
+    // the resident path.  The cache budget selected by the caller picks one
+    // per-slice layout; compare every row against the fp64 reference and the
+    // per-slice generic kernel, so a wrong slice/row mapping cannot pass.
+    auto checkGathered = [&](const char *name) -> bool {
+        const TensorInfo *info = loader.getTensorInfo(name);
+        if (info == nullptr || info->type != GGML_TYPE_IQ4_XS ||
+            info->shape.size() < 3) {
+            return true;
+        }
+        const uint32_t cols = info->shape[0];
+        const uint32_t sliceRows = info->shape[1];
+        const uint32_t totalSlices = info->shape[2];
+        const uint32_t rows = sliceRows * totalSlices;
+        const uint32_t blockSize = ggmlBlockSize(info->type);
+        const uint32_t typeSize = ggmlTypeSize(info->type);
+        if (blockSize == 0 || typeSize == 0 || sliceRows == 0 ||
+            (sliceRows % 4u) != 0u) {
+            return true;
+        }
+        const uint64_t blocksPerRow =
+                (static_cast<uint64_t>(cols) + blockSize - 1) / blockSize;
+        const uint64_t rowBytes = blocksPerRow * typeSize;
+        const uint64_t sliceBytes = rowBytes * sliceRows;
+
+        constexpr uint32_t kN = 8;
+        const uint32_t experts[kN] = {0u, 1u, 2u, 3u, 17u, 63u, 128u,
+                                      totalSlices > 255u ? 255u : totalSlices - 1u};
+        const uint8_t *w = loader.getTensor(name);
+        const uint8_t *slices[kN] = {};
+        for (uint32_t s = 0; s < kN; ++s) {
+            if (experts[s] >= totalSlices) return true;
+            slices[s] = w + static_cast<uint64_t>(experts[s]) * sliceBytes;
+        }
+
+        std::vector<float> x(cols);
+        for (uint32_t i = 0; i < cols; ++i) {
+            x[i] = std::sin(0.01f * static_cast<float>(i)) +
+                   0.5f * std::cos(0.003f * static_cast<float>(i));
+        }
+        std::vector<float> got(static_cast<size_t>(sliceRows) * kN, 0.0f);
+        std::string err;
+        if (!gpu.gemvGathered(info->type, slices, sliceRows, kN,
+                              static_cast<uint32_t>(rowBytes), cols, x.data(),
+                              got.data(), err, 0, w, rows)) {
+            std::printf("[qwen4-gpu] FAIL  gathered %-31s %s\n", name,
+                        err.c_str());
+            return false;
+        }
+
+        std::vector<double> ref(got.size(), 0.0);
+        std::vector<float> row(cols);
+        for (uint32_t s = 0; s < kN; ++s) {
+            for (uint32_t r = 0; r < sliceRows; ++r) {
+                const uint8_t *rowPtr = slices[s] +
+                                        static_cast<uint64_t>(r) * rowBytes;
+                for (uint64_t b = 0; b < blocksPerRow; ++b) {
+                    GGMLDequantize::dequantizeBlock(
+                            info->type, rowPtr + b * typeSize,
+                            row.data() + b * blockSize, blockSize);
+                }
+                double acc = 0.0;
+                for (uint32_t i = 0; i < cols; ++i) {
+                    acc += static_cast<double>(row[i]) * x[i];
+                }
+                ref[static_cast<size_t>(s) * sliceRows + r] = acc;
+            }
+        }
+        double num = 0.0, den = 0.0;
+        float maxAbs = 0.0f;
+        for (size_t i = 0; i < got.size(); ++i) {
+            const double d = static_cast<double>(got[i]) - ref[i];
+            num += d * d;
+            den += ref[i] * ref[i];
+            maxAbs = std::max(maxAbs, static_cast<float>(std::fabs(d)));
+        }
+        const double relRms = std::sqrt(num / std::max(den, 1e-30));
+
+        // Per-slice generic kernel: the old fallback.  With the 4-warp path
+        // enabled both must match bit-for-bit (same Q8_K quantisation and
+        // dot/reduction order); with TINYCODER_QWEN4_IQ4XS_4W=0 this compares
+        // the old path with itself.
+        std::vector<float> host(static_cast<size_t>(sliceRows) * kN, 0.0f);
+        bool hostOk = true;
+        for (uint32_t s = 0; s < kN && hostOk; ++s) {
+            std::string herr;
+            hostOk = gpu.gemvHostParity(info->type, slices[s], sliceRows, cols,
+                                        x.data(),
+                                        host.data() +
+                                                static_cast<size_t>(s) * sliceRows,
+                                        herr);
+            if (!hostOk) err = herr;
+        }
+        float hostDiff = 0.0f;
+        if (hostOk) {
+            for (size_t i = 0; i < got.size(); ++i) {
+                hostDiff = std::max(hostDiff, std::fabs(got[i] - host[i]));
+            }
+        }
+        const bool ok = relRms <= 6e-3 && hostOk && hostDiff <= 1e-5f;
+        std::printf("[qwen4-gpu] %-5s gathered %-31s %6ux%-6u relRMS=%.3e "
+                    "maxAbs=%.3e hostDiff=%.3e%s\n",
+                    ok ? "PASS" : "FAIL", name, sliceRows * kN, cols, relRms,
+                    maxAbs, hostDiff, hostOk ? "" : " (host parity failed)");
+        if (ok) {
+            ++verified;
+        } else {
+            ++failed;
+        }
+        return ok;
+    };
+    checkGathered("blk.0.ffn_gate_exps.weight");
+    checkGathered("blk.0.ffn_up_exps.weight");
 
     std::printf("[qwen4-gpu] %d verified, %d failed, %d gaps\n", verified, failed,
                 gaps);

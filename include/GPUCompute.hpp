@@ -1199,6 +1199,10 @@ namespace tinycoder::gpu {
         std::unordered_map<uint64_t, StreamCacheEntry> streamCache_;
         uint64_t streamCacheBytes_ = 0;
         uint64_t streamCacheBudget_ = 0;
+        // A zero budget (TINYCODER_QWEN4_GPU_CACHE_MB=0) is a valid setting,
+        // so "not initialised yet" needs its own flag or ensureStreamCacheBudget
+        // logs and re-reads the environment on every call.
+        bool streamCacheBudgetSet_ = false;
         uint64_t streamClock_ = 0;
         // Resident-weight cache helpers: one key scheme for whole matrices and
         // their row slices (so the decode path can cache MoE expert slices in

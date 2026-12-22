@@ -435,6 +435,26 @@ auto runCardRange = [&](uint32_t begin, uint32_t end,
         gQ4TokenGraph.warm = true;
         return runTokenLayers(graphBegin, end, false);
     }
+    // Capture assumes the warm token made every graph-range weight and scratch
+    // buffer resident.  When the resident-cache budget cannot hold all of a
+    // layer's expert slices (the 8 GB and 11 GB cards), the graph-mode run
+    // refuses on that layer and the old path printed a generic "capture
+    // failed" every run.  Check first and say what actually happened.
+    for (uint32_t l = graphBegin; l < end; ++l) {
+        if (!canUseDeviceFfn(l, layers_[l])) {
+            gQ4TokenGraph.failed = true;
+            static std::atomic<bool> reportedGraphNotReady{false};
+            if (!reportedGraphNotReady.exchange(true)) {
+                std::fprintf(
+                        stderr,
+                        "[qwen4] token CUDA graph disabled: layer %u expert "
+                        "slices are not all resident under the cache budget; "
+                        "using eager layers\n",
+                        l);
+            }
+            return runTokenLayers(graphBegin, end, false);
+        }
+    }
     if (qwen4GpuHeadRequested() && !gpu::qwen4GpuHeadPrepared()) {
         // The head is enabled but has not completed a read on this model yet;
         // keep warming eagerly instead of capturing over a head that may still

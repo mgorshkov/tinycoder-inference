@@ -337,6 +337,17 @@ namespace {
             if (draft.empty()) {
                 const double tTok0 = tokenTimes ? nowMs() : 0.0;
                 logits = model.forward({tok}, false);
+                // A decode forward can be refused too (GPU OOM / poisoned
+                // runtime after a CUDA fault).  Reading argmaxTop on its empty
+                // array dereferences null; report the refusal instead of a
+                // SIGSEGV after "forward refused".
+                if (logits.size() < static_cast<size_t>(vocabSize)) {
+                    std::fprintf(stderr,
+                                 "\n[bench] forward refused during decode step "
+                                 "%d: empty logits\n",
+                                 gen + 1);
+                    return RepResult{0.0, gen, false};
+                }
                 if (specOn && useMtp) {
                     (void) model.mtpSyncCommitted(1);
                 }

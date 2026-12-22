@@ -172,7 +172,9 @@ namespace tinycoder::gpu {
         // 8-15, 16-23 and 24-31 each own one row (GROUPED kxQ8KBlockDot), so
         // all 32 lanes work instead of the 8 active lanes of the 1-row kernel.
         // Per-row integer/float arithmetic and reduction order are identical.
-        template<int TYPE>
+        // IDENTITY=true reads rows sequentially from `w` (a staged compact
+        // slice buffer, no rowIdx indirection).
+        template<int TYPE, bool IDENTITY = false>
         __global__ void kQwen4ExpertRowsQ8K4W(const uint8_t *__restrict__ w,
                                               const uint8_t *__restrict__ xq,
                                               const int *__restrict__ rowIdx,
@@ -194,7 +196,8 @@ namespace tinycoder::gpu {
             const uint32_t u = rowSafe / rowsPer;
             const uint32_t rr = rowSafe - u * rowsPer;
             const uint32_t wrow =
-                    static_cast<uint32_t>(rowIdx[u]) * rowsPer + rr;
+                    IDENTITY ? rowSafe
+                             : static_cast<uint32_t>(rowIdx[u]) * rowsPer + rr;
             const uint8_t *rp =
                     w + static_cast<uint64_t>(wrow) * rowBytes;
             const uint8_t *xp =
@@ -705,17 +708,104 @@ namespace tinycoder::gpu {
                 }
             }
         }
-        for (uint32_t s = 0; s < nSlices; ++s) {
-            const uint64_t xOff =
-                    xSliceStrideFloats == 0
-                            ? 0
-                            : static_cast<uint64_t>(s) * xSliceStrideFloats;
-            launchQGemv(static_cast<int>(ggmlType), wPtrs[s],
-                        static_cast<const float *>(streamX_) + xOff,
-                        static_cast<float *>(streamO_) +
-                                static_cast<uint64_t>(s) * sliceRows,
-                        sliceRows, cols, rowBytes,
-                        static_cast<uint32_t>(blocksPerRow), q8k_, q8kBytes_);
+        // IQ4_XS fallback: launchQGemv runs the 8-active-lane
+        // kQGemvKxQ8K per slice.  The 4-rows-per-warp kernel uses all 32
+        // lanes and one Q8_K quantisation across the selected slices; its
+        // per-row arithmetic and reduction order are identical to the
+        // resident fast path above.  This covers every per-slice layout:
+        // all slices in the scratch buffer (one launch), all slices in the
+        // per-slice cache (one launch per slice), and the mixed cache/scratch
+        // case.  TINYCODER_QWEN4_IQ4XS_4W=0 restores the generic kernel.
+        static const bool iq4xs4wOn = [] {
+            const char *e = std::getenv("TINYCODER_QWEN4_IQ4XS_4W");
+            return e == nullptr || e[0] != '0';
+        }();
+        const bool iq4xsSameShape =
+                ggmlType == kTypeIQ4XS && (sliceRows % 4u) == 0u &&
+                (xSliceStrideFloats == 0u || xSliceStrideFloats == cols);
+        bool allScratch = iq4xsSameShape && streamW_ != nullptr;
+        for (uint32_t s = 0; s < nSlices && allScratch; ++s) {
+            const uint8_t *want = static_cast<uint8_t *>(streamW_) +
+                                  static_cast<uint64_t>(s) * sliceBytes;
+            if (wPtrs[s] != want) allScratch = false;
+        }
+        if (iq4xs4wOn && iq4xsSameShape) {
+            const uint32_t qRanks = xSliceStrideFloats == 0u ? 1u : nSlices;
+            const uint32_t qStride =
+                    static_cast<uint32_t>(blocksPerRow * kQ8K_STRIDE);
+            const uint64_t qNeed = static_cast<uint64_t>(qRanks) * qStride;
+            if (q8k_ == nullptr || q8kBytes_ < qNeed) {
+                if (q8k_) cudaFree(q8k_);
+                q8k_ = nullptr;
+                q8kBytes_ = 0;
+                cudaError_t ce = cudaMalloc(&q8k_, qNeed);
+                if (ce != cudaSuccess) {
+                    errMsg = std::string("gemvGathered: cudaMalloc(q8k): ") +
+                             cudaGetErrorString(ce);
+                    return false;
+                }
+                q8kBytes_ = qNeed;
+            }
+            dim3 qgrid(static_cast<uint32_t>(blocksPerRow), qRanks);
+            kQuantizeQ8K_Batch<<<qgrid, 256, 0, g_stream>>>(
+                    static_cast<const float *>(streamX_),
+                    static_cast<uint8_t *>(q8k_),
+                    static_cast<uint32_t>(cols), qRanks, qStride);
+            const dim3 rowBlock(32, 8);
+            if (allScratch) {
+                const uint32_t total = sliceRows * nSlices;
+                const dim3 rowGrid(
+                        static_cast<uint32_t>((total + 31ull) / 32ull));
+                kQwen4ExpertRowsQ8K4W<kTypeIQ4XS, true>
+                        <<<rowGrid, rowBlock, 0, g_stream>>>(
+                                static_cast<const uint8_t *>(streamW_),
+                                static_cast<const uint8_t *>(q8k_), nullptr,
+                                static_cast<float *>(streamO_), total, sliceRows,
+                                static_cast<uint32_t>(blocksPerRow), rowBytes,
+                                xSliceStrideFloats == 0u ? 0u : qStride);
+            } else {
+                const dim3 rowGrid(
+                        static_cast<uint32_t>((sliceRows + 31ull) / 32ull));
+                for (uint32_t s = 0; s < nSlices; ++s) {
+                    if (wPtrs[s] == nullptr) {
+                        errMsg = "gemvGathered: IQ4_XS null slice";
+                        return false;
+                    }
+                    const uint8_t *xq =
+                            xSliceStrideFloats == 0u
+                                    ? static_cast<const uint8_t *>(q8k_)
+                                    : static_cast<const uint8_t *>(q8k_) +
+                                              static_cast<uint64_t>(s) * qStride;
+                    kQwen4ExpertRowsQ8K4W<kTypeIQ4XS, true>
+                            <<<rowGrid, rowBlock, 0, g_stream>>>(
+                                    static_cast<const uint8_t *>(wPtrs[s]), xq,
+                                    nullptr,
+                                    static_cast<float *>(streamO_) +
+                                            static_cast<uint64_t>(s) * sliceRows,
+                                    sliceRows, sliceRows,
+                                    static_cast<uint32_t>(blocksPerRow),
+                                    rowBytes, 0u);
+                }
+            }
+            const cudaError_t le = cudaGetLastError();
+            if (le != cudaSuccess) {
+                errMsg = std::string("gemvGathered: IQ4_XS launch: ") +
+                         cudaGetErrorString(le);
+                return false;
+            }
+        } else {
+            for (uint32_t s = 0; s < nSlices; ++s) {
+                const uint64_t xOff =
+                        xSliceStrideFloats == 0
+                                ? 0
+                                : static_cast<uint64_t>(s) * xSliceStrideFloats;
+                launchQGemv(static_cast<int>(ggmlType), wPtrs[s],
+                            static_cast<const float *>(streamX_) + xOff,
+                            static_cast<float *>(streamO_) +
+                                    static_cast<uint64_t>(s) * sliceRows,
+                            sliceRows, cols, rowBytes,
+                            static_cast<uint32_t>(blocksPerRow), q8k_, q8kBytes_);
+            }
         }
         e = cudaMemcpyAsync(streamPinO_, streamO_, oBytes, cudaMemcpyDeviceToHost,
                             g_stream);

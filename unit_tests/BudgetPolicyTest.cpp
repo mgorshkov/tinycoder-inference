@@ -53,9 +53,30 @@ TEST(Qwen4BudgetPolicy, ElevenGigCardKeepsSevenGiB) {
     EXPECT_EQ(tinycoder::gpu::qwen4ResidentCacheBudget(11 * kGiB, 9 * kGiB), 7 * kGiB);
 }
 
-TEST(Qwen4BudgetPolicy, SmallCardsUnchanged) {
-    EXPECT_EQ(tinycoder::gpu::qwen4ResidentCacheBudget(9 * kGiB, 8 * kGiB), 4 * kGiB);
-    EXPECT_EQ(tinycoder::gpu::qwen4ResidentCacheBudget(6 * kGiB, 5 * kGiB), 3 * kGiB);
+TEST(Qwen4BudgetPolicy, EightGigCardsThatReportUnderEightGiB) {
+    // cudaMemGetInfo total on real 8 GB cards (reporter values): an RTX 3070
+    // reports 7858 MiB (7.675 GiB) and an RTX 5060 reports 8151 MiB (7.96 GiB).
+    // Both must land in the 8 GB band and get the measured 3 GiB budget.
+    constexpr uint64_t mib = 1024ull * 1024ull;
+    EXPECT_EQ(tinycoder::gpu::qwen4ResidentCacheBudget(7858 * mib, 7 * kGiB),
+              3 * kGiB);
+    EXPECT_EQ(tinycoder::gpu::qwen4ResidentCacheBudget(8151 * mib, 7 * kGiB),
+              3 * kGiB);
+}
+
+TEST(Qwen4BudgetPolicy, EightGigBandStartsAtSevenPointFiveGiB) {
+    constexpr uint64_t mib = 1024ull * 1024ull;
+    EXPECT_EQ(tinycoder::gpu::qwen4ResidentCacheBudget(7680 * mib, 7 * kGiB),
+              3 * kGiB);
+    EXPECT_EQ(tinycoder::gpu::qwen4ResidentCacheBudget(7679 * mib, 6 * kGiB),
+              2 * kGiB);
+}
+
+TEST(Qwen4BudgetPolicy, SmallCardsUseTheConstrictedBands) {
+    EXPECT_EQ(tinycoder::gpu::qwen4ResidentCacheBudget(9 * kGiB, 8 * kGiB),
+              3 * kGiB);
+    EXPECT_EQ(tinycoder::gpu::qwen4ResidentCacheBudget(6 * kGiB, 5 * kGiB),
+              2 * kGiB);
 }
 
 TEST(Qwen4BudgetPolicy, TwentyOnePointFiveGiBIsInTheNewBand) {

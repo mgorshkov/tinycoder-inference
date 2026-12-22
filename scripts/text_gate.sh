@@ -14,6 +14,10 @@
 #   ./scripts/text_gate.sh              # every checkpoint
 #   ./scripts/text_gate.sh qwen2.5      # only models whose path matches
 #   ./scripts/text_gate.sh bonsai       # only models whose label matches
+#   ./scripts/text_gate.sh /path/to.gguf # one local checkpoint, expected to
+#                                       # answer "Paris" (or $TEXT_GATE_EXPECT)
+#   TINYCODER_MODEL_PATH=/path/to.gguf ./scripts/text_gate.sh
+#                                       # same, without the positional argument
 #   ./scripts/text_gate.sh --list [f]   # print what a filter would run, run
 #                                       # nothing (verify a filter before the
 #                                       # hour-long gate starts)
@@ -100,7 +104,20 @@ if [ "$FILTER" = "--list" ]; then
   FILTER="${2:-}"
 fi
 
+# A local checkpoint can be gated without editing the hardcoded /data/models
+# table: pass its path as the filter (or set TINYCODER_MODEL_PATH when no
+# filter is given).  The expected answer defaults to "Paris"; override with
+# TEXT_GATE_EXPECT for another question.
+if [ "$LIST_ONLY" = "0" ] && [ -n "$FILTER" ] && [ -e "$FILTER" ]; then
+  MODELS=("$FILTER|${TEXT_GATE_EXPECT:-Paris}|local|")
+  FILTER=""
+elif [ "$LIST_ONLY" = "0" ] && [ -z "$FILTER" ] &&
+     [ -n "${TINYCODER_MODEL_PATH:-}" ] && [ -e "${TINYCODER_MODEL_PATH}" ]; then
+  MODELS=("${TINYCODER_MODEL_PATH}|${TEXT_GATE_EXPECT:-Paris}|local|")
+fi
+
 fail=0
+matched=0
 ran=0
 for entry in "${MODELS[@]}"; do
   IFS='|' read -r model want label extraEnv <<<"$entry"
@@ -112,6 +129,7 @@ for entry in "${MODELS[@]}"; do
   if [ -n "$FILTER" ] && [[ "$model" != *"$FILTER"* && "$label" != *"$FILTER"* ]]; then
     continue
   fi
+  matched=$((matched + 1))
   if [ "$LIST_ONLY" = "1" ]; then
     printf '%-14s %s\n' "$label" "$model"
     ran=$((ran + 1))
@@ -142,12 +160,15 @@ for entry in "${MODELS[@]}"; do
   fi
 done
 
-if [ "$ran" -eq 0 ]; then
+if [ "$matched" -eq 0 ]; then
   echo "no checkpoint matched filter '$FILTER'" >&2
   exit 2
 fi
 if [ "$LIST_ONLY" = "1" ]; then
-  echo "# $ran row(s) selected; rerun without --list to execute"
+  echo "# $matched row(s) selected; rerun without --list to execute"
   exit 0
 fi
+# A selected row whose file is missing is a failure (exit 1), not "no
+# checkpoint matched" (exit 2): the reporter's box has no /data/models and used
+# to see the confusing exit 2 with every row SKIPped.
 exit "$fail"

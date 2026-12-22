@@ -109,6 +109,13 @@ namespace tinycoder {
             name == "Qwen3.8-27B-UD" ||
             name == "Ornith 1.5 9B")
             return true;
+        // Qwen4-35B-A3B (qwen4exp, Unsloth UD-IQ4_XS).  The name is only a
+        // load-time warning: listing it removes the misleading "not in known
+        // list" line from every reporter run.
+        if (name == "Qwen4-35B-A3B" ||
+            name == "Qwen4-35B-A3B-UD" ||
+            name.find("Qwen4-35B-A3B") != std::string::npos)
+            return true;
         // Inkling-2-Mini (looped MoE)
         if (name == "Inkling-2-Mini" ||
             name == "Inkling 2 Mini" ||
