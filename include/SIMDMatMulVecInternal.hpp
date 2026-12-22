@@ -202,8 +202,18 @@ namespace tinycoder::simd {
                                     float *out);
     void roundToF16_AVX2(float *x, uint32_t n);
     void roundToF16Trunc_AVX2(float *x, uint32_t n);
-    void mlaScores_AVX2(const float *q, const float *cache, uint32_t kRow,
+    void roundToF16Store_AVX2(uint16_t *dst, const float *src, uint32_t n);
+    void mlaScores_AVX2(const float *q, const uint16_t *cache, uint32_t kRow,
                         uint32_t nPos, float scale, float *out);
+    void mlaSoftmaxWeights_AVX2(float *scores, uint32_t nPos, bool roundF16);
+    void mlaScores4_AVX2(const float *const q[4], const uint16_t *cache,
+                         uint32_t kRow, uint32_t nPos, float scale,
+                         float *const out[4]);
+    void mlaWeightedSum_AVX2(const float *w, const uint16_t *cache, uint32_t lora,
+                             uint32_t kRow, uint32_t nPos, float *v);
+    void mlaWeightedSum4_AVX2(const float *const w[4], const uint16_t *cache,
+                              uint32_t lora, uint32_t kRow, uint32_t nPos,
+                              float *const v[4]);
     void matMulVecBatchQ4K_X8i_AVX2(const uint8_t *vx, const uint8_t *vy,
                                     uint32_t seqLen, uint32_t rows, uint32_t cols,
                                     float *out);

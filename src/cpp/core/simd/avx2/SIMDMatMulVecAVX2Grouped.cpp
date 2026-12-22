@@ -229,65 +229,21 @@ namespace tinycoder::simd {
                 _mm256_set1_ps(dmin));
     }
 
-    // AVX2 dot for ONE Q4_K row against one Q8_K activation array.  Same block
-    // math as q4kBatchImpl (SIMDMatMulVecAVX2BatchK.cpp): sub-block products in
-    // _mm256_maddubs_epi16 / madd_epi16, the min term folded through bsums.
+    static inline void q4kRowDotMulti_AVX2(
+            const uint8_t *row, const tinycoder::Q8KBlock *q8Base,
+            size_t q8TokenStrideBlocks, uint32_t nTokens, uint32_t blocks,
+            float *out, size_t outStride);
+
+    // AVX2 dot for ONE Q4_K row against one Q8_K activation array.  Uses the
+    // integer-domain multi-token kernel with one token: its int16 sub-block
+    // scales replace eight float conversions per block, measured faster on the
+    // decode expert rows than the former per-sub-block float path.
     static inline float q4kRowDot_AVX2(const uint8_t *row,
                                        const tinycoder::Q8KBlock *q8,
                                        uint32_t blocks) {
-        static constexpr uint32_t Q4K_BLOCK_BYTES = 144;
-        const __m256i one16 = _mm256_set1_epi16(1);
-        const __m256i lowmask = _mm256_set1_epi8(0x0F);
-        __m256 acc = _mm256_setzero_ps();
-        for (uint32_t b = 0; b < blocks; ++b) {
-            const uint8_t *block = row + static_cast<uint64_t>(b) * Q4K_BLOCK_BYTES;
-            if (b + 2 < blocks) {
-                _mm_prefetch(
-                        reinterpret_cast<const char *>(block + 2 * Q4K_BLOCK_BYTES),
-                        _MM_HINT_T0);
-            }
-            const float d = tinycoder::GGMLDequantize::halfToFloatBranchFree(
-                    *reinterpret_cast<const uint16_t *>(block));
-            const float dmin = tinycoder::GGMLDequantize::halfToFloatBranchFree(
-                    *reinterpret_cast<const uint16_t *>(block + 2));
-            const uint8_t *qs = block + 16;
-            const tinycoder::Q8KBlock &q = q8[b];
-            __m256 ds, mn;
-            q4kScaleMin_AVX2(block + 4, d, dmin, ds, mn);
-            alignas(32) float dsv[8];
-            _mm256_store_ps(dsv, ds);
-            __m256 acc0 = _mm256_setzero_ps();
-            __m256 acc1 = _mm256_setzero_ps();
-            for (int h = 0; h < 4; ++h) {
-                const __m256i bv = loadu256(qs + 32 * h);
-                const __m256i nv0 = _mm256_and_si256(bv, lowmask);
-                const __m256i nv1 =
-                        _mm256_and_si256(_mm256_srli_epi16(bv, 4), lowmask);
-                __m256i p0 = _mm256_maddubs_epi16(
-                        nv0, loadu256(q.qs + (2 * h) * 32));
-                __m256i p1 = _mm256_maddubs_epi16(
-                        nv1, loadu256(q.qs + (2 * h + 1) * 32));
-                __m256 sv0 = _mm256_mul_ps(
-                        _mm256_set1_ps(dsv[2 * h]),
-                        _mm256_cvtepi32_ps(_mm256_madd_epi16(p0, one16)));
-                __m256 sv1 = _mm256_mul_ps(
-                        _mm256_set1_ps(dsv[2 * h + 1]),
-                        _mm256_cvtepi32_ps(_mm256_madd_epi16(p1, one16)));
-                acc0 = _mm256_add_ps(acc0, sv0);
-                acc1 = _mm256_add_ps(acc1, sv1);
-            }
-            __m256 accM = _mm256_add_ps(acc0, acc1);
-            const __m256i bpair = _mm256_madd_epi16(
-                    loadu256(q.bsums), one16);
-            accM = _mm256_sub_ps(
-                    accM, _mm256_mul_ps(mn, _mm256_cvtepi32_ps(bpair)));
-            acc = _mm256_fmadd_ps(_mm256_set1_ps(q.d), accM, acc);
-        }
-        __m128 lo = _mm256_castps256_ps128(acc);
-        __m128 hi = _mm256_extractf128_ps(acc, 1);
-        __m128 ss = _mm_hadd_ps(_mm_add_ps(lo, hi), _mm_add_ps(lo, hi));
-        ss = _mm_hadd_ps(ss, ss);
-        return _mm_cvtss_f32(ss);
+        float r = 0.0f;
+        q4kRowDotMulti_AVX2(row, q8, 1, 1, blocks, &r, 1);
+        return r;
     }
 
     // Multi-token Q4_K row: decode each weight block's scales, mins and nibble
@@ -589,6 +545,265 @@ namespace tinycoder::simd {
         }
     }
 
+    // Four-row variants of the multi-token K-quant row dots.  The single-row
+    // kernels above read the whole Q8_K activation row once per matrix row
+    // (292 B per block against 144-210 B of weights), which made the grouped
+    // batch GEMMs activation-bandwidth bound: one 6156x6144 v_b prefill read
+    // ~48 GB of Q8_K blocks per forward on GigaChat q6_K.  Processing four
+    // rows of the same group against one activation load cuts that traffic
+    // four-fold without changing any row's block order (the result stays
+    // bit-identical).
+    static inline void q4kRowDotMulti4_AVX2(
+            const uint8_t *const rows[4], const tinycoder::Q8KBlock *q8Base,
+            size_t q8TokenStrideBlocks, uint32_t nTokens, uint32_t blocks,
+            float *out, size_t outStride) {
+        constexpr uint32_t R = 4;
+        const __m256i lowmask = _mm256_set1_epi8(0x0F);
+        struct Q4KSetup {
+            float d;
+            float dmin;
+            alignas(16) int16_t sc16[8];
+            __m256i mvDup;
+            __m256i nv[8];
+        };
+        alignas(32) __m256 accStack[64];
+        Vector256 accHeap;
+        __m256 *acc;
+        if (R * nTokens <= 64) {
+            acc = accStack;
+            for (uint32_t i = 0; i < R * nTokens; ++i)
+                accStack[i] = _mm256_setzero_ps();
+        } else {
+            accHeap.assign(static_cast<size_t>(R) * nTokens,
+                           _mm256_setzero_ps());
+            acc = accHeap.data();
+        }
+        for (uint32_t b = 0; b < blocks; ++b) {
+            Q4KSetup st[R];
+            for (uint32_t r = 0; r < R; ++r) {
+                const uint8_t *block =
+                        rows[r] + static_cast<uint64_t>(b) * 144;
+                if (b + 2 < blocks) {
+                    _mm_prefetch(
+                            reinterpret_cast<const char *>(
+                                    rows[r] + static_cast<uint64_t>(b + 2) * 144),
+                            _MM_HINT_T0);
+                }
+                st[r].d = tinycoder::GGMLDequantize::halfToFloatBranchFree(
+                        *reinterpret_cast<const uint16_t *>(block));
+                st[r].dmin = tinycoder::GGMLDequantize::halfToFloatBranchFree(
+                        *reinterpret_cast<const uint16_t *>(block + 2));
+                const uint8_t *scales = block + 4;
+                const uint8_t *qs = block + 16;
+                uint32_t w0, w1, w2;
+                std::memcpy(&w0, scales, 4);
+                std::memcpy(&w1, scales + 4, 4);
+                std::memcpy(&w2, scales + 8, 4);
+                const uint32_t scLo = w0 & 0x3f3f3f3fu;
+                const uint32_t scHi =
+                        (w2 & 0x0f0f0f0fu) | ((w0 >> 2) & 0x30303030u);
+                const uint32_t mvLo = w1 & 0x3f3f3f3fu;
+                const uint32_t mvHi =
+                        ((w2 >> 4) & 0x0f0f0f0fu) | ((w1 >> 2) & 0x30303030u);
+                const uint64_t sc64 = static_cast<uint64_t>(scLo) |
+                                      (static_cast<uint64_t>(scHi) << 32);
+                const uint64_t mv64 = static_cast<uint64_t>(mvLo) |
+                                      (static_cast<uint64_t>(mvHi) << 32);
+                const __m128i sc8 = _mm_loadl_epi64(
+                        reinterpret_cast<const __m128i *>(&sc64));
+                const __m128i mv8 = _mm_loadl_epi64(
+                        reinterpret_cast<const __m128i *>(&mv64));
+                const __m128i sc16x = _mm_cvtepu8_epi16(sc8);
+                const __m128i mv16x = _mm_cvtepu8_epi16(mv8);
+                _mm_store_si128(
+                        reinterpret_cast<__m128i *>(st[r].sc16), sc16x);
+                st[r].mvDup = _mm256_set_m128i(
+                        _mm_unpackhi_epi16(mv16x, mv16x),
+                        _mm_unpacklo_epi16(mv16x, mv16x));
+                for (int h = 0; h < 4; ++h) {
+                    const __m256i bv = loadu256(qs + 32 * h);
+                    st[r].nv[2 * h] = _mm256_and_si256(bv, lowmask);
+                    st[r].nv[2 * h + 1] = _mm256_and_si256(
+                            _mm256_srli_epi16(bv, 4), lowmask);
+                }
+            }
+            for (uint32_t t = 0; t < nTokens; ++t) {
+                const tinycoder::Q8KBlock &q =
+                        q8Base[static_cast<size_t>(t) * q8TokenStrideBlocks + b];
+                __m256i accS[R];
+                for (uint32_t r = 0; r < R; ++r)
+                    accS[r] = _mm256_setzero_si256();
+                for (int i = 0; i < 8; ++i) {
+                    // One activation sub-block load serves all four rows.
+                    const __m256i xraw = loadu256(q.qs + i * 32);
+                    for (uint32_t r = 0; r < R; ++r) {
+                        const __m256i prod =
+                                _mm256_maddubs_epi16(st[r].nv[i], xraw);
+                        accS[r] = _mm256_add_epi32(
+                                accS[r],
+                                _mm256_madd_epi16(
+                                        prod,
+                                        _mm256_set1_epi16(st[r].sc16[i])));
+                    }
+                }
+                const __m256i bsums = loadu256(q.bsums);
+                for (uint32_t r = 0; r < R; ++r) {
+                    const __m256i accM =
+                            _mm256_madd_epi16(bsums, st[r].mvDup);
+                    const size_t ai = static_cast<size_t>(r) * nTokens + t;
+                    __m256 v = _mm256_fmadd_ps(
+                            _mm256_cvtepi32_ps(accS[r]),
+                            _mm256_set1_ps(st[r].d * q.d), acc[ai]);
+                    v = _mm256_fnmadd_ps(
+                            _mm256_cvtepi32_ps(accM),
+                            _mm256_set1_ps(st[r].dmin * q.d), v);
+                    acc[ai] = v;
+                }
+            }
+        }
+        for (uint32_t r = 0; r < R; ++r) {
+            for (uint32_t t = 0; t < nTokens; ++t) {
+                __m256 v = acc[static_cast<size_t>(r) * nTokens + t];
+                __m128 lo = _mm256_castps256_ps128(v);
+                __m128 hi = _mm256_extractf128_ps(v, 1);
+                __m128 ss = _mm_hadd_ps(_mm_add_ps(lo, hi),
+                                        _mm_add_ps(lo, hi));
+                ss = _mm_hadd_ps(ss, ss);
+                out[static_cast<size_t>(t) * outStride + r] =
+                        _mm_cvtss_f32(ss);
+            }
+        }
+    }
+
+    static inline void q6kRowDotMulti4_AVX2(
+            const uint8_t *const *rows, const tinycoder::Q8KBlock *q8Base,
+            size_t q8TokenStrideBlocks, uint32_t nTokens, uint32_t blocks,
+            float *out, size_t outStride) {
+        constexpr uint32_t R = 4;
+        const __m256i mask3 = _mm256_set1_epi8(0x03);
+        const __m256i lowmask = _mm256_set1_epi8(0x0F);
+        struct KShuf {
+            uint8_t v[128];
+        };
+        static const KShuf k_tbl = [] {
+            KShuf t{};
+            for (int sub = 0; sub < 4; ++sub) {
+                for (int k = 0; k < 16; ++k) {
+                    t.v[sub * 32 + k] =
+                            static_cast<uint8_t>(4 * sub + (k & 1));
+                    t.v[sub * 32 + 16 + k] =
+                            static_cast<uint8_t>(4 * sub + 2 + (k & 1));
+                }
+            }
+            return t;
+        }();
+        const __m256i k_shuf[4] = {
+                loadu256(k_tbl.v + 0), loadu256(k_tbl.v + 32),
+                loadu256(k_tbl.v + 64), loadu256(k_tbl.v + 96)};
+        struct Q6KSetup {
+            float d;
+            __m256i s16;
+            __m256i scales_shuf[2];
+            __m256i w[8];
+        };
+        alignas(32) __m256 accStack[64];
+        Vector256 accHeap;
+        __m256 *acc;
+        if (R * nTokens <= 64) {
+            acc = accStack;
+            for (uint32_t i = 0; i < R * nTokens; ++i)
+                accStack[i] = _mm256_setzero_ps();
+        } else {
+            accHeap.assign(static_cast<size_t>(R) * nTokens,
+                           _mm256_setzero_ps());
+            acc = accHeap.data();
+        }
+        for (uint32_t b = 0; b < blocks; ++b) {
+            Q6KSetup st[R];
+            for (uint32_t r = 0; r < R; ++r) {
+                const uint8_t *block =
+                        rows[r] + static_cast<uint64_t>(b) * 210;
+                if (b + 2 < blocks) {
+                    _mm_prefetch(
+                            reinterpret_cast<const char *>(
+                                    rows[r] + static_cast<uint64_t>(b + 2) * 210),
+                            _MM_HINT_T0);
+                }
+                st[r].d = tinycoder::GGMLDequantize::halfToFloatBranchFree(
+                        *reinterpret_cast<const uint16_t *>(block + 208));
+                const uint8_t *ql = block;
+                const uint8_t *qh = block + 128;
+                const int8_t *sc =
+                        reinterpret_cast<const int8_t *>(block + 192);
+                st[r].s16 = _mm256_cvtepi8_epi16(loadu128(sc));
+                __m128i slo = _mm256_extracti128_si256(st[r].s16, 0);
+                __m128i shi = _mm256_extracti128_si256(st[r].s16, 1);
+                st[r].scales_shuf[0] = _mm256_set_m128i(slo, slo);
+                st[r].scales_shuf[1] = _mm256_set_m128i(shi, shi);
+                __m256i qlq4[4];
+                for (int h = 0; h < 4; ++h) qlq4[h] = loadu256(ql + 32 * h);
+                __m256i qhb2[2];
+                for (int h = 0; h < 2; ++h) qhb2[h] = loadu256(qh + 32 * h);
+                for (int sub = 0; sub < 8; ++sub) {
+                    const __m256i qb = qlq4[(sub & 1) + 2 * (sub >> 2)];
+                    const __m256i qlq =
+                            ((sub & 2) == 0)
+                                    ? _mm256_and_si256(qb, lowmask)
+                                    : _mm256_and_si256(
+                                              _mm256_srli_epi16(qb, 4), lowmask);
+                    const __m256i qhi = _mm256_and_si256(
+                            _mm256_srli_epi16(qhb2[sub >> 2], 2 * (sub & 3)),
+                            mask3);
+                    st[r].w[sub] =
+                            _mm256_or_si256(qlq, _mm256_slli_epi16(qhi, 4));
+                }
+            }
+            for (uint32_t t = 0; t < nTokens; ++t) {
+                const tinycoder::Q8KBlock &q =
+                        q8Base[static_cast<size_t>(t) * q8TokenStrideBlocks + b];
+                __m256i xv[8];
+                for (int i = 0; i < 8; ++i) xv[i] = loadu256(q.qs + i * 32);
+                for (uint32_t r = 0; r < R; ++r) {
+                    const __m256i bprod =
+                            _mm256_madd_epi16(st[r].s16, loadu256(q.bsums));
+                    __m256 blk = _mm256_mul_ps(
+                            _mm256_set1_ps(-32.0f * st[r].d * q.d),
+                            _mm256_cvtepi32_ps(bprod));
+                    for (int chunk = 0; chunk < 2; ++chunk) {
+                        __m256i sumi = _mm256_setzero_si256();
+                        for (int sub = 0; sub < 4; ++sub) {
+                            const int idx = chunk * 4 + sub;
+                            __m256i p = _mm256_maddubs_epi16(st[r].w[idx],
+                                                             xv[idx]);
+                            p = _mm256_madd_epi16(
+                                    _mm256_shuffle_epi8(
+                                            st[r].scales_shuf[chunk],
+                                            k_shuf[sub]),
+                                    p);
+                            sumi = _mm256_add_epi32(sumi, p);
+                        }
+                        blk = _mm256_fmadd_ps(
+                                _mm256_set1_ps(st[r].d * q.d),
+                                _mm256_cvtepi32_ps(sumi), blk);
+                    }
+                    const size_t ai = static_cast<size_t>(r) * nTokens + t;
+                    acc[ai] = _mm256_add_ps(acc[ai], blk);
+                }
+            }
+        }
+        for (uint32_t r = 0; r < R; ++r) {
+            for (uint32_t t = 0; t < nTokens; ++t) {
+                __m256 v = acc[static_cast<size_t>(r) * nTokens + t];
+                __m128 lo = _mm256_castps256_ps128(v);
+                __m128 hi = _mm256_extractf128_ps(v, 1);
+                __m128 ss = _mm_hadd_ps(_mm_add_ps(lo, hi),
+                                        _mm_add_ps(lo, hi));
+                ss = _mm_hadd_ps(ss, ss);
+                out[static_cast<size_t>(t) * outStride + r] =
+                        _mm_cvtss_f32(ss);
+            }
+        }
+    }
 
     // Grouped GEMV with a token loop inside the group: out[t][g][r] =
     // dot(W[g][r], X[t][g]).  The per-token grouped call read each head's matrix
@@ -936,22 +1151,49 @@ namespace tinycoder::simd {
                             X + slot * cols, cols, q8.data() + slot * blocks);
                 }
             }
-            ThreadPool::current().parallelForSlab(0, groupRows, [&](uint32_t gr) {
-                const uint32_t g = gr / rowsPer;
-                const uint32_t r = gr % rowsPer;
-                const uint8_t *row = W + static_cast<uint64_t>(g) * groupBytes +
-                                     static_cast<uint64_t>(r) * rowBytes;
-                const tinycoder::Q8KBlock *q8Base =
-                        q8.data() + static_cast<size_t>(g) * blocks;
-                const size_t stride = static_cast<size_t>(nGroups) * blocks;
-                if (isQ4) {
-                    q4kRowDotMulti_AVX2(row, q8Base, stride, nTokens, blocks,
-                                        out + gr, groupRows);
-                } else {
-                    q6kRowDotMulti_AVX2(row, q8Base, stride, nTokens, blocks,
-                                        out + gr, groupRows);
-                }
-            });
+            const size_t stride = static_cast<size_t>(nGroups) * blocks;
+            if ((rowsPer & 3u) == 0) {
+                ThreadPool::current().parallelForSlab(
+                        0, groupRows / 4, [&](uint32_t task) {
+                            const uint32_t gr0 = task * 4;
+                            const uint32_t g = gr0 / rowsPer;
+                            const uint32_t r0 = gr0 % rowsPer;
+                            const uint8_t *rows[4];
+                            for (uint32_t k = 0; k < 4; ++k)
+                                rows[k] =
+                                        W + static_cast<uint64_t>(g) * groupBytes +
+                                        static_cast<uint64_t>(r0 + k) * rowBytes;
+                            const tinycoder::Q8KBlock *q8Base =
+                                    q8.data() + static_cast<size_t>(g) * blocks;
+                            if (isQ4) {
+                                q4kRowDotMulti4_AVX2(rows, q8Base, stride,
+                                                     nTokens, blocks, out + gr0,
+                                                     groupRows);
+                            } else {
+                                q6kRowDotMulti4_AVX2(rows, q8Base, stride,
+                                                     nTokens, blocks, out + gr0,
+                                                     groupRows);
+                            }
+                        });
+            } else {
+                ThreadPool::current().parallelForSlab(
+                        0, groupRows, [&](uint32_t gr) {
+                            const uint32_t g = gr / rowsPer;
+                            const uint32_t r = gr % rowsPer;
+                            const uint8_t *row =
+                                    W + static_cast<uint64_t>(g) * groupBytes +
+                                    static_cast<uint64_t>(r) * rowBytes;
+                            const tinycoder::Q8KBlock *q8Base =
+                                    q8.data() + static_cast<size_t>(g) * blocks;
+                            if (isQ4) {
+                                q4kRowDotMulti_AVX2(row, q8Base, stride, nTokens,
+                                                    blocks, out + gr, groupRows);
+                            } else {
+                                q6kRowDotMulti_AVX2(row, q8Base, stride, nTokens,
+                                                    blocks, out + gr, groupRows);
+                            }
+                        });
+            }
             return true;
         }
         return false;
@@ -1138,18 +1380,40 @@ namespace tinycoder::simd {
                         X + static_cast<size_t>(g) * xStride, cols,
                         q8.data() + static_cast<size_t>(g) * blocks);
             }
-            ThreadPool::current().parallelForSlab(
-                    0, rowsPer * nGroups, [&](uint32_t gr) {
-                        const uint32_t g = gr / rowsPer;
-                        const uint32_t r = gr % rowsPer;
-                        const uint32_t ge = groupIdx ? groupIdx[g] : g;
-                        const uint8_t *row = W +
-                                             static_cast<uint64_t>(ge) * groupBytes +
-                                             static_cast<uint64_t>(r) * rowBytes;
-                        out[gr] = q4kRowDot_AVX2(
-                                row, q8.data() + static_cast<size_t>(g) * blocks,
-                                blocks);
-                    });
+            if ((rowsPer & 3u) == 0) {
+                const uint32_t tilesPer = rowsPer / 4;
+                ThreadPool::current().parallelForSlab(
+                        0, nGroups * tilesPer, [&](uint32_t task) {
+                            const uint32_t g = task / tilesPer;
+                            const uint32_t r0 = (task % tilesPer) * 4;
+                            const uint32_t ge = groupIdx ? groupIdx[g] : g;
+                            const uint8_t *rows[4];
+                            for (uint32_t k = 0; k < 4; ++k)
+                                rows[k] =
+                                        W + static_cast<uint64_t>(ge) * groupBytes +
+                                        static_cast<uint64_t>(r0 + k) * rowBytes;
+                            q4kRowDotMulti4_AVX2(
+                                    rows,
+                                    q8.data() + static_cast<size_t>(g) * blocks,
+                                    blocks, 1, blocks,
+                                    out + static_cast<size_t>(g) * rowsPer + r0,
+                                    rowsPer);
+                        });
+            } else {
+                ThreadPool::current().parallelForSlab(
+                        0, rowsPer * nGroups, [&](uint32_t gr) {
+                            const uint32_t g = gr / rowsPer;
+                            const uint32_t r = gr % rowsPer;
+                            const uint32_t ge = groupIdx ? groupIdx[g] : g;
+                            const uint8_t *row =
+                                    W + static_cast<uint64_t>(ge) * groupBytes +
+                                    static_cast<uint64_t>(r) * rowBytes;
+                            out[gr] = q4kRowDot_AVX2(
+                                    row,
+                                    q8.data() + static_cast<size_t>(g) * blocks,
+                                    blocks);
+                        });
+            }
             return true;
         }
         if (type == tinycoder::GGML_TYPE_Q6_K) {
@@ -1164,18 +1428,40 @@ namespace tinycoder::simd {
                         X + static_cast<size_t>(g) * xStride, cols,
                         q8.data() + static_cast<size_t>(g) * blocks);
             }
-            ThreadPool::current().parallelForSlab(
-                    0, rowsPer * nGroups, [&](uint32_t gr) {
-                        const uint32_t g = gr / rowsPer;
-                        const uint32_t r = gr % rowsPer;
-                        const uint32_t ge = groupIdx ? groupIdx[g] : g;
-                        const uint8_t *row = W +
-                                             static_cast<uint64_t>(ge) * groupBytes +
-                                             static_cast<uint64_t>(r) * rowBytes;
-                        out[gr] = q6kRowDot_AVX2(
-                                row, q8.data() + static_cast<size_t>(g) * blocks,
-                                blocks);
-                    });
+            if ((rowsPer & 3u) == 0) {
+                const uint32_t tilesPer = rowsPer / 4;
+                ThreadPool::current().parallelForSlab(
+                        0, nGroups * tilesPer, [&](uint32_t task) {
+                            const uint32_t g = task / tilesPer;
+                            const uint32_t r0 = (task % tilesPer) * 4;
+                            const uint32_t ge = groupIdx ? groupIdx[g] : g;
+                            const uint8_t *rows[4];
+                            for (uint32_t k = 0; k < 4; ++k)
+                                rows[k] =
+                                        W + static_cast<uint64_t>(ge) * groupBytes +
+                                        static_cast<uint64_t>(r0 + k) * rowBytes;
+                            q6kRowDotMulti4_AVX2(
+                                    rows,
+                                    q8.data() + static_cast<size_t>(g) * blocks,
+                                    blocks, 1, blocks,
+                                    out + static_cast<size_t>(g) * rowsPer + r0,
+                                    rowsPer);
+                        });
+            } else {
+                ThreadPool::current().parallelForSlab(
+                        0, rowsPer * nGroups, [&](uint32_t gr) {
+                            const uint32_t g = gr / rowsPer;
+                            const uint32_t r = gr % rowsPer;
+                            const uint32_t ge = groupIdx ? groupIdx[g] : g;
+                            const uint8_t *row =
+                                    W + static_cast<uint64_t>(ge) * groupBytes +
+                                    static_cast<uint64_t>(r) * rowBytes;
+                            out[gr] = q6kRowDot_AVX2(
+                                    row,
+                                    q8.data() + static_cast<size_t>(g) * blocks,
+                                    blocks);
+                        });
+            }
             return true;
         }
         return false;
@@ -1223,7 +1509,26 @@ namespace tinycoder {
             const Q8KBlock *qb = q8p + static_cast<size_t>(cs) * blocks;
             const uint32_t r0 = tile * TILE_ROWS;
             const uint32_t r1 = std::min(r0 + TILE_ROWS, rowsPerExpert);
-            for (uint32_t r = r0; r < r1; ++r) {
+            uint32_t r = r0;
+            // Four rows share one activation load when an expert has enough
+            // tokens to amortise the four-row stride.  At pp16 a routed expert
+            // usually has one to four tokens; there the row-streaming loop
+            // below is faster (q4_K_M pp16 62.6 -> 65.8, q6_K 55.4 -> 59.0).
+            for (; m >= 8 && r + 4 <= r1; r += 4) {
+                const uint8_t *rows[4];
+                for (uint32_t k = 0; k < 4; ++k)
+                    rows[k] = expertBase +
+                              static_cast<uint64_t>(r + k) * rowBytes;
+                float *o = out + static_cast<size_t>(cs) * rowsPerExpert + r;
+                if (isQ4) {
+                    simd::q4kRowDotMulti4_AVX2(rows, qb, blocks, m, blocks, o,
+                                               rowsPerExpert);
+                } else {
+                    simd::q6kRowDotMulti4_AVX2(rows, qb, blocks, m, blocks, o,
+                                               rowsPerExpert);
+                }
+            }
+            for (; r < r1; ++r) {
                 const uint8_t *row =
                         expertBase + static_cast<uint64_t>(r) * rowBytes;
                 if (r + 2 < r1) {

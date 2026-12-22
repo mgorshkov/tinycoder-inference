@@ -89,7 +89,7 @@ namespace tinycoder::simd {
             ThreadPool::current().parallelForSlab(0, rows, [&](uint32_t row) {
                 const uint8_t *rp =
                         W_q4k + static_cast<uint64_t>(row) * rowStride;
-                float sum = 0.0f;
+                __m256 rowAcc = _mm256_setzero_ps();
                 for (uint32_t b = 0; b < blocksPerRow; ++b) {
                     if (b + 2u < blocksPerRow) {
                         _mm_prefetch(
@@ -100,67 +100,77 @@ namespace tinycoder::simd {
                     }
                     const uint8_t *blockData =
                             rp + static_cast<uint64_t>(b) * Q4K_BLOCK_BYTES;
-                    const float d =
-                            halfToFloat(*reinterpret_cast<const uint16_t *>(blockData));
+                    const float d = halfToFloat(
+                            *reinterpret_cast<const uint16_t *>(blockData));
                     const float dmin = halfToFloat(
                             *reinterpret_cast<const uint16_t *>(blockData + 2));
                     const uint8_t *scales = blockData + 4;
                     const uint8_t *qs = blockData + 16;
                     const tinycoder::Q8KBlock &q8b = q8[b];
-                    __m256i xraw[8];
-                    for (int i = 0; i < 8; ++i) {
-                        xraw[i] = loadu256(q8b.qs + i * 32);
+                    // Integer-domain sub-block scaling (the grouped multi-token
+                    // kernel's form): each 32-weight product stays in int16 and
+                    // the 6-bit scales are applied through madd_epi16 with a
+                    // broadcast; two float converts per block replace eight.
+                    uint32_t w0, w1, w2;
+                    std::memcpy(&w0, scales, 4);
+                    std::memcpy(&w1, scales + 4, 4);
+                    std::memcpy(&w2, scales + 8, 4);
+                    const uint32_t scLo = w0 & 0x3f3f3f3fu;
+                    const uint32_t scHi =
+                            (w2 & 0x0f0f0f0fu) | ((w0 >> 2) & 0x30303030u);
+                    const uint32_t mvLo = w1 & 0x3f3f3f3fu;
+                    const uint32_t mvHi =
+                            ((w2 >> 4) & 0x0f0f0f0fu) | ((w1 >> 2) & 0x30303030u);
+                    const uint64_t sc64 = static_cast<uint64_t>(scLo) |
+                                          (static_cast<uint64_t>(scHi) << 32);
+                    const uint64_t mv64 = static_cast<uint64_t>(mvLo) |
+                                          (static_cast<uint64_t>(mvHi) << 32);
+                    const __m128i sc8 = _mm_loadl_epi64(
+                            reinterpret_cast<const __m128i *>(&sc64));
+                    const __m128i mv8 = _mm_loadl_epi64(
+                            reinterpret_cast<const __m128i *>(&mv64));
+                    const __m128i sc16x = _mm_cvtepu8_epi16(sc8);
+                    const __m128i mv16x = _mm_cvtepu8_epi16(mv8);
+                    alignas(16) int16_t sc16[8];
+                    _mm_store_si128(reinterpret_cast<__m128i *>(sc16), sc16x);
+                    const __m256i mvDup = _mm256_set_m128i(
+                            _mm_unpackhi_epi16(mv16x, mv16x),
+                            _mm_unpacklo_epi16(mv16x, mv16x));
+                    __m256i accS = _mm256_setzero_si256();
+                    for (int h = 0; h < 4; ++h) {
+                        const __m256i bv = loadu256(qs + 32 * h);
+                        const __m256i nv0 = _mm256_and_si256(bv, lowmask);
+                        const __m256i nv1 = _mm256_and_si256(
+                                _mm256_srli_epi16(bv, 4), lowmask);
+                        const __m256i p0 = _mm256_maddubs_epi16(
+                                nv0, loadu256(q8b.qs + (2 * h) * 32));
+                        const __m256i p1 = _mm256_maddubs_epi16(
+                                nv1, loadu256(q8b.qs + (2 * h + 1) * 32));
+                        accS = _mm256_add_epi32(
+                                accS,
+                                _mm256_madd_epi16(
+                                        p0, _mm256_set1_epi16(sc16[2 * h])));
+                        accS = _mm256_add_epi32(
+                                accS,
+                                _mm256_madd_epi16(
+                                        p1,
+                                        _mm256_set1_epi16(sc16[2 * h + 1])));
                     }
-                    // Vector accumulation across the eight 32-weight sub-blocks:
-                    // each contributes ds[i] * (int32 sum of its 32 products), so
-                    // ONE horizontal sum per row replaces the old eight per block
-                    // (80 per row on a 10-block row) plus scalar float FMAs.
-                    float dsv[8], mnv[8];
-                    __m256i nvv[8];
-                    for (int i = 0; i < 8; ++i) {
-                        uint8_t scv, mv;
-                        if (i < 4) {
-                            scv = scales[i] & 63u;
-                            mv = scales[i + 4] & 63u;
-                        } else {
-                            scv = (uint8_t) ((scales[i + 4] & 0xFu) |
-                                             ((scales[i - 4] >> 6) << 4));
-                            mv = (uint8_t) ((scales[i + 4] >> 4) |
-                                            ((scales[i] >> 6) << 4));
-                        }
-                        dsv[i] = d * static_cast<float>(scv);
-                        mnv[i] = dmin * static_cast<float>(mv);
-                        __m256i bv = loadu256(qs + 32 * (i >> 1));
-                        nvv[i] = ((i & 1) != 0)
-                                         ? _mm256_and_si256(_mm256_srli_epi16(bv, 4),
-                                                            lowmask)
-                                         : _mm256_and_si256(bv, lowmask);
-                    }
-                    __m256 acc0 = _mm256_setzero_ps();
-                    __m256 acc1 = acc0;
-                    for (int i = 0; i < 8; ++i) {
-                        __m256i p = _mm256_maddubs_epi16(nvv[i], xraw[i]);
-                        __m256i pi = _mm256_madd_epi16(p, one16);
-                        __m256 s = _mm256_mul_ps(_mm256_set1_ps(dsv[i]),
-                                                 _mm256_cvtepi32_ps(pi));
-                        if ((i & 1) != 0) acc1 = _mm256_add_ps(acc1, s);
-                        else
-                            acc0 = _mm256_add_ps(acc0, s);
-                    }
-                    __m256 acc = _mm256_add_ps(acc0, acc1);
-                    const __m256i bpair = _mm256_madd_epi16(
-                            loadu256(q8b.bsums), one16);
-                    acc = _mm256_sub_ps(
-                            acc, _mm256_mul_ps(_mm256_loadu_ps(mnv),
-                                               _mm256_cvtepi32_ps(bpair)));
-                    __m128 slo = _mm256_castps256_ps128(acc);
-                    __m128 shi = _mm256_extractf128_ps(acc, 1);
-                    __m128 ss = _mm_hadd_ps(_mm_add_ps(slo, shi),
-                                            _mm_add_ps(slo, shi));
-                    ss = _mm_hadd_ps(ss, ss);
-                    sum += q8b.d * _mm_cvtss_f32(ss);
+                    const __m256i accM = _mm256_madd_epi16(
+                            loadu256(q8b.bsums), mvDup);
+                    rowAcc = _mm256_fmadd_ps(
+                            _mm256_cvtepi32_ps(accS),
+                            _mm256_set1_ps(d * q8b.d), rowAcc);
+                    rowAcc = _mm256_fnmadd_ps(
+                            _mm256_cvtepi32_ps(accM),
+                            _mm256_set1_ps(dmin * q8b.d), rowAcc);
                 }
-                out[row] = sum;
+                __m128 slo = _mm256_castps256_ps128(rowAcc);
+                __m128 shi = _mm256_extractf128_ps(rowAcc, 1);
+                __m128 ss =
+                        _mm_hadd_ps(_mm_add_ps(slo, shi), _mm_add_ps(slo, shi));
+                ss = _mm_hadd_ps(ss, ss);
+                out[row] = _mm_cvtss_f32(ss);
             });
             return;
         }
@@ -216,56 +226,63 @@ namespace tinycoder::simd {
                 return st;
             };
 
-            // §4 Optimization: Prefetch weights one block ahead.
+            // §4 Optimization: block-outer, activation shared across the row
+            // tile.  The previous r-inner/s-inner order re-read every token's
+            // Q8_K block (292 B) once per row (144 B of Q4_K weights), which
+            // made the batch GEMMs activation-bandwidth bound.  One setup per
+            // row per block, then one activation load per (block, token) for
+            // all rows in the tile; each row keeps its ascending block order.
             for (uint32_t b = 0; b < blocksPerRow; ++b) {
                 {
                     uint32_t prefetchB = std::min(b + 128, blocksPerRow - 1);
-                    const uint8_t *prefetchBlock = W_q4k +
-                                                   static_cast<uint64_t>(rowStart) * rowStride +
-                                                   static_cast<uint64_t>(prefetchB) * Q4K_BLOCK_BYTES;
+                    const uint8_t *prefetchBlock =
+                            W_q4k +
+                            static_cast<uint64_t>(rowStart) * rowStride +
+                            static_cast<uint64_t>(prefetchB) *
+                                    Q4K_BLOCK_BYTES;
                     _mm_prefetch((const char *) prefetchBlock, _MM_HINT_T0);
                 }
+                Q4KSetup st[8];
                 for (uint32_t r = 0; r < batchSize; ++r) {
                     const uint8_t *block =
-                            W_q4k + (static_cast<uint64_t>(rowStart) + r) * rowStride +
+                            W_q4k +
+                            (static_cast<uint64_t>(rowStart) + r) * rowStride +
                             static_cast<uint64_t>(b) * Q4K_BLOCK_BYTES;
-                    Q4KSetup st = makeSetup(block);
-
-                    for (uint32_t s = 0; s < seqLen; ++s) {
-                        const tinycoder::Q8KBlock &q8 =
-                                q8Data[static_cast<size_t>(s) * blocksPerRow + b];
-                        const float xd = q8.d;
-                        const int16_t *bsums = q8.bsums;
-
-                        __m256i xraw[8];
-                        for (int i = 0; i < 8; ++i) {
-                            xraw[i] = loadu256(q8.qs + i * 32);
-                        }
-
-                        // One vector accumulator per (row, token) for the eight
-                        // sub-blocks, horizontal-summed once at store.  The old
-                        // loop hsummed every sub-block (8 per block per token)
-                        // and reduced to scalar FMAs; the scale is a vector
-                        // multiply here, and the min term folds all 16 bsums
-                        // through one madd_epi16.
+                    st[r] = makeSetup(block);
+                }
+                for (uint32_t s = 0; s < seqLen; ++s) {
+                    const tinycoder::Q8KBlock &q8 =
+                            q8Data[static_cast<size_t>(s) * blocksPerRow + b];
+                    const float xd = q8.d;
+                    __m256i xraw[8];
+                    for (int i = 0; i < 8; ++i) {
+                        xraw[i] = loadu256(q8.qs + i * 32);
+                    }
+                    const __m256i bpair =
+                            _mm256_madd_epi16(loadu256(q8.bsums), one16);
+                    const __m256 bpairf = _mm256_cvtepi32_ps(bpair);
+                    for (uint32_t r = 0; r < batchSize; ++r) {
+                        // One vector accumulator per (row, token) for the
+                        // eight sub-blocks, horizontal-summed once at store.
                         __m256 accM0 = _mm256_setzero_ps();
                         __m256 accM1 = accM0;
                         for (int i = 0; i < 8; ++i) {
-                            __m256i p = _mm256_maddubs_epi16(st.nv[i], xraw[i]);
+                            __m256i p = _mm256_maddubs_epi16(st[r].nv[i],
+                                                             xraw[i]);
                             __m256i pi = _mm256_madd_epi16(p, one16);
                             __m256 sv = _mm256_mul_ps(
-                                    _mm256_set1_ps(st.ds[i]),
+                                    _mm256_set1_ps(st[r].ds[i]),
                                     _mm256_cvtepi32_ps(pi));
-                            if ((i & 1) != 0) accM1 = _mm256_add_ps(accM1, sv);
+                            if ((i & 1) != 0)
+                                accM1 = _mm256_add_ps(accM1, sv);
                             else
                                 accM0 = _mm256_add_ps(accM0, sv);
                         }
                         __m256 accM = _mm256_add_ps(accM0, accM1);
-                        const __m256i bpair = _mm256_madd_epi16(
-                                loadu256(bsums), one16);
                         accM = _mm256_sub_ps(
-                                accM, _mm256_mul_ps(_mm256_loadu_ps(st.mn),
-                                                    _mm256_cvtepi32_ps(bpair)));
+                                accM,
+                                _mm256_mul_ps(_mm256_loadu_ps(st[r].mn),
+                                              bpairf));
                         const size_t accIdx =
                                 static_cast<size_t>(r) * seqLen + s;
                         acc[accIdx] = _mm256_fmadd_ps(
@@ -1137,7 +1154,15 @@ namespace tinycoder::simd {
     void matMulVecBatchQ6K_Q8K_AVX2(const uint8_t *W_q6k, const float *X,
                                     uint32_t seqLen, uint32_t rows,
                                     uint32_t cols, float *out) {
-        constexpr uint32_t BATCH_SIZE = 2;
+        // Prefill (seqLen > 1): eight rows per tile share one Q8_K activation
+        // load per (block, token).  The row-outer/block-inner order this
+        // replaced re-read every token's Q8_K block (292 B) for every matrix
+        // row (5.5 GB of L3 traffic for one 6144x1536 layer, against 7.7 MB
+        // of weights), which capped Q6_K prefill at ~70 GMAC/s.  Short
+        // sequences (seqLen <= 16, the pp16 path) keep the old two-row
+        // row-outer loop: the eight-row interleave costs ~5% there (q6_K pp16
+        // 56.0 against 59.0).
+        const uint32_t BATCH_SIZE = seqLen >= 32 ? 8u : 2u;
         constexpr uint32_t BLOCK_SIZE = 256;
         constexpr uint32_t Q6K_BLOCK_BYTES = 210;
         uint32_t blocksPerRow = (cols + BLOCK_SIZE - 1) / BLOCK_SIZE;
@@ -1410,35 +1435,102 @@ namespace tinycoder::simd {
                 return acc;
             };
 
-            // §5 Optimization: ROW-OUTER / block-inner sequential streaming.
-            // The old b-outer/r-inner order opened 6 interleaved strided weight
-            // streams per 8-row tile, defeating the HW prefetcher on DRAM-bound
-            // generation (same lesson the fused Q3_K phase-2 rewrite taught:
-            // b-outer -> r-outer recovered 24.5->21.6 ms/t there). Streaming one
-            // row's ~1.2 KB sequentially per tile maximizes DRAM page hits, and
-            // the per-tile __m256 acc[] keeps the horizontal sums until the store.
-            for (uint32_t r = 0; r < batchSize; ++r) {
-                // Sequential row base: start block 0 of this row.
-                const uint8_t *rowBase = W_q6k +
-                                         (static_cast<uint64_t>(rowStart) + r) * rowStride;
-                if (r + 1 < batchSize) {
-                    // Prefetch the NEXT tile's first blocks (this tile's row
-                    // streams are already sequential, so the prefetcher handles
-                    // the in-row stream; prefetch across the tile boundary).
-                    _mm_prefetch((const char *) (rowBase + rowStride), _MM_HINT_T0);
-                }
-                Q6KSetup st;
-                for (uint32_t b = 0; b < blocksPerRow; ++b) {
-                    const uint8_t *block = rowBase +
-                                           static_cast<uint64_t>(b) * Q6K_BLOCK_BYTES;
-                    // Prefetch 2 blocks ahead within this row (the sequential
-                    // stream is prefetch-friendly, 210 B granularity).
-                    if (b + 2 < blocksPerRow) {
-                        _mm_prefetch(
-                                (const char *) (block + 2 * Q6K_BLOCK_BYTES), _MM_HINT_T0);
+            if (seqLen <= 1) {
+                // Generation: stream one row sequentially through DRAM.
+                for (uint32_t r = 0; r < batchSize; ++r) {
+                    const uint8_t *rowBase =
+                            W_q6k +
+                            (static_cast<uint64_t>(rowStart) + r) * rowStride;
+                    if (r + 1 < batchSize) {
+                        _mm_prefetch((const char *) (rowBase + rowStride),
+                                     _MM_HINT_T0);
                     }
-                    st = makeSetup(block);
-
+                    Q6KSetup st;
+                    for (uint32_t b = 0; b < blocksPerRow; ++b) {
+                        const uint8_t *block =
+                                rowBase +
+                                static_cast<uint64_t>(b) * Q6K_BLOCK_BYTES;
+                        if (b + 2 < blocksPerRow) {
+                            _mm_prefetch(
+                                    (const char *) (block + 2 * Q6K_BLOCK_BYTES),
+                                    _MM_HINT_T0);
+                        }
+                        st = makeSetup(block);
+                        const tinycoder::Q8KBlock &q8 =
+                                q8p[static_cast<size_t>(b)];
+                        __m256i xv[8];
+                        for (int i = 0; i < 8; ++i) {
+                            xv[i] = loadu256(q8.qs + i * 32);
+                        }
+                        size_t accIdx = static_cast<size_t>(r);
+                        acc[accIdx] = _mm256_add_ps(
+                                acc[accIdx],
+                                blockDot(st, xv, q8.bsums, q8.d));
+                    }
+                }
+            } else if (seqLen < 32) {
+                // Short prefill: sequential row streaming.  The old order
+                // keeps one setup in L1 while walking that row's 16 tokens and
+                // lets the prefetcher follow one contiguous weight stream; the
+                // eight-row interleave below lost q6_K pp16 59.0 -> 56.0.
+                for (uint32_t r = 0; r < batchSize; ++r) {
+                    const uint8_t *rowBase =
+                            W_q6k +
+                            (static_cast<uint64_t>(rowStart) + r) * rowStride;
+                    if (r + 1 < batchSize) {
+                        _mm_prefetch((const char *) (rowBase + rowStride),
+                                     _MM_HINT_T0);
+                    }
+                    Q6KSetup st;
+                    for (uint32_t b = 0; b < blocksPerRow; ++b) {
+                        const uint8_t *block =
+                                rowBase +
+                                static_cast<uint64_t>(b) * Q6K_BLOCK_BYTES;
+                        if (b + 2 < blocksPerRow) {
+                            _mm_prefetch(
+                                    (const char *) (block +
+                                                    2 * Q6K_BLOCK_BYTES),
+                                    _MM_HINT_T0);
+                        }
+                        st = makeSetup(block);
+                        for (uint32_t s = 0; s < seqLen; ++s) {
+                            const tinycoder::Q8KBlock &q8 =
+                                    q8p[static_cast<size_t>(s) * blocksPerRow +
+                                        b];
+                            __m256i xv[8];
+                            for (int i = 0; i < 8; ++i) {
+                                xv[i] = loadu256(q8.qs + i * 32);
+                            }
+                            const size_t accIdx =
+                                    static_cast<size_t>(r) * seqLen + s;
+                            acc[accIdx] = _mm256_add_ps(
+                                    acc[accIdx],
+                                    blockDot(st, xv, q8.bsums, q8.d));
+                        }
+                    }
+                }
+            } else {
+                // Prefill: one setup per row for the current block, then walk
+                // the token's Q8_K block once and apply it to every row in the
+                // tile.  The contributions are added in ascending block order
+                // per (row, token), so the result is bit-identical to the
+                // row-outer order.
+                Q6KSetup st[8];
+                for (uint32_t b = 0; b < blocksPerRow; ++b) {
+                    for (uint32_t r = 0; r < batchSize; ++r) {
+                        const uint8_t *block =
+                                W_q6k +
+                                (static_cast<uint64_t>(rowStart) + r) *
+                                        rowStride +
+                                static_cast<uint64_t>(b) * Q6K_BLOCK_BYTES;
+                        if (b + 2 < blocksPerRow) {
+                            _mm_prefetch(
+                                    (const char *) (block +
+                                                    2 * Q6K_BLOCK_BYTES),
+                                    _MM_HINT_T0);
+                        }
+                        st[r] = makeSetup(block);
+                    }
                     for (uint32_t s = 0; s < seqLen; ++s) {
                         const tinycoder::Q8KBlock &q8 =
                                 q8p[static_cast<size_t>(s) * blocksPerRow + b];
@@ -1446,10 +1538,13 @@ namespace tinycoder::simd {
                         for (int i = 0; i < 8; ++i) {
                             xv[i] = loadu256(q8.qs + i * 32);
                         }
-                        size_t accIdx = static_cast<size_t>(r) * seqLen + s;
-                        acc[accIdx] = _mm256_add_ps(
-                                acc[accIdx],
-                                blockDot(st, xv, q8.bsums, q8.d));
+                        for (uint32_t r = 0; r < batchSize; ++r) {
+                            const size_t accIdx =
+                                    static_cast<size_t>(r) * seqLen + s;
+                            acc[accIdx] = _mm256_add_ps(
+                                    acc[accIdx],
+                                    blockDot(st[r], xv, q8.bsums, q8.d));
+                        }
                     }
                 }
             }

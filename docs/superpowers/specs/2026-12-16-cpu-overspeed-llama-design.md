@@ -522,15 +522,98 @@ tg128 is the small-SMT decode cap. On ad4c727, forced
 q4_K_M. The same cap wins tg1 (q6_K 16.09 / 16.27 against 14.43 / 15.79 /
 14.69 at 8 threads; q4_K_M 20.53 against 20.00). So the cap now applies only
 to short-context decode (`kvCache_.pos < 128`) in `ModelForwardDeepseek2.cpp`;
-the 36-thread Xeon sweep and long-context decode both keep the full pool.
-After the change tg128 is 12.45 on q6_K while tg1 stays 16.25. The reporter's
-9.9 could not be reproduced here and may include the VM's thread topology or
-memory pressure; their script and log were requested.
+the 36-thread Xeon sweep kept the full pool.  The cap was later re-measured in
+the long-prompt optimization pass below: after the grouped multi-row kernels
+landed, four threads also won at a 512-token context, so the cap now applies to
+all decode on small pools (`<=16` threads).  After the short-context change
+tg128 was 12.45 on q6_K while tg1 stayed 16.25. The reporter's 9.9 could not be
+reproduced here and may include the VM's thread topology or memory pressure;
+their script and log were requested.
 
 Long-prompt content is now gated too: `LongPromptQuestionTest.AnswersLongPrompt`
 asks the factual question at the end of a >=45-token chat prompt, and
 `scripts/text_gate.sh` runs it together with the short `FullQuestions` question.
 The i7 page gained the pp512 / tg128 rows measured with the same interleaved
-script; on this box llama.cpp is ahead on both GigaChat long-prompt rows, while
-Nemotron's default tg128 advantage is the speculative decoder (5.77 with
-`TINYCODER_SPEC=0` against llama.cpp's 6.18).
+script; at that point llama.cpp was ahead on both GigaChat long-prompt rows,
+while Nemotron's default tg128 advantage is the speculative decoder.  The
+long-prompt optimization pass below closes the GigaChat rows.
+
+## Long-prompt optimization pass (2026-12-22)
+
+The reporter asked for the long-prompt gap to be closed before their script and
+log were requested.  Work on GigaChat's CPU path (the only long-prompt rows on
+the i7 page that were behind llama.cpp) produced these levers, each checked on
+the gates:
+
+- **Prefill batch kernels**: `matMulVecBatchQ6K_Q8K_AVX2` and the Q4_K batch path
+  now use weight-stationary block-outer loops with eight-row setups and shared
+  activation loads for `seqLen > 1`; the grouped Q4_K/Q6_K kernels use four-row
+  helpers so one activation sub-block serves four rows.  Together these moved
+  GigaChat `q6_K` pp512 from 33 to about 49-54 tok/s and `q4_K_M` pp512 from
+  39.6 to about 54 tok/s in the canonical protocol (`--n-prompts 512
+  --n-gen 128 --threads 8`, `TINYCODER_GPU=0 TINYCODER_NUMA=off`,
+  `TINYCODER_SPEC=0`).
+- **MLA attention**: vector softmax (`mlaSoftmaxWeightsSIMD`) and four-head
+  score/weighted-sum kernels share one cached KV row across four heads.  The KV
+  cache is now stored as real f16 (half the bytes) with round-to-nearest-even,
+  matching llama.cpp's f16 cache; decode `ds_scores` at 512 tokens fell from
+  about 9.1 to 7.2 ms/token.  The truncating f16 conversion that had been used
+  for the q4_K_M cache made the sampled keyword gate produce a non-answer
+  ("Alpha Code: ANSWER: f"); nearest-even matches the reference rounding and
+  restores `"Alpha Answer: Paris"`.
+- **Decode thread cap**: on a small SMT pool (`<=16` threads) decode now always
+  runs at the physical-core count, not only at `kvCache_.pos < 128`.  On the
+  8-thread i7 with the current kernels, 64-token interleaved runs give q4_K_M
+  18.0 against 17.2 tok/s and q6_K 14.35 against 13.87 (four threads against
+  eight).
+
+### What llama.cpp does, and the x8 Q4_K GEMV rejected on this box
+
+llama.cpp splits the output rows of `src0` across its threads and calls
+`ggml_gemv_q4_K_8x8_q8_K` on a row range per thread.  It repacks every eligible
+Q4_K tensor, experts included (llama-bench RSS on GigaChat q4_K_M is 11.2 GB
+against 8.6 GB here; the repacked buffers duplicate the mmap).  Porting the AVX2
+gemv and calling it for `seqLen == 1` first regressed q4_K_M decode (16.4 to
+11.3 tok/s) because the entire matrix ran serially in one call.  Splitting it
+over row chunks fixed the regression, but the ported x8 gemv still lost to the
+existing row-contiguous `seqLen == 1` Q4_K kernel on this box: 18.32 against
+18.78 tok/s, and 17.94 against 18.56 with the order reversed (pp512 unchanged).
+The row-contiguous kernel also keeps the q4_K_M keyword gate green; the x8
+accumulation order flipped its sampled output.  The port was removed.  The x8
+prefill GEMM for `seqLen >= 16` remains, which is where the 8x8 layout wins.
+
+### Keeping the short-prompt rows
+
+The new batch kernels initially cost the pp16 rows: the eight-row Q6_K tile
+measures 56.0 against 59.0 tok/s for the old row-streaming order at 16 tokens,
+and the four-row expert helper loses when a routed expert owns only one to four
+tokens (q4_K_M pp16 62.6 against 65.8).  Both kernels therefore keep the fast
+order for short inputs: Q6_K runs the row-outer loop when `seqLen < 32`, and
+`matMulVecExpertGrouped_SIMD` uses the four-row helper only for experts with
+`m >= 8` tokens.  Re-measured in a quiet window, q6_K pp16 is 58.5-58.7 (tg1
+16.34-16.43) and q4_K_M pp16 65.1-65.9 (tg1 20.5-20.9), against the published
+58.2/16.27 and 65.1/20.49; Nemotron's short rows measured 36.6 pp16 / 7.15 tg1.
+
+### Final long-prompt rows (i7-4790K, same-window three-round medians)
+
+| checkpoint | metric | TinyCoder | llama.cpp | round ranges (TinyCoder / llama.cpp) |
+|---|---|---|---|---|
+| GigaChat q6_K | pp512 | 49.1 | 34.80 | 45.9-49.3 / 34.19-36.63 |
+| GigaChat q6_K | tg128 | 14.63 | 13.95 | 14.43-14.72 / 13.79-14.74 |
+| GigaChat q4_K_M | pp512 | 54.0 | 43.88 | 49.4-54.4 / 43.20-44.93 |
+| GigaChat q4_K_M | tg128 | 18.28 | 17.12 | 17.92-18.50 / 17.07-18.75 |
+| Nemotron Q4_K_M | pp512 | 26.9 | 25.15 | 25.5-27.6 / 24.93-25.34 |
+| Nemotron Q4_K_M | tg128 (default) | 11.07 | 6.40 | 9.56-11.34 / 6.36-6.42 |
+| Nemotron Q4_K_M | tg128 (`TINYCODER_SPEC=0`) | 6.13 | 6.40 | 6.13-6.13 / 6.36-6.42 |
+
+The GigaChat tg128 ranges overlap llama.cpp on both checkpoints, so the medians,
+not every pair, favour TinyCoder; the prefill win is outside the spread on both.
+Nemotron's default tg128 uses the gemma4 speculative decoder, so the
+`TINYCODER_SPEC=0` row is the like-for-like comparison and remains slightly
+behind llama.cpp, as before.  The text gates
+were re-run on the same tree and checkpoint: short `FullQuestions` and the
+>=45-token `LongPromptQuestionTest` both answer `"Paris"` on `gigachat q6_K`,
+`gigachat q4_K_M` and `nemotron bolt e4b`.  The full CPU suite reports 160 tests,
+147 passed, 0 failed (13 skipped: CUDA/model fixtures), and
+`cpu_batch_parity` prints `ALL CPU BATCH PARITY CHECKS PASSED` on both GigaChat
+checkpoints with `--seqlen 1,8,16,64`.

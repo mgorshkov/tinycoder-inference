@@ -162,12 +162,33 @@ namespace tinycoder {
     /// @brief Round x to fp16 and back (the MLA q vector's f16 rounding).
     void roundToF16InPlaceSIMD(float *x, uint32_t n);
     /// @brief Same round-trip but truncating the mantissa, matching
-    /// GGMLDequantize::floatToHalf bit-for-bit (the MLA KV cache and attn_v_b
-    /// output rounding); 8 lanes at a time via F16C.
+    /// GGMLDequantize::floatToHalf bit-for-bit (the attn_v_b output rounding);
+    /// 8 lanes at a time via F16C.
     void roundToF16TruncInPlaceSIMD(float *x, uint32_t n);
+    /// @brief Convert src to fp16 with round-to-nearest-even (the same
+    /// convention as llama.cpp's fp16 KV cache) and store the half bits at dst.
+    void roundToF16StoreSIMD(uint16_t *dst, const float *src, uint32_t n);
     /// @brief MLA scores: out[j] = scale * dot(q, cache[j]) over kRow.
-    void mlaScoresSIMD(const float *q, const float *cache, uint32_t kRow,
+    /// The KV cache rows are fp16 (the latent + rope row, kRow halves).
+    void mlaScoresSIMD(const float *q, const uint16_t *cache, uint32_t kRow,
                        uint32_t nPos, float scale, float *out);
+    /// @brief Softmax the MLA scores in place and leave the final attention
+    /// weights there, matching the scalar path's std::exp sum and optional
+    /// fp16 round-trip (ggml flash attention keeps weights in fp16).
+    void mlaSoftmaxWeightsSIMD(float *scores, uint32_t nPos, bool roundF16);
+    /// @brief Four-head MLA score pass: out[h][j] = scale * dot(q[h], cache[j]).
+    /// One cache-row load serves all four heads (the per-head pass reread the
+    /// whole kV cache for every head, 32 times per layer).
+    void mlaScores4SIMD(const float *const q[4], const uint16_t *cache,
+                        uint32_t kRow, uint32_t nPos, float scale,
+                        float *const out[4]);
+    /// @brief Single-head MLA weighted value sum over cache rows 0..nPos-1.
+    void mlaWeightedSumSIMD(const float *w, const uint16_t *cache, uint32_t lora,
+                            uint32_t kRow, uint32_t nPos, float *v);
+    /// @brief Four-head MLA weighted value sum over cache rows 0..nPos-1.
+    void mlaWeightedSum4SIMD(const float *const w[4], const uint16_t *cache,
+                             uint32_t lora, uint32_t kRow, uint32_t nPos,
+                             float *const v[4]);
 
     /// @brief SIMD-accelerated scaled accumulate: y[i] += a * x[i]
     void scaledAddSIMD(float *y, const float *x, float a, uint32_t n);

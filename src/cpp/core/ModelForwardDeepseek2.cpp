@@ -209,23 +209,22 @@ namespace tinycoder {
             return {};
         }
 
-        // On a small hyperthreaded pool short-context decode is capped to the
-        // physical-core count (see ThreadPool::decodeThreadCount): on the
-        // 8-thread Haswell box tg1 (16-token context) measures 16.1 tok/s with
-        // 4 threads against 15.0 with 8.  At a 512-token context the same cap
-        // loses: tg128 is 11.5 (q6_K) and 13.7 (q4_K_M) with 4 threads against
-        // 12.0 and 14.1 with 8, because the attention and expert work has
-        // enough parallelism to use the extra threads.  The 36-thread Xeon
-        // sweep also lost on GigaChat with a 28-of-36 cap, so the cap is
-        // applied only to small SMT pools and short contexts; the env override
-        // still selects an explicit count everywhere.
+        // On a small hyperthreaded pool decode is capped to the physical-core
+        // count (see ThreadPool::decodeThreadCount): on the 8-thread Haswell
+        // box, with the grouped expert and four-head attention kernels, 4
+        // threads beat 8 at both contexts -- tg1 (16-token context) 16.1 against
+        // 15.0 tok/s, and at 512 tokens q4_K_M tg 18.0 against 17.2 (64
+        // tokens, two interleaved rounds) and q6_K 14.35 against 13.87.  The
+        // old short-context-only restriction was measured before those kernels
+        // existed.  The 36-thread Xeon sweep still loses on GigaChat with a
+        // 28-of-36 cap, so the cap is applied only to small pools; the env
+        // override still selects an explicit count everywhere.
         const uint32_t poolThreads = ThreadPool::current().numThreads();
-        const bool smallSmtShortContext =
-                poolThreads <= 16 && kvCache_.pos < 128u;
+        const bool smallSmtPool = poolThreads <= 16;
         const bool decodeThreadsOverride =
                 std::getenv("TINYCODER_DECODE_THREADS") != nullptr;
         std::optional<ThreadPool::ActiveThreadCap> decodeCap;
-        if (n == 1 && (smallSmtShortContext || decodeThreadsOverride)) {
+        if (n == 1 && (smallSmtPool || decodeThreadsOverride)) {
             decodeCap.emplace(ThreadPool::current(),
                               ThreadPool::decodeThreadCount(poolThreads));
         }
@@ -233,7 +232,8 @@ namespace tinycoder {
         // Latent K/V cache: per layer per position (lora latent + rope key).
         const size_t slot = static_cast<size_t>(config_.maxSeqLen) * kRow;
         if (mlaKvCache_.size() < static_cast<size_t>(nLayers) * slot)
-            mlaKvCache_.assign(static_cast<size_t>(nLayers) * slot, 0.0f);
+            mlaKvCache_.assign(static_cast<size_t>(nLayers) * slot,
+                               static_cast<uint16_t>(0));
         uint32_t pos = static_cast<uint32_t>(kvCache_.pos);
 
         std::vector<float> hidden(static_cast<size_t>(n) * H);
@@ -252,7 +252,7 @@ namespace tinycoder {
                 // Attention scores index cached positions 0..pos+s, which runs past n
                 // once generation re-enters with a non-zero cache position; sizing
                 // this to n wrote past the vector and corrupted the heap.
-                scores(static_cast<size_t>(pos) + n), vLat(lora),
+                scores(static_cast<size_t>(pos) + n), vLat(lora), cacheRope(rope),
                 y(H), ffnOut(H),
                 gate(std::max<uint32_t>(config_.intermediateSize,
                                         config_.expertFeedForwardLength ? config_.expertFeedForwardLength : 0u)),
@@ -412,7 +412,7 @@ namespace tinycoder {
                 if (mlaVerbose()) std::fprintf(stderr,
                                                "[mlav] l_out-%u t0=%.6f %.6f t1=%.6f %.6f\n", layer - 1, hidden[0],
                                                hidden[1], hidden[H], hidden[H + 1]);
-            float *cache = mlaKvCache_.data() + static_cast<size_t>(layer) * slot;
+            uint16_t *cache = mlaKvCache_.data() + static_cast<size_t>(layer) * slot;
             double accX = 0, accQ = 0, accKv = 0, accC = 0, accQA = 0, accQP = 0, accKP = 0,
                    accAtt = 0, accProb = 0, accLogit = 0, accTopk = 0,
                    accEg = 0, accEu = 0, accEa = 0, accEd = 0, accEdw = 0, accShexp = 0, accW = 0;
@@ -804,19 +804,15 @@ namespace tinycoder {
                 if ((layer == 0 || layer == 1) && s == 0)
                     if (mlaVerbose()) std::fprintf(stderr, "[mlav] c[L%u,0] = %.6f %.6f %.6f (pre %.6f %.6f)\n",
                                                    layer, c[0], c[1], c[2], kvA[0], kvA[1]);
-                float *cacheRow = cache + static_cast<size_t>(p) * kRow;
-                // llama.cpp keeps its KV cache in f16, so the latents the
-                // attention reads are rounded through half precision.  We stored
-                // fp32, which is more accurate but different from the reference at
-                // every position.
-                static const bool fp16Cache = std::getenv("TINYCODER_MLA_F32KV") == nullptr;
-                std::memcpy(cacheRow, c.data(), lora * sizeof(float));
-                if (fp16Cache)
-                    roundToF16TruncInPlaceSIMD(cacheRow, lora);
-                std::memcpy(cacheRow + lora, kvA.data() + lora,
-                            rope * sizeof(float));
-                if (fp16Cache)
-                    roundToF16TruncInPlaceSIMD(cacheRow + lora, rope);
+                uint16_t *cacheRow = cache + static_cast<size_t>(p) * kRow;
+                // llama.cpp keeps its KV cache in f16, so the attention reads
+                // half-precision rows.  Store the row as real f16: half the
+                // bytes of the old float storage, with round-to-nearest-even
+                // (what llama.cpp's fp32-to-fp16 conversion does).
+                roundToF16StoreSIMD(cacheRow, c.data(), lora);
+                float *ropeTmp = cacheRope.data();
+                std::memcpy(ropeTmp, kvA.data() + lora, rope * sizeof(float));
+                roundToF16InPlaceSIMD(ropeTmp, rope);
                 // RoPE on the 64 rope lanes of K (NeoX, 32 pairs)
                 // deepseek2 uses NORM (interleaved) rope: pairs are (2d, 2d+1), not the
                 // NEOX halves (d, d+rope/2).  Proven against the reference's own cache:
@@ -827,20 +823,25 @@ namespace tinycoder {
                               ropeSin[d]);
                 for (uint32_t d = 0; d < rope / 2; ++d) {
                     const float cs = ropeCos[d], sn = ropeSin[d];
-                    float *a = cacheRow + lora + 2 * d;
-                    float *b = cacheRow + lora + 2 * d + 1;
+                    float *a = ropeTmp + 2 * d;
+                    float *b = a + 1;
                     const float a0 = *a, b0 = *b;
                     *a = a0 * cs - b0 * sn;
                     *b = a0 * sn + b0 * cs;
                 }
+                roundToF16StoreSIMD(cacheRow + lora, ropeTmp, rope);
 
                 if (dumpLayer && mlaVerbose()) {
                     for (uint32_t i = 0; i < lora; ++i) accC += c[i];
-                    for (uint32_t i = lora; i < kRow; ++i) accKP += cacheRow[i];
+                    for (uint32_t i = lora; i < kRow; ++i)
+                        accKP += GGMLDequantize::halfToFloat(cacheRow[i]);
                 }
                 if (layer == 0 && s < 2)
                     if (mlaVerbose()) std::fprintf(stderr, "[mlav] k_pe[%u] = %.4f %.4f %.4f (pre-rope %.4f %.4f)\n",
-                                                   s, cacheRow[lora], cacheRow[lora + 1], cacheRow[lora + 2],
+                                                   s,
+                                                   GGMLDequantize::halfToFloat(cacheRow[lora]),
+                                                   GGMLDequantize::halfToFloat(cacheRow[lora + 1]),
+                                                   GGMLDequantize::halfToFloat(cacheRow[lora + 2]),
                                                    kvA[lora], kvA[lora + 1]);
                 // Per-head absorbed MLA through the tuned GEMV.  vLatAll is the
                 // per-token scratch when v_b runs per token; batchVb writes each
@@ -911,7 +912,6 @@ namespace tinycoder {
                             *b = a0 * sn + b0 * cs;
                         }
                         // causal scores against cached rows 0..p
-                        float mx = -1e30f;
                         // ggml's flash attention multiplies f16 query/key vectors and
                         // accumulates in f32, so round the query once per head, not once
                         // per (position, lane): the old loop called floatToHalf and
@@ -928,45 +928,26 @@ namespace tinycoder {
                         // per (head, position) -- ~2.4M calls per prefill.
                         mlaScoresSIMD(qVecP, cache, kRow, p + 1, mlaScale,
                                       scoresP);
-                        for (uint32_t j = 0; j <= p; ++j)
-                            if (scoresP[j] > mx) mx = scoresP[j];
-                        float sum = 0.0f;
-                        for (uint32_t j = 0; j <= p; ++j) {
-                            scoresP[j] = std::exp(scoresP[j] - mx);
-                            sum += scoresP[j];
-                        }
-                        const float invSum = 1.0f / sum;
+                        static const bool fp16W =
+                                std::getenv("TINYCODER_MLA_F32W") == nullptr;
+                        // Vector softmax + the fp16 round-trip ggml's flash
+                        // attention applies to the weights; scoresP is left
+                        // holding the final attention weights.
+                        mlaSoftmaxWeightsSIMD(scoresP, p + 1, fp16W);
                         if (layer == 0 && s <= 1 && hd == 0)
                             if (mlaVerbose()) std::fprintf(stderr,
                                                            "[mlav] s=%u head0: c0[0]=%.6f vLat[0]=%.6f (w0=%.6f)\n", s,
-                                                           cache[0], vLat[0], scoresP[0] * invSum);
+                                                           GGMLDequantize::halfToFloat(cache[0]),
+                                                           vLat[0], scoresP[0]);
                         if (layer == 0 && s == 1 && hd < 4)
                             if (mlaVerbose()) std::fprintf(stderr,
-                                                           "[mlav] head %u: scores %.4f %.4f  weights %.6f %.6f\n", hd,
-                                                           scoresP[0], scoresP[1], scoresP[0] * invSum,
-                                                           scoresP[1] * invSum);
-                        static const bool fp16W = std::getenv("TINYCODER_MLA_F32W") == nullptr;
-                        if (fp16W) {
-                            // ggml's flash attention keeps the softmax weights in fp16.
-                            for (uint32_t j = 0; j <= p; ++j)
-                                scoresP[j] = GGMLDequantize::halfToFloat(
-                                                     GGMLDequantize::floatToHalf(scoresP[j] * invSum)) *
-                                             sum;
-                        }
-                        // Zero the PER-CALL buffer.  The earlier parallel
-                        // attempt kept this line pointing at the outer `vLat`
-                        // (it uses .begin()/.end(), so the .data() rename never
-                        // reached it), leaving every worker's thread-local
-                        // accumulator uninitialised -- which is why it failed
-                        // deterministically rather than racing.
-                        std::fill(vLatP, vLatP + lora, 0.0f);
-                        for (uint32_t j = 0; j <= p; ++j) {
-                            const float wj = scoresP[j] * invSum;
-                            const float *cr = cache + static_cast<size_t>(j) * kRow;
-                            // AVX2 axpy: the scalar loop was one dependent
-                            // multiply-add per lane for every cached position.
-                            scaledAddSIMD(vLatP, cr, wj, lora);
-                        }
+                                                           "[mlav] head %u: weights %.6f %.6f\n", hd,
+                                                           scoresP[0], scoresP[1]);
+                        // One vectorised pass over the positions; the output
+                        // buffer is written once per 8-float block, not
+                        // re-read per cached position.
+                        mlaWeightedSumSIMD(scoresP, cache, lora, kRow, p + 1,
+                                           vLatP);
                         std::memcpy(vLatDst + static_cast<size_t>(hd) * lora, vLatP,
                                     lora * sizeof(float));
                         if (traceSums) {
@@ -982,11 +963,85 @@ namespace tinycoder {
                     // 51.5 -> 68 tok/s pp512 and 19.6 -> 22.1 tg128 (36 threads,
                     // three runs each).
                     const bool headSerial = traceSums;
+                    // Group four heads per task when the pool is at most eight
+                    // threads: one cache-row load then serves four heads in
+                    // both the score dot and the weighted value sum, cutting
+                    // the kV-cache traffic four-fold. The per-head loop stays
+                    // for the wide 36-thread host (32 head tasks keep all
+                    // cores busy) and for non-multiple-of-four head counts.
+                    const bool group4 =
+                            !headSerial && (NH & 3u) == 0 &&
+                            ThreadPool::current().numThreads() <= 8;
                     if (headSerial) {
                         for (uint32_t hd = 0; hd < NH; ++hd) {
                             attnHead(hd, qAbs.data(), qVec.data(), scores.data(),
                                      vLat.data());
                         }
+                    } else if (group4) {
+                        static const bool f16QK =
+                                std::getenv("TINYCODER_MLA_F32QK") == nullptr;
+                        static const bool fp16W =
+                                std::getenv("TINYCODER_MLA_F32W") == nullptr;
+                        const uint32_t qStride = nope + rope;
+                        ThreadPool::current().parallelForChunks(
+                                NH / 4, [&](uint32_t grp) {
+                                    thread_local std::vector<float> tq[4], ts[4],
+                                            tv[4];
+                                    for (uint32_t h = 0; h < 4; ++h) {
+                                        const uint32_t hd = grp * 4 + h;
+                                        if (tq[h].size() < kRow)
+                                            tq[h].resize(kRow);
+                                        if (ts[h].size() < p + 1)
+                                            ts[h].resize(p + 1);
+                                        if (tv[h].size() < lora)
+                                            tv[h].resize(lora);
+                                        float *qv = tq[h].data();
+                                        std::memcpy(
+                                                qv,
+                                                qAbsSrc + static_cast<size_t>(hd) * lora,
+                                                lora * sizeof(float));
+                                        std::memcpy(
+                                                qv + lora,
+                                                q.data() +
+                                                        static_cast<size_t>(hd) * qStride +
+                                                        nope,
+                                                rope * sizeof(float));
+                                        for (uint32_t d = 0; d < rope / 2; ++d) {
+                                            const float cs = ropeCos[d];
+                                            const float sn = ropeSin[d];
+                                            float *a = qv + lora + 2 * d;
+                                            float *b = a + 1;
+                                            const float a0 = *a, b0 = *b;
+                                            *a = a0 * cs - b0 * sn;
+                                            *b = a0 * sn + b0 * cs;
+                                        }
+                                        if (f16QK) roundToF16InPlaceSIMD(qv, kRow);
+                                    }
+                                    const float *qp[4] = {tq[0].data(),
+                                                          tq[1].data(),
+                                                          tq[2].data(),
+                                                          tq[3].data()};
+                                    float *sp[4] = {ts[0].data(), ts[1].data(),
+                                                    ts[2].data(), ts[3].data()};
+                                    mlaScores4SIMD(qp, cache, kRow, p + 1,
+                                                   mlaScale, sp);
+                                    for (uint32_t h = 0; h < 4; ++h)
+                                        mlaSoftmaxWeightsSIMD(sp[h], p + 1,
+                                                              fp16W);
+                                    const float *wp[4] = {sp[0], sp[1], sp[2],
+                                                          sp[3]};
+                                    float *vp[4] = {tv[0].data(), tv[1].data(),
+                                                    tv[2].data(), tv[3].data()};
+                                    mlaWeightedSum4SIMD(wp, cache, lora, kRow,
+                                                        p + 1, vp);
+                                    for (uint32_t h = 0; h < 4; ++h) {
+                                        const uint32_t hd = grp * 4 + h;
+                                        std::memcpy(
+                                                vLatDst +
+                                                        static_cast<size_t>(hd) * lora,
+                                                vp[h], lora * sizeof(float));
+                                    }
+                                });
                     } else {
                         ThreadPool::current().parallelForChunks(NH, [&](uint32_t hd) {
                             thread_local std::vector<float> tqAbs, tqVec, tScores,

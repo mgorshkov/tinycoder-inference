@@ -220,7 +220,7 @@ namespace tinycoder {
         /// attention is a latent-space contraction rather than per-head K/V.
         tinycoder::Array<float> forwardDeepseek2(const std::vector<int32_t> &tokens,
                                                  bool computeAllLogits);
-        std::vector<float> mlaKvCache_;///< per layer, position: latent + rope
+        std::vector<uint16_t> mlaKvCache_;///< per layer, position: f16 latent + rope
 
         // GLM-5.3-Flash (glm5-next) CPU reference path.
         tinycoder::Array<float> forwardGlm5(const std::vector<int32_t> &tokens,

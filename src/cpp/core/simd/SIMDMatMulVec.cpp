@@ -475,7 +475,56 @@ namespace tinycoder {
         }
     }
 
-    void mlaScoresSIMD(const float *q, const float *cache, uint32_t kRow,
+    // Scalar round-to-nearest-even float -> half (the F16C path is the same
+    // conversion; this keeps non-AVX2 hosts consistent with it).
+    static uint16_t floatToHalfNearestScalar(float f) {
+        uint32_t x = 0;
+        std::memcpy(&x, &f, sizeof(x));
+        const uint16_t sign = static_cast<uint16_t>((x >> 16) & 0x8000u);
+        x &= 0x7fffffffu;
+        if (((x >> 23) & 0xffu) == 0xffu) {
+            if ((x & 0x7fffffu) != 0)
+                return static_cast<uint16_t>(sign | 0x7e00u);
+            return static_cast<uint16_t>(sign | 0x7c00u);
+        }
+        if (x >= 0x47800000u) return static_cast<uint16_t>(sign | 0x7c00u);
+        if (x < 0x38800000u) {
+            const long q = std::lrint(std::fabs(std::ldexp(
+                    static_cast<double>(f), 24)));
+            if (q >= 1024) return static_cast<uint16_t>(sign | (1u << 10));
+            return static_cast<uint16_t>(sign | static_cast<uint16_t>(q));
+        }
+        const uint32_t mant = x & 0x7fffffu;
+        uint32_t m10 = mant >> 13;
+        const uint32_t rem = mant & 0x1fffu;
+        if (rem > 0x1000u || (rem == 0x1000u && (m10 & 1u) != 0)) ++m10;
+        uint32_t e = ((x >> 23) & 0xffu) - 127u + 15u;
+        if (m10 == 0x400u) {
+            m10 = 0;
+            ++e;
+        }
+        if (e >= 31u) return static_cast<uint16_t>(sign | 0x7c00u);
+        return static_cast<uint16_t>(sign | (e << 10) | m10);
+    }
+
+    void roundToF16StoreSIMD(uint16_t *dst, const float *src, uint32_t n) {
+        static std::atomic<int> s_level{-1};
+        int level = s_level.load(std::memory_order_acquire);
+        if (level < 0) {
+            level = static_cast<int>(tinycoder::cpu::maxSimdLevel());
+            s_level.store(level, std::memory_order_release);
+        }
+#if defined(__AVX2__) && defined(__FMA__)
+        if (level >= static_cast<int>(tinycoder::cpu::SimdLevel::AVX2)) {
+            simd::roundToF16Store_AVX2(dst, src, n);
+            return;
+        }
+#endif
+        for (uint32_t i = 0; i < n; ++i)
+            dst[i] = floatToHalfNearestScalar(src[i]);
+    }
+
+    void mlaScoresSIMD(const float *q, const uint16_t *cache, uint32_t kRow,
                        uint32_t nPos, float scale, float *out) {
         static std::atomic<int> s_level{-1};
         int level = s_level.load(std::memory_order_acquire);
@@ -490,8 +539,115 @@ namespace tinycoder {
         }
 #endif
         for (uint32_t j = 0; j < nPos; ++j) {
-            const float *kr = cache + static_cast<size_t>(j) * kRow;
-            out[j] = dotProductFMA(q, kr, kRow) * scale;
+            const uint16_t *kr = cache + static_cast<size_t>(j) * kRow;
+            float acc = 0.0f;
+            for (uint32_t d = 0; d < kRow; ++d)
+                acc += q[d] * GGMLDequantize::halfToFloat(kr[d]);
+            out[j] = acc * scale;
+        }
+    }
+
+    void mlaScores4SIMD(const float *const q[4], const uint16_t *cache,
+                        uint32_t kRow, uint32_t nPos, float scale,
+                        float *const out[4]) {
+        static std::atomic<int> s_level{-1};
+        int level = s_level.load(std::memory_order_acquire);
+        if (level < 0) {
+            level = static_cast<int>(tinycoder::cpu::maxSimdLevel());
+            s_level.store(level, std::memory_order_release);
+        }
+#if defined(__AVX2__) && defined(__FMA__)
+        if (level >= static_cast<int>(tinycoder::cpu::SimdLevel::AVX2)) {
+            simd::mlaScores4_AVX2(q, cache, kRow, nPos, scale, out);
+            return;
+        }
+#endif
+        for (uint32_t h = 0; h < 4; ++h)
+            for (uint32_t j = 0; j < nPos; ++j) {
+                const uint16_t *kr = cache + static_cast<size_t>(j) * kRow;
+                float acc = 0.0f;
+                for (uint32_t d = 0; d < kRow; ++d)
+                    acc += q[h][d] * GGMLDequantize::halfToFloat(kr[d]);
+                out[h][j] = acc * scale;
+            }
+    }
+
+    void mlaWeightedSumSIMD(const float *w, const uint16_t *cache, uint32_t lora,
+                            uint32_t kRow, uint32_t nPos, float *v) {
+        static std::atomic<int> s_level{-1};
+        int level = s_level.load(std::memory_order_acquire);
+        if (level < 0) {
+            level = static_cast<int>(tinycoder::cpu::maxSimdLevel());
+            s_level.store(level, std::memory_order_release);
+        }
+#if defined(__AVX2__) && defined(__FMA__)
+        if (level >= static_cast<int>(tinycoder::cpu::SimdLevel::AVX2)) {
+            simd::mlaWeightedSum_AVX2(w, cache, lora, kRow, nPos, v);
+            return;
+        }
+#endif
+        std::fill(v, v + lora, 0.0f);
+        for (uint32_t j = 0; j < nPos; ++j)
+            for (uint32_t d = 0; d < lora; ++d)
+                v[d] += w[j] * GGMLDequantize::halfToFloat(
+                                         cache[static_cast<size_t>(j) * kRow + d]);
+    }
+
+    void mlaWeightedSum4SIMD(const float *const w[4], const uint16_t *cache,
+                             uint32_t lora, uint32_t kRow, uint32_t nPos,
+                             float *const v[4]) {
+        static std::atomic<int> s_level{-1};
+        int level = s_level.load(std::memory_order_acquire);
+        if (level < 0) {
+            level = static_cast<int>(tinycoder::cpu::maxSimdLevel());
+            s_level.store(level, std::memory_order_release);
+        }
+#if defined(__AVX2__) && defined(__FMA__)
+        if (level >= static_cast<int>(tinycoder::cpu::SimdLevel::AVX2)) {
+            simd::mlaWeightedSum4_AVX2(w, cache, lora, kRow, nPos, v);
+            return;
+        }
+#endif
+        for (uint32_t h = 0; h < 4; ++h)
+            std::fill(v[h], v[h] + lora, 0.0f);
+        for (uint32_t h = 0; h < 4; ++h)
+            for (uint32_t j = 0; j < nPos; ++j)
+                for (uint32_t d = 0; d < lora; ++d)
+                    v[h][d] += w[h][j] *
+                               GGMLDequantize::halfToFloat(
+                                       cache[static_cast<size_t>(j) * kRow + d]);
+    }
+
+    void mlaSoftmaxWeightsSIMD(float *scores, uint32_t nPos, bool roundF16) {
+        static std::atomic<int> s_level{-1};
+        int level = s_level.load(std::memory_order_acquire);
+        if (level < 0) {
+            level = static_cast<int>(tinycoder::cpu::maxSimdLevel());
+            s_level.store(level, std::memory_order_release);
+        }
+#if defined(__AVX2__) && defined(__FMA__)
+        if (level >= static_cast<int>(tinycoder::cpu::SimdLevel::AVX2)) {
+            simd::mlaSoftmaxWeights_AVX2(scores, nPos, roundF16);
+            return;
+        }
+#endif
+        if (nPos == 0) return;
+        float mx = scores[0];
+        for (uint32_t j = 1; j < nPos; ++j)
+            if (scores[j] > mx) mx = scores[j];
+        float sum = 0.0f;
+        for (uint32_t j = 0; j < nPos; ++j) {
+            scores[j] = std::exp(scores[j] - mx);
+            sum += scores[j];
+        }
+        const float invSum = 1.0f / sum;
+        for (uint32_t j = 0; j < nPos; ++j) {
+            float w = scores[j] * invSum;
+            if (roundF16)
+                w = GGMLDequantize::halfToFloat(
+                            GGMLDequantize::floatToHalf(w)) *
+                    sum;
+            scores[j] = w * invSum;
         }
     }
 

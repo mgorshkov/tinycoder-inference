@@ -89,7 +89,7 @@ namespace tinycoder::simd {
     }
 
     // Same round-trip, but truncating the mantissa toward zero like
-    // GGMLDequantize::floatToHalf (which the MLA cache and v_b output used).
+    // GGMLDequantize::floatToHalf (which the attn_v_b output rounding used).
     // F16C with FROUND_TO_ZERO matches the scalar decode for every finite
     // value; the scalar function maps overflow to inf/NaN where F16C gives the
     // max finite half, so a lane above 65504 takes the scalar path.
@@ -116,31 +116,56 @@ namespace tinycoder::simd {
         }
     }
 
+    // Store the fp16 conversion of src at dst with round-to-nearest-even (what
+    // llama.cpp's ggml_fp32_to_fp16 does for its f16 KV cache).  Keeping the
+    // half bits makes the MLA KV cache half the size of the old float storage.
+    void roundToF16Store_AVX2(uint16_t *dst, const float *src, uint32_t n) {
+        uint32_t i = 0;
+        for (; i + 8 <= n; i += 8) {
+            const __m256 v = _mm256_loadu_ps(src + i);
+            const __m128i h = _mm256_cvtps_ph(
+                    v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+            _mm_storeu_si128(reinterpret_cast<__m128i *>(dst + i), h);
+        }
+        if (i < n) {
+            alignas(32) float tmp[8] = {0.0f, 0.0f, 0.0f, 0.0f,
+                                        0.0f, 0.0f, 0.0f, 0.0f};
+            for (uint32_t k = 0; i + k < n; ++k) tmp[k] = src[i + k];
+            const __m128i h = _mm256_cvtps_ph(
+                    _mm256_load_ps(tmp),
+                    _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+            alignas(16) uint16_t ht[8];
+            _mm_store_si128(reinterpret_cast<__m128i *>(ht), h);
+            for (uint32_t k = 0; i + k < n; ++k) dst[i + k] = ht[k];
+        }
+    }
+
     // MLA scores: out[j] = scale * dot(q, cache[j]) for j in [0, nPos).
-    // One 8-lane accumulator per position, eight positions at a time; the old
-    // loop issued one dotProductFMA call per (head, position) -- ~2.4M calls
-    // per prefill for 57M MACs.
-    void mlaScores_AVX2(const float *q, const float *cache, uint32_t kRow,
+    // The cache rows are f16 (kRow halves each), converted with F16C in the
+    // inner loop.  Eight positions per pass; the old loop issued one
+    // dotProductFMA call per (head, position) -- ~2.4M calls per prefill.
+    void mlaScores_AVX2(const float *q, const uint16_t *cache, uint32_t kRow,
                         uint32_t nPos, float scale, float *out) {
-        const __m256 scaleVec = _mm256_set1_ps(scale);
         uint32_t j = 0;
         for (; j + 8 <= nPos; j += 8) {
             __m256 a[8];
             for (int t = 0; t < 8; ++t) a[t] = _mm256_setzero_ps();
-            const float *k0 = cache + static_cast<size_t>(j) * kRow;
+            const uint16_t *k0 = cache + static_cast<size_t>(j) * kRow;
             uint32_t d = 0;
             for (; d + 8 <= kRow; d += 8) {
                 const __m256 qv = _mm256_loadu_ps(q + d);
                 for (int t = 0; t < 8; ++t) {
-                    a[t] = _mm256_fmadd_ps(
-                            _mm256_loadu_ps(k0 + static_cast<size_t>(t) * kRow + d),
-                            qv, a[t]);
+                    const __m256 kv = _mm256_cvtph_ps(_mm_loadu_si128(
+                            reinterpret_cast<const __m128i *>(
+                                    k0 + static_cast<size_t>(t) * kRow + d)));
+                    a[t] = _mm256_fmadd_ps(kv, qv, a[t]);
                 }
             }
             for (int t = 0; t < 8; ++t) {
                 float tail = 0.0f;
                 for (uint32_t dd = d; dd < kRow; ++dd) {
-                    tail += q[dd] * k0[static_cast<size_t>(t) * kRow + dd];
+                    tail += q[dd] * tinycoder::GGMLDequantize::halfToFloat(
+                                            k0[static_cast<size_t>(t) * kRow + dd]);
                 }
                 __m128 lo = _mm256_castps256_ps128(a[t]);
                 __m128 hi = _mm256_extractf128_ps(a[t], 1);
@@ -150,22 +175,227 @@ namespace tinycoder::simd {
             }
         }
         for (; j < nPos; ++j) {
-            const float *kr = cache + static_cast<size_t>(j) * kRow;
+            const uint16_t *kr = cache + static_cast<size_t>(j) * kRow;
             __m256 acc = _mm256_setzero_ps();
             uint32_t d = 0;
             for (; d + 8 <= kRow; d += 8) {
-                acc = _mm256_fmadd_ps(_mm256_loadu_ps(q + d),
-                                      _mm256_loadu_ps(kr + d), acc);
+                const __m256 kv = _mm256_cvtph_ps(
+                        _mm_loadu_si128(reinterpret_cast<const __m128i *>(kr + d)));
+                acc = _mm256_fmadd_ps(_mm256_loadu_ps(q + d), kv, acc);
             }
             __m128 lo = _mm256_castps256_ps128(acc);
             __m128 hi = _mm256_extractf128_ps(acc, 1);
             __m128 ss = _mm_hadd_ps(_mm_add_ps(lo, hi), _mm_add_ps(lo, hi));
             ss = _mm_hadd_ps(ss, ss);
             float v = _mm_cvtss_f32(ss);
-            for (; d < kRow; ++d) v += q[d] * kr[d];
+            for (; d < kRow; ++d)
+                v += q[d] * tinycoder::GGMLDequantize::halfToFloat(kr[d]);
             out[j] = v * scale;
         }
-        (void) scaleVec;
+    }
+
+    namespace {
+        inline float hsum256_ps(__m256 v) {
+            __m128 lo = _mm256_castps256_ps128(v);
+            __m128 hi = _mm256_extractf128_ps(v, 1);
+            __m128 ss = _mm_add_ps(lo, hi);
+            ss = _mm_hadd_ps(ss, ss);
+            ss = _mm_hadd_ps(ss, ss);
+            return _mm_cvtss_f32(ss);
+        }
+    }// namespace
+
+    void mlaScores4_AVX2(const float *const q[4], const uint16_t *cache,
+                         uint32_t kRow, uint32_t nPos, float scale,
+                         float *const out[4]) {
+        const float *q0 = q[0], *q1 = q[1], *q2 = q[2], *q3 = q[3];
+        uint32_t j = 0;
+        for (; j + 2 <= nPos; j += 2) {
+            const uint16_t *r0 = cache + static_cast<size_t>(j) * kRow;
+            const uint16_t *r1 = r0 + kRow;
+            __m256 a00 = _mm256_setzero_ps(), a01 = _mm256_setzero_ps();
+            __m256 a10 = _mm256_setzero_ps(), a11 = _mm256_setzero_ps();
+            __m256 a20 = _mm256_setzero_ps(), a21 = _mm256_setzero_ps();
+            __m256 a30 = _mm256_setzero_ps(), a31 = _mm256_setzero_ps();
+            uint32_t d = 0;
+            for (; d + 8 <= kRow; d += 8) {
+                const __m256 c0 = _mm256_cvtph_ps(_mm_loadu_si128(
+                        reinterpret_cast<const __m128i *>(r0 + d)));
+                const __m256 c1 = _mm256_cvtph_ps(_mm_loadu_si128(
+                        reinterpret_cast<const __m128i *>(r1 + d)));
+                const __m256 v0 = _mm256_loadu_ps(q0 + d);
+                a00 = _mm256_fmadd_ps(v0, c0, a00);
+                a01 = _mm256_fmadd_ps(v0, c1, a01);
+                const __m256 v1 = _mm256_loadu_ps(q1 + d);
+                a10 = _mm256_fmadd_ps(v1, c0, a10);
+                a11 = _mm256_fmadd_ps(v1, c1, a11);
+                const __m256 v2 = _mm256_loadu_ps(q2 + d);
+                a20 = _mm256_fmadd_ps(v2, c0, a20);
+                a21 = _mm256_fmadd_ps(v2, c1, a21);
+                const __m256 v3 = _mm256_loadu_ps(q3 + d);
+                a30 = _mm256_fmadd_ps(v3, c0, a30);
+                a31 = _mm256_fmadd_ps(v3, c1, a31);
+            }
+            float t00 = 0, t01 = 0, t10 = 0, t11 = 0, t20 = 0, t21 = 0,
+                  t30 = 0, t31 = 0;
+            for (uint32_t dd = d; dd < kRow; ++dd) {
+                const float x0 = tinycoder::GGMLDequantize::halfToFloat(r0[dd]);
+                const float x1 = tinycoder::GGMLDequantize::halfToFloat(r1[dd]);
+                t00 += q0[dd] * x0;
+                t01 += q0[dd] * x1;
+                t10 += q1[dd] * x0;
+                t11 += q1[dd] * x1;
+                t20 += q2[dd] * x0;
+                t21 += q2[dd] * x1;
+                t30 += q3[dd] * x0;
+                t31 += q3[dd] * x1;
+            }
+            out[0][j] = (hsum256_ps(a00) + t00) * scale;
+            out[0][j + 1] = (hsum256_ps(a01) + t01) * scale;
+            out[1][j] = (hsum256_ps(a10) + t10) * scale;
+            out[1][j + 1] = (hsum256_ps(a11) + t11) * scale;
+            out[2][j] = (hsum256_ps(a20) + t20) * scale;
+            out[2][j + 1] = (hsum256_ps(a21) + t21) * scale;
+            out[3][j] = (hsum256_ps(a30) + t30) * scale;
+            out[3][j + 1] = (hsum256_ps(a31) + t31) * scale;
+        }
+        for (; j < nPos; ++j) {
+            const uint16_t *r = cache + static_cast<size_t>(j) * kRow;
+            __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+            __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+            uint32_t d = 0;
+            for (; d + 8 <= kRow; d += 8) {
+                const __m256 c = _mm256_cvtph_ps(_mm_loadu_si128(
+                        reinterpret_cast<const __m128i *>(r + d)));
+                a0 = _mm256_fmadd_ps(_mm256_loadu_ps(q0 + d), c, a0);
+                a1 = _mm256_fmadd_ps(_mm256_loadu_ps(q1 + d), c, a1);
+                a2 = _mm256_fmadd_ps(_mm256_loadu_ps(q2 + d), c, a2);
+                a3 = _mm256_fmadd_ps(_mm256_loadu_ps(q3 + d), c, a3);
+            }
+            float t0 = 0, t1 = 0, t2 = 0, t3 = 0;
+            for (uint32_t dd = d; dd < kRow; ++dd) {
+                const float x = tinycoder::GGMLDequantize::halfToFloat(r[dd]);
+                t0 += q0[dd] * x;
+                t1 += q1[dd] * x;
+                t2 += q2[dd] * x;
+                t3 += q3[dd] * x;
+            }
+            out[0][j] = (hsum256_ps(a0) + t0) * scale;
+            out[1][j] = (hsum256_ps(a1) + t1) * scale;
+            out[2][j] = (hsum256_ps(a2) + t2) * scale;
+            out[3][j] = (hsum256_ps(a3) + t3) * scale;
+        }
+    }
+
+    void mlaWeightedSum_AVX2(const float *w, const uint16_t *cache, uint32_t lora,
+                             uint32_t kRow, uint32_t nPos, float *v) {
+        // Single-head fallback (wide pools and the trace path): one 8-float
+        // output block per pass so every cache row is read once per head.
+        uint32_t d0 = 0;
+        for (; d0 + 8 <= lora; d0 += 8) {
+            __m256 a0 = _mm256_setzero_ps();
+            for (uint32_t j = 0; j < nPos; ++j) {
+                const __m256 c = _mm256_cvtph_ps(_mm_loadu_si128(
+                        reinterpret_cast<const __m128i *>(
+                                cache + static_cast<size_t>(j) * kRow + d0)));
+                a0 = _mm256_fmadd_ps(_mm256_set1_ps(w[j]), c, a0);
+            }
+            _mm256_storeu_ps(v + d0, a0);
+        }
+        for (; d0 < lora; ++d0) {
+            float a0 = 0.0f;
+            for (uint32_t j = 0; j < nPos; ++j) {
+                a0 += w[j] * tinycoder::GGMLDequantize::halfToFloat(
+                                      cache[static_cast<size_t>(j) * kRow + d0]);
+            }
+            v[d0] = a0;
+        }
+    }
+
+    void mlaWeightedSum4_AVX2(const float *const w[4], const uint16_t *cache,
+                              uint32_t lora, uint32_t kRow, uint32_t nPos,
+                              float *const v[4]) {
+        // Block the output dimension by 16 floats (two ymm): four heads x two
+        // vectors = eight register accumulators, so the value sum writes the
+        // result once per block instead of reading and rewriting v (8 KB) on
+        // every cached position.  Each pass over the positions reads one
+        // 32-byte cache line per row, shared by all four heads.
+        const float *w0p = w[0], *w1p = w[1], *w2p = w[2], *w3p = w[3];
+        float *v0p = v[0], *v1p = v[1], *v2p = v[2], *v3p = v[3];
+        uint32_t d0 = 0;
+        for (; d0 + 16 <= lora; d0 += 16) {
+            __m256 a00 = _mm256_setzero_ps(), a01 = _mm256_setzero_ps();
+            __m256 a10 = _mm256_setzero_ps(), a11 = _mm256_setzero_ps();
+            __m256 a20 = _mm256_setzero_ps(), a21 = _mm256_setzero_ps();
+            __m256 a30 = _mm256_setzero_ps(), a31 = _mm256_setzero_ps();
+            for (uint32_t j = 0; j < nPos; ++j) {
+                const uint16_t *cr =
+                        cache + static_cast<size_t>(j) * kRow + d0;
+                if (j + 2 < nPos)
+                    _mm_prefetch(
+                            reinterpret_cast<const char *>(
+                                    cache + static_cast<size_t>(j + 2) * kRow +
+                                    d0),
+                            _MM_HINT_T0);
+                const __m256 c0 = _mm256_cvtph_ps(_mm_loadu_si128(
+                        reinterpret_cast<const __m128i *>(cr)));
+                const __m256 c1 = _mm256_cvtph_ps(_mm_loadu_si128(
+                        reinterpret_cast<const __m128i *>(cr + 8)));
+                const __m256 w0 = _mm256_set1_ps(w0p[j]);
+                a00 = _mm256_fmadd_ps(w0, c0, a00);
+                a01 = _mm256_fmadd_ps(w0, c1, a01);
+                const __m256 w1 = _mm256_set1_ps(w1p[j]);
+                a10 = _mm256_fmadd_ps(w1, c0, a10);
+                a11 = _mm256_fmadd_ps(w1, c1, a11);
+                const __m256 w2 = _mm256_set1_ps(w2p[j]);
+                a20 = _mm256_fmadd_ps(w2, c0, a20);
+                a21 = _mm256_fmadd_ps(w2, c1, a21);
+                const __m256 w3 = _mm256_set1_ps(w3p[j]);
+                a30 = _mm256_fmadd_ps(w3, c0, a30);
+                a31 = _mm256_fmadd_ps(w3, c1, a31);
+            }
+            _mm256_storeu_ps(v0p + d0, a00);
+            _mm256_storeu_ps(v0p + d0 + 8, a01);
+            _mm256_storeu_ps(v1p + d0, a10);
+            _mm256_storeu_ps(v1p + d0 + 8, a11);
+            _mm256_storeu_ps(v2p + d0, a20);
+            _mm256_storeu_ps(v2p + d0 + 8, a21);
+            _mm256_storeu_ps(v3p + d0, a30);
+            _mm256_storeu_ps(v3p + d0 + 8, a31);
+        }
+        for (; d0 + 8 <= lora; d0 += 8) {
+            __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+            __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+            for (uint32_t j = 0; j < nPos; ++j) {
+                const uint16_t *cr =
+                        cache + static_cast<size_t>(j) * kRow + d0;
+                const __m256 c0 = _mm256_cvtph_ps(_mm_loadu_si128(
+                        reinterpret_cast<const __m128i *>(cr)));
+                a0 = _mm256_fmadd_ps(_mm256_set1_ps(w0p[j]), c0, a0);
+                a1 = _mm256_fmadd_ps(_mm256_set1_ps(w1p[j]), c0, a1);
+                a2 = _mm256_fmadd_ps(_mm256_set1_ps(w2p[j]), c0, a2);
+                a3 = _mm256_fmadd_ps(_mm256_set1_ps(w3p[j]), c0, a3);
+            }
+            _mm256_storeu_ps(v0p + d0, a0);
+            _mm256_storeu_ps(v1p + d0, a1);
+            _mm256_storeu_ps(v2p + d0, a2);
+            _mm256_storeu_ps(v3p + d0, a3);
+        }
+        for (; d0 < lora; ++d0) {
+            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+            for (uint32_t j = 0; j < nPos; ++j) {
+                const float x = tinycoder::GGMLDequantize::halfToFloat(
+                        cache[static_cast<size_t>(j) * kRow + d0]);
+                a0 += w0p[j] * x;
+                a1 += w1p[j] * x;
+                a2 += w2p[j] * x;
+                a3 += w3p[j] * x;
+            }
+            v0p[d0] = a0;
+            v1p[d0] = a1;
+            v2p[d0] = a2;
+            v3p[d0] = a3;
+        }
     }
 
     // ---- AVX2 F16 dot product ----
@@ -382,6 +612,65 @@ namespace tinycoder::simd {
         const __m256i e = _mm256_slli_epi32(
                 _mm256_add_epi32(ni, _mm256_set1_epi32(127)), 23);
         return _mm256_mul_ps(p, _mm256_castsi256_ps(e));
+    }
+
+    void mlaSoftmaxWeights_AVX2(float *scores, uint32_t nPos, bool roundF16) {
+        if (nPos == 0) return;
+        __m256 maxv = _mm256_set1_ps(-std::numeric_limits<float>::infinity());
+        uint32_t i = 0;
+        for (; i + 8 <= nPos; i += 8)
+            maxv = _mm256_max_ps(maxv, _mm256_loadu_ps(scores + i));
+        __m128 lo = _mm256_castps256_ps128(maxv);
+        __m128 hi = _mm256_extractf128_ps(maxv, 1);
+        __m128 mx128 = _mm_max_ps(lo, hi);
+        mx128 = _mm_max_ps(mx128, _mm_shuffle_ps(mx128, mx128, 0x55));
+        mx128 = _mm_max_ps(mx128, _mm_shuffle_ps(mx128, mx128, 0xAA));
+        mx128 = _mm_max_ps(mx128, _mm_shuffle_ps(mx128, mx128, 0xFF));
+        float mx = _mm_cvtss_f32(mx128);
+        for (; i < nPos; ++i)
+            if (scores[i] > mx) mx = scores[i];
+
+        const __m256 mxB = _mm256_set1_ps(mx);
+        __m256 sumVec = _mm256_setzero_ps();
+        i = 0;
+        for (; i + 8 <= nPos; i += 8) {
+            const __m256 e = exp256_ps(
+                    _mm256_sub_ps(_mm256_loadu_ps(scores + i), mxB));
+            _mm256_storeu_ps(scores + i, e);
+            sumVec = _mm256_add_ps(sumVec, e);
+        }
+        __m128 sumLo = _mm256_castps256_ps128(sumVec);
+        __m128 sumHi = _mm256_extractf128_ps(sumVec, 1);
+        __m128 sum128 = _mm_add_ps(sumLo, sumHi);
+        sum128 = _mm_hadd_ps(sum128, sum128);
+        sum128 = _mm_hadd_ps(sum128, sum128);
+        float sum = _mm_cvtss_f32(sum128);
+        for (; i < nPos; ++i) {
+            const float e = std::exp(scores[i] - mx);
+            scores[i] = e;
+            sum += e;
+        }
+        const float invSum = 1.0f / sum;
+        const __m256 invB = _mm256_set1_ps(invSum);
+        const __m256 sumB = _mm256_set1_ps(sum);
+        i = 0;
+        for (; i + 8 <= nPos; i += 8) {
+            __m256 w = _mm256_mul_ps(_mm256_loadu_ps(scores + i), invB);
+            if (roundF16) {
+                const __m128i h = _mm256_cvtps_ph(
+                        w, _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC);
+                w = _mm256_mul_ps(_mm256_cvtph_ps(h), sumB);
+            }
+            _mm256_storeu_ps(scores + i, _mm256_mul_ps(w, invB));
+        }
+        for (; i < nPos; ++i) {
+            float w = scores[i] * invSum;
+            if (roundF16)
+                w = GGMLDequantize::halfToFloat(
+                            GGMLDequantize::floatToHalf(w)) *
+                    sum;
+            scores[i] = w * invSum;
+        }
     }
 
     static inline __m256 tanh256_ps(__m256 y) {
