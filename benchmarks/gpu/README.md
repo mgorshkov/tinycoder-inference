@@ -10,6 +10,7 @@ that card runs `scripts/gpu_receipt.sh`.
 | Card / family | Compute capability | Page | Status |
 |---|---|---|---|
 | RTX 2080 Ti (the reference box) | sm_75 | [BENCHMARKS-2080TI.md](BENCHMARKS-2080TI.md) | **published** — 14 rows |
+| 2 x RTX 2080 Ti (NVLink, 22 GB each) | sm_75 | [BENCHMARKS-2X-2080TI-NVLINK.md](BENCHMARKS-2X-2080TI-NVLINK.md) | **published** — 16 rows (all models; Qwen4 two-card, others card 0) |
 | T4 | sm_75 | [BENCHMARKS-T4.md](BENCHMARKS-T4.md) | template, no card run yet |
 | RTX 3090 | sm_86 | [BENCHMARKS-3090.md](BENCHMARKS-3090.md) | **published** — 14 rows |
 | A10 / A10G / A16 / A2 / A40 | sm_86 | [BENCHMARKS-AMPERE-PRO.md](BENCHMARKS-AMPERE-PRO.md) | template, no card run yet |

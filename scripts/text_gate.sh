@@ -66,6 +66,10 @@ MODELS=(
   # The MLA forward is new, so the flag is required until it is load-enabled by
   # default.  Two checkpoints of it have a benchmark row: q6_K and q4_K_M.
   "/data/models/gigachat/GigaChat3.1-10B-A1.8B-q6_K.gguf|Paris|gigachat q6_K|"
+  # The q6_K GPU row's published path is the resident deepseek2 path too.  The
+  # plain entry above gates the default (CPU) path for the CPU table; this entry
+  # gates the GPU path the 2-card row uses, with the same knobs as the row.
+  "/data/models/gigachat/GigaChat3.1-10B-A1.8B-q6_K.gguf|Paris|gigachat q6_K gpu|TINYCODER_DEEPSEEK2_RESIDENT=1 TINYCODER_DS2_NOGRAPH=1"
   # q4_K_M runs the resident deepseek2 GPU path (typed Q4_K/Q5_0 weights).  The
   # flag is required, and the env is what makes this gate exercise the GPU path:
   # without it the CPU loop answers "SELECT * FROM cities WHERE name = 'Paris'",
