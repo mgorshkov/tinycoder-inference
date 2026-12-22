@@ -27,6 +27,7 @@
 // owner. These tests cover the binding contract that the 60+ kernel call sites
 // depend on (they call ThreadPool::current() instead of instance()).
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <memory>
@@ -141,7 +142,12 @@ namespace {
 
     TEST_F(ThreadPoolCapTest, CapLimitsParticipantsAndVisitsEveryIndex) {
         constexpr uint32_t n = 1000;
-        for (int cap: {2, 4, 8}) {
+        // initialize() clamps the requested thread count to the physical cores
+        // of the NUMA node (SMT siblings are not used), so a cap above the
+        // pool's own thread count is clamped to it by ActiveThreadCap too.
+        const uint32_t poolThreads = pool_->numThreads();
+        for (uint32_t cap: {2u, 4u, 8u}) {
+            const uint32_t expected = std::min(cap, poolThreads);
             std::atomic<int> visited{0};
             ThreadRecorder recorder;
             auto body = [&](uint32_t) {
@@ -150,8 +156,8 @@ namespace {
             };
             SCOPED_TRACE(::testing::Message() << "cap = " << cap);
             {
-                ThreadPool::ActiveThreadCap c(*pool_, static_cast<uint32_t>(cap));
-                EXPECT_EQ(pool_->activeThreads(), static_cast<uint32_t>(cap));
+                ThreadPool::ActiveThreadCap c(*pool_, cap);
+                EXPECT_EQ(pool_->activeThreads(), expected);
                 pool_->parallelFor(0, n, body);
                 pool_->parallelForSlab(0, n, body);
                 pool_->parallelForChunks(32, body);
@@ -164,9 +170,9 @@ namespace {
             // visit n each; the two two-phase dispatches visit n in each phase.
             EXPECT_EQ(visited.load(), 7 * static_cast<int>(n) + 32);
             // No worker outside the cap may take part: the main thread plus at
-            // most (cap - 1) workers.
+            // most (expected - 1) workers.
             EXPECT_LE(recorder.workersExcept(std::this_thread::get_id()),
-                      static_cast<size_t>(cap - 1));
+                      static_cast<size_t>(expected - 1));
         }
     }
 
@@ -179,13 +185,17 @@ namespace {
     }
 
     TEST_F(ThreadPoolCapTest, NestingRestoresTheOuterCap) {
+        // Both caps are clamped to the pool's own thread count (see SetUp).
+        const uint32_t poolThreads = pool_->numThreads();
+        const uint32_t outerCap = std::min(4u, poolThreads);
+        const uint32_t innerCap = std::min(6u, poolThreads);
         std::optional<ThreadPool::ActiveThreadCap> outer;
         outer.emplace(*pool_, 4);
         {
             ThreadPool::ActiveThreadCap inner(*pool_, 6);
-            EXPECT_EQ(pool_->activeThreads(), 6u);
+            EXPECT_EQ(pool_->activeThreads(), innerCap);
         }
-        EXPECT_EQ(pool_->activeThreads(), 4u);
+        EXPECT_EQ(pool_->activeThreads(), outerCap);
     }
 
     TEST_F(ThreadPoolCapTest, ExcludedWorkersRejoinWhenCapLifted) {

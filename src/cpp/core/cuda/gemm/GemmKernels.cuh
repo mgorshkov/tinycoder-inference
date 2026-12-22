@@ -3550,183 +3550,183 @@ struct int8_type_traits;
 
 template<int tile_x, int tile_y, bool need_check>
 struct int8_type_traits<tile_x, tile_y, need_check, TC_TYPE_Q4_0> {
-    constexpr int vdr = VDR_Q4_0_Q8_1_GEMM;
-    constexpr load_tiles_int8_t load_tiles = load_tiles_q4_0<tile_y, need_check>;
-    constexpr vec_dot_int8_t vec_dot_mma = vec_dot_q8_0_q8_1_mma<tile_x, tile_y, Q8_1_LAYOUT_DS4>;
-    constexpr vec_dot_int8_t vec_dot_dp4a = vec_dot_q4_0_q8_1_dp4a<tile_x, tile_y>;
+    static constexpr int vdr = VDR_Q4_0_Q8_1_GEMM;
+    static constexpr load_tiles_int8_t load_tiles = load_tiles_q4_0<tile_y, need_check>;
+    static constexpr vec_dot_int8_t vec_dot_mma = vec_dot_q8_0_q8_1_mma<tile_x, tile_y, Q8_1_LAYOUT_DS4>;
+    static constexpr vec_dot_int8_t vec_dot_dp4a = vec_dot_q4_0_q8_1_dp4a<tile_x, tile_y>;
 };
 
 template<int tile_x, int tile_y, bool need_check>
 struct int8_type_traits<tile_x, tile_y, need_check, TC_TYPE_Q4_1> {
-    constexpr int vdr = VDR_Q4_1_Q8_1_GEMM;
-    constexpr load_tiles_int8_t load_tiles = load_tiles_q4_1<tile_y, need_check>;
-    constexpr vec_dot_int8_t vec_dot_mma = vec_dot_q8_1_q8_1_mma<tile_x, tile_y>;
-    constexpr vec_dot_int8_t vec_dot_dp4a = vec_dot_q4_1_q8_1_dp4a<tile_x, tile_y>;
+    static constexpr int vdr = VDR_Q4_1_Q8_1_GEMM;
+    static constexpr load_tiles_int8_t load_tiles = load_tiles_q4_1<tile_y, need_check>;
+    static constexpr vec_dot_int8_t vec_dot_mma = vec_dot_q8_1_q8_1_mma<tile_x, tile_y>;
+    static constexpr vec_dot_int8_t vec_dot_dp4a = vec_dot_q4_1_q8_1_dp4a<tile_x, tile_y>;
 };
 
 template<int tile_x, int tile_y, bool need_check>
 struct int8_type_traits<tile_x, tile_y, need_check, TC_TYPE_Q5_0> {
-    constexpr int vdr = VDR_Q5_0_Q8_1_GEMM;
-    constexpr load_tiles_int8_t load_tiles = load_tiles_q5_0<tile_y, need_check>;
-    constexpr vec_dot_int8_t vec_dot_mma = vec_dot_q8_0_q8_1_mma<tile_x, tile_y, Q8_1_LAYOUT_D4>;
-    constexpr vec_dot_int8_t vec_dot_dp4a = vec_dot_q8_0_q8_1_dp4a<tile_x, tile_y>;
+    static constexpr int vdr = VDR_Q5_0_Q8_1_GEMM;
+    static constexpr load_tiles_int8_t load_tiles = load_tiles_q5_0<tile_y, need_check>;
+    static constexpr vec_dot_int8_t vec_dot_mma = vec_dot_q8_0_q8_1_mma<tile_x, tile_y, Q8_1_LAYOUT_D4>;
+    static constexpr vec_dot_int8_t vec_dot_dp4a = vec_dot_q8_0_q8_1_dp4a<tile_x, tile_y>;
 };
 
 template<int tile_x, int tile_y, bool need_check>
 struct int8_type_traits<tile_x, tile_y, need_check, TC_TYPE_Q5_1> {
-    constexpr int vdr = VDR_Q5_1_Q8_1_GEMM;
-    constexpr load_tiles_int8_t load_tiles = load_tiles_q5_1<tile_y, need_check>;
-    constexpr vec_dot_int8_t vec_dot_mma = vec_dot_q8_1_q8_1_mma<tile_x, tile_y>;
-    constexpr vec_dot_int8_t vec_dot_dp4a = vec_dot_q8_1_q8_1_dp4a<tile_x, tile_y>;
+    static constexpr int vdr = VDR_Q5_1_Q8_1_GEMM;
+    static constexpr load_tiles_int8_t load_tiles = load_tiles_q5_1<tile_y, need_check>;
+    static constexpr vec_dot_int8_t vec_dot_mma = vec_dot_q8_1_q8_1_mma<tile_x, tile_y>;
+    static constexpr vec_dot_int8_t vec_dot_dp4a = vec_dot_q8_1_q8_1_dp4a<tile_x, tile_y>;
 };
 
 template<int tile_x, int tile_y, bool need_check>
 struct int8_type_traits<tile_x, tile_y, need_check, TC_TYPE_Q8_0> {
-    constexpr int vdr = VDR_Q8_0_Q8_1_GEMM;
-    constexpr load_tiles_int8_t load_tiles = load_tiles_q8_0<tile_y, need_check>;
-    constexpr vec_dot_int8_t vec_dot_mma = vec_dot_q8_0_q8_1_mma<tile_x, tile_y, Q8_1_LAYOUT_D4>;
-    constexpr vec_dot_int8_t vec_dot_dp4a = vec_dot_q8_0_q8_1_dp4a<tile_x, tile_y>;
+    static constexpr int vdr = VDR_Q8_0_Q8_1_GEMM;
+    static constexpr load_tiles_int8_t load_tiles = load_tiles_q8_0<tile_y, need_check>;
+    static constexpr vec_dot_int8_t vec_dot_mma = vec_dot_q8_0_q8_1_mma<tile_x, tile_y, Q8_1_LAYOUT_D4>;
+    static constexpr vec_dot_int8_t vec_dot_dp4a = vec_dot_q8_0_q8_1_dp4a<tile_x, tile_y>;
 };
 
 template<int tile_x, int tile_y, bool need_check>
 struct int8_type_traits<tile_x, tile_y, need_check, TC_TYPE_PTQ1_0> {
-    constexpr int vdr = VDR_Q8_0_Q8_1_GEMM;
-    constexpr load_tiles_int8_t load_tiles = load_tiles_ptq1_0<tile_y, need_check>;
-    constexpr vec_dot_int8_t vec_dot_mma = vec_dot_q8_0_q8_1_mma<tile_x, tile_y, Q8_1_LAYOUT_D4>;
-    constexpr vec_dot_int8_t vec_dot_dp4a = vec_dot_q8_0_q8_1_dp4a<tile_x, tile_y>;
+    static constexpr int vdr = VDR_Q8_0_Q8_1_GEMM;
+    static constexpr load_tiles_int8_t load_tiles = load_tiles_ptq1_0<tile_y, need_check>;
+    static constexpr vec_dot_int8_t vec_dot_mma = vec_dot_q8_0_q8_1_mma<tile_x, tile_y, Q8_1_LAYOUT_D4>;
+    static constexpr vec_dot_int8_t vec_dot_dp4a = vec_dot_q8_0_q8_1_dp4a<tile_x, tile_y>;
 };
 
 template<int tile_x, int tile_y, bool need_check>
 struct int8_type_traits<tile_x, tile_y, need_check, TC_TYPE_PQ2_0> {
-    constexpr int vdr = VDR_Q8_0_Q8_1_GEMM;
-    constexpr load_tiles_int8_t load_tiles = load_tiles_pq2_0<tile_y, need_check>;
-    constexpr vec_dot_int8_t vec_dot_mma = vec_dot_q8_0_q8_1_mma<tile_x, tile_y, Q8_1_LAYOUT_D4>;
-    constexpr vec_dot_int8_t vec_dot_dp4a = vec_dot_q8_0_q8_1_dp4a<tile_x, tile_y>;
+    static constexpr int vdr = VDR_Q8_0_Q8_1_GEMM;
+    static constexpr load_tiles_int8_t load_tiles = load_tiles_pq2_0<tile_y, need_check>;
+    static constexpr vec_dot_int8_t vec_dot_mma = vec_dot_q8_0_q8_1_mma<tile_x, tile_y, Q8_1_LAYOUT_D4>;
+    static constexpr vec_dot_int8_t vec_dot_dp4a = vec_dot_q8_0_q8_1_dp4a<tile_x, tile_y>;
 };
 
 template<int tile_x, int tile_y, bool need_check>
 struct int8_type_traits<tile_x, tile_y, need_check, TC_TYPE_MXFP4> {
-    constexpr int vdr = VDR_MXFP4_Q8_1_GEMM;
+    static constexpr int vdr = VDR_MXFP4_Q8_1_GEMM;
 #ifdef BLACKWELL_MMA_AVAILABLE
-    constexpr load_tiles_int8_t load_tiles = load_tiles_mxfp4_fp4<tile_y, need_check>;
-    constexpr vec_dot_int8_t vec_dot_mma = vec_dot_mxfp4_mxfp4_mma<tile_x, tile_y>;
+    static constexpr load_tiles_int8_t load_tiles = load_tiles_mxfp4_fp4<tile_y, need_check>;
+    static constexpr vec_dot_int8_t vec_dot_mma = vec_dot_mxfp4_mxfp4_mma<tile_x, tile_y>;
 #else
-    constexpr load_tiles_int8_t load_tiles = load_tiles_mxfp4<tile_y, need_check>;
-    constexpr vec_dot_int8_t vec_dot_mma = vec_dot_q8_0_q8_1_mma<tile_x, tile_y, Q8_1_LAYOUT_D4>;
+    static constexpr load_tiles_int8_t load_tiles = load_tiles_mxfp4<tile_y, need_check>;
+    static constexpr vec_dot_int8_t vec_dot_mma = vec_dot_q8_0_q8_1_mma<tile_x, tile_y, Q8_1_LAYOUT_D4>;
 #endif// BLACKWELL_MMA_AVAILABLE
-    constexpr vec_dot_int8_t vec_dot_dp4a = vec_dot_q8_0_q8_1_dp4a<tile_x, tile_y>;
+    static constexpr vec_dot_int8_t vec_dot_dp4a = vec_dot_q8_0_q8_1_dp4a<tile_x, tile_y>;
 };
 
 template<int tile_x, int tile_y, bool need_check>
 struct int8_type_traits<tile_x, tile_y, need_check, TC_TYPE_NVFP4> {
-    constexpr int vdr = VDR_NVFP4_Q8_1_GEMM;
-    constexpr load_tiles_int8_t load_tiles = load_tiles_nvfp4<tile_y, need_check>;
-    constexpr vec_dot_int8_t vec_dot_mma = vec_dot_q8_0_16_q8_1_mma<tile_x, tile_y>;
-    constexpr vec_dot_int8_t vec_dot_dp4a = vec_dot_q8_0_16_q8_1_dp4a<tile_x, tile_y>;
+    static constexpr int vdr = VDR_NVFP4_Q8_1_GEMM;
+    static constexpr load_tiles_int8_t load_tiles = load_tiles_nvfp4<tile_y, need_check>;
+    static constexpr vec_dot_int8_t vec_dot_mma = vec_dot_q8_0_16_q8_1_mma<tile_x, tile_y>;
+    static constexpr vec_dot_int8_t vec_dot_dp4a = vec_dot_q8_0_16_q8_1_dp4a<tile_x, tile_y>;
 };
 
 template<int tile_x, int tile_y, bool need_check>
 struct int8_type_traits<tile_x, tile_y, need_check, TC_TYPE_Q2_K> {
-    constexpr int vdr = VDR_Q2_K_Q8_1_GEMM;
-    constexpr load_tiles_int8_t load_tiles = load_tiles_q2_K<tile_y, need_check>;
-    constexpr vec_dot_int8_t vec_dot_mma = vec_dot_q2_K_q8_1_mma<tile_x, tile_y>;
-    constexpr vec_dot_int8_t vec_dot_dp4a = vec_dot_q2_K_q8_1_dp4a<tile_x, tile_y>;
+    static constexpr int vdr = VDR_Q2_K_Q8_1_GEMM;
+    static constexpr load_tiles_int8_t load_tiles = load_tiles_q2_K<tile_y, need_check>;
+    static constexpr vec_dot_int8_t vec_dot_mma = vec_dot_q2_K_q8_1_mma<tile_x, tile_y>;
+    static constexpr vec_dot_int8_t vec_dot_dp4a = vec_dot_q2_K_q8_1_dp4a<tile_x, tile_y>;
 };
 
 template<int tile_x, int tile_y, bool need_check>
 struct int8_type_traits<tile_x, tile_y, need_check, TC_TYPE_Q3_K> {
-    constexpr int vdr = VDR_Q3_K_Q8_1_GEMM;
-    constexpr load_tiles_int8_t load_tiles = load_tiles_q3_K<tile_y, need_check>;
-    constexpr vec_dot_int8_t vec_dot_mma = vec_dot_q8_0_16_q8_1_mma<tile_x, tile_y>;
-    constexpr vec_dot_int8_t vec_dot_dp4a = vec_dot_q3_K_q8_1_dp4a<tile_x, tile_y>;
+    static constexpr int vdr = VDR_Q3_K_Q8_1_GEMM;
+    static constexpr load_tiles_int8_t load_tiles = load_tiles_q3_K<tile_y, need_check>;
+    static constexpr vec_dot_int8_t vec_dot_mma = vec_dot_q8_0_16_q8_1_mma<tile_x, tile_y>;
+    static constexpr vec_dot_int8_t vec_dot_dp4a = vec_dot_q3_K_q8_1_dp4a<tile_x, tile_y>;
 };
 
 template<int tile_x, int tile_y, bool need_check>
 struct int8_type_traits<tile_x, tile_y, need_check, TC_TYPE_Q4_K> {
-    constexpr int vdr = VDR_Q4_K_Q8_1_GEMM;
-    constexpr load_tiles_int8_t load_tiles = load_tiles_q4_K<tile_y, need_check>;
-    constexpr vec_dot_int8_t vec_dot_mma = vec_dot_q8_1_q8_1_mma<tile_x, tile_y>;
-    constexpr vec_dot_int8_t vec_dot_dp4a = vec_dot_q4_K_q8_1_dp4a<tile_x, tile_y>;
+    static constexpr int vdr = VDR_Q4_K_Q8_1_GEMM;
+    static constexpr load_tiles_int8_t load_tiles = load_tiles_q4_K<tile_y, need_check>;
+    static constexpr vec_dot_int8_t vec_dot_mma = vec_dot_q8_1_q8_1_mma<tile_x, tile_y>;
+    static constexpr vec_dot_int8_t vec_dot_dp4a = vec_dot_q4_K_q8_1_dp4a<tile_x, tile_y>;
 };
 
 template<int tile_x, int tile_y, bool need_check>
 struct int8_type_traits<tile_x, tile_y, need_check, TC_TYPE_Q5_K> {
-    constexpr int vdr = VDR_Q5_K_Q8_1_GEMM;
-    constexpr load_tiles_int8_t load_tiles = load_tiles_q5_K<tile_y, need_check>;
-    constexpr vec_dot_int8_t vec_dot_mma = vec_dot_q8_1_q8_1_mma<tile_x, tile_y>;
-    constexpr vec_dot_int8_t vec_dot_dp4a = vec_dot_q5_K_q8_1_dp4a<tile_x, tile_y>;
+    static constexpr int vdr = VDR_Q5_K_Q8_1_GEMM;
+    static constexpr load_tiles_int8_t load_tiles = load_tiles_q5_K<tile_y, need_check>;
+    static constexpr vec_dot_int8_t vec_dot_mma = vec_dot_q8_1_q8_1_mma<tile_x, tile_y>;
+    static constexpr vec_dot_int8_t vec_dot_dp4a = vec_dot_q5_K_q8_1_dp4a<tile_x, tile_y>;
 };
 
 template<int tile_x, int tile_y, bool need_check>
 struct int8_type_traits<tile_x, tile_y, need_check, TC_TYPE_Q6_K> {
-    constexpr int vdr = VDR_Q6_K_Q8_1_GEMM;
-    constexpr load_tiles_int8_t load_tiles = load_tiles_q6_K<tile_y, need_check>;
-    constexpr vec_dot_int8_t vec_dot_mma = vec_dot_q6_K_q8_1_mma<tile_x, tile_y>;
-    constexpr vec_dot_int8_t vec_dot_dp4a = vec_dot_q6_K_q8_1_dp4a<tile_x, tile_y>;
+    static constexpr int vdr = VDR_Q6_K_Q8_1_GEMM;
+    static constexpr load_tiles_int8_t load_tiles = load_tiles_q6_K<tile_y, need_check>;
+    static constexpr vec_dot_int8_t vec_dot_mma = vec_dot_q6_K_q8_1_mma<tile_x, tile_y>;
+    static constexpr vec_dot_int8_t vec_dot_dp4a = vec_dot_q6_K_q8_1_dp4a<tile_x, tile_y>;
 };
 
 template<int tile_x, int tile_y, bool need_check>
 struct int8_type_traits<tile_x, tile_y, need_check, TC_TYPE_IQ2_XXS> {
-    constexpr int vdr = VDR_IQ2_XXS_Q8_1_GEMM;
-    constexpr load_tiles_int8_t load_tiles = load_tiles_iq2_xxs<tile_y, need_check>;
-    constexpr vec_dot_int8_t vec_dot_mma = vec_dot_q8_0_q8_1_mma<tile_x, tile_y, Q8_1_LAYOUT_D4>;
-    constexpr vec_dot_int8_t vec_dot_dp4a = vec_dot_q8_0_q8_1_dp4a<tile_x, tile_y>;
+    static constexpr int vdr = VDR_IQ2_XXS_Q8_1_GEMM;
+    static constexpr load_tiles_int8_t load_tiles = load_tiles_iq2_xxs<tile_y, need_check>;
+    static constexpr vec_dot_int8_t vec_dot_mma = vec_dot_q8_0_q8_1_mma<tile_x, tile_y, Q8_1_LAYOUT_D4>;
+    static constexpr vec_dot_int8_t vec_dot_dp4a = vec_dot_q8_0_q8_1_dp4a<tile_x, tile_y>;
 };
 
 template<int tile_x, int tile_y, bool need_check>
 struct int8_type_traits<tile_x, tile_y, need_check, TC_TYPE_IQ2_XS> {
-    constexpr int vdr = VDR_IQ2_XS_Q8_1_GEMM;
-    constexpr load_tiles_int8_t load_tiles = load_tiles_iq2_xs<tile_y, need_check>;
-    constexpr vec_dot_int8_t vec_dot_mma = vec_dot_q8_0_16_q8_1_mma<tile_x, tile_y>;
-    constexpr vec_dot_int8_t vec_dot_dp4a = vec_dot_q8_0_16_q8_1_dp4a<tile_x, tile_y>;
+    static constexpr int vdr = VDR_IQ2_XS_Q8_1_GEMM;
+    static constexpr load_tiles_int8_t load_tiles = load_tiles_iq2_xs<tile_y, need_check>;
+    static constexpr vec_dot_int8_t vec_dot_mma = vec_dot_q8_0_16_q8_1_mma<tile_x, tile_y>;
+    static constexpr vec_dot_int8_t vec_dot_dp4a = vec_dot_q8_0_16_q8_1_dp4a<tile_x, tile_y>;
 };
 
 template<int tile_x, int tile_y, bool need_check>
 struct int8_type_traits<tile_x, tile_y, need_check, TC_TYPE_IQ2_S> {
-    constexpr int vdr = VDR_IQ2_S_Q8_1_GEMM;
-    constexpr load_tiles_int8_t load_tiles = load_tiles_iq2_s<tile_y, need_check>;
-    constexpr vec_dot_int8_t vec_dot_mma = vec_dot_q8_0_16_q8_1_mma<tile_x, tile_y>;
-    constexpr vec_dot_int8_t vec_dot_dp4a = vec_dot_q8_0_16_q8_1_dp4a<tile_x, tile_y>;
+    static constexpr int vdr = VDR_IQ2_S_Q8_1_GEMM;
+    static constexpr load_tiles_int8_t load_tiles = load_tiles_iq2_s<tile_y, need_check>;
+    static constexpr vec_dot_int8_t vec_dot_mma = vec_dot_q8_0_16_q8_1_mma<tile_x, tile_y>;
+    static constexpr vec_dot_int8_t vec_dot_dp4a = vec_dot_q8_0_16_q8_1_dp4a<tile_x, tile_y>;
 };
 
 template<int tile_x, int tile_y, bool need_check>
 struct int8_type_traits<tile_x, tile_y, need_check, TC_TYPE_IQ3_XXS> {
-    constexpr int vdr = VDR_IQ3_XXS_Q8_1_GEMM;
-    constexpr load_tiles_int8_t load_tiles = load_tiles_iq3_xxs<tile_y, need_check>;
-    constexpr vec_dot_int8_t vec_dot_mma = vec_dot_q8_0_q8_1_mma<tile_x, tile_y, Q8_1_LAYOUT_D4>;
-    constexpr vec_dot_int8_t vec_dot_dp4a = vec_dot_q8_0_q8_1_dp4a<tile_x, tile_y>;
+    static constexpr int vdr = VDR_IQ3_XXS_Q8_1_GEMM;
+    static constexpr load_tiles_int8_t load_tiles = load_tiles_iq3_xxs<tile_y, need_check>;
+    static constexpr vec_dot_int8_t vec_dot_mma = vec_dot_q8_0_q8_1_mma<tile_x, tile_y, Q8_1_LAYOUT_D4>;
+    static constexpr vec_dot_int8_t vec_dot_dp4a = vec_dot_q8_0_q8_1_dp4a<tile_x, tile_y>;
 };
 
 template<int tile_x, int tile_y, bool need_check>
 struct int8_type_traits<tile_x, tile_y, need_check, TC_TYPE_IQ3_S> {
-    constexpr int vdr = VDR_IQ3_S_Q8_1_GEMM;
-    constexpr load_tiles_int8_t load_tiles = load_tiles_iq3_s<tile_y, need_check>;
-    constexpr vec_dot_int8_t vec_dot_mma = vec_dot_q8_0_q8_1_mma<tile_x, tile_y, Q8_1_LAYOUT_D4>;
-    constexpr vec_dot_int8_t vec_dot_dp4a = vec_dot_q8_0_q8_1_dp4a<tile_x, tile_y>;
+    static constexpr int vdr = VDR_IQ3_S_Q8_1_GEMM;
+    static constexpr load_tiles_int8_t load_tiles = load_tiles_iq3_s<tile_y, need_check>;
+    static constexpr vec_dot_int8_t vec_dot_mma = vec_dot_q8_0_q8_1_mma<tile_x, tile_y, Q8_1_LAYOUT_D4>;
+    static constexpr vec_dot_int8_t vec_dot_dp4a = vec_dot_q8_0_q8_1_dp4a<tile_x, tile_y>;
 };
 
 template<int tile_x, int tile_y, bool need_check>
 struct int8_type_traits<tile_x, tile_y, need_check, TC_TYPE_IQ1_S> {
-    constexpr int vdr = VDR_IQ1_S_Q8_1_GEMM;
-    constexpr load_tiles_int8_t load_tiles = load_tiles_iq1_s<tile_y, need_check>;
-    constexpr vec_dot_int8_t vec_dot_mma = vec_dot_q8_1_q8_1_mma<tile_x, tile_y>;
-    constexpr vec_dot_int8_t vec_dot_dp4a = vec_dot_q8_1_q8_1_dp4a<tile_x, tile_y>;
+    static constexpr int vdr = VDR_IQ1_S_Q8_1_GEMM;
+    static constexpr load_tiles_int8_t load_tiles = load_tiles_iq1_s<tile_y, need_check>;
+    static constexpr vec_dot_int8_t vec_dot_mma = vec_dot_q8_1_q8_1_mma<tile_x, tile_y>;
+    static constexpr vec_dot_int8_t vec_dot_dp4a = vec_dot_q8_1_q8_1_dp4a<tile_x, tile_y>;
 };
 
 template<int tile_x, int tile_y, bool need_check>
 struct int8_type_traits<tile_x, tile_y, need_check, TC_TYPE_IQ4_NL> {
-    constexpr int vdr = VDR_IQ4_NL_Q8_1_GEMM;
-    constexpr load_tiles_int8_t load_tiles = load_tiles_iq4_nl<tile_y, need_check>;
-    constexpr vec_dot_int8_t vec_dot_mma = vec_dot_q8_0_q8_1_mma<tile_x, tile_y, Q8_1_LAYOUT_D4>;
-    constexpr vec_dot_int8_t vec_dot_dp4a = vec_dot_q8_0_q8_1_dp4a<tile_x, tile_y>;
+    static constexpr int vdr = VDR_IQ4_NL_Q8_1_GEMM;
+    static constexpr load_tiles_int8_t load_tiles = load_tiles_iq4_nl<tile_y, need_check>;
+    static constexpr vec_dot_int8_t vec_dot_mma = vec_dot_q8_0_q8_1_mma<tile_x, tile_y, Q8_1_LAYOUT_D4>;
+    static constexpr vec_dot_int8_t vec_dot_dp4a = vec_dot_q8_0_q8_1_dp4a<tile_x, tile_y>;
 };
 
 template<int tile_x, int tile_y, bool need_check>
 struct int8_type_traits<tile_x, tile_y, need_check, TC_TYPE_IQ4_XS> {
-    constexpr int vdr = VDR_IQ4_XS_Q8_1_GEMM;
-    constexpr load_tiles_int8_t load_tiles = load_tiles_iq4_xs<tile_y, need_check>;
-    constexpr vec_dot_int8_t vec_dot_mma = vec_dot_q8_0_q8_1_mma<tile_x, tile_y, Q8_1_LAYOUT_D4>;
-    constexpr vec_dot_int8_t vec_dot_dp4a = vec_dot_q8_0_q8_1_dp4a<tile_x, tile_y>;
+    static constexpr int vdr = VDR_IQ4_XS_Q8_1_GEMM;
+    static constexpr load_tiles_int8_t load_tiles = load_tiles_iq4_xs<tile_y, need_check>;
+    static constexpr vec_dot_int8_t vec_dot_mma = vec_dot_q8_0_q8_1_mma<tile_x, tile_y, Q8_1_LAYOUT_D4>;
+    static constexpr vec_dot_int8_t vec_dot_dp4a = vec_dot_q8_0_q8_1_dp4a<tile_x, tile_y>;
 };
 
 // tile_y_p == 0 selects the architecture default (128 on Volta+).  A smaller

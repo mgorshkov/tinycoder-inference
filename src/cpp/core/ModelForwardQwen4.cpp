@@ -590,7 +590,7 @@ namespace tinycoder {
         auto hcMix = [&](const float *x, const tinycoder::Array<float> &normW,
                          const QuantizedMatrix &down, const QuantizedMatrix &up,
                          float *outMix, float *outInject,
-                         bool needHost) -> bool {
+                         [[maybe_unused]] bool needHost) -> bool {
             const auto profT0 = std::chrono::steady_clock::now();
             const double profG0 = gpuMsTotal + gpuMsGathered;
 #ifdef USE_CUDA
@@ -1339,7 +1339,7 @@ namespace tinycoder {
             }
 
             std::fill(blockOut.begin(), blockOut.end(), 0.0f);
-            bool blockOnDevice = false;
+            [[maybe_unused]] bool blockOnDevice = false;
             if (recurrent) {
                 // ---- gated delta net ----
                 auto &convState = kvCache_.q35ConvState[layer];
