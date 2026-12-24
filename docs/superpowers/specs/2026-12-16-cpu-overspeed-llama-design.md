@@ -164,6 +164,33 @@ The comparison was never made at this length.
 - Abandon if `layer_qkv` does not fall below 500 ms. The falsified list already
   holds this idea at 16 tokens; the A/B is one afternoon and settles 512.
 
+**Measured 2026-12-24 on the i7-4790K (not adopted).**  The lever was
+implemented as one gated change: add `attnQ/attnK/attnV` to the gemma4 x8 repack
+under `TINYCODER_QKV_X8=1`.  Nemotron's `attn_v` is Q6_K, so `qkvShared` (which
+requires all three Q4_K) is false and Q/K reach the x8 kernel through the existing
+`matMulVecBatchQ4K_SIMD` x8 branch; a forward-side dispatch edit was therefore
+dead code and was dropped.  Interleaved A/B, `--n-prompts 512 --n-gen 128 --reps 1`
+(pp512 warm, tok/s), three sessions of three pairs each:
+
+| session | pool | A median (range) | B median (range) |
+|---|---|---|---|
+| 1 | 4 thr | 27.49 (27.33–28.27) | 28.17 (28.14–28.41) |
+| 2 | 4 thr | 27.49 (27.35–27.83) | 27.70 (26.84–27.72) |
+| 3 | 8 thr, canonical | 26.00 (25.77–30.53) | 27.74 (26.56–28.43) |
+
+B's median is ahead in all three sessions (+0.2 to +1.7 tok/s), but **arm A itself
+spans 25.77–30.53 pp512** on this box: the effect sits inside its drift and cannot
+be separated from it at this sample count.  tg128 medians: A 10.11/10.78/11.29,
+B 10.70/10.70/11.07 — no direction.  Sessions 1–2 ran with `TINYCODER_NUMA` unset,
+which reduces the pool to the 4 physical cores; session 3 is the canonical CPU
+protocol (`TINYCODER_NUMA=off`, 8 threads), matching the published row.  The
+`perf` profile already puts 69% of the forward in the same x8 kernel's
+gate/up/down/attnO work, bounding what Q/K alone can win.  Text gate PASS with the
+arm enabled (`nemotron bolt e4b` answers "Paris").  Reverted; the default is
+unchanged.  Do not re-propose the QKV x8 repack without a profile that shows QKV
+is a larger share than this, and a protocol whose noise floor is smaller than the
+effect claimed.
+
 ### L3 — PLE without a per-token loop
 
 PLE runs 42 × 512 small GEMV pairs, each with its own allocation. Batching the
