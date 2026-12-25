@@ -258,6 +258,7 @@ namespace tinycoder::gpu {
             ent.lastUse = ++streamClock_;
             const uint32_t totalSlices = totalRows / sliceRows;
             ent.valid.assign((totalSlices + 63u) / 64u, 0ull);
+            ent.wholeExpert = true;
             auto ins = streamCache_.emplace(key, std::move(ent));
             streamCacheBytes_ += fullBytes;
             return &ins.first->second;

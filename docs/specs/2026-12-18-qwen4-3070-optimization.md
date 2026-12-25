@@ -1,12 +1,18 @@
-# Qwen4-35B-A3B Optimization for RTX 5060 (8 GB)
+# Qwen4-35B-A3B Optimization for RTX 3070 (8 GB)
 
 **Branch**: `qwen4-35b-a3b`
 **Date**: 2026-12-18
-**Goal**: Exceed llama.cpp performance on RTX 5060 (8 GB) while maintaining correctness
+**Goal**: Exceed llama.cpp performance on RTX 3070 (8 GB) while maintaining correctness
+
+> Attribution corrected 2026-12-25: this plan was written for the reporter's
+> RTX 3070 8 GB, not an RTX 5060. The shipped adaptive policy and the reporter's
+> measurements are recorded in
+> [2026-12-22-qwen4-8gb-adaptive-feedback.md](2026-12-22-qwen4-8gb-adaptive-feedback.md)
+> and [BENCHMARKS-3070.md](../../benchmarks/gpu/BENCHMARKS-3070.md).
 
 ## Problem Statement
 
-Current performance on RTX 5060 (8 GB):
+Performance when this plan was written (RTX 3070, `45b7d76` `CACHE=4000`):
 - **TinyCoder**: 353.8 pp512, 9.66 tg128
 - **llama.cpp**: 687 pp512, 38.3 tg128
 - **Gap**: llama.cpp is 1.94× faster on prefill, 3.96× faster on decode
@@ -28,7 +34,7 @@ The Qwen4-35B-A3B model requires ~29.8 GB total, with ~2.6 GB/token during decod
 - Streaming overhead is minimal
 - Result: TinyCoder outperforms llama.cpp
 
-**On 5060 (8 GB)**:
+**On 3070 (8 GB)**:
 - 7 GiB cache leaves only ~1 GiB for activations, KV cache, and scratch
 - Likely causes cache thrashing or forced streaming
 - User's `CACHE=4000` (4 GB) suggests they found a better balance
@@ -50,6 +56,11 @@ The user found that **16 threads (physical cores) outperform 32 threads (logical
 ## Optimization Strategy
 
 ### 1. Adaptive Cache Budget
+
+> The 4 GiB proposal below was superseded by the reporter's follow-up: on the
+> RTX 3070 explicit 4000 MiB measured slower and noisier on decode than
+> adaptive 3072 MiB, so the shipped 8 GB band selects **3072 MiB**. See
+> [2026-12-22-qwen4-8gb-adaptive-feedback.md](2026-12-22-qwen4-8gb-adaptive-feedback.md).
 
 Implement a dynamic cache budget that scales with available VRAM:
 
@@ -141,7 +152,7 @@ uint32_t batchSize = std::min(seqLen, maxBatchSize);
    - Suggest optimal thread count
 
 3. **Update benchmark documentation**
-   - Add 5060-specific recommendations
+   - Add 3070-specific recommendations
    - Document thread optimization findings
 
 ### Phase 2: Adaptive Cache (3-5 days)
@@ -151,9 +162,9 @@ uint32_t batchSize = std::min(seqLen, maxBatchSize);
    - Set cache budget based on card class
    - Add logging for debugging
 
-2. **Test on 2080 Ti and 5060**
+2. **Test on 2080 Ti and 3070**
    - Verify no regression on 2080 Ti
-   - Measure improvement on 5060
+   - Measure improvement on 3070
    - Run text gate and parity checks
 
 ### Phase 3: Advanced Optimizations (1-2 weeks)
@@ -173,15 +184,15 @@ uint32_t batchSize = std::min(seqLen, maxBatchSize);
 ### Conservative Estimate (Phase 1 only)
 
 With adaptive cache budget and thread warning:
-- **5060 prefill**: 353.8 → ~450-500 tok/s (25-40% improvement)
-- **5060 decode**: 9.66 → ~12-15 tok/s (25-55% improvement)
+- **3070 prefill**: 353.8 → ~450-500 tok/s (25-40% improvement)
+- **3070 decode**: 9.66 → ~12-15 tok/s (25-55% improvement)
 - **Goal**: Close the gap with llama.cpp, potentially exceed on decode
 
 ### Optimistic Estimate (All Phases)
 
 With all optimizations:
-- **5060 prefill**: 353.8 → ~550-650 tok/s (55-85% improvement)
-- **5060 decode**: 9.66 → ~15-20 tok/s (55-107% improvement)
+- **3070 prefill**: 353.8 → ~550-650 tok/s (55-85% improvement)
+- **3070 decode**: 9.66 → ~15-20 tok/s (55-107% improvement)
 - **Goal**: Exceed llama.cpp on both metrics
 
 ## Validation Requirements
@@ -220,14 +231,14 @@ Per AGENTS.md, any optimization must pass:
 ## References
 
 - `docs/specs/2026-12-11-qwen4-35b-a3b.md` - Original Qwen4 support spec
-- `benchmarks/gpu/BENCHMARKS-5060.md` - Current 5060 benchmark data
+- `benchmarks/gpu/BENCHMARKS-3070.md` - Current 3070 benchmark data
 - `benchmarks/gpu/BENCHMARKS-2080TI.md` - Reference 2080 Ti performance
 - User-reported data in commit `7a43946`
 
 ## Success Criteria
 
-1. **5060 performance**: Exceed or match llama.cpp (687 pp512, 38.3 tg128)
+1. **3070 performance**: Exceed or match llama.cpp (687 pp512, 38.3 tg128)
 2. **2080 Ti regression**: No degradation from current 203.5 pp512, 6.0 tg128
 3. **Text gate**: PASS on all checkpoints
 4. **Parity probes**: 0 FAIL lines
-5. **Documentation**: Updated benchmark files with 5060-specific guidance
+5. **Documentation**: Updated benchmark files with 3070-specific guidance

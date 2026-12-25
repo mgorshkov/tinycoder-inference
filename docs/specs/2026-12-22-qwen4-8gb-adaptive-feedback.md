@@ -20,7 +20,8 @@ The old adaptive threshold compared against 8 GiB (`8 * 1024^3`), which real
 accident on the 3070 (the 5060 header previously listed 8,151 MiB too). The
 reporter also confirmed that the earlier 353.8 / 9.66 figures in
 `benchmarks/gpu/BENCHMARKS-5060.md` were taken on this same RTX 3070, not on a
-5060; that attribution needs correcting when the row is next re-measured.
+5060. That row has been moved to `benchmarks/gpu/BENCHMARKS-3070.md`; the 5060
+page keeps only its own sm_120 session.
 
 The reporter's text gate equivalent (`AnswersQuestion/1` and
 `AnswersLongPrompt` with `TINYCODER_MODEL_PATH`) passed and answered "Paris".
@@ -54,7 +55,7 @@ selected rows whose files are missing.
 - `scripts/text_gate.sh`: local checkpoint path / `TINYCODER_MODEL_PATH`
   support; missing selected rows fail instead of reporting "no checkpoint
   matched".
-- `scripts/qwen4_5060_test.sh`: Test 3 (`CACHE=7168`) records a clean refusal
+- `scripts/qwen4_3070_test.sh`: Test 3 (`CACHE=7168`) records a clean refusal
   and continues to the text gate instead of aborting under `set -e`.
 - `GPUComputeQwen4Decode.cu`: streamed IQ4_XS expert slices use the
   4-rows-per-warp `kQwen4ExpertRowsQ8K4W` kernel in the per-slice cache,
@@ -79,3 +80,14 @@ selected rows whose files are missing.
 - Adaptive log on the 2080 Ti: `Cache budget: 7168 MiB (adaptive; total 10820
   MiB, free 8612 MiB)`; token graph prints the explicit "disabled: layer 2
   expert slices are not all resident ... using eager layers" once.
+
+## Follow-up (2026-12-25)
+
+The low-budget expert cache was changed again: below a 12 GiB cache budget the
+whole-expert matrices are replaced by per-slice entries and the token decode
+packs the K selected slices into a contiguous scratch buffer to run the fused
+kernels. Prefill keeps whole matrices and the first decode evicts them. The
+forced-budget A/B, correctness gates and files are in
+[2026-12-25-qwen4-low-budget-slice-cache.md](2026-12-25-qwen4-low-budget-slice-cache.md).
+The RTX 3070 row is still the `dd5f9c1` reporter measurement; it has not been
+remeasured on the new tree.

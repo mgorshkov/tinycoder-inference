@@ -48,6 +48,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -105,6 +106,128 @@ int main(int argc, char **argv) {
     int gaps = 0;
     const bool gatheredOnly =
             argc > 2 && std::strcmp(argv[2], "--gathered-only") == 0;
+    if (argc > 2 && std::strcmp(argv[2], "--moe-decode-parity") == 0) {
+        // Compare the fused host-id decode path with whole matrices resident
+        // against the same call when only per-slice entries fit.  The latter
+        // is the low-budget RTX 3070/11 GB single-card path; both must produce
+        // the same output (same kernels, identity rank ids over packed slices).
+        const TensorInfo *gRaw = loader.getTensorInfo("blk.0.ffn_gate_exps.weight");
+        if (gRaw == nullptr) {
+            std::printf("[qwen4-gpu] SKIP  moe-decode (expert tensors absent)\n");
+            return 0;
+        }
+        const TensorInfo gInfo = *gRaw;
+        const TensorInfo *uRaw = loader.getTensorInfo("blk.0.ffn_up_exps.weight");
+        if (uRaw == nullptr) {
+            std::printf("[qwen4-gpu] SKIP  moe-decode (expert tensors absent)\n");
+            return 0;
+        }
+        const TensorInfo uInfo = *uRaw;
+        const TensorInfo *dRaw = loader.getTensorInfo("blk.0.ffn_down_exps.weight");
+        if (dRaw == nullptr) {
+            std::printf("[qwen4-gpu] SKIP  moe-decode (expert tensors absent)\n");
+            return 0;
+        }
+        const TensorInfo dInfo = *dRaw;
+        if (gInfo.shape.size() < 3 || uInfo.shape.size() < 3 ||
+            dInfo.shape.size() < 3) {
+            std::printf("[qwen4-gpu] SKIP  moe-decode (expert tensors absent)\n");
+            return 0;
+        }
+        const uint32_t cols = gInfo.shape[0];
+        const uint32_t ff = gInfo.shape[1];
+        const uint32_t hidden = dInfo.shape[1];
+        const uint32_t gateRows = gInfo.shape[1] * gInfo.shape[2];
+        const uint32_t upRows = uInfo.shape[1] * uInfo.shape[2];
+        const uint32_t downRows = dInfo.shape[1] * dInfo.shape[2];
+        const uint8_t *gateW = loader.getTensor("blk.0.ffn_gate_exps.weight");
+        const uint8_t *upW = loader.getTensor("blk.0.ffn_up_exps.weight");
+        const uint8_t *downW = loader.getTensor("blk.0.ffn_down_exps.weight");
+        auto rowBytesOf = [](const TensorInfo *info) -> uint32_t {
+            const uint32_t bs = ggmlBlockSize(info->type);
+            const uint32_t ts = ggmlTypeSize(info->type);
+            if (bs == 0u || ts == 0u) return 0u;
+            return static_cast<uint32_t>(
+                    ((static_cast<uint64_t>(info->shape[0]) + bs - 1u) / bs) * ts);
+        };
+        const uint32_t gateRowBytes = rowBytesOf(&gInfo);
+        const uint32_t upRowBytes = rowBytesOf(&uInfo);
+        const uint32_t downRowBytes = rowBytesOf(&dInfo);
+        if (cols == 0 || ff == 0 || hidden == 0 || cols != hidden ||
+            gInfo.type != uInfo.type || gateRowBytes == 0 ||
+            upRowBytes == 0 || downRowBytes == 0) {
+            std::printf("[qwen4-gpu] SKIP  moe-decode (shape mismatch: "
+                        "gate %llux%llux%llu type %u, up %llux%llux%llu type %u, "
+                        "down %llux%llux%llu type %u)\n",
+                        static_cast<unsigned long long>(gInfo.shape[0]),
+                        static_cast<unsigned long long>(gInfo.shape[1]),
+                        static_cast<unsigned long long>(gInfo.shape[2]),
+                        gInfo.type,
+                        static_cast<unsigned long long>(uInfo.shape[0]),
+                        static_cast<unsigned long long>(uInfo.shape[1]),
+                        static_cast<unsigned long long>(uInfo.shape[2]),
+                        uInfo.type,
+                        static_cast<unsigned long long>(dInfo.shape[0]),
+                        static_cast<unsigned long long>(dInfo.shape[1]),
+                        static_cast<unsigned long long>(dInfo.shape[2]),
+                        dInfo.type);
+            return 0;
+        }
+        constexpr uint32_t K = 8;
+        const uint32_t experts[K] = {0u, 1u, 2u, 3u, 17u, 63u, 128u,
+                                     gInfo.shape[2] > 255u ? 255u
+                                                           : gInfo.shape[2] - 1u};
+        std::vector<float> weights(K);
+        for (uint32_t r = 0; r < K; ++r)
+            weights[r] = 1.0f / static_cast<float>(K);
+        std::vector<float> x(cols);
+        for (uint32_t i = 0; i < cols; ++i) {
+            x[i] = std::sin(0.01f * static_cast<float>(i)) +
+                   0.5f * std::cos(0.003f * static_cast<float>(i));
+        }
+        std::vector<float> full(hidden, 0.0f), packed(hidden, 0.0f);
+        setenv("TINYCODER_QWEN4_GPU_CACHE_MB", "4096", 1);
+        setenv("TINYCODER_QWEN4_FULL_EXPS", "1", 1);
+        std::string err;
+        const bool fullOk = gpu.qwen4MoeDecode(
+                gInfo.type, gateW, gateRowBytes, gateRows, uInfo.type, upW,
+                upRowBytes, upRows, dInfo.type, downW, downRowBytes, downRows,
+                cols, ff, hidden, experts, K, weights.data(), x.data(),
+                full.data(), err);
+        if (!fullOk) {
+            std::printf("[qwen4-gpu] FAIL  moe-decode full: %s\n", err.c_str());
+            return 1;
+        }
+        setenv("TINYCODER_QWEN4_FULL_EXPS", "0", 1);
+        bool packedOk =
+                gpu.qwen4MoeDecode(gInfo.type, gateW, gateRowBytes, gateRows,
+                                   uInfo.type, upW, upRowBytes, upRows,
+                                   dInfo.type, downW, downRowBytes, downRows,
+                                   cols, ff, hidden, experts, K,
+                                   weights.data(), x.data(), packed.data(), err);
+        if (packedOk) {
+            // A second call exercises the per-slice cache hits inserted by the
+            // first call instead of the host-staging branch.
+            std::fill(packed.begin(), packed.end(), 0.0f);
+            packedOk = gpu.qwen4MoeDecode(
+                    gInfo.type, gateW, gateRowBytes, gateRows, uInfo.type,
+                    upW, upRowBytes, upRows, dInfo.type, downW, downRowBytes,
+                    downRows, cols, ff, hidden, experts, K, weights.data(),
+                    x.data(), packed.data(), err);
+        }
+        if (!packedOk) {
+            std::printf("[qwen4-gpu] FAIL  moe-decode packed: %s\n", err.c_str());
+            return 1;
+        }
+        float maxAbs = 0.0f;
+        for (uint32_t i = 0; i < hidden; ++i)
+            maxAbs = std::max(maxAbs, std::fabs(full[i] - packed[i]));
+        const bool ok = maxAbs <= 1e-6f;
+        std::printf("[qwen4-gpu] %-5s moe-decode packed-vs-full maxAbsDiff=%.3e "
+                    "gate=%ux%u down=%ux%u\n",
+                    ok ? "PASS" : "FAIL", maxAbs, gateRows, cols, downRows, ff);
+        return ok ? 0 : 1;
+    }
 
     for (const Case &c: kCases) {
         if (gatheredOnly) break;

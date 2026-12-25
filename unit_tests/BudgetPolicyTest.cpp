@@ -34,6 +34,7 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <cstdlib>
 
 #include "gpu/Qwen4Budget.hpp"
 
@@ -90,6 +91,22 @@ TEST(Qwen4BudgetPolicy, TwentyTwoPointFiveGiBKeepsSevenGiB) {
     // memory cannot be captured by the modded-22 GB band.
     EXPECT_EQ(tinycoder::gpu::qwen4ResidentCacheBudget(22 * kGiB + kGiB / 2, 20 * kGiB),
               7 * kGiB);
+}
+
+TEST(Qwen4BudgetPolicy, LowBudgetUsesPerSliceExpertCache) {
+    // 3 and 7 GiB budgets cannot hold a full expert set; a 22 GB card's
+    // ~16 GiB budget holds its half set for the two-card rows.  The env knob
+    // overrides both directions for the A/B.
+    unsetenv("TINYCODER_QWEN4_FULL_EXPS");
+    EXPECT_FALSE(tinycoder::gpu::qwen4CacheWholeExpertMatrices(3 * kGiB));
+    EXPECT_FALSE(tinycoder::gpu::qwen4CacheWholeExpertMatrices(7 * kGiB));
+    EXPECT_TRUE(tinycoder::gpu::qwen4CacheWholeExpertMatrices(16 * kGiB));
+    EXPECT_TRUE(tinycoder::gpu::qwen4CacheWholeExpertMatrices(17 * kGiB));
+    setenv("TINYCODER_QWEN4_FULL_EXPS", "0", 1);
+    EXPECT_FALSE(tinycoder::gpu::qwen4CacheWholeExpertMatrices(17 * kGiB));
+    setenv("TINYCODER_QWEN4_FULL_EXPS", "1", 1);
+    EXPECT_TRUE(tinycoder::gpu::qwen4CacheWholeExpertMatrices(3 * kGiB));
+    unsetenv("TINYCODER_QWEN4_FULL_EXPS");
 }
 
 TEST(Qwen4BudgetPolicy, TwentyFourGiBIsTheDatacenterBranch) {

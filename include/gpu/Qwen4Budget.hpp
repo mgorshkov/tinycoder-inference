@@ -49,8 +49,28 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 
 namespace tinycoder::gpu {
+
+    /// @brief Whether the qwen4 stream cache may hold a layer's whole expert
+    ///        matrices.  A whole matrix reserves ~150 MiB per projection for
+    ///        all 256 experts of one layer while a token touches only K=8 of
+    ///        them, so on a low-budget card the same bytes can hold per-slice
+    ///        entries across many layers.  A/B on 22 GB cards with the cache
+    ///        forced to the low bands (three canonical runs, means): at a
+    ///        3072 MiB budget whole matrices decoded 3.78 tg128 against 8.75
+    ///        with per-slice entries (prefill 303 vs 301), and at 7168 MiB
+    ///        7.46 against 25.78 (prefill 302 vs 300).  The 7 GiB band and
+    ///        below therefore use per-slice entries; the ~16 GiB budget of a
+    ///        22 GB card, which holds its half expert set for the two-card
+    ///        rows, keeps whole matrices.  TINYCODER_QWEN4_FULL_EXPS=0/1
+    ///        overrides the decision for an A/B.
+    inline bool qwen4CacheWholeExpertMatrices(uint64_t budgetBytes) {
+        const char *e = std::getenv("TINYCODER_QWEN4_FULL_EXPS");
+        if (e != nullptr && e[0] != '\0') return e[0] != '0';
+        return budgetBytes >= 12ull * 1024ull * 1024ull * 1024ull;
+    }
 
     /// @brief Resident-cache cap in bytes for a card with `totalBytes` of VRAM
     ///        and `freeBytes` currently free.

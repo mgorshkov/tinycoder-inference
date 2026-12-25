@@ -1,15 +1,15 @@
 #!/bin/bash
-# Test script for Qwen4-35B-A3B optimization on RTX 5060 (8GB)
+# Test script for Qwen4-35B-A3B optimization on RTX 3070 (8GB)
 # This script tests the new adaptive cache budget implementation
 
 set -e
 
 MODEL_PATH="${1:-/path/to/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf}"
 BENCH="./build/benchmarks/tinycoder_bench"
-RESULTS_DIR="./qwen4-5060-test-results"
+RESULTS_DIR="./qwen4-3070-test-results"
 
 echo "=========================================="
-echo "Qwen4-35B-A3B 5060 Optimization Test"
+echo "Qwen4-35B-A3B 3070 Optimization Test"
 echo "=========================================="
 echo "Model: $MODEL_PATH"
 echo "Results directory: $RESULTS_DIR"

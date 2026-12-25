@@ -712,6 +712,9 @@ namespace tinycoder::gpu {
                                uint32_t totalRows, uint32_t rowBytes,
                                uint32_t sliceRows,
                                uint32_t colsIn) -> StreamCacheEntry * {
+            if (!qwen4CacheWholeExpertMatrices(streamCacheBudget_)) {
+                return nullptr;
+            }
             if (totalRows == 0 || sliceRows == 0 || rowBytes == 0 ||
                 colsIn == 0 || (totalRows % sliceRows) != 0) {
                 return nullptr;
@@ -741,6 +744,7 @@ namespace tinycoder::gpu {
             ent.lastUse = ++streamClock_;
             const uint32_t totalSlices = totalRows / sliceRows;
             ent.valid.assign((totalSlices + 63u) / 64u, 0ull);
+            ent.wholeExpert = true;
             auto ins = streamCache_.emplace(key, std::move(ent));
             streamCacheBytes_ += fullBytes;
             return &ins.first->second;
@@ -1214,6 +1218,7 @@ namespace tinycoder::gpu {
             ent.lastUse = ++streamClock_;
             const uint32_t totalSlices = totalRows / sliceRows;
             ent.valid.assign((totalSlices + 63u) / 64u, 0ull);
+            ent.wholeExpert = true;
             auto ins = streamCache_.emplace(key, std::move(ent));
             streamCacheBytes_ += fullBytes;
             return &ins.first->second;

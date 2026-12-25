@@ -32,6 +32,13 @@
  * must remain a sequence of member declarations, with no namespace or access
  * specifier of its own.
  */
+/// @brief Whether the stream cache is allowed to hold whole expert matrices
+///        (false below the low-budget policy line, where the decode uses
+///        per-slice entries and packs the selected slices).  Graph capture
+///        uses this to avoid freezing whole-expert pointers that the first
+///        low-budget decode may evict.
+bool qwen4WholeExpertCacheEnabled();
+
 /// @brief Fused qwen4exp decode MoE expert pass on device: gate+up
 /// expert GEMVs (IQ4_XS, Q8_K), SwiGLU, down expert GEMV (Q4_K, Q8_1)
 /// and the weighted expert sum, all on resident full-matrix expert

@@ -1791,6 +1791,7 @@ auto runLayer = [&](uint32_t layer) -> bool {
     const uint32_t promptGraphBegin = c.pleLayer + 1u;
     const bool promptGraphAllowed =
             promptGraphWanted && layerSplit && !batchSplitPolicy.expertSplit && devFront && gdnDev &&
+            qwen4GpuModel()->qwen4WholeExpertCacheEnabled() &&
             qw4Dump.empty() &&
             !gpuProf && promptGraphBegin < promptGraphEnd &&
             std::getenv("TINYCODER_QWEN4_ROUTE_HASH") == nullptr &&
