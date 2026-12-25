@@ -13,6 +13,7 @@ that card runs `scripts/gpu_receipt.sh`.
 | 2 x RTX 2080 Ti (NVLink, 22 GB each) | sm_75 | [BENCHMARKS-2X-2080TI-NVLINK.md](BENCHMARKS-2X-2080TI-NVLINK.md) | **published** — 16 rows (all models; Qwen4 two-card, others card 0) |
 | T4 | sm_75 | [BENCHMARKS-T4.md](BENCHMARKS-T4.md) | template, no card run yet |
 | RTX 3090 | sm_86 | [BENCHMARKS-3090.md](BENCHMARKS-3090.md) | **published** — 14 rows |
+| RTX 3070 (8 GB) | sm_86 | [BENCHMARKS-3070.md](BENCHMARKS-3070.md) | one reported Qwen4 row, not published; llama.cpp baseline from the same reporter |
 | A10 / A10G / A16 / A2 / A40 | sm_86 | [BENCHMARKS-AMPERE-PRO.md](BENCHMARKS-AMPERE-PRO.md) | template, no card run yet |
 | RTX 4090 | sm_89 | [BENCHMARKS-4090.md](BENCHMARKS-4090.md) | template, no card run yet |
 | L40S / L40 / L20 / L4 | sm_89 | [BENCHMARKS-L40S.md](BENCHMARKS-L40S.md) | template, no card run yet |

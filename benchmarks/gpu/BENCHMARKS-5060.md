@@ -1,17 +1,17 @@
 # Benchmarking on RTX 5060 (8 GB): GPU Performance (TinyCoder)
 
-**Status: five rows are reported; none is published yet.** Three rows are full-offload
+**Status: four rows are reported; none is published yet.** Three rows are full-offload
 and pass their text gate, their kernel parity probes and the physics check with clocks
 recorded (2026-12-13 session). The fourth (Ternary-Bonsai) is a hybrid row whose decode
-path no probe compares against a reference. The fifth (Qwen4-35B-A3B) is user-reported
-from a 5060 owner's benchmarks with thread optimization (16 threads, not 32) and includes
-a llama.cpp baseline (687 / 38.3 tok/s) from the same machine. One unit test of the suite
+path no probe compares against a reference. One unit test of the suite
 fails on this card. A number from this page may be quoted as *reported* with those gaps named.
 
 Per-card benchmark files: this one is the **RTX 5060 (8 GB)** (8151 MiB, sm_120,
 26 SMs, GB206). The reference box is [BENCHMARKS-2080TI.md](BENCHMARKS-2080TI.md);
-the other Blackwell card is [BENCHMARKS-5090.md](BENCHMARKS-5090.md). A number is
-only comparable within the file for the card it was measured on.
+the other Blackwell card is [BENCHMARKS-5090.md](BENCHMARKS-5090.md). The Qwen4-35B-A3B
+row that earlier appeared on this page was measured on an RTX 3070, not a 5060; it now
+lives in [BENCHMARKS-3070.md](BENCHMARKS-3070.md). A number is only comparable within
+the file for the card it was measured on.
 
 ## 1. GPU comparison (TinyCoder vs llama.cpp / exllamav3)
 
@@ -28,11 +28,10 @@ not installed on this machine.
 | [Qwen2.5-Coder-7B `iq2_s`](https://huggingface.co/ThomasBaruzier/Qwen2.5-Coder-7B-Instruct-GGUF/resolve/main/Qwen2.5-Coder-7B-Instruct-IQ2_S.gguf) | 2.60 GB | full offload (28 of 28 layers) | 1,394.7 ± 4.2 | 78.07 ± 0.06 | llama.cpp | n/r | n/r | 62.9 % | — |
 | [Ternary-Bonsai-2-27B `pq2_0` (Prism)](https://huggingface.co/prism-ml/Ternary-Bonsai-2-27B-gguf/resolve/main/Ternary-Bonsai-2-27B-PQ2_0.gguf) | 7.21 GB | hybrid: 58 of 64 layers on the GPU, 6 layers and the LM head on the CPU ¹ | 4.9 ± 0.6 | 2.45 ± 0.14 | PrismML llama.cpp (fork) | n/r | n/r | — ¹ | — ¹ |
 | Qwen2.5-0.5B-Instruct `q2_k` (local file `Qwen2.5-0.5B-Instruct-Q2_K.gguf`) | 0.34 GB | full offload (24 of 24 layers) | — ² | — ² | llama.cpp | n/r | n/r | — | — |
-| [Qwen4-35B-A3B `UD-IQ4_XS` (2-part split), part 1](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf) · [part 2](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf) | 29.8 GB | hybrid streamed: layer-major batched prefill (device front, GDN recurrence and experts); decode with dense groups (`gemvMulti`) and a resident expert-slice cache | 353.8 ± 0.0 ⁵ | 9.66 ± 0.02 ⁵ | llama.cpp | **687** | **38.3** | — | — |
 | [Inkling-2-Mini `iq2_xxs`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/Inkling-2-Mini-UD-IQ2_XXS.gguf) | 8.49 GB | does not fit ³ | — | — | llama.cpp, Unsloth branch | n/r | n/r | — | — |
 | Qwen3.8-27B `iq1_m` (local file `Qwen3.8-27B-UD-IQ1_M.gguf`) | 6.73 GB | refused by the engine ⁴ | — | — | llama.cpp | n/r | n/r | — | — |
 
-`n/r` = not run on this card. Bold marks the faster engine for each metric. The Qwen4-35B-A3B row has a llama.cpp baseline (687 / 38.3 tok/s) from the same user's machine; the other rows have no baseline measured on this card.
+`n/r` = not run on this card. Bold marks the faster engine for each metric. None of these rows has a baseline measured on this card.
 
 ¹ **The Bonsai row is a split configuration, not a full-offload one.** The engine
 reports `auto-ngl: offloading 58 of 64 layers (~7.4 GB free ... LM head on CPU)`,
@@ -61,30 +60,6 @@ file of the same model was not run at all.
 "GPU offload unsupported: layer 0 uses quant type 19 not implemented by GPU kernels".
 Type 19 is `IQ1_S`, the checkpoint's main weight type. This is an engine limitation on
 every card, not a property of this one.
-
-⁵ **Qwen4-35B-A3B row is user-reported, not measured in this session.** The numbers
-above (pp512 353.8 ± 0.0, tg128 9.66 ± 0.02) come from a 5060 user's benchmarks with
-`main 45b7d76 CACHE=4000` using `--threads 16`. The user discovered that **16 threads
-(physical cores) work better than 32 threads (logical cores)** on their 16C/32T CPU:
-
-| Version / mode | Threads | pp512 | tg128 |
-|---|---|---|---|
-| 1.0.12 | 32 | 74.9 | 8.66 ± 0.32 |
-| 1.0.12 | 16 | **75.0** ± 0.0 | **9.97** ± 0.01 |
-| main 45b7d76 CACHE=4000 | 32 | 350.8 | 8.52 ± 0.26 |
-| main 45b7d76 CACHE=4000 | 16 | **353.8** ± 0.0 | **9.66** ± 0.02 |
-
-Decode improved from 9.44 s (32 threads) to 4.662 s (16 threads) for a 51-token
-generation test (10.94 tok/s). The user's llama.cpp baseline for comparison: `llama-bench
--fitt 512` gives 687 / 38.3 tok/s on the same machine.
-
-**Key insight**: `tinycoder_bench` defaults to logical CPU count via
-`recommendedThreadCount()` (32 on 16C/32T), but the canonical protocol uses physical
-cores. For this 16C/32T CPU, `--threads 16` is correct. The `tiny_logits_probe` tool
-has no `--threads` flag, only env `TINYCODER_THREADS=16`.
-
-This row demonstrates a **4.7× prefill improvement** (75.0 → 353.8) between versions
-1.0.12 and main, with decode essentially unchanged (9.97 → 9.66, ~−3%).
 
 ### What the three full-offload rows show
 

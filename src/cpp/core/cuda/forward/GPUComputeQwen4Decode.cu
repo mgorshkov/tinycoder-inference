@@ -46,6 +46,7 @@
 #include "EXL3Kernels.hpp"
 #include "GPUComputeInternal.hpp"
 #include "gpu/Qwen4MoeShape.hpp"
+#include "gpu/Qwen4Budget.hpp"
 
 #include <cublasLt.h>
 #include <cublas_v2.h>
@@ -371,7 +372,8 @@ namespace tinycoder::gpu {
         // one expert-indexed Q5_K GEMV launch computes every slice.  Bit-exact
         // with the per-slice launchQGemv path: same Q8_1 quantize, same
         // vec_dot, same four-warp reduction order.
-        if (matrixBase != nullptr && matrixRows != 0 &&
+        if (qwen4CacheWholeExpertMatrices(streamCacheBudget_) &&
+            matrixBase != nullptr && matrixRows != 0 &&
             (ggmlType == kTypeQ5K || ggmlType == kTypeQ4K ||
              ggmlType == kTypeIQ4XS) &&
             (matrixRows % sliceRows) == 0 &&
@@ -391,6 +393,7 @@ namespace tinycoder::gpu {
                         ent.lastUse = ++streamClock_;
                         const uint32_t totalSlices = matrixRows / sliceRows;
                         ent.valid.assign((totalSlices + 63u) / 64u, 0ull);
+                        ent.wholeExpert = true;
                         fit = streamCache_.emplace(fkey, std::move(ent)).first;
                         streamCacheBytes_ += fullBytes;
                     }
@@ -1085,6 +1088,11 @@ namespace tinycoder::gpu {
         return true;
     }
 
+    bool GPUModel::qwen4WholeExpertCacheEnabled() {
+        ensureStreamCacheBudget();
+        return qwen4CacheWholeExpertMatrices(streamCacheBudget_);
+    }
+
     bool GPUModel::qwen4MoeDecode(
             uint32_t gateType, const uint8_t *gateW, uint32_t gateRowBytes,
             uint32_t gateRows, uint32_t upType, const uint8_t *upW,
@@ -1140,6 +1148,48 @@ namespace tinycoder::gpu {
                 return false;
             }
         }
+        if (!useDevIds &&
+            !qwen4CacheWholeExpertMatrices(streamCacheBudget_)) {
+            bool anyWhole = false;
+            for (const auto &kv: streamCache_) {
+                if (kv.second.wholeExpert) {
+                    anyWhole = true;
+                    break;
+                }
+            }
+            if (anyWhole) {
+                // The prefill allocates whole expert matrices for speed; the
+                // low-budget decode needs those bytes as per-slice entries
+                // across all layers.  Synchronize the device once before
+                // freeing so no queued kernel still reads an evicted matrix.
+                cudaError_t se = cudaDeviceSynchronize();
+                if (se != cudaSuccess) {
+                    errMsg = std::string("qwen4MoeDecode: evict sync: ") +
+                             cudaGetErrorString(se);
+                    return false;
+                }
+                size_t evicted = 0;
+                uint64_t evictedBytes = 0;
+                for (auto it = streamCache_.begin(); it != streamCache_.end();) {
+                    if (it->second.wholeExpert) {
+                        if (it->second.dev != nullptr)
+                            cudaFree(it->second.dev);
+                        streamCacheBytes_ -= it->second.bytes;
+                        evictedBytes += it->second.bytes;
+                        ++evicted;
+                        it = streamCache_.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+                std::fprintf(stderr,
+                             "[qwen4] expert cache: evicted %zu whole matrices "
+                             "(%.0f MiB) for per-slice caching\n",
+                             evicted,
+                             static_cast<double>(evictedBytes) /
+                                     (1024.0 * 1024.0));
+            }
+        }
         auto resolveFull = [&](const uint8_t *hostW, uint32_t type,
                                uint32_t totalRows, uint32_t rowBytes,
                                uint32_t sliceRows,
@@ -1169,31 +1219,215 @@ namespace tinycoder::gpu {
             ent.lastUse = ++streamClock_;
             const uint32_t totalSlices = totalRows / sliceRows;
             ent.valid.assign((totalSlices + 63u) / 64u, 0ull);
+            ent.wholeExpert = true;
             auto ins = streamCache_.emplace(key, std::move(ent));
             streamCacheBytes_ += fullBytes;
             return &ins.first->second;
         };
         const Qwen4MoeCacheKeyCols keyCols = qwen4MoeCacheKeyCols(cols, ff);
-        StreamCacheEntry *gEnt =
-                resolveFull(gateW, gateType, gateRows, gateRowBytes, ff,
-                            keyCols.gate);
-        StreamCacheEntry *uEnt =
-                resolveFull(upW, upType, upRows, upRowBytes, ff, keyCols.up);
-        StreamCacheEntry *dEnt =
-                resolveFull(downW, downType, downRows, downRowBytes, hidden,
-                            keyCols.down);
-        if (gEnt == nullptr || uEnt == nullptr || dEnt == nullptr) {
-            errMsg = "qwen4MoeDecode: expert matrices do not fit the cache";
-            return false;
+        const uint64_t gFullBytes =
+                static_cast<uint64_t>(gateRows) * gateRowBytes;
+        const uint64_t uFullBytes =
+                static_cast<uint64_t>(upRows) * upRowBytes;
+        const uint64_t dFullBytes =
+                static_cast<uint64_t>(downRows) * downRowBytes;
+        auto fullEntry = [&](const uint8_t *hostW, uint32_t type,
+                             uint32_t totalRows, uint64_t fullBytes,
+                             uint32_t colsIn) -> StreamCacheEntry * {
+            const uint64_t key =
+                    streamCacheKey(hostW, type, 0, totalRows, colsIn);
+            auto it = streamCache_.find(key);
+            return (it != streamCache_.end() && it->second.bytes >= fullBytes)
+                           ? &it->second
+                           : nullptr;
+        };
+        StreamCacheEntry *gEnt = fullEntry(gateW, gateType, gateRows,
+                                           gFullBytes, keyCols.gate);
+        StreamCacheEntry *uEnt = fullEntry(upW, upType, upRows, uFullBytes,
+                                           keyCols.up);
+        StreamCacheEntry *dEnt = fullEntry(downW, downType, downRows,
+                                           dFullBytes, keyCols.down);
+        uint64_t missingFullBytes = 0;
+        if (gEnt == nullptr) missingFullBytes += gFullBytes;
+        if (uEnt == nullptr) missingFullBytes += uFullBytes;
+        if (dEnt == nullptr) missingFullBytes += dFullBytes;
+        // Do not allocate a layer's full expert matrices unless all three fit.
+        // A partial layer (gate+up only) can never be consumed and would take
+        // budget away from the per-slice cache on an 8 GB card.
+        const bool packed =
+                !useDevIds &&
+                (!qwen4CacheWholeExpertMatrices(streamCacheBudget_) ||
+                 (missingFullBytes > 0 &&
+                  streamCacheBytes_ + missingFullBytes > streamCacheBudget_));
+        if (!packed) {
+            if (gEnt == nullptr)
+                gEnt = resolveFull(gateW, gateType, gateRows, gateRowBytes, ff,
+                                   keyCols.gate);
+            if (uEnt == nullptr)
+                uEnt = resolveFull(upW, upType, upRows, upRowBytes, ff,
+                                   keyCols.up);
+            if (dEnt == nullptr)
+                dEnt = resolveFull(downW, downType, downRows, downRowBytes,
+                                   hidden, keyCols.down);
+            if (gEnt == nullptr || uEnt == nullptr || dEnt == nullptr) {
+                errMsg = "qwen4MoeDecode: expert matrices do not fit the cache";
+                return false;
+            }
         }
         const uint64_t gSliceBytes =
                 static_cast<uint64_t>(ff) * gateRowBytes;
         const uint64_t uSliceBytes = static_cast<uint64_t>(ff) * upRowBytes;
         const uint64_t dSliceBytes =
                 static_cast<uint64_t>(hidden) * downRowBytes;
+        std::vector<uint32_t> rankIds;
         std::vector<uint8_t> missG(K, 0), missU(K, 0), missD(K, 0);
         uint64_t missBytes = 0;
-        if (useDevIds) {
+        StreamCacheEntry packGate, packUp, packDown;
+        if (packed) {
+            const uint64_t gatePack = static_cast<uint64_t>(K) * gSliceBytes;
+            const uint64_t upPack = static_cast<uint64_t>(K) * uSliceBytes;
+            const uint64_t downPack = static_cast<uint64_t>(K) * dSliceBytes;
+            const uint64_t packBytes = gatePack + upPack + downPack;
+            if (q4DecPackWCap_ < packBytes) {
+                if (q4DecPackW_ != nullptr) {
+                    cudaStreamSynchronize(g_stream);
+                    cudaFree(q4DecPackW_);
+                }
+                q4DecPackW_ = nullptr;
+                q4DecPackWCap_ = 0;
+                cudaError_t ce = cudaMalloc(&q4DecPackW_, packBytes);
+                if (ce != cudaSuccess) {
+                    errMsg = std::string("qwen4MoeDecode: cudaMalloc(pack): ") +
+                             cudaGetErrorString(ce);
+                    return false;
+                }
+                q4DecPackWCap_ = packBytes;
+            }
+            if (streamPinWCap_ < packBytes) {
+                cudaStreamSynchronize(g_stream);
+                if (streamPinW_) cudaFreeHost(streamPinW_);
+                streamPinW_ = nullptr;
+                streamPinWCap_ = 0;
+                cudaError_t ce =
+                        cudaHostAlloc(&streamPinW_, packBytes,
+                                      cudaHostAllocDefault);
+                if (ce != cudaSuccess) {
+                    errMsg = std::string("qwen4MoeDecode: cudaHostAlloc(pack): ") +
+                             cudaGetErrorString(ce);
+                    return false;
+                }
+                streamPinWCap_ = packBytes;
+            }
+            uint8_t *packBase = static_cast<uint8_t *>(q4DecPackW_);
+            uint8_t *pin = static_cast<uint8_t *>(streamPinW_);
+            packGate.dev = packBase;
+            packGate.bytes = gatePack;
+            packUp.dev = packBase + gatePack;
+            packUp.bytes = upPack;
+            packDown.dev = packBase + gatePack + upPack;
+            packDown.bytes = downPack;
+            gEnt = &packGate;
+            uEnt = &packUp;
+            dEnt = &packDown;
+            rankIds.resize(K);
+            for (uint32_t r = 0; r < K; ++r) rankIds[r] = r;
+            struct PackCopy {
+                uint8_t *dst = nullptr;
+                const void *src = nullptr;
+                uint64_t bytes = 0;
+                bool srcOnHost = false;
+                StreamCacheEntry *cacheDest = nullptr;
+            };
+            std::vector<PackCopy> copies;
+            copies.reserve(3u * K);
+            auto stageSlice = [&](const uint8_t *hostSlice, uint32_t type,
+                                  uint32_t rows, uint32_t colsIn,
+                                  uint8_t *dst, uint64_t bytes) {
+                const uint64_t key =
+                        streamCacheKey(hostSlice, type, 0u, rows, colsIn);
+                auto it = streamCache_.find(key);
+                if (it != streamCache_.end() &&
+                    it->second.bytes >= bytes) {
+                    it->second.lastUse = ++streamClock_;
+                    PackCopy c;
+                    c.dst = dst;
+                    c.src = it->second.dev;
+                    c.bytes = bytes;
+                    copies.push_back(c);
+                    return;
+                }
+                const uint64_t pinOff =
+                        static_cast<uint64_t>(dst - packBase);
+                std::memcpy(pin + pinOff, hostSlice, bytes);
+                PackCopy c;
+                c.dst = dst;
+                c.src = pin + pinOff;
+                c.bytes = bytes;
+                c.srcOnHost = true;
+                copies.push_back(c);
+                // Keep a future hit for this slice if the cache budget allows.
+                // The copy into the entry is issued after the H2D that fills
+                // the packed destination, so it is never used before it is
+                // valid.
+                if (streamCacheBytes_ + bytes <= streamCacheBudget_) {
+                    void *dev = nullptr;
+                    if (cudaMalloc(&dev, bytes) == cudaSuccess) {
+                        StreamCacheEntry ent;
+                        ent.dev = dev;
+                        ent.bytes = bytes;
+                        ent.lastUse = ++streamClock_;
+                        auto ins = streamCache_.emplace(key, std::move(ent));
+                        if (ins.second) {
+                            streamCacheBytes_ += bytes;
+                            copies.back().cacheDest = &ins.first->second;
+                        } else {
+                            cudaFree(dev);
+                        }
+                    }
+                }
+            };
+            for (uint32_t r = 0; r < K; ++r) {
+                const uint32_t e = expertIds[r];
+                stageSlice(gateW + static_cast<uint64_t>(e) * gSliceBytes,
+                           gateType, ff, keyCols.gate,
+                           packBase + static_cast<uint64_t>(r) * gSliceBytes,
+                           gSliceBytes);
+                stageSlice(upW + static_cast<uint64_t>(e) * uSliceBytes, upType,
+                           ff, keyCols.up,
+                           packBase + gatePack +
+                                   static_cast<uint64_t>(r) * uSliceBytes,
+                           uSliceBytes);
+                stageSlice(downW + static_cast<uint64_t>(e) * dSliceBytes,
+                           downType, hidden, keyCols.down,
+                           packBase + gatePack + upPack +
+                                   static_cast<uint64_t>(r) * dSliceBytes,
+                           dSliceBytes);
+            }
+            for (const auto &c: copies) {
+                cudaMemcpyKind kind =
+                        c.srcOnHost ? cudaMemcpyHostToDevice
+                                    : cudaMemcpyDeviceToDevice;
+                cudaError_t ce = cudaMemcpyAsync(c.dst, c.src, c.bytes, kind,
+                                                 g_stream);
+                if (ce != cudaSuccess) {
+                    errMsg = std::string("qwen4MoeDecode: pack copy: ") +
+                             cudaGetErrorString(ce);
+                    return false;
+                }
+            }
+            for (const auto &c: copies) {
+                if (c.cacheDest == nullptr) continue;
+                cudaError_t ce = cudaMemcpyAsync(c.cacheDest->dev, c.dst,
+                                                 c.bytes,
+                                                 cudaMemcpyDeviceToDevice,
+                                                 g_stream);
+                if (ce != cudaSuccess) {
+                    errMsg = std::string("qwen4MoeDecode: pack cache: ") +
+                             cudaGetErrorString(ce);
+                    return false;
+                }
+            }
+        } else if (useDevIds) {
             // The host does not know the selected ids, so no slice can be
             // staged here.  The batched prefill warms every full matrix with
             // the same cache key, allowing the graph/token path to skip the
@@ -1239,7 +1473,7 @@ namespace tinycoder::gpu {
                 }
             }
         }
-        if (missBytes > 0) {
+        if (!packed && missBytes > 0) {
             if (streamPinWCap_ < missBytes) {
                 if (streamPinW_) cudaFreeHost(streamPinW_);
                 streamPinW_ = nullptr;
@@ -1420,7 +1654,10 @@ namespace tinycoder::gpu {
                 }
                 streamRowIdxPinCap_ = idxBytes;
             }
-            std::memcpy(streamRowIdxPin_, expertIds, idxBytes);
+            const void *idsHost =
+                    packed ? static_cast<const void *>(rankIds.data())
+                           : static_cast<const void *>(expertIds);
+            std::memcpy(streamRowIdxPin_, idsHost, idxBytes);
             if (streamRowIdxCap_ < idxBytes) {
                 if (streamRowIdxDev_) cudaFree(streamRowIdxDev_);
                 streamRowIdxDev_ = nullptr;

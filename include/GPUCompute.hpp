@@ -1200,6 +1200,12 @@ namespace tinycoder::gpu {
             // Uploaded-slice bitset for a whole-matrix resident expert buffer
             // (empty for ordinary whole-matrix entries).
             std::vector<uint64_t> valid;
+            // True when this entry is one layer's whole routed-expert matrix
+            // (gate, up or down).  A low-budget card evicts these before
+            // decode so the same bytes can hold per-slice entries across many
+            // layers; dense matrices and per-slice entries are never evicted
+            // here.
+            bool wholeExpert = false;
         };
         std::unordered_map<uint64_t, StreamCacheEntry> streamCache_;
         uint64_t streamCacheBytes_ = 0;
@@ -1261,6 +1267,13 @@ namespace tinycoder::gpu {
         uint64_t q4DecActCap_ = 0;
         float *q4DecDown_ = nullptr;
         uint64_t q4DecDownCap_ = 0;
+        // Packed selected-expert slices for the partial-residency decode path:
+        // [K gate slices][K up slices][K down slices] in rank order, filled
+        // from the per-slice cache where possible and from host memory where
+        // not.  This lets the fused decode run when a layer's full expert
+        // matrices do not fit the slow-card cache budget.
+        void *q4DecPackW_ = nullptr;
+        uint64_t q4DecPackWCap_ = 0;
         float *q4DecAcc_ = nullptr;
         // Accumulated wall time of the profiled qwen4 decode MoE GPU pass.
         double qwen4MoeDecodeGpuMs_ = 0.0;
