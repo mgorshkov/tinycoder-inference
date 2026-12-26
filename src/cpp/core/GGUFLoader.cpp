@@ -658,10 +658,11 @@ namespace tinycoder {
                                 // = [11, 11, 10, 0]) is stored as a UINT32 array. Preserve all
                                 // elements (comma-separated) so parseArchKey can read all four.
                                 static const std::string SECTIONS_SUFFIX = ".rope.dimension_sections";
-                                if (key.size() > SECTIONS_SUFFIX.size() &&
-                                    key.compare(key.size() - SECTIONS_SUFFIX.size(),
-                                                SECTIONS_SUFFIX.size(),
-                                                SECTIONS_SUFFIX) == 0) {
+                                if ((key.size() > SECTIONS_SUFFIX.size() &&
+                                     key.compare(key.size() - SECTIONS_SUFFIX.size(),
+                                                 SECTIONS_SUFFIX.size(),
+                                                 SECTIONS_SUFFIX) == 0) ||
+                                    endsWith(key, ".target_layers")) {
                                     std::string joined;
                                     for (uint64_t j = 0; j < arrayLen; ++j) {
                                         uint32_t v;
@@ -691,7 +692,8 @@ namespace tinycoder {
                                 const bool glmKvArray =
                                         key.rfind("glm5-next.", 0) == 0 &&
                                         endsWith(key, ".attention.head_count_kv");
-                                if (endsWith(key, ".rope.dimension_sections") || glmKvArray) {
+                                if (endsWith(key, ".rope.dimension_sections") || glmKvArray ||
+                                    endsWith(key, ".target_layers")) {
                                     std::string joined;
                                     for (uint64_t j = 0; j < arrayLen; ++j) {
                                         int32_t v;
@@ -1638,6 +1640,12 @@ namespace tinycoder {
         result.shape = info.shape;
         result.type = info.type;
         return &result;
+    }
+
+    const std::string &GGUFLoader::metadataValue(const std::string &key) const {
+        static const std::string empty;
+        auto it = metadata_.find(key);
+        return it == metadata_.end() ? empty : it->second;
     }
 
     const std::vector<TensorInfo> &

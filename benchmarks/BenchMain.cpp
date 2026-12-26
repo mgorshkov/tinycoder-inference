@@ -239,10 +239,40 @@ namespace {
     RepResult runOneRep(tinycoder::Model &model, const std::vector<int32_t> &prompt,
                         int32_t nGen, double &prefillMsOut,
                         const int32_t vocabSize, const char *label = "") {
-        // Native MTP hidden capture costs a copy and is only needed when the
-        // MTP drafter is explicitly selected; every other path pays nothing.
-        const auto preCfg = tinycoder::spec::draftConfigFromEnv();
-        model.setMtpCapture(preCfg.drafter == tinycoder::spec::Drafter::Mtp);
+        // Resolve and build the DFlash path before the timed region. The
+        // one-time engine build and target copies must not enter pp/tg.
+        struct DflashCaptureGuard {
+            tinycoder::Model *m = nullptr;
+            explicit DflashCaptureGuard(tinycoder::Model *model) : m(model) {}
+            ~DflashCaptureGuard() {
+                if (m != nullptr) m->setDflashCapture(false);
+            }
+            DflashCaptureGuard(const DflashCaptureGuard &) = delete;
+            DflashCaptureGuard &operator=(const DflashCaptureGuard &) = delete;
+        };
+        model.setDflashCapture(false);
+        DflashCaptureGuard dflashGuard(&model);
+        const tinycoder::spec::DraftConfig specCfg =
+                tinycoder::spec::draftConfigFromEnv();
+        const bool dflashWanted =
+                specCfg.enabled && (specCfg.drafter == tinycoder::spec::Drafter::Auto ||
+                                    specCfg.drafter == tinycoder::spec::Drafter::Dflash);
+        bool dflashReady = false;
+        if (dflashWanted) {
+            dflashReady = model.setDflashCapture(true);
+        } else {
+            model.setDflashCapture(false);
+        }
+        const tinycoder::spec::DraftSelection selection =
+                tinycoder::spec::selectDraftBackend(
+                        specCfg, model.speculativeSupported(),
+                        model.speculativeDefaultEnabled(), dflashReady,
+                        model.mtpAvailable());
+        bool specOn = selection.specOn;
+        const bool useDflash = selection.useDflash;
+        bool useMtp = selection.useMtp;
+        const bool allowNgram = selection.allowNgram;
+        model.setMtpCapture(useMtp);
         // Prefill on a cleared cache, timed separately as a diagnostic
         // (EXCLUDED from the decode rate).
         model.clearKVCache();
@@ -293,19 +323,13 @@ namespace {
         // logits row after tok (verify draft[0]) ... and a final row (bonus
         // token when every draft was accepted).  Rejected drafts are rolled
         // back from the KV cache with Model::truncateKVCache.
-        const tinycoder::spec::DraftConfig specCfg =
-                tinycoder::spec::draftConfigFromEnv();
-        const bool useMtp = specCfg.drafter == tinycoder::spec::Drafter::Mtp;
-        bool specOn = specCfg.enabled && model.speculativeSupported() &&
-                      (specCfg.explicitlyEnabled || useMtp ||
-                       model.speculativeDefaultEnabled());
         std::vector<int32_t> specHistory;
         if (specOn) {
             specHistory.reserve(prompt.size() + static_cast<size_t>(nGen) + 1);
             specHistory.insert(specHistory.end(), prompt.begin(), prompt.end());
             specHistory.push_back(tok);
         }
-        if (specCfg.enabled && useMtp) {
+        if (specOn && useMtp) {
             (void) model.mtpSyncCommitted(prompt.size());
         }
         int32_t gen = 0;
@@ -317,7 +341,7 @@ namespace {
                         model.config().maxSeqLen > model.kvCacheSize()
                                 ? model.config().maxSeqLen - model.kvCacheSize()
                                 : 0;
-                uint32_t k = specCfg.maxDraft;
+                uint32_t k = useDflash ? specCfg.dflashMaxDraft : specCfg.maxDraft;
                 if (remaining <= 1) {
                     k = 0;
                 } else if (static_cast<int32_t>(k) + 1 > remaining) {
@@ -327,12 +351,9 @@ namespace {
                     k = windowRoom > 0 ? static_cast<uint32_t>(windowRoom - 1) : 0;
                 }
                 if (k > 0) {
-                    const bool allowMtp =
-                            specCfg.drafter == tinycoder::spec::Drafter::Mtp;
-                    const bool allowNgram =
-                            specCfg.drafter == tinycoder::spec::Drafter::Auto ||
-                            specCfg.drafter == tinycoder::spec::Drafter::Ngram;
-                    if (allowMtp && model.mtpAvailable()) {
+                    if (useDflash) {
+                        draft = model.dflashDraft(tok, k);
+                    } else if (useMtp && model.mtpAvailable()) {
                         draft = model.mtpDraft(tok, k);
                     }
                     if (draft.empty() && allowNgram) {
@@ -388,6 +409,7 @@ namespace {
                 // leaves the position untouched on refusal; disable speculation
                 // and continue with the single-token loop.
                 model.truncateKVCache(posBefore);
+                model.setDflashCapture(false);
                 specOn = false;
                 continue;
             }
@@ -398,8 +420,18 @@ namespace {
                              vocabSize) == draft[acc]) {
                 ++acc;
             }
+            const bool rejected = acc < K;
+            const size_t committed = tinycoder::spec::committedRowsAfterVerify(
+                    rejected, false, static_cast<size_t>(acc),
+                    static_cast<size_t>(K));
+            if (specOn && useDflash) {
+                if (!model.dflashSyncCommitted(committed)) {
+                    model.setDflashCapture(false);
+                    specOn = false;
+                }
+            }
             if (specOn && useMtp) {
-                (void) model.mtpSyncCommitted(static_cast<size_t>(acc) + 1);
+                (void) model.mtpSyncCommitted(committed);
             }
             int32_t nextTok;
             if (acc < K) {

@@ -34,6 +34,8 @@
 
 #include "SpeculativeDecode.hpp"
 
+namespace spec = tinycoder::spec;
+
 namespace {
 
     using tinycoder::spec::DraftConfig;
@@ -217,4 +219,92 @@ TEST(SpeculativeDecodeTest, ConfigFromEnvHonoursApiDefaultsAndDrafterKnob) {
 
     setEnvOrUnset("TINYCODER_SPEC_DRAFTER", oldDrafter);
     setEnvOrUnset("TINYCODER_SPEC_K", oldK);
+}
+
+TEST(SpeculativeDecodeTest, DflashConfigParsesKAndDrafter) {
+    const std::string oldDrafter = getEnvOrEmpty("TINYCODER_SPEC_DRAFTER");
+    const std::string oldDflashK = getEnvOrEmpty("TINYCODER_DFLASH_K");
+    ::unsetenv("TINYCODER_DFLASH_K");
+    ::setenv("TINYCODER_SPEC_DRAFTER", "dflash", 1);
+    EXPECT_EQ(spec::draftConfigFromEnv().drafter, spec::Drafter::Dflash);
+    EXPECT_EQ(spec::draftConfigFromEnv().dflashMaxDraft, 7u);
+    ::setenv("TINYCODER_DFLASH_K", "15", 1);
+    EXPECT_EQ(spec::draftConfigFromEnv().dflashMaxDraft, 15u);
+    ::setenv("TINYCODER_DFLASH_K", "99", 1);
+    EXPECT_EQ(spec::draftConfigFromEnv().dflashMaxDraft, 15u);
+    setEnvOrUnset("TINYCODER_SPEC_DRAFTER", oldDrafter);
+    setEnvOrUnset("TINYCODER_DFLASH_K", oldDflashK);
+}
+
+TEST(SpeculativeDecodeTest, DflashBackendSelection) {
+    spec::DraftConfig cfg;
+    cfg.enabled = true;
+
+    cfg.drafter = spec::Drafter::Auto;
+    auto s = spec::selectDraftBackend(cfg, true, true, true, false);
+    EXPECT_TRUE(s.specOn);
+    EXPECT_TRUE(s.useDflash);
+    EXPECT_FALSE(s.useMtp);
+    EXPECT_TRUE(s.allowNgram);
+
+    s = spec::selectDraftBackend(cfg, true, true, false, false);
+    EXPECT_TRUE(s.specOn);
+    EXPECT_FALSE(s.useDflash);
+    EXPECT_TRUE(s.allowNgram);
+
+    s = spec::selectDraftBackend(cfg, true, false, false, false);
+    EXPECT_FALSE(s.specOn);
+    EXPECT_FALSE(s.useDflash);
+    EXPECT_TRUE(s.allowNgram);
+
+    cfg.explicitlyEnabled = true;
+    s = spec::selectDraftBackend(cfg, true, false, false, false);
+    EXPECT_TRUE(s.specOn);
+    EXPECT_FALSE(s.useDflash);
+    EXPECT_TRUE(s.allowNgram);
+    cfg.explicitlyEnabled = false;
+
+    cfg.drafter = spec::Drafter::Dflash;
+    s = spec::selectDraftBackend(cfg, true, false, true, false);
+    EXPECT_TRUE(s.specOn);
+    EXPECT_TRUE(s.useDflash);
+    EXPECT_FALSE(s.useMtp);
+    EXPECT_FALSE(s.allowNgram);
+
+    s = spec::selectDraftBackend(cfg, true, true, false, false);
+    EXPECT_FALSE(s.specOn);
+    EXPECT_FALSE(s.useDflash);
+    EXPECT_FALSE(s.allowNgram);
+
+    cfg.drafter = spec::Drafter::Ngram;
+    s = spec::selectDraftBackend(cfg, true, true, true, false);
+    EXPECT_TRUE(s.specOn);
+    EXPECT_FALSE(s.useDflash);
+    EXPECT_TRUE(s.allowNgram);
+
+    cfg.drafter = spec::Drafter::Mtp;
+    s = spec::selectDraftBackend(cfg, true, false, false, true);
+    EXPECT_TRUE(s.specOn);
+    EXPECT_FALSE(s.useDflash);
+    EXPECT_TRUE(s.useMtp);
+    EXPECT_FALSE(s.allowNgram);
+
+    cfg.enabled = false;
+    s = spec::selectDraftBackend(cfg, true, true, true, true);
+    EXPECT_FALSE(s.specOn);
+    EXPECT_FALSE(s.useDflash);
+    EXPECT_FALSE(s.useMtp);
+    EXPECT_FALSE(s.allowNgram);
+
+    cfg.enabled = true;
+    cfg.drafter = spec::Drafter::Auto;
+    s = spec::selectDraftBackend(cfg, false, true, true, true);
+    EXPECT_FALSE(s.specOn);
+}
+
+TEST(SpeculativeDecodeTest, CommittedRowsForStopped) {
+    EXPECT_EQ(spec::committedRowsAfterVerify(false, false, 3, 5), 6u);
+    EXPECT_EQ(spec::committedRowsAfterVerify(true, false, 3, 5), 4u);
+    EXPECT_EQ(spec::committedRowsAfterVerify(false, true, 3, 5), 4u);
+    EXPECT_EQ(spec::committedRowsAfterVerify(true, true, 3, 5), 4u);
 }

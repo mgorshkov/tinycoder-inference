@@ -81,6 +81,11 @@ namespace tinycoder {
         /// the private records.
         const std::vector<TensorInfo> &tensorRecords() const override;
 
+        /// @brief Raw metadata value. Numeric arrays normally expose their
+        /// first element; dflash.target_layers is comma-joined by the reader.
+        /// Returns an empty string when the key is absent.
+        const std::string &metadataValue(const std::string &key) const;
+
         /// @brief GGUFLoader is the native GGUF container reader.
         bool isGguf() const override { return true; }
 

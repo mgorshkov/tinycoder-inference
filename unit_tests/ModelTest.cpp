@@ -45,6 +45,7 @@
 #include <string_view>
 #include <vector>
 
+#include "DFlashLoader.hpp"
 #include "GGUFLoader.hpp"
 #include "Model.hpp"
 #include "ModelConfig.hpp"
@@ -1712,4 +1713,301 @@ TEST(Deepseek2MetadataTest, ParsesMlaConfig) {
     EXPECT_EQ(cfg.kvLoraRank, 512u);
     EXPECT_EQ(cfg.expertCount, 64u);
     EXPECT_EQ(cfg.expertUsedCount, 4u);
+}
+
+namespace {
+
+    std::string dflashEnv(const char *name) {
+        const char *v = std::getenv(name);
+        return v == nullptr ? std::string() : std::string(v);
+    }
+
+    void dflashRestoreEnv(const char *name, const std::string &v) {
+        if (v.empty()) {
+            ::unsetenv(name);
+        } else {
+            ::setenv(name, v.c_str(), 1);
+        }
+    }
+
+    struct DflashEnvSaver {
+        std::string spec;
+        std::string drafter;
+        std::string path;
+        std::string k;
+        DflashEnvSaver()
+            : spec(dflashEnv("TINYCODER_SPEC")),
+              drafter(dflashEnv("TINYCODER_SPEC_DRAFTER")),
+              path(dflashEnv("TINYCODER_DFLASH_PATH")),
+              k(dflashEnv("TINYCODER_DFLASH_K")) {}
+        ~DflashEnvSaver() {
+            dflashRestoreEnv("TINYCODER_SPEC", spec);
+            dflashRestoreEnv("TINYCODER_SPEC_DRAFTER", drafter);
+            dflashRestoreEnv("TINYCODER_DFLASH_PATH", path);
+            dflashRestoreEnv("TINYCODER_DFLASH_K", k);
+        }
+    };
+
+    tinycoder::InferenceParams dflashParams() {
+        tinycoder::InferenceParams p;
+        p.maxTokens = 24;
+        p.temperature = 0.0f;
+        p.topP = 1.0f;
+        p.topK = 0;
+        p.repeatPenalty = 1.0f;
+        p.seed = 42;
+        return p;
+    }
+
+    const char *kDflashCodePrompt =
+            "def add(a, b):\n    return a + b\n\n"
+            "def add(a, b):\n    return a + b\n\n"
+            "def add(a, b):\n    return a + b\n\n";
+
+}// namespace
+
+class MuseDflashGenerateTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        if (SharedTestEnv::model == nullptr || !SharedTestEnv::modelLoaded) {
+            GTEST_SKIP() << "Model not loaded";
+        }
+        if (SharedTestEnv::config.architecture != ARCH_MUSE_GLIMMER) {
+            GTEST_SKIP() << "requires a Muse target model";
+        }
+        if (!SharedTestEnv::model->speculativeSupported()) {
+            GTEST_SKIP() << "speculative decoding is not active";
+        }
+        SharedTestEnv::model->setDflashCapture(false);
+        SharedTestEnv::model->clearKVCache();
+    }
+
+    void TearDown() override {
+        if (SharedTestEnv::model != nullptr) {
+            SharedTestEnv::model->setDflashCapture(false);
+            SharedTestEnv::model->clearKVCache();
+        }
+    }
+};
+
+TEST_F(MuseDflashGenerateTest, GreedyParity) {
+    auto &m = *SharedTestEnv::model;
+    if (!m.setDflashCapture(true)) {
+        GTEST_SKIP() << "requires the DFlash drafter on the second card";
+    }
+    m.setDflashCapture(false);
+    DflashEnvSaver env;
+    ::setenv("TINYCODER_SPEC_DRAFTER", "dflash", 1);
+    const auto params = dflashParams();
+    auto run = [&]() {
+        return m.generate(kDflashCodePrompt, params,
+                          [](int32_t, const std::string &) { return true; });
+    };
+    ::setenv("TINYCODER_SPEC", "0", 1);
+    const auto plain = run();
+    ::setenv("TINYCODER_SPEC", "1", 1);
+    const auto dflash = run();
+    m.setDflashCapture(false);
+    m.clearKVCache();
+    ASSERT_GT(plain.size(), 1u);
+    EXPECT_EQ(dflash.size(), plain.size());
+    EXPECT_EQ(dflash, plain);
+}
+
+TEST_F(MuseDflashGenerateTest, PromptOverChunkParity) {
+    auto &m = *SharedTestEnv::model;
+    if (!m.setDflashCapture(true)) {
+        GTEST_SKIP() << "requires the DFlash drafter on the second card";
+    }
+    m.setDflashCapture(false);
+    std::string prompt;
+    while (m.tokenizer().encode(prompt).size() < 1024u) {
+        prompt += "def add(a, b):\n    return a + b\n\n";
+    }
+    ASSERT_GE(m.tokenizer().encode(prompt).size(), 1024u);
+    DflashEnvSaver env;
+    ::setenv("TINYCODER_SPEC_DRAFTER", "dflash", 1);
+    auto params = dflashParams();
+    params.maxTokens = 8;
+    auto run = [&]() {
+        return m.generate(prompt, params,
+                          [](int32_t, const std::string &) { return true; });
+    };
+    ::setenv("TINYCODER_SPEC", "0", 1);
+    const auto plain = run();
+    ::setenv("TINYCODER_SPEC", "1", 1);
+    const auto dflash = run();
+    const size_t validEnd = m.debugDflashValidEnd();
+    m.setDflashCapture(false);
+    m.clearKVCache();
+    ASSERT_GT(plain.size(), 1u);
+    EXPECT_EQ(dflash.size(), plain.size());
+    EXPECT_EQ(dflash, plain);
+    EXPECT_GE(validEnd, 1024u);
+}
+
+TEST_F(MuseDflashGenerateTest, UnavailableDrafterFallsBack) {
+    auto &m = *SharedTestEnv::model;
+    DflashEnvSaver env;
+    ::setenv("TINYCODER_DFLASH_PATH", "/nonexistent/tinycoder-dflash.gguf", 1);
+    EXPECT_FALSE(m.setDflashCapture(true));
+#ifdef USE_CUDA
+    // The failed capture must not leave a sticky CUDA error behind.
+    EXPECT_EQ(cudaGetLastError(), cudaSuccess);
+#endif
+    const auto params = dflashParams();
+    auto run = [&]() {
+        return m.generate(kDflashCodePrompt, params,
+                          [](int32_t, const std::string &) { return true; });
+    };
+    ::setenv("TINYCODER_SPEC_DRAFTER", "auto", 1);
+    ::setenv("TINYCODER_SPEC", "0", 1);
+    const auto plain = run();
+    ::setenv("TINYCODER_SPEC", "1", 1);
+    const auto autoRun = run();
+    m.setDflashCapture(false);
+    m.clearKVCache();
+    ASSERT_GT(plain.size(), 1u);
+    EXPECT_EQ(autoRun.size(), plain.size());
+    EXPECT_EQ(autoRun, plain);
+}
+
+TEST_F(MuseDflashGenerateTest, K15GreedyParity) {
+    auto &m = *SharedTestEnv::model;
+    if (!m.setDflashCapture(true)) {
+        GTEST_SKIP() << "requires the DFlash drafter on the second card";
+    }
+    m.setDflashCapture(false);
+    DflashEnvSaver env;
+    ::setenv("TINYCODER_SPEC_DRAFTER", "dflash", 1);
+    ::setenv("TINYCODER_DFLASH_K", "15", 1);
+    const auto params = dflashParams();
+    auto run = [&]() {
+        return m.generate(kDflashCodePrompt, params,
+                          [](int32_t, const std::string &) { return true; });
+    };
+    ::setenv("TINYCODER_SPEC", "0", 1);
+    const auto plain = run();
+    ::setenv("TINYCODER_SPEC", "1", 1);
+    const auto dflash = run();
+    m.setDflashCapture(false);
+    m.clearKVCache();
+    ASSERT_GT(plain.size(), 16u);
+    EXPECT_EQ(dflash.size(), plain.size());
+    EXPECT_EQ(dflash, plain);
+}
+
+TEST_F(MuseDflashGenerateTest, K15VerificationChunkParity) {
+    auto &m = *SharedTestEnv::model;
+    if (!m.setDflashCapture(true)) {
+        GTEST_SKIP() << "requires the DFlash drafter on the second card";
+    }
+    std::vector<int32_t> tokens(16);
+    for (uint32_t i = 0; i < tokens.size(); ++i) tokens[i] = static_cast<int32_t>(i + 17);
+    // 16-row target verification: two 8-row all-logits chunks and a deferred
+    // 16-row tap batch; sync the committed batch (the full 16 rows here).
+    m.setDflashCapture(true);
+    m.clearKVCache();
+    auto all16 = m.forward(tokens, true);
+    ASSERT_EQ(all16.size(), tokens.size() * SharedTestEnv::config.vocabSize);
+    ASSERT_EQ(m.debugDflashTargetDeferredRows(), tokens.size());
+    ASSERT_TRUE(m.dflashSyncCommitted(tokens.size()));
+    ASSERT_EQ(m.debugDflashValidEnd(), tokens.size());
+    const std::vector<float> k16 = m.debugDflashRingK(0u, 0u, 0u);
+    const std::vector<float> v16 = m.debugDflashRingV(0u, 0u, 0u);
+    ASSERT_FALSE(k16.empty());
+    ASSERT_FALSE(v16.empty());
+
+    // 8-row verification from the same initial state.
+    m.clearKVCache();
+    m.setDflashCapture(true);
+    std::vector<int32_t> first8(tokens.begin(), tokens.begin() + 8);
+    auto all8 = m.forward(first8, true);
+    ASSERT_EQ(all8.size(), first8.size() * SharedTestEnv::config.vocabSize);
+    ASSERT_EQ(m.debugDflashTargetDeferredRows(), first8.size());
+    ASSERT_TRUE(m.dflashSyncCommitted(first8.size()));
+    ASSERT_EQ(m.debugDflashValidEnd(), first8.size());
+    const size_t vocab = SharedTestEnv::config.vocabSize;
+    for (size_t r = 0; r < first8.size(); ++r) {
+        for (size_t c = 0; c < vocab; ++c) {
+            EXPECT_EQ(all16.get(r * vocab + c), all8.get(r * vocab + c))
+                    << "row " << r << " col " << c;
+        }
+    }
+    EXPECT_EQ(m.debugDflashRingK(0u, 0u, 0u), k16);
+    EXPECT_EQ(m.debugDflashRingV(0u, 0u, 0u), v16);
+    for (uint32_t h = 0; h < 8; ++h) {
+        for (uint32_t p = 0; p < 8; ++p) {
+            const auto a = m.debugDflashRingK(0u, h, p);
+            const auto b = m.debugDflashRingV(0u, h, p);
+            EXPECT_EQ(a.size(), 128u);
+            EXPECT_EQ(b.size(), 128u);
+        }
+    }
+    m.setDflashCapture(false);
+    m.clearKVCache();
+}
+
+TEST_F(MuseDflashGenerateTest, SampledQuestionGate) {
+    auto &m = *SharedTestEnv::model;
+    if (!m.setDflashCapture(true)) {
+        GTEST_SKIP() << "requires the DFlash drafter on the second card";
+    }
+    m.setDflashCapture(false);
+    DflashEnvSaver env;
+    ::setenv("TINYCODER_SPEC_DRAFTER", "dflash", 1);
+    ::setenv("TINYCODER_SPEC", "1", 1);
+    InferenceParams params;
+    params.maxTokens = 48;
+    params.temperature = 0.7f;
+    params.topP = 0.9f;
+    params.topK = 40;
+    params.repeatPenalty = 1.1f;
+    params.seed = 42;
+    const std::string prompt = m.formatChat(
+            {{"system", "You are TinyCoder, an AI coding assistant. Be concise."},
+             {"user", "What is the capital of France?"}},
+            true);
+    std::string output;
+    (void) m.generate(prompt, params,
+                      [&](int32_t, const std::string &text) {
+                          output += text;
+                          return true;
+                      });
+    m.setDflashCapture(false);
+    m.clearKVCache();
+    EXPECT_NE(output.find("Paris"), std::string::npos) << output;
+}
+
+class MuseDflashGate : public ::testing::Test {
+protected:
+    void SetUp() override {
+        if (SharedTestEnv::model == nullptr || !SharedTestEnv::modelLoaded) {
+            GTEST_SKIP() << "Muse DFlash gate requires a loaded target model";
+        }
+        if (SharedTestEnv::config.architecture != ARCH_MUSE_GLIMMER) {
+            GTEST_SKIP() << "Muse-only DFlash gate";
+        }
+    }
+};
+
+TEST_F(MuseDflashGate, DrafterIsActive) {
+    auto &m = *SharedTestEnv::model;
+    EXPECT_TRUE(m.dflashAvailable());
+    ASSERT_TRUE(m.setDflashCapture(true))
+            << "DFlash capture must be active on Muse with both cards";
+    const char *modelPath = std::getenv("TINYCODER_MODEL_PATH");
+    ASSERT_NE(modelPath, nullptr);
+    std::string err;
+    const std::string drafter =
+            tinycoder::dflash::findDrafterPath(std::string(modelPath), err);
+    ASSERT_FALSE(drafter.empty()) << err;
+    tinycoder::dflash::Loader loader;
+    ASSERT_TRUE(loader.loadMetadata(drafter, err)) << err;
+    EXPECT_EQ(loader.config().nLayers, 5u);
+    EXPECT_EQ(loader.config().hidden, 6656u);
+    EXPECT_EQ(loader.config().maskTokenId, 201818u);
+    EXPECT_EQ(loader.config().targetLayers,
+              (std::vector<uint32_t>{2, 14, 26, 38, 50}));
+    m.setDflashCapture(false);
 }

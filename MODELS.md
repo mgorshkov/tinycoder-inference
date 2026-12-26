@@ -67,11 +67,19 @@ Supported now:
   `TINYCODER_MUSE_FP16=1`, memory permitting) when at least 1 GiB of VRAM
   remains; the 22 GB card fits 49/52 layers (~5.0 GiB), while
   `TINYCODER_MUSE_FP16=0` disables them.
-- **Text only, one card, 2048-token context.** The vision encoder, the
-  DFlash-2 drafter (`dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`), the 1M
-  context and a multi-card split are not implemented. The granted window is
-  capped at the 2048-token local window, so full causal attention is exact for
-  the local blocks.
+- **DFlash-2 drafter on two cards.** The official
+  `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` is implemented self-contained on
+  card 1 (target card 0) and auto-selected for Muse when discoverable; the base
+  row is reproduced with `TINYCODER_SPEC_DRAFTER=ngram`. It is correctness-gated
+  but measured slower: K=7 11.51 ± 0.23 and K=15 6.51 ± 0.09 tg128 against
+  65.5 ± 1.4 for the n-gram base at 512/128, with prefill within the base
+  spread; the target verification path and long-context draft acceptance are
+  the limits. See the DFlash method in
+  [BENCHMARKS-2080TI.md](benchmarks/gpu/BENCHMARKS-2080TI.md).
+- **Text only, 2048-token context.** The base engine is single-card; the
+  vision encoder, the 1M context and a multi-card target split are not
+  implemented. The granted window is capped at the 2048-token local window, so
+  full causal attention is exact for the local blocks.
 
 The canonical row is in
 [BENCHMARKS-2080TI.md](benchmarks/gpu/BENCHMARKS-2080TI.md): *TinyCoder* 881.8

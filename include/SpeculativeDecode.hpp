@@ -46,23 +46,25 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
 namespace tinycoder::spec {
 
     /// Which drafter backend to use.
-    ///   Auto  - zero-cost N-gram suffix lookup (prompt lookup decoding);
-    ///           never pays for an extra forward, so it is the safe default.
-    ///   Ngram - same as Auto.
-    ///   Mtp   - native MTP head (nextn.*) only, explicit opt-in: measured
-    ///           slower than plain decode on the host/CPU paths because the
-    ///           MTP block and its per-draft LM head read the weights on the
-    ///           CPU.  Empty draft when unavailable, so the caller falls back
-    ///           to a normal single-token step.
+    ///   Auto  - DFlash-2 when the official drafter is loaded, otherwise the
+    ///           zero-cost N-gram suffix lookup. DFlash still falls back to
+    ///           N-gram if it returns no draft.
+    ///   Ngram - N-gram suffix lookup (prompt lookup decoding) only.
+    ///   Mtp   - native MTP head (nextn.*) only, explicit opt-in. Empty draft
+    ///           when unavailable, so the caller takes a single-token step.
+    ///   Dflash- DFlash-2 drafter on the second card; no N-gram fallback for
+    ///           an explicit request that cannot load.
     enum class Drafter : uint8_t { Auto = 0,
                                    Ngram = 1,
-                                   Mtp = 2 };
+                                   Mtp = 2,
+                                   Dflash = 3 };
 
     /// Speculative decoding parameters.  The caller can pass them through
     /// InferenceParams::speculative (the engine/bridge API); env knobs
@@ -71,10 +73,12 @@ namespace tinycoder::spec {
     ///   TINYCODER_SPEC_K=N            max draft tokens per step (default 6)
     ///   TINYCODER_SPEC_MIN_N=N        shortest suffix n-gram (default 3)
     ///   TINYCODER_SPEC_MAX_N=N        longest suffix n-gram (default 5)
-    ///   TINYCODER_SPEC_DRAFTER=...    auto | ngram | mtp (default: auto)
+    ///   TINYCODER_SPEC_DRAFTER=...    auto | ngram | mtp | dflash (default: auto)
+    ///   TINYCODER_DFLASH_K=N          DFlash draft width, 1..15 (default 7)
     struct DraftConfig {
         bool enabled = true;
         uint32_t maxDraft = 6;
+        uint32_t dflashMaxDraft = 7;
         uint32_t minMatch = 3;
         uint32_t maxMatch = 5;
         Drafter drafter = Drafter::Auto;
@@ -91,6 +95,31 @@ namespace tinycoder::spec {
     /// environment does not override (so API callers keep control unless a
     /// test env var is explicitly set).
     DraftConfig draftConfigFromEnv(const DraftConfig *defaults = nullptr);
+
+    /// Resolved backend flags for one generation. Kept pure so the generation
+    /// loop and the benchmark use the same fallback policy.
+    struct DraftSelection {
+        bool specOn = false;
+        bool useDflash = false;
+        bool useMtp = false;
+        bool allowNgram = false;
+    };
+
+    /// Resolve the backend flags from the config and the capabilities that are
+    /// actually available. Auto prefers DFlash (with N-gram fallback); an
+    /// explicit DFlash request with no DFlash is off rather than silently
+    /// switching drafters.
+    DraftSelection selectDraftBackend(const DraftConfig &cfg,
+                                      bool speculativeSupported,
+                                      bool speculativeDefaultEnabled,
+                                      bool dflashAvailable,
+                                      bool mtpAvailable);
+
+    /// Number of target rows committed after a verification step. A stopped
+    /// (EOG/callback) or rejected step commits the anchor plus accepted drafts;
+    /// the all-accepted step also commits the bonus row.
+    size_t committedRowsAfterVerify(bool rejected, bool stopped,
+                                    size_t accepted, size_t drafts);
 
     /// Propose up to maxDraft tokens that follow the current history.
     ///

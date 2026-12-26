@@ -75,6 +75,17 @@ namespace tinycoder::musegpu {
         bool swa = false;// local (sliding-window) block: RoPE + window
     };
 
+    /// Optional target-residual tap sink. The target engine captures the
+    /// layer-input residuals for the configured tap layers; normal prefill and
+    /// single-token paths call fn per batch. The all-logits verification path
+    /// sets captureOnly and defers ingestion to the caller.
+    struct TapSink {
+        bool (*fn)(void *ctx, const float *taps, uint32_t rows, uint32_t pos,
+                   uint32_t hidden, void *stream) = nullptr;
+        void *ctx = nullptr;
+        bool captureOnly = false;
+    };
+
     /// Device state for the Muse-Glimmer text tower.
     struct Resident {
         bool built = false;
@@ -156,6 +167,13 @@ namespace tinycoder::musegpu {
         void *decodeGraph = nullptr;
         void *decodeGraphExec = nullptr;
         bool decodeGraphTried = false;
+        // DFlash target-residual capture. The stage is allocated lazily by
+        // allocateDflashTapStage() and is null on the base N-gram path.
+        float *dflashTapStage = nullptr;
+        std::vector<uint32_t> dflashTapLayers;
+        uint32_t dflashTapMaxRows = 0;
+        uint32_t dflashDeferredRows = 0;
+        uint32_t dflashDeferredPos = 0;
         size_t bytes = 0;
     };
 
@@ -171,13 +189,22 @@ namespace tinycoder::musegpu {
     /// One token through the whole network; leaves `logits` (vocab floats).
     /// Returns 1 on success, 0 when unavailable, -1 on a device error.
     int enqueueToken(Resident &R, const Model &m, const int32_t *tokens, uint32_t n,
-                     uint32_t pos, bool allLogits, float *logits, std::string &err);
+                     uint32_t pos, bool allLogits, float *logits, std::string &err,
+                     const TapSink *tap = nullptr);
 
     /// Prompt of any length: whole chunks on the device, the remainder through
     /// the per-token path.  Leaves the last token's logits in `logitsLast`.
     int enqueuePrefill(Resident &R, const Model &m, const int32_t *tokens, uint32_t n,
                        uint32_t pos, float *logitsLast, std::string &err,
-                       bool allLogits = false, float *logitsAll = nullptr);
+                       bool allLogits = false, float *logitsAll = nullptr,
+                       const TapSink *tap = nullptr);
+
+    /// Allocate the lazy target tap stage and configure the ascending target
+    /// layer-input indices. Fails without changing the target's fp16 twins if
+    /// the stage would infringe the safety reserve.
+    bool allocateDflashTapStage(Resident &R, const uint32_t *layers, uint32_t layerCount,
+                                uint32_t rows, std::string &err);
+    void freeDflashTapStage(Resident &R);
 
     bool hasBlockWeights(const Resident &R, uint32_t layer);
     uint32_t blockAttnRows(const Resident &R, uint32_t layer);

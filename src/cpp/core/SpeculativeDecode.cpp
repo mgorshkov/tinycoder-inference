@@ -56,12 +56,56 @@ namespace tinycoder::spec {
                 c.drafter = Drafter::Ngram;
             } else if (d == "mtp" || d == "2") {
                 c.drafter = Drafter::Mtp;
+            } else if (d == "dflash" || d == "3") {
+                c.drafter = Drafter::Dflash;
             } else if (d == "auto" || d == "0" || d.empty()) {
                 c.drafter = Drafter::Auto;
             }
         }
+        if (const char *e = std::getenv("TINYCODER_DFLASH_K")) {
+            const long v = std::strtol(e, nullptr, 10);
+            if (v >= 1) c.dflashMaxDraft = static_cast<uint32_t>(std::min<long>(v, 15));
+        }
         if (c.maxMatch < c.minMatch) c.maxMatch = c.minMatch;
         return c;
+    }
+
+    DraftSelection selectDraftBackend(const DraftConfig &cfg,
+                                      bool speculativeSupported,
+                                      bool speculativeDefaultEnabled,
+                                      bool dflashAvailable,
+                                      bool mtpAvailable) {
+        DraftSelection s;
+        if (!cfg.enabled || !speculativeSupported) return s;
+        switch (cfg.drafter) {
+            case Drafter::Dflash:
+                s.useDflash = dflashAvailable;
+                s.allowNgram = false;
+                s.specOn = dflashAvailable;
+                break;
+            case Drafter::Ngram:
+                s.allowNgram = true;
+                s.specOn = cfg.explicitlyEnabled || speculativeDefaultEnabled;
+                break;
+            case Drafter::Mtp:
+                s.useMtp = mtpAvailable;
+                s.allowNgram = false;
+                s.specOn = true;
+                break;
+            case Drafter::Auto:
+            default:
+                s.useDflash = dflashAvailable;
+                s.allowNgram = true;
+                s.specOn = dflashAvailable || cfg.explicitlyEnabled ||
+                           speculativeDefaultEnabled;
+                break;
+        }
+        return s;
+    }
+
+    size_t committedRowsAfterVerify(bool rejected, bool stopped, size_t accepted,
+                                    size_t drafts) {
+        return (rejected || stopped) ? accepted + 1 : drafts + 1;
     }
 
     std::vector<int32_t> ngramDraft(const std::vector<int32_t> &history,

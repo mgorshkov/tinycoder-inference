@@ -238,12 +238,23 @@ pp512 / 66.3 tg128 against llama.cpp 867.4 / 31.75 on one 22 GB RTX 2080 Ti —
 TinyCoder is ~1.7% faster on prefill and ~2.09x faster on decode. The
 checkpoint is 14.6 GiB and does not fit the 11 GB reference card; 49/52 Q+gate
 fp16 twins fit in the 22 GB card's spare VRAM (20,728 MiB residency,
-`TINYCODER_MUSE_FP16=0` disables them). The decode figure includes the default
-n-gram speculation (`TINYCODER_SPEC=0` gives 29.7 tok/s). The implementation is
-text-only and single-card, the granted window is capped at the 2048-token local
-window, and the vision encoder, DFlash-2 drafter and multi-card split are not
-implemented. The design notes are in
-[docs/specs/2026-12-26-muse-glimmer.md](docs/specs/2026-12-26-muse-glimmer.md).
+`TINYCODER_MUSE_FP16=0` disables them). The decode figure is the n-gram drafter;
+with the DFlash file present, reproduce the base row with
+`TINYCODER_SPEC_DRAFTER=ngram` (`TINYCODER_SPEC=0` gives 29.7 tok/s). A
+DFlash-2 drafter (`dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`) is implemented
+self-contained on card 1 and is auto-selected for Muse when the file is
+discoverable. It is correctness-gated but measured slower, not a decode lever:
+K=7 11.51 ± 0.23 tg128 and K=15 6.51 ± 0.09 against 65.5 ± 1.4 for the n-gram
+base at the canonical 512/128 protocol, with pp512 within the base spread. At
+the 512-token prompt the K=7 acceptance is mostly 1/7 and the target
+verification costs ~160 ms for 8 rows (~320 ms for 16), versus ~120/240 ms for
+the base target's 8/16 tokens; the DFlash row method is in
+[BENCHMARKS-2080TI.md](benchmarks/gpu/BENCHMARKS-2080TI.md). The base engine is
+text-only and single-card; the DFlash-2 path is two-card. The granted window is
+capped at the 2048-token local window; the vision encoder, the 1M context and a
+multi-card target split are not implemented. The design notes are in
+[docs/specs/2026-12-26-muse-glimmer.md](docs/specs/2026-12-26-muse-glimmer.md)
+and [docs/specs/2026-12-26-muse-glimmer-dflash2.md](docs/specs/2026-12-26-muse-glimmer-dflash2.md).
 
 ### Qwen4-35B-A3B (`qwen4exp`)
 

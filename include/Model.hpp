@@ -801,6 +801,45 @@ namespace tinycoder {
         std::vector<std::vector<float>>
         forwardWithPerLayerStates(const std::vector<int32_t> &tokens);
 
+        /// @brief Debug: run the Muse CPU forward path and return the raw
+        /// residual entering each requested layer for every token. This is a
+        /// test-only reference for the GPU target taps; it forces the CPU path
+        /// and leaves the model's K/V cache at the processed prompt.
+        std::vector<std::vector<float>>
+        debugMuseLayerInputs(const std::vector<int32_t> &tokens,
+                             const std::vector<uint32_t> &layers);
+
+        /// DFlash-2 drafter bridge on the second card. Available only for the
+        /// Muse target; the no-CUDA build returns unavailable/false.
+        bool dflashAvailable() const;
+        bool setDflashCapture(bool on);
+        bool dflashSyncCommitted(size_t committedRows);
+        std::vector<int32_t> dflashDraft(int32_t pendingToken, uint32_t maxDraft);
+        void dflashReset();
+        /// Test-only raw target-embedding probe (no input norm).
+        std::vector<float> debugDflashEmbedRaw(int32_t token);
+        /// Test-only feature/ring probes for the target context.
+        std::vector<float> debugDflashFeatures(const std::vector<float> &taps,
+                                               uint32_t rows, uint32_t pos,
+                                               uint32_t layer,
+                                               std::vector<float> &k,
+                                               std::vector<float> &v);
+        bool debugDflashIngestHostTaps(const std::vector<float> &taps, uint32_t rows,
+                                       uint32_t pos);
+        size_t debugDflashValidEnd() const;
+        bool debugDflashAnchorValid(uint32_t anchorPos) const;
+        std::vector<float> debugDflashRingK(uint32_t layer, uint32_t head,
+                                            uint32_t pos) const;
+        std::vector<float> debugDflashRingV(uint32_t layer, uint32_t head,
+                                            uint32_t pos) const;
+        bool debugDflashDraftLayer(const std::vector<float> &hidden, uint32_t rows,
+                                   uint32_t pos0, uint32_t layer,
+                                   std::vector<float> &out);
+        bool debugDflashConvProj(const std::vector<float> &norm, uint32_t rows,
+                                 uint32_t layer, bool ffn,
+                                 std::vector<float> &out);
+        size_t debugDflashTargetDeferredRows() const;
+
         /// @brief Debug: run multi-token forward pass token-by-token. Processes tokens one at a time with KV
         /// cache, instead of batched prefill with causal masking. This isolates
         /// whether batched prefill is the source of divergence from the reference.
@@ -1116,6 +1155,7 @@ namespace tinycoder {
         // ---- Runtime state ----
         bool loaded_ = false;
         ModelConfig config_;
+        std::string modelPath_;
         /// Set when a forward was refused because it would not fit the window.
         bool contextFull_ = false;
         /// Set when the *device* engine refused for the same reason; keeps the
@@ -1278,6 +1318,9 @@ namespace tinycoder {
         // deadlock).  The latch is advisory-vs-session state, restored by the
         // adapter before it returns.
         bool forceCpuForward_ = false;
+        // Test-only Muse layer-input capture for debugMuseLayerInputs().
+        std::vector<uint32_t> debugMuseTapLayers_;
+        std::vector<std::vector<float>> *debugMuseTapOut_ = nullptr;
         /// @brief Reset ONLY the CPU-side KV + recurrent state (pos, K/V, SSM,
         /// GDN conv/GDN state, RNG — the same body as clearKVCache()): NEVER
         /// touches the GPU engine (no gpuClearKV).  The GPU adapter's Option-D

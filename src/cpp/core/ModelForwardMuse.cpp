@@ -26,14 +26,33 @@
 
 #ifdef USE_CUDA
 
-#include "gpu/MuseGpu.hpp"
+#include <cuda_runtime.h>
 
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "DFlashLoader.hpp"
+#include "gpu/DFlashGpu.hpp"
+#include "gpu/MuseGpu.hpp"
 
 namespace tinycoder::musegpu {
 
     namespace {
+
+        struct DeviceGuard {
+            int prev = 0;
+            explicit DeviceGuard(int device) {
+                cudaGetDevice(&prev);
+                cudaSetDevice(device);
+            }
+            ~DeviceGuard() { cudaSetDevice(prev); }
+            DeviceGuard(const DeviceGuard &) = delete;
+            DeviceGuard &operator=(const DeviceGuard &) = delete;
+        };
+
         bool residentEnabled() {
             static const bool enabled = [] {
                 // The global CPU switch (TINYCODER_GPU=0) must disable every
@@ -48,9 +67,19 @@ namespace tinycoder::musegpu {
             return enabled;
         }
 
-        Resident &residentFor(const Model &m, bool &ok, std::string &err) {
+        Resident &targetResident() {
             static Resident R;
+            return R;
+        }
+
+        const void *&targetOwner() {
             static const void *owner = nullptr;
+            return owner;
+        }
+
+        Resident &residentFor(const Model &m, bool &ok, std::string &err) {
+            Resident &R = targetResident();
+            const void *&owner = targetOwner();
             if (owner != &m || !R.built) {
                 if (R.built) clear(R);
                 if (!build(R, m, err)) {
@@ -62,6 +91,333 @@ namespace tinycoder::musegpu {
             ok = true;
             return R;
         }
+
+        Resident *residentIfBuilt(const Model &m) {
+            Resident &R = targetResident();
+            if (targetOwner() == &m && R.built) return &R;
+            return nullptr;
+        }
+
+        /// Enable both peer directions. The two booleans passed to
+        /// placementUsable are the enable results, not just capability probes.
+        bool enablePeers() {
+            int count = 0;
+            if (cudaGetDeviceCount(&count) != cudaSuccess || count < 2) {
+                cudaGetLastError();
+                return false;
+            }
+            int canTargetToDrafter = 0;
+            int canDrafterToTarget = 0;
+            if (cudaDeviceCanAccessPeer(&canTargetToDrafter, 0, 1) != cudaSuccess ||
+                cudaDeviceCanAccessPeer(&canDrafterToTarget, 1, 0) != cudaSuccess) {
+                cudaGetLastError();
+                return false;
+            }
+            if (canTargetToDrafter == 0 || canDrafterToTarget == 0) return false;
+            cudaSetDevice(0);
+            const cudaError_t e0 = cudaDeviceEnablePeerAccess(1, 0);
+            const bool targetToDrafter =
+                    e0 == cudaSuccess || e0 == cudaErrorPeerAccessAlreadyEnabled;
+            if (e0 == cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
+            cudaSetDevice(1);
+            const cudaError_t e1 = cudaDeviceEnablePeerAccess(0, 0);
+            const bool drafterToTarget =
+                    e1 == cudaSuccess || e1 == cudaErrorPeerAccessAlreadyEnabled;
+            if (e1 == cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
+            cudaSetDevice(0);
+            return dflash::placementUsable(count >= 2, targetToDrafter, drafterToTarget);
+        }
+
+        struct DFlashBridge {
+            const Model *owner = nullptr;
+            std::unique_ptr<dflash::Loader> loader;
+            dflash::Drafter drafter;
+            bool engineBuilt = false;
+            bool captureActive = false;
+            TapSink sink;
+        };
+
+        DFlashBridge &dflashBridge() {
+            static DFlashBridge G;
+            return G;
+        }
+
+        bool dflashSinkCallback(void *ctx, const float *taps, uint32_t rows,
+                                uint32_t pos, uint32_t hidden, void *stream) {
+            auto *G = static_cast<DFlashBridge *>(ctx);
+            if (G == nullptr || !G->captureActive || !G->engineBuilt) return false;
+            (void) hidden;
+            std::string err;
+            if (!dflash::ingestTargetRows(G->drafter, taps, rows, pos, stream, err))
+                return false;
+            // A normal prompt/single-token sink is not a deferred verification
+            // batch: clear any stale deferred counters on the target.
+            if (G->owner != nullptr) {
+                if (Resident *R = residentIfBuilt(*G->owner)) {
+                    R->dflashDeferredRows = 0;
+                    R->dflashDeferredPos = 0;
+                }
+            }
+            return true;
+        }
+
+        const TapSink *dflashTargetTapSink(const Model &m) {
+            DFlashBridge &G = dflashBridge();
+            if (!G.captureActive || G.owner != &m) return nullptr;
+            Resident *R = residentIfBuilt(m);
+            if (R == nullptr || R->dflashTapStage == nullptr) return nullptr;
+            return &G.sink;
+        }
+
+        dflash::TargetSource targetSource(const Resident &R) {
+            dflash::TargetSource src;
+            src.hidden = R.hidden;
+            src.vocab = R.vocab;
+            src.nLayers = R.nLayers;
+            src.lmHead = R.lmHead;
+            src.lmHeadType = R.lmHeadType;
+            src.lmHeadRows = R.lmHeadRows;
+            src.tokenEmbd = R.tokenEmbd;
+            src.tokenEmbdRows = R.tokenEmbdRows;
+            src.logitScale = R.logitScale;
+            src.softcap = R.softcap;
+            src.targetDevice = 0;
+            return src;
+        }
+
+        bool dflashAvailableFor(const Model &m, const std::string &targetPath) {
+            if (m.config().architecture != ARCH_MUSE_GLIMMER) return false;
+            DFlashBridge &G = dflashBridge();
+            if (G.engineBuilt && G.owner == &m) return true;
+            std::string err;
+            if (dflash::findDrafterPath(targetPath, err).empty()) return false;
+            DeviceGuard guard(0);
+            return enablePeers();
+        }
+
+        bool dflashSetCaptureFor(const Model &m, const std::string &targetPath, bool on,
+                                 std::string &err) {
+            err.clear();
+            DFlashBridge &G = dflashBridge();
+            if (!on) {
+                if (G.owner == &m) {
+                    if (Resident *R = residentIfBuilt(m)) {
+                        DeviceGuard guard(0);
+                        freeDflashTapStage(*R);
+                    }
+                    G.captureActive = false;
+                }
+                return true;
+            }
+            if (m.config().architecture != ARCH_MUSE_GLIMMER) {
+                err = "DFlash: target is not Muse-Glimmer";
+                return false;
+            }
+            {
+                DeviceGuard guard(0);
+                const std::string path = dflash::findDrafterPath(targetPath, err);
+                if (path.empty()) {
+                    if (err.empty()) err = "DFlash: no drafter GGUF found";
+                    if (G.owner == &m) {
+                        if (Resident *R = residentIfBuilt(m)) {
+                            freeDflashTapStage(*R);
+                        }
+                        G.captureActive = false;
+                    }
+                    return false;
+                }
+                if (G.owner != &m) {
+                    if (G.engineBuilt) {
+                        DeviceGuard guard1(1);
+                        dflash::clear(G.drafter);
+                        G.engineBuilt = false;
+                    }
+                    G.loader.reset();
+                    G.captureActive = false;
+                    G.owner = &m;
+                }
+                if (G.engineBuilt &&
+                    (G.loader == nullptr || G.loader->path() != path)) {
+                    DeviceGuard guard1(1);
+                    dflash::clear(G.drafter);
+                    G.engineBuilt = false;
+                    G.loader.reset();
+                }
+                G.captureActive = false;
+                bool ok = false;
+                residentFor(m, ok, err);
+                if (!ok) return false;
+                if (!enablePeers()) {
+                    err = "DFlash: the two cards cannot peer";
+                    return false;
+                }
+                if (!G.engineBuilt) {
+                    G.loader = std::make_unique<dflash::Loader>();
+                    if (!G.loader->load(path, err)) {
+                        G.loader.reset();
+                        return false;
+                    }
+                }
+            }
+            if (!G.engineBuilt) {
+                DeviceGuard guard(0);
+                bool ok = false;
+                Resident &R = residentFor(m, ok, err);
+                if (!ok) return false;
+                if (!dflash::build(G.drafter, *G.loader, targetSource(R), err)) {
+                    G.loader.reset();
+                    return false;
+                }
+                G.engineBuilt = true;
+            }
+            {
+                DeviceGuard guard(0);
+                bool ok = false;
+                Resident &R = residentFor(m, ok, err);
+                if (!ok) return false;
+                const auto &cfg = G.loader->config();
+                if (!allocateDflashTapStage(
+                            R, cfg.targetLayers.data(),
+                            static_cast<uint32_t>(cfg.targetLayers.size()), 512u, err)) {
+                    return false;
+                }
+            }
+            G.sink.fn = dflashSinkCallback;
+            G.sink.ctx = &G;
+            G.sink.captureOnly = false;
+            G.captureActive = true;
+            return true;
+        }
+
+        bool dflashSyncCommittedFor(const Model &m, size_t committed,
+                                    std::string &err) {
+            DFlashBridge &G = dflashBridge();
+            if (!G.captureActive || G.owner != &m || !G.engineBuilt) {
+                err = "DFlash: capture is not active";
+                return false;
+            }
+            Resident *R = residentIfBuilt(m);
+            if (R == nullptr) {
+                err = "DFlash: target resident is not built";
+                return false;
+            }
+            if (committed > R->dflashDeferredRows) {
+                err = "DFlash: committed rows exceed the captured verification batch";
+                return false;
+            }
+            if (committed > 0 &&
+                !dflash::ingestTargetRows(G.drafter, R->dflashTapStage,
+                                          static_cast<uint32_t>(committed),
+                                          R->dflashDeferredPos, R->stream, err)) {
+                return false;
+            }
+            // Deliberately keep the target deferred pointers/counter: the
+            // target stage still holds the entire verification batch, and the
+            // next target verification will overwrite it. Only the ring prefix
+            // is committed.
+            return true;
+        }
+
+        std::vector<int32_t> dflashDraftFor(const Model &m, int32_t pendingToken,
+                                            uint32_t maxDraft, uint32_t anchorPos) {
+            DFlashBridge &G = dflashBridge();
+            if (!G.captureActive || G.owner != &m || !G.engineBuilt) return {};
+            std::string err;
+            return dflash::draft(G.drafter, pendingToken, anchorPos, maxDraft, err);
+        }
+
+        void dflashResetFor(const Model &m) {
+            DFlashBridge &G = dflashBridge();
+            if (G.owner != &m) return;
+            if (G.engineBuilt) dflash::reset(G.drafter);
+            if (Resident *R = residentIfBuilt(m)) {
+                R->dflashDeferredRows = 0;
+                R->dflashDeferredPos = 0;
+            }
+        }
+
+        std::vector<float> dflashDebugEmbedRawFor(const Model &m, int32_t token) {
+            std::vector<float> out;
+            DFlashBridge &G = dflashBridge();
+            if (!G.engineBuilt || G.owner != &m) return out;
+            std::string err;
+            dflash::debugEmbedRaw(G.drafter, token, out, err);
+            return out;
+        }
+
+        std::vector<float> dflashDebugFeaturesFor(const Model &m,
+                                                  const std::vector<float> &taps,
+                                                  uint32_t rows, uint32_t pos,
+                                                  uint32_t layer, std::vector<float> &k,
+                                                  std::vector<float> &v) {
+            std::vector<float> h;
+            DFlashBridge &G = dflashBridge();
+            if (!G.engineBuilt || G.owner != &m) return h;
+            std::string err;
+            dflash::debugTargetFeatures(G.drafter, taps.data(), rows, pos, layer, h, k,
+                                        v, err);
+            return h;
+        }
+
+        bool dflashDebugIngestHostFor(const Model &m, const std::vector<float> &taps,
+                                      uint32_t rows, uint32_t pos) {
+            DFlashBridge &G = dflashBridge();
+            if (!G.engineBuilt || G.owner != &m) return false;
+            std::string err;
+            return dflash::debugIngestHost(G.drafter, taps.data(), rows, pos, err);
+        }
+
+        size_t dflashDebugValidEndFor(const Model &m) {
+            DFlashBridge &G = dflashBridge();
+            if (!G.engineBuilt || G.owner != &m) return 0;
+            return dflash::debugValidEnd(G.drafter);
+        }
+
+        bool dflashDebugAnchorValidFor(const Model &m, uint32_t anchorPos) {
+            DFlashBridge &G = dflashBridge();
+            if (!G.engineBuilt || G.owner != &m) return false;
+            return dflash::debugAnchorValid(G.drafter, anchorPos);
+        }
+
+        std::vector<float> dflashDebugRingKFor(const Model &m, uint32_t layer,
+                                               uint32_t head, uint32_t pos) {
+            DFlashBridge &G = dflashBridge();
+            if (!G.engineBuilt || G.owner != &m) return {};
+            return dflash::debugRingK(G.drafter, layer, head, pos);
+        }
+
+        size_t dflashDebugTargetDeferredRowsFor(const Model &m) {
+            Resident *R = residentIfBuilt(m);
+            return R == nullptr ? 0 : R->dflashDeferredRows;
+        }
+
+        std::vector<float> dflashDebugRingVFor(const Model &m, uint32_t layer,
+                                               uint32_t head, uint32_t pos) {
+            DFlashBridge &G = dflashBridge();
+            if (!G.engineBuilt || G.owner != &m) return {};
+            return dflash::debugRingV(G.drafter, layer, head, pos);
+        }
+
+        bool dflashDebugDraftLayerFor(const Model &m, const std::vector<float> &hidden,
+                                      uint32_t rows, uint32_t pos0, uint32_t layer,
+                                      std::vector<float> &out) {
+            DFlashBridge &G = dflashBridge();
+            if (!G.engineBuilt || G.owner != &m) return false;
+            std::string err;
+            return dflash::debugDraftLayer(G.drafter, hidden.data(), rows, pos0, layer,
+                                           out, err);
+        }
+
+        bool dflashDebugConvProjFor(const Model &m, const std::vector<float> &norm,
+                                    uint32_t rows, uint32_t layer, bool ffn,
+                                    std::vector<float> &out) {
+            DFlashBridge &G = dflashBridge();
+            if (!G.engineBuilt || G.owner != &m) return false;
+            std::string err;
+            return dflash::debugDflashConvProj(G.drafter, norm.data(), rows, layer, ffn,
+                                               out, err);
+        }
+
     }// namespace
 
 }// namespace tinycoder::musegpu
@@ -70,6 +426,7 @@ namespace tinycoder {
 
     tinycoder::Array<float> Model::forwardMuseGpu(const std::vector<int32_t> &tokens,
                                                   bool computeAllLogits) {
+        tinycoder::musegpu::DeviceGuard guard(0);
         if (!tinycoder::musegpu::residentEnabled()) return {};
         bool ok = false;
         std::string err;
@@ -79,6 +436,8 @@ namespace tinycoder {
                 std::fprintf(stderr, "[musegpu] fallback to CPU: %s\n", err.c_str());
             return {};
         }
+        const tinycoder::musegpu::TapSink *tap =
+                tinycoder::musegpu::dflashTargetTapSink(*this);
         tinycoder::Array<float> logits(
                 tinycoder::Shape{computeAllLogits ? tokens.size() : size_t{1}, config_.vocabSize});
         const int rc =
@@ -86,18 +445,19 @@ namespace tinycoder {
                         ? tinycoder::musegpu::enqueuePrefill(
                                   R, *this, tokens.data(),
                                   static_cast<uint32_t>(tokens.size()),
-                                  static_cast<uint32_t>(kvCache_.pos), logits.data(), err)
+                                  static_cast<uint32_t>(kvCache_.pos), logits.data(), err,
+                                  false, nullptr, tap)
                 : (tokens.size() > 1 && computeAllLogits)
                         ? tinycoder::musegpu::enqueuePrefill(
                                   R, *this, tokens.data(),
                                   static_cast<uint32_t>(tokens.size()),
                                   static_cast<uint32_t>(kvCache_.pos), nullptr, err, true,
-                                  logits.data())
+                                  logits.data(), tap)
                         : tinycoder::musegpu::enqueueToken(
                                   R, *this, tokens.data(),
                                   static_cast<uint32_t>(tokens.size()),
                                   static_cast<uint32_t>(kvCache_.pos), computeAllLogits,
-                                  logits.data(), err);
+                                  logits.data(), err, tap);
         if (rc == 1) {
             museGpuRan_ = true;
             kvCache_.pos += tokens.size();
@@ -106,6 +466,82 @@ namespace tinycoder {
         if (std::getenv("TINYCODER_MUSE_DEBUG") != nullptr)
             std::fprintf(stderr, "[musegpu] path failed: %s\n", err.c_str());
         return {};
+    }
+
+    bool Model::dflashAvailable() const {
+        return tinycoder::musegpu::dflashAvailableFor(*this, modelPath_);
+    }
+
+    bool Model::setDflashCapture(bool on) {
+        std::string err;
+        return tinycoder::musegpu::dflashSetCaptureFor(*this, modelPath_, on, err);
+    }
+
+    bool Model::dflashSyncCommitted(size_t committedRows) {
+        std::string err;
+        return tinycoder::musegpu::dflashSyncCommittedFor(*this, committedRows, err);
+    }
+
+    std::vector<int32_t> Model::dflashDraft(int32_t pendingToken, uint32_t maxDraft) {
+        return tinycoder::musegpu::dflashDraftFor(
+                *this, pendingToken, maxDraft, static_cast<uint32_t>(kvCache_.pos));
+    }
+
+    void Model::dflashReset() {
+        tinycoder::musegpu::dflashResetFor(*this);
+    }
+
+    std::vector<float> Model::debugDflashEmbedRaw(int32_t token) {
+        return tinycoder::musegpu::dflashDebugEmbedRawFor(*this, token);
+    }
+
+    std::vector<float> Model::debugDflashFeatures(const std::vector<float> &taps,
+                                                  uint32_t rows, uint32_t pos,
+                                                  uint32_t layer, std::vector<float> &k,
+                                                  std::vector<float> &v) {
+        return tinycoder::musegpu::dflashDebugFeaturesFor(*this, taps, rows, pos, layer,
+                                                          k, v);
+    }
+
+    bool Model::debugDflashIngestHostTaps(const std::vector<float> &taps,
+                                          uint32_t rows, uint32_t pos) {
+        return tinycoder::musegpu::dflashDebugIngestHostFor(*this, taps, rows, pos);
+    }
+
+    size_t Model::debugDflashValidEnd() const {
+        return tinycoder::musegpu::dflashDebugValidEndFor(*this);
+    }
+
+    bool Model::debugDflashAnchorValid(uint32_t anchorPos) const {
+        return tinycoder::musegpu::dflashDebugAnchorValidFor(*this, anchorPos);
+    }
+
+    std::vector<float> Model::debugDflashRingK(uint32_t layer, uint32_t head,
+                                               uint32_t pos) const {
+        return tinycoder::musegpu::dflashDebugRingKFor(*this, layer, head, pos);
+    }
+
+    std::vector<float> Model::debugDflashRingV(uint32_t layer, uint32_t head,
+                                               uint32_t pos) const {
+        return tinycoder::musegpu::dflashDebugRingVFor(*this, layer, head, pos);
+    }
+
+    bool Model::debugDflashDraftLayer(const std::vector<float> &hidden, uint32_t rows,
+                                      uint32_t pos0, uint32_t layer,
+                                      std::vector<float> &out) {
+        return tinycoder::musegpu::dflashDebugDraftLayerFor(*this, hidden, rows, pos0,
+                                                            layer, out);
+    }
+
+    bool Model::debugDflashConvProj(const std::vector<float> &norm, uint32_t rows,
+                                    uint32_t layer, bool ffn,
+                                    std::vector<float> &out) {
+        return tinycoder::musegpu::dflashDebugConvProjFor(*this, norm, rows, layer, ffn,
+                                                          out);
+    }
+
+    size_t Model::debugDflashTargetDeferredRows() const {
+        return tinycoder::musegpu::dflashDebugTargetDeferredRowsFor(*this);
     }
 
 }// namespace tinycoder
@@ -117,6 +553,70 @@ namespace tinycoder {
     tinycoder::Array<float> Model::forwardMuseGpu(const std::vector<int32_t> &,
                                                   bool) {
         return {};
+    }
+
+    bool Model::dflashAvailable() const {
+        return false;
+    }
+
+    bool Model::setDflashCapture(bool) {
+        return false;
+    }
+
+    bool Model::dflashSyncCommitted(size_t) {
+        return false;
+    }
+
+    std::vector<int32_t> Model::dflashDraft(int32_t, uint32_t) {
+        return {};
+    }
+
+    void Model::dflashReset() {}
+
+    std::vector<float> Model::debugDflashEmbedRaw(int32_t) {
+        return {};
+    }
+
+    std::vector<float> Model::debugDflashFeatures(const std::vector<float> &,
+                                                  uint32_t, uint32_t, uint32_t,
+                                                  std::vector<float> &,
+                                                  std::vector<float> &) {
+        return {};
+    }
+
+    bool Model::debugDflashIngestHostTaps(const std::vector<float> &, uint32_t,
+                                          uint32_t) {
+        return false;
+    }
+
+    size_t Model::debugDflashValidEnd() const {
+        return 0;
+    }
+
+    bool Model::debugDflashAnchorValid(uint32_t) const {
+        return false;
+    }
+
+    std::vector<float> Model::debugDflashRingK(uint32_t, uint32_t, uint32_t) const {
+        return {};
+    }
+
+    std::vector<float> Model::debugDflashRingV(uint32_t, uint32_t, uint32_t) const {
+        return {};
+    }
+
+    bool Model::debugDflashDraftLayer(const std::vector<float> &, uint32_t, uint32_t,
+                                      uint32_t, std::vector<float> &) {
+        return false;
+    }
+
+    bool Model::debugDflashConvProj(const std::vector<float> &, uint32_t, uint32_t,
+                                    bool, std::vector<float> &) {
+        return false;
+    }
+
+    size_t Model::debugDflashTargetDeferredRows() const {
+        return 0;
     }
 
 }// namespace tinycoder

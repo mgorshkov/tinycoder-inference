@@ -41,11 +41,12 @@ set(TINYCODER_TEST_SOURCES
     Int8PackParityTest.cpp
     ArchPolicyTest.cpp
     SpeculativeDecodeTest.cpp
+    DFlashTest.cpp
     SharedTestEnv.cpp
 )
 if(ENABLE_CUDA)
     list(APPEND TINYCODER_TEST_SOURCES Deepseek2GpuTest.cpp Gemma4GpuTest.cpp
-        Qwen4TokenFrontApiTest.cpp Qwen4GpuHeadTest.cpp)
+        Qwen4TokenFrontApiTest.cpp Qwen4GpuHeadTest.cpp DFlashGpuTest.cpp)
 endif()
 
 add_executable(tinycoder_test ${TINYCODER_TEST_SOURCES})

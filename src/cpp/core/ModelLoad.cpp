@@ -424,6 +424,7 @@ namespace tinycoder {
     bool Model::load(const std::string &modelPath, std::string *outError,
                      ProgressCallback progressCb) {
         std::cout << "[TinyCoder] Loading model from: " << modelPath << std::endl;
+        modelPath_ = modelPath;
 
         // The caller's window request (Model::setContextLength, or the
         // max_seq_len that tc_engine_load writes into config_).  It has to be
@@ -2690,6 +2691,7 @@ namespace tinycoder {
         hybridHistory_.clear();
         recSnapValid_ = false;
         mtpReset();
+        dflashReset();
         // A cleared window is usable again.
         contextFull_ = false;
         gpuContextFull_ = false;

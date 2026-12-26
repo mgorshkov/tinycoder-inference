@@ -97,7 +97,7 @@ namespace tinycoder {
         }
         // Muse-Glimmer: same contract as gemma4 -- the resident engine returns
         // an empty array when it is unavailable and the CPU loop below runs.
-        if (config_.architecture == ARCH_MUSE_GLIMMER) {
+        if (!forceCpuForward_ && config_.architecture == ARCH_MUSE_GLIMMER) {
             auto gpuLogits = forwardMuseGpu(tokens, computeAllLogits);
             if (!gpuLogits.empty()) return gpuLogits;
         }
@@ -562,6 +562,14 @@ namespace tinycoder {
         for (uint32_t layer = gpuContinueLayer;
              layer < nLayers && layer < layers_.size(); ++layer) {
             ScopedProfile spLayer("layer_total");
+            if (debugMuseTapOut_ != nullptr) {
+                for (size_t ti = 0; ti < debugMuseTapLayers_.size(); ++ti) {
+                    if (debugMuseTapLayers_[ti] != layer) continue;
+                    auto &dst = (*debugMuseTapOut_)[ti];
+                    dst.resize(static_cast<size_t>(seqLen) * hiddenSize);
+                    std::memcpy(dst.data(), hiddenData, dst.size() * sizeof(float));
+                }
+            }
             // Gemma4 variants can switch head width per block (full vs SWA).
             // The helpers all read config_.headDim, so set it for this block and
             // keep the KV slot stride at the maximum width -- slots are spaced
@@ -2266,5 +2274,23 @@ namespace tinycoder {
         return result;
     }
 
+
+    std::vector<std::vector<float>>
+    Model::debugMuseLayerInputs(const std::vector<int32_t> &tokens,
+                                const std::vector<uint32_t> &layers) {
+        std::vector<std::vector<float>> out(layers.size());
+        if (config_.architecture != ARCH_MUSE_GLIMMER || tokens.empty()) return out;
+        const bool oldForce = forceCpuForward_;
+        forceCpuForward_ = true;
+        debugMuseTapLayers_ = layers;
+        debugMuseTapOut_ = &out;
+        clearKVCache();
+        auto logits = forward(tokens, false);
+        debugMuseTapOut_ = nullptr;
+        debugMuseTapLayers_.clear();
+        forceCpuForward_ = oldForce;
+        if (logits.size() < static_cast<size_t>(config_.vocabSize)) return {};
+        return out;
+    }
 
 }// namespace tinycoder

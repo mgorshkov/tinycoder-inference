@@ -211,6 +211,10 @@ namespace tinycoder::musegpu {
                 cublasDestroy(static_cast<cublasHandle_t>(R.cublasHandle));
                 R.cublasHandle = nullptr;
             }
+            if (R.dflashTapStage != nullptr) {
+                cudaFree(R.dflashTapStage);
+                R.dflashTapStage = nullptr;
+            }
 
             R = Resident{};
         }
@@ -668,6 +672,69 @@ namespace tinycoder::musegpu {
         return layer < R.blocks.size() ? R.blocks[layer].attnRows : 0u;
     }
 
+    bool allocateDflashTapStage(Resident &R, const uint32_t *layers,
+                                uint32_t layerCount, uint32_t rows,
+                                std::string &err) {
+        if (!R.built) {
+            err = "target resident is not built";
+            return false;
+        }
+        if (layers == nullptr || layerCount == 0 || rows == 0 || R.hidden == 0) {
+            err = "invalid DFlash tap stage request";
+            return false;
+        }
+        for (uint32_t i = 0; i < layerCount; ++i) {
+            if (layers[i] >= R.nLayers) {
+                err = "DFlash tap layer is outside the target";
+                return false;
+            }
+            if (i > 0 && layers[i] <= layers[i - 1]) {
+                err = "DFlash tap layers must be ascending";
+                return false;
+            }
+        }
+        if (R.dflashTapStage != nullptr) freeDflashTapStage(R);
+        const size_t bytes = static_cast<size_t>(rows) * layerCount * R.hidden *
+                             sizeof(float);
+        size_t freeBytes = 0, totalBytes = 0;
+        if (cudaMemGetInfo(&freeBytes, &totalBytes) != cudaSuccess) {
+            cudaGetLastError();
+            err = "cudaMemGetInfo failed";
+            return false;
+        }
+        const size_t reserve = 1024ull * 1024 * 1024;
+        if (freeBytes < bytes + reserve) {
+            err = "not enough free VRAM for the DFlash tap stage";
+            return false;
+        }
+        float *stage = nullptr;
+        if (cudaMalloc(&stage, bytes) != cudaSuccess) {
+            cudaGetLastError();
+            err = "DFlash tap stage allocation failed";
+            return false;
+        }
+        R.dflashTapStage = stage;
+        R.dflashTapLayers.assign(layers, layers + layerCount);
+        R.dflashTapMaxRows = rows;
+        R.dflashDeferredRows = 0;
+        R.dflashDeferredPos = 0;
+        R.bytes += bytes;
+        return true;
+    }
+
+    void freeDflashTapStage(Resident &R) {
+        if (R.dflashTapStage == nullptr) return;
+        const size_t bytes = static_cast<size_t>(R.dflashTapMaxRows) *
+                             R.dflashTapLayers.size() * R.hidden * sizeof(float);
+        cudaFree(R.dflashTapStage);
+        R.dflashTapStage = nullptr;
+        R.dflashTapLayers.clear();
+        R.dflashTapMaxRows = 0;
+        R.dflashDeferredRows = 0;
+        R.dflashDeferredPos = 0;
+        if (R.bytes >= bytes) R.bytes -= bytes;
+    }
+
     void clear(Resident &R) {
         releaseAll(R);
     }
@@ -723,9 +790,36 @@ namespace tinycoder::musegpu {
                    std::getenv("TINYCODER_MUSE_NOGRAPH") == nullptr;
         }
 
+        bool captureDflashTap(Resident &R, const TapSink *tap, uint32_t layer,
+                              const float *hidden, uint32_t rows, uint32_t rowBase,
+                              cudaStream_t st) {
+            if (tap == nullptr || R.dflashTapStage == nullptr) return true;
+            const uint32_t n = static_cast<uint32_t>(R.dflashTapLayers.size());
+            uint32_t idx = n;
+            for (uint32_t i = 0; i < n; ++i) {
+                if (R.dflashTapLayers[i] == layer) {
+                    idx = i;
+                    break;
+                }
+            }
+            if (idx == n) return true;
+            if (rowBase + rows > R.dflashTapMaxRows) return false;
+            const size_t dstPitch = static_cast<size_t>(n) * R.hidden * sizeof(float);
+            float *dst = R.dflashTapStage +
+                         (static_cast<size_t>(rowBase) * n + idx) * R.hidden;
+            if (cudaMemcpy2DAsync(dst, dstPitch, hidden, R.hidden * sizeof(float),
+                                  R.hidden * sizeof(float), rows,
+                                  cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
+                cudaGetLastError();
+                return false;
+            }
+            return true;
+        }
+
         int runDecodeTokenKernels(Resident &R, const Model &m, uint32_t posArg,
                                   const uint32_t *posDev, cudaStream_t st,
-                                  std::string &err) {
+                                  std::string &err, const TapSink *tap,
+                                  uint32_t tapRowBase) {
             StageProf prof;
             if (std::getenv("TINYCODER_MUSE_NOGRAPH") != nullptr) prof.start(st);
             if (R.tokenEmbd != nullptr) {
@@ -739,6 +833,10 @@ namespace tinycoder::musegpu {
             }
             const auto &lw = m.debugGetLayers();
             for (uint32_t l = 0; l < R.nLayers; ++l) {
+                if (!captureDflashTap(R, tap, l, R.dHidden, 1u, tapRowBase, st)) {
+                    err = "dflash tap capture failed";
+                    return -1;
+                }
                 const DevBlock &b = R.blocks[l];
                 const auto &w = lw[l];
                 const uint32_t hd = b.headDim;
@@ -874,16 +972,20 @@ namespace tinycoder::musegpu {
     }// namespace
 
     int enqueueToken(Resident &R, const Model &m, const int32_t *tokens, uint32_t n,
-                     uint32_t pos, bool allLogits, float *logits, std::string &err) {
+                     uint32_t pos, bool allLogits, float *logits, std::string &err,
+                     const TapSink *tap) {
         if (!R.built) {
             err = "resident state not built";
             return 0;
         }
         cudaStream_t st = static_cast<cudaStream_t>(R.stream);
+        const bool tapCapturing = tap != nullptr && R.dflashTapStage != nullptr;
+        const bool tapDeferred = tapCapturing && (allLogits || tap->captureOnly);
         std::vector<float> embRow;
 
         for (uint32_t t = 0; t < n; ++t) {
             const uint32_t p = pos + t;
+            const uint32_t tapRowBase = tapDeferred ? t : 0u;
             if (p >= R.maxSeqLen) {
                 err = "position beyond the granted window";
                 return -1;
@@ -918,7 +1020,8 @@ namespace tinycoder::musegpu {
             }
 
             const bool wantGraph =
-                    (n == 1u) && !allLogits && decodeGraphAllowed() && R.stream != nullptr;
+                    (n == 1u) && !allLogits && decodeGraphAllowed() &&
+                    R.stream != nullptr && tap == nullptr;
             if (wantGraph) {
                 if (!R.decodeGraphTried) {
                     R.decodeGraphTried = true;
@@ -933,7 +1036,8 @@ namespace tinycoder::musegpu {
                         cudaSuccess) {
                         std::string berr;
                         const int brc =
-                                runDecodeTokenKernels(R, m, 0u, R.dPos, st, berr);
+                                runDecodeTokenKernels(R, m, 0u, R.dPos, st, berr,
+                                                      nullptr, 0u);
                         const cudaError_t endErr = cudaStreamEndCapture(st, &g);
                         if (brc == 1 && endErr == cudaSuccess && g != nullptr &&
                             cudaGraphInstantiate(&ge, g, 0) == cudaSuccess &&
@@ -956,12 +1060,16 @@ namespace tinycoder::musegpu {
                         cudaSuccess) {
                         cudaGetLastError();
                         cudaStreamSynchronize(st);
-                        if (runDecodeTokenKernels(R, m, p, nullptr, st, err) != 1) return -1;
+                        if (runDecodeTokenKernels(R, m, p, nullptr, st, err, tap,
+                                                  tapRowBase) != 1)
+                            return -1;
                     }
-                } else if (runDecodeTokenKernels(R, m, p, nullptr, st, err) != 1) {
+                } else if (runDecodeTokenKernels(R, m, p, nullptr, st, err, tap,
+                                                 tapRowBase) != 1) {
                     return -1;
                 }
-            } else if (runDecodeTokenKernels(R, m, p, nullptr, st, err) != 1) {
+            } else if (runDecodeTokenKernels(R, m, p, nullptr, st, err, tap,
+                                             tapRowBase) != 1) {
                 return -1;
             }
 
@@ -974,18 +1082,29 @@ namespace tinycoder::musegpu {
                 err = "token stream failed";
                 return -1;
             }
+            if (tapCapturing && !tapDeferred && tap->fn != nullptr &&
+                !tap->fn(tap->ctx, R.dflashTapStage, 1u, p, R.hidden, st)) {
+                err = "dflash tap sink failed";
+                return -1;
+            }
+        }
+        if (tapCapturing && tapDeferred) {
+            R.dflashDeferredRows = n;
+            R.dflashDeferredPos = pos;
         }
         return 1;
     }
 
     int enqueuePrefill(Resident &R, const Model &m, const int32_t *tokens, uint32_t n,
                        uint32_t pos, float *logitsLast, std::string &err,
-                       bool allLogits, float *logitsAll) {
+                       bool allLogits, float *logitsAll, const TapSink *tap) {
         if (!R.built) {
             err = "resident state not built";
             return 0;
         }
         cudaStream_t st = static_cast<cudaStream_t>(R.stream);
+        const bool tapCapturing = tap != nullptr && R.dflashTapStage != nullptr;
+        const bool tapDeferred = tapCapturing && (allLogits || tap->captureOnly);
         StageProf prof;
         prof.start(st);
         uint32_t done = 0;
@@ -1010,6 +1129,7 @@ namespace tinycoder::musegpu {
             }
             if (m32 == 0) break;
             const uint32_t p0 = pos + done;
+            const uint32_t tapRowBase = tapDeferred ? done : 0u;
             const bool prequant = m32 >= 128u && (m32 & 127u) == 0u &&
                                   R.bActQ8 != nullptr;
 
@@ -1045,6 +1165,10 @@ namespace tinycoder::musegpu {
 
             const auto &lw = m.debugGetLayers();
             for (uint32_t l = 0; l < R.nLayers; ++l) {
+                if (!captureDflashTap(R, tap, l, R.bHidden, m32, tapRowBase, st)) {
+                    err = "dflash tap capture failed";
+                    return -1;
+                }
                 const DevBlock &b = R.blocks[l];
                 const auto &w = lw[l];
                 const uint32_t hd = b.headDim;
@@ -1359,17 +1483,26 @@ namespace tinycoder::musegpu {
                     return err = "prefill stream", -1;
                 }
             }
+            if (tapCapturing && !tapDeferred && tap->fn != nullptr &&
+                !tap->fn(tap->ctx, R.dflashTapStage, m32, pos + done, R.hidden, st)) {
+                err = "dflash tap sink failed";
+                return -1;
+            }
             lastChunkRows = m32;
             done += m32;
         }
 
+        if (tapCapturing && tapDeferred && allLogits) {
+            R.dflashDeferredRows = n;
+            R.dflashDeferredPos = pos;
+        }
         if (allLogits && logitsAll != nullptr) {
             if (done < n) return err = "verify batch incomplete", -1;
             return 1;
         }
         if (done < n) {
             const int rc = enqueueToken(R, m, tokens + done, n - done, pos + done,
-                                        /*allLogits=*/false, logitsLast, err);
+                                        /*allLogits=*/false, logitsLast, err, tap);
             if (rc != 1) return rc;
             return 1;
         }

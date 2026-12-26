@@ -39,6 +39,21 @@
 
 namespace tinycoder {
 
+    namespace {
+
+        /// Keep DFlash target capture from leaking into later non-spec calls.
+        struct DflashCaptureGuard {
+            Model *model = nullptr;
+            explicit DflashCaptureGuard(Model *m) : model(m) {}
+            ~DflashCaptureGuard() {
+                if (model != nullptr) model->setDflashCapture(false);
+            }
+            DflashCaptureGuard(const DflashCaptureGuard &) = delete;
+            DflashCaptureGuard &operator=(const DflashCaptureGuard &) = delete;
+        };
+
+    }// namespace
+
     std::string Model::formatChat(
             const std::vector<std::pair<std::string, std::string>> &messages,
             bool addGenerationPrompt) const {
@@ -382,6 +397,10 @@ namespace tinycoder {
             return generateGlm5(prompt, params, callback);
         }
 
+        // A previous generation's capture must not leak into this one.
+        setDflashCapture(false);
+        DflashCaptureGuard dflashGuard(this);
+
         // Clear KV cache to ensure a clean generation state
         clearKVCache();
 
@@ -402,7 +421,23 @@ namespace tinycoder {
         // embedding matrix per token).
         auto tPrefill0 = std::chrono::high_resolution_clock::now();
         const spec::DraftConfig specCfg = spec::draftConfigFromEnv(&params.speculative);
-        const bool useMtp = specCfg.drafter == spec::Drafter::Mtp;
+        const bool dflashWanted =
+                specCfg.enabled && (specCfg.drafter == spec::Drafter::Auto ||
+                                    specCfg.drafter == spec::Drafter::Dflash);
+        bool dflashReady = false;
+        if (dflashWanted) {
+            dflashReady = setDflashCapture(true);
+        } else {
+            setDflashCapture(false);
+        }
+        const spec::DraftSelection selection = spec::selectDraftBackend(
+                specCfg, speculativeSupported(), speculativeDefaultEnabled(),
+                dflashReady, mtpAvailable());
+        bool specOn = selection.specOn;
+        const bool useDflash = selection.useDflash;
+        bool useMtp = selection.useMtp;
+        const bool allowNgram = selection.allowNgram;
+        // The prompt prefill must happen after target capture is enabled.
         setMtpCapture(useMtp);
         auto logits = forward(tokens, false);
         // A cooperative abort during prefill returns an uninitialized (but
@@ -423,7 +458,7 @@ namespace tinycoder {
             return {};
         }
         // Native MTP drafter: seed its KV cache from the prompt hidden rows.
-        if (specCfg.enabled && useMtp) {
+        if (specOn && useMtp) {
             (void) mtpSyncCommitted(tokens.size());
         }
         auto tPrefill1 = std::chrono::high_resolution_clock::now();
@@ -500,10 +535,6 @@ namespace tinycoder {
         // the first rejected (or final) logits row, and rolls the KV cache back
         // to the accepted prefix.  With no n-gram match the loop below is the
         // original single-token decode, unchanged.
-        bool specOn = specCfg.enabled && speculativeSupported() &&
-                      (specCfg.explicitlyEnabled ||
-                       specCfg.drafter == spec::Drafter::Mtp ||
-                       speculativeDefaultEnabled());
         std::vector<int32_t> specHistory;
         if (specOn) {
             specHistory.reserve(tokens.size() + params.maxTokens + 1);
@@ -546,7 +577,7 @@ namespace tinycoder {
                                 ? static_cast<size_t>(config_.maxSeqLen) - kvCache_.pos
                                 : 0;
                 const int32_t budgetLeft = params.maxTokens - emitted;
-                uint32_t k = specCfg.maxDraft;
+                uint32_t k = useDflash ? specCfg.dflashMaxDraft : specCfg.maxDraft;
                 // A step emits and feeds at most K+1 tokens.
                 if (budgetLeft <= 1) {
                     k = 0;
@@ -557,11 +588,9 @@ namespace tinycoder {
                     k = windowRoom > 0 ? static_cast<uint32_t>(windowRoom - 1) : 0;
                 }
                 if (k > 0) {
-                    const bool allowMtp = specCfg.drafter == spec::Drafter::Mtp;
-                    const bool allowNgram =
-                            specCfg.drafter == spec::Drafter::Auto ||
-                            specCfg.drafter == spec::Drafter::Ngram;
-                    if (allowMtp && mtpAvailable()) {
+                    if (useDflash) {
+                        draft = dflashDraft(nextToken, k);
+                    } else if (useMtp && mtpAvailable()) {
                         draft = mtpDraft(nextToken, k);
                     }
                     if (draft.empty() && allowNgram) {
@@ -646,6 +675,7 @@ namespace tinycoder {
                 // leaves the position untouched on refusal; disable speculation
                 // and let the next iteration take the single-token path.
                 truncateKVCache(posBefore);
+                setDflashCapture(false);
                 specOn = false;
                 continue;
             }
@@ -723,14 +753,22 @@ namespace tinycoder {
                 break;
             }
 
-            // Native MTP bookkeeping: the verification forward committed
-            // [pending, accepted drafts] = accepted + 1 rows (or drafts + 1 when
-            // every draft was accepted).  Sync before truncateKVCache(), whose
-            // hybrid rollback replay overwrites the captured hidden rows.
+            // The verification forward committed [pending, accepted drafts]
+            // (accepted + 1 rows, or drafts + 1 when every draft was accepted).
+            // Both DFlash target-feature ingestion and MTP bookkeeping happen
+            // before truncateKVCache(), whose hybrid rollback replay overwrites
+            // the captured hidden rows.
+            const size_t committed =
+                    spec::committedRowsAfterVerify(rejected, stopped, accepted, drafts);
+            if (specOn && useDflash) {
+                if (!dflashSyncCommitted(committed)) {
+                    // Never let a stale DFlash context poison the next target
+                    // step; fall back to the normal single-token path.
+                    setDflashCapture(false);
+                    specOn = false;
+                }
+            }
             if (specOn && useMtp) {
-                const size_t committed =
-                        (rejected || stopped) ? static_cast<size_t>(accepted) + 1
-                                              : static_cast<size_t>(drafts) + 1;
                 (void) mtpSyncCommitted(committed);
             }
 
