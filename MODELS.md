@@ -2,14 +2,15 @@
 
 ## Getting a Model
 
-TinyCoder loads two checkpoint formats:
+TinyCoder loads three checkpoint formats:
 
 - **GGUF** v3 — the llama.cpp/GGML container. Quantized K/IQ blocks, F32/F16 tensors, tokenizer and architecture metadata are read directly; `general.architecture` selects the model family.
 - **EXL3** — the ExLlamaV3 `trellis`/`mul1` checkpoint format (HF `safetensors` + `config.json` + `tokenizer.json`).
+- **Muse-Glimmer packed INT4** — Meta's `Muse-Glimmer-1.5-30B-INT4` folder (`config.json` + `*.safetensors` + `tokenizer.json` + `packed_quant_config.json`). The language-model weights are fractional INT4 (group 256, fp16 scale and zero-point); `MuseLoader` dequantizes and requantizes them to Q4_K at load and maps the HF names onto the engine's `blk.N.*` names. The official Q4_K GGUF is the faster path; both are text-gated.
 
 Download the `.gguf` file and point the engine at it via `TINYCODER_MODEL_PATH` or the `Model::load()` API. For an **EXL3** checkpoint, download the HF checkpoint **directory** (e.g. `Qwen/Qwen3.5-27B-exl3-1.60bpw` — `config.json` + `*.safetensors` + `tokenizer.json`) and point the engine at the directory path; `Model::load` auto-selects [`EXL3Loader`](src/cpp/core/EXL3Loader.cpp).
 
-[`Model::load`](src/cpp/core/ModelLoad.cpp) detects the format automatically, and both formats use the same CUDA/CPU kernels, KV cache, and offload path.
+[`Model::load`](src/cpp/core/ModelLoad.cpp) detects the format automatically, and all formats use the same CUDA/CPU kernels, KV cache, and offload path.
 
 ### Checkpoints behind the published benchmarks
 
@@ -31,10 +32,56 @@ Every row in [BENCHMARKS-2080TI.md](benchmarks/gpu/BENCHMARKS-2080TI.md) and [BE
 | GigaChat3.1-10B-A1.8B (deepseek2 MLA + MoE) | `q6_K` | [GigaChat3.1-10B-A1.8B-q6_K.gguf](https://huggingface.co/ai-sage/GigaChat3.1-10B-A1.8B-GGUF) |
 | GigaChat3.1-10B-A1.8B (deepseek2 MLA + MoE; no GPU path, CPU loop only) | `q4_K_M` | [GigaChat3.1-10B-A1.8B-q4_K_M.gguf](https://huggingface.co/ai-sage/GigaChat3.1-10B-A1.8B-GGUF) |
 | NVIDIA-Nemotron-3.5-Bolt-E4B (gemma4: per-layer inputs, SWA/full blocks, shared KV) | `Q4_K_M` | [NVIDIA-Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-GGUF) |
+| Muse-Glimmer-1.5-30B (muse-glimmer: 3 local + 1 global, gated attention, NoPE globals) | `INT4-Q4_K` | [Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/resolve/main/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf) |
+| Muse-Glimmer-1.5-30B (packed INT4 folder, converted to Q4_K at load) | `fractional_q4` | [meta-models/Muse-Glimmer-1.5-30B-INT4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4) |
 
 The EXL3 row is a **branch of a multi-checkpoint repository**, so it has no single `resolve/main` file: download the branch as a directory (`config.json`, `*.safetensors`, tokenizer files) and point `Model::load` at the directory, per the paragraph above.
 
 The two Inkling rows are the **Unsloth expanded layout** (`general.architecture = inkling2`, 24 physical blocks and 48 logical cache slots). The llama.cpp mainline `inkling2_loop` layout (24 blocks plus `loop_msg_query` per core block) is also accepted; the loader maps both onto the same 24 physical blocks and 48 KV slots. See [Inkling-2-Mini](#inkling-2-mini) for the verified parity and the measured performance. The published row is in [BENCHMARKS-2080TI.md](benchmarks/gpu/BENCHMARKS-2080TI.md#L27).
+
+For Muse-Glimmer the published 22 GB row is the official Q4_K GGUF; the packed
+INT4 folder is the same text-gated GPU path and is converted to Q4_K at load.
+
+## Muse-Glimmer-1.5-30B
+
+A dense 30B text transformer with 52 blocks in a repeating 3-local + 1-global
+pattern, 32 query heads / 2 KV heads at head_dim 128, hidden 6656 and FFN
+19968. The local blocks use RoPE (theta 500 000) and a 2048-token window; the
+global blocks are NoPE. Attention carries an output gate (`sigmoid(gate) *
+attn_out` before `o_proj`), the Q/K projections have per-head RMSNorm with the
+published `qk_scale_factor` folded into the Q weight, and the head applies an
+output multiplier plus a tanh softcap.
+
+Supported now:
+
+- **The official Q4_K GGUF** (main model; 15.7 GB) and the **packed INT4
+  safetensors folder**. The packed folder is dequantized and requantized to
+  Q4_K at load; the GGUF is used as published.
+- **GPU (sm_75) path**: a resident `muse-glimmer` CUDA engine
+  (`src/cpp/core/cuda/muse/MuseGpu.cu`). The generic CPU forward remains an
+  internal fallback but is not part of the gated/benchmarked path.
+- **Prefill path**: combined Q+gate, K+V and gate+up projections, a
+  materialized fp16 cuBLAS attention, shared Q8_1 activations, fused norm-to-Q8
+  and SiLU/attention-gate quantizers, register-cached post-norm adds, and
+  size-gated fp16 Q+gate twins. The twins are enabled on sm_75 (or with
+  `TINYCODER_MUSE_FP16=1`, memory permitting) when at least 1 GiB of VRAM
+  remains; the 22 GB card fits 49/52 layers (~5.0 GiB), while
+  `TINYCODER_MUSE_FP16=0` disables them.
+- **Text only, one card, 2048-token context.** The vision encoder, the
+  DFlash-2 drafter (`dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`), the 1M
+  context and a multi-card split are not implemented. The granted window is
+  capped at the 2048-token local window, so full causal attention is exact for
+  the local blocks.
+
+The canonical row is in
+[BENCHMARKS-2080TI.md](benchmarks/gpu/BENCHMARKS-2080TI.md): *TinyCoder* 881.8
+pp512 / 66.3 tg128 against llama.cpp 867.4 / 31.75 on one 22 GB RTX 2080 Ti
+(TinyCoder ~1.7% faster on prefill, ~2.09x faster on decode); 49/52 Q+gate
+fp16 twins fit in the 22 GB card's spare VRAM (20,728 MiB residency,
+`TINYCODER_MUSE_FP16=0` disables them). The 11 GB reference card cannot hold
+the 15.7 GB checkpoint. The decode number includes the default n-gram
+speculation (`TINYCODER_SPEC=0` gives 29.7). Both the GGUF and the packed folder
+pass the GPU-only `./scripts/text_gate.sh muse`.
 
 ## Inkling-2-Mini
 

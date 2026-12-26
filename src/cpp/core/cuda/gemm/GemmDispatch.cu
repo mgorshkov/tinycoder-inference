@@ -199,6 +199,12 @@ void int8QuantizeQ8Ds4(const void *x_f32, const int32_t *ids,
                        int64_t s01, int64_t s02, int64_t s03,
                        int64_t ne0, int64_t ne1, int64_t ne2,
                        int64_t ne3, void *stream);
+void int8QuantizeSiluQ8Ds4(const float *gate, const float *up, void *vy,
+                           int64_t cols, int64_t rowStride, int64_t rows,
+                           void *stream);
+void int8QuantizeSigmoidQ8Ds4(const float *a, const float *gate, void *vy,
+                              int64_t cols, int64_t gateStride, int64_t rows,
+                              void *stream);
 void int8QuantizeQ8D4(const void *x_f32, const int32_t *ids,
                       void *vy, int type_x, int64_t ne00,
                       int64_t s01, int64_t s02, int64_t s03,
@@ -1050,7 +1056,7 @@ namespace tinycoder::gpu {
     static bool int8GemmLaunch(int type, const void *w, const int *yq,
                                float *out, uint32_t seqLen, uint32_t rows,
                                uint32_t cols, uint32_t blocksPerRow,
-                               void *stream) {
+                               void *stream, int forcedTileX = 0) {
         const Int8Ctx &c = ctx();
         cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
         int tileX = 128;
@@ -1073,6 +1079,10 @@ namespace tinycoder::gpu {
             const int nt =
                     ((static_cast<int>(seqLen) + tileX - 1) / tileX) * nty;
             if (nt < c.nsm) tileX = 32;
+        }
+        if (forcedTileX == 32 || forcedTileX == 64 || forcedTileX == 128) {
+            if (gemmSmemBytes(forcedTileX, type) <= static_cast<size_t>(c.smpbo))
+                tileX = forcedTileX;
         }
         if (!setSmemAttr(tileX, type)) {
             noteInt8Fallback("cannot raise the dynamic-smem limit", type, rows, cols, seqLen);
@@ -1285,6 +1295,76 @@ namespace tinycoder::gpu {
         if ((rows & 127u) != 0u || (cols & 127u) != 0u) return false;
         return int8GemmLaunch(type, w, static_cast<const int *>(yq), out,
                               seqLen, rows, cols, blocksPerRow, stream);
+    }
+
+    bool int8GemmQ8TileX(int type, const void *w, const void *yq, float *out,
+                         uint32_t seqLen, uint32_t rows, uint32_t cols,
+                         uint32_t blocksPerRow, int tileX, void *stream) {
+        if (!int8GemmAvailable()) return false;
+        if (type != kTypeIQ4XS_ && !int8GemmTypeUsable(type)) return false;
+        if (type == kTypeQ8_0_ && !g_q8GemmEnabled) return false;
+        if (type == kTypeQ6K_ && !q6kInt8Enabled()) return false;
+        if (seqLen < 8 || rows == 0 || cols == 0 || yq == nullptr) return false;
+        if ((rows & 127u) != 0u || (cols & 127u) != 0u) return false;
+        if (tileX != 32 && tileX != 64 && tileX != 128) return false;
+        return int8GemmLaunch(type, w, static_cast<const int *>(yq), out,
+                              seqLen, rows, cols, blocksPerRow, stream, tileX);
+    }
+
+    bool int8QuantizeSiluActivations(const float *gate, const float *up, void *yq,
+                                     uint32_t rows, uint32_t cols,
+                                     uint32_t rowStride, void *stream) {
+        if (!int8GemmAvailable() || gate == nullptr || up == nullptr || yq == nullptr ||
+            rows == 0 || cols == 0)
+            return false;
+        if ((rows & 127u) != 0u || (cols & 127u) != 0u) return false;
+        if (rowStride == 0) rowStride = cols;
+        if (rowStride < cols) return false;
+        int8QuantizeSiluQ8Ds4(gate, up, yq, static_cast<int64_t>(cols),
+                              static_cast<int64_t>(rowStride),
+                              static_cast<int64_t>(rows), stream);
+        return cudaGetLastError() == cudaSuccess;
+    }
+
+    bool int8QuantizeSigmoidActivations(const float *a, const float *gate,
+                                        void *yq, uint32_t rows, uint32_t cols,
+                                        uint32_t gateStride, void *stream) {
+        if (!int8GemmAvailable() || a == nullptr || gate == nullptr || yq == nullptr ||
+            rows == 0 || cols == 0)
+            return false;
+        if ((rows & 127u) != 0u || (cols & 127u) != 0u) return false;
+        if (gateStride == 0) gateStride = cols;
+        if (gateStride < cols) return false;
+        int8QuantizeSigmoidQ8Ds4(a, gate, yq, static_cast<int64_t>(cols),
+                                 static_cast<int64_t>(gateStride),
+                                 static_cast<int64_t>(rows), stream);
+        return cudaGetLastError() == cudaSuccess;
+    }
+
+    bool int8QuantizeActivations(int type, const float *x, void *yq,
+                                 uint32_t rows, uint32_t cols, void *stream) {
+        if (!int8GemmAvailable() || x == nullptr || yq == nullptr || rows == 0 ||
+            cols == 0)
+            return false;
+        if ((rows & 127u) != 0u || (cols & 127u) != 0u) return false;
+        cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+        if (type == kTypeQ6K_ || type == kTypeQ8_0_ || type == kTypeIQ2S_ ||
+            type == kTypeIQ2XS_ || type == kTypeIQ3XXS_ ||
+            type == kTypeIQ3S_ || type == kTypeIQ4XS_ ||
+            type == kTypePQ2_0_ || type == kTypePTQ1_0_) {
+            int8QuantizeQ8D4(x, nullptr, yq, type, static_cast<int64_t>(cols),
+                             static_cast<int64_t>(cols), 0, 0,
+                             static_cast<int64_t>(cols),
+                             static_cast<int64_t>(rows), 1, 1,
+                             static_cast<void *>(s));
+        } else {
+            int8QuantizeQ8Ds4(x, nullptr, yq, type, static_cast<int64_t>(cols),
+                              static_cast<int64_t>(cols), 0, 0,
+                              static_cast<int64_t>(cols),
+                              static_cast<int64_t>(rows), 1, 1,
+                              static_cast<void *>(s));
+        }
+        return cudaGetLastError() == cudaSuccess;
     }
 
     namespace {

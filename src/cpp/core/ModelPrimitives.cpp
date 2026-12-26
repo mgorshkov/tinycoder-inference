@@ -145,7 +145,7 @@ namespace tinycoder {
 
     void Model::applyRoPE(float *q, float *k, uint32_t qSeqLen, uint32_t kSeqLen,
                           uint32_t qHeads, uint32_t kHeads, uint32_t pos,
-                          bool rotateK) {
+                          bool rotateK, bool interleaved) {
         uint32_t headDim = config_.headDim;
         uint32_t pairs = headDim / 2;
         uint32_t neededPos = pos + std::max(qSeqLen, kSeqLen);
@@ -165,12 +165,14 @@ namespace tinycoder {
             for (uint32_t h = 0; h < qHeads; ++h) {
                 float *head = q + (static_cast<size_t>(s) * qHeads + h) * headDim;
                 for (uint32_t j = 0; j < pairs; ++j) {
-                    float c = cosRow[j];
-                    float sn = sinRow[j];
-                    float x0 = head[j];
-                    float x1 = head[j + pairs];
-                    head[j] = x0 * c - x1 * sn;
-                    head[j + pairs] = x0 * sn + x1 * c;
+                    const float c = cosRow[j];
+                    const float sn = sinRow[j];
+                    const uint32_t i0 = interleaved ? 2u * j : j;
+                    const uint32_t i1 = interleaved ? 2u * j + 1u : j + pairs;
+                    const float x0 = head[i0];
+                    const float x1 = head[i1];
+                    head[i0] = x0 * c - x1 * sn;
+                    head[i1] = x0 * sn + x1 * c;
                 }
             }
         }
@@ -189,12 +191,14 @@ namespace tinycoder {
             for (uint32_t h = 0; h < kHeads; ++h) {
                 float *head = k + (static_cast<size_t>(s) * kHeads + h) * headDim;
                 for (uint32_t j = 0; j < pairs; ++j) {
-                    float c = cosRow[j];
-                    float sn = sinRow[j];
-                    float x0 = head[j];
-                    float x1 = head[j + pairs];
-                    head[j] = x0 * c - x1 * sn;
-                    head[j + pairs] = x0 * sn + x1 * c;
+                    const float c = cosRow[j];
+                    const float sn = sinRow[j];
+                    const uint32_t i0 = interleaved ? 2u * j : j;
+                    const uint32_t i1 = interleaved ? 2u * j + 1u : j + pairs;
+                    const float x0 = head[i0];
+                    const float x1 = head[i1];
+                    head[i0] = x0 * c - x1 * sn;
+                    head[i1] = x0 * sn + x1 * c;
                 }
             }
         }
@@ -313,7 +317,9 @@ namespace tinycoder {
                 const char *e = std::getenv("TINYCODER_SWA");
                 return !e || e[0] != '0';
             }();
-            if (swaBound && config_.architecture == ARCH_GEMMA4 &&
+            if (swaBound &&
+                (config_.architecture == ARCH_GEMMA4 ||
+                 config_.architecture == ARCH_MUSE_GLIMMER) &&
                 layerIdx < config_.swaPattern.size() &&
                 config_.swaPattern[layerIdx] && config_.slidingWindow > 0) {
                 const uint32_t firstAllowed = cachePos + s + 1 - config_.slidingWindow;
@@ -445,7 +451,7 @@ namespace tinycoder {
 
     void Model::applyQKNorms(float *q, float *k, uint32_t seqLen,
                              uint32_t qHeads, uint32_t kHeads,
-                             const float *qNorm, const float *kNorm) {
+                             const float *qNorm, const float *kNorm, float eps) {
         // Per-head RMSNorm applied to Q and K before RoPE.
         // q layout: [seqLen, qHeads, headDim]
         // k layout: [seqLen, kHeads, headDim]
@@ -454,11 +460,11 @@ namespace tinycoder {
         for (uint32_t s = 0; s < seqLen; ++s) {
             for (uint32_t h = 0; h < qHeads; ++h) {
                 float *qHead = q + (s * qHeads + h) * headDim;
-                rmsNormInPlace(qHead, qHead, qNorm, headDim);
+                rmsNormInPlace(qHead, qHead, qNorm, headDim, eps);
             }
             for (uint32_t h = 0; h < kHeads; ++h) {
                 float *kHead = k + (s * kHeads + h) * headDim;
-                rmsNormInPlace(kHead, kHead, kNorm, headDim);
+                rmsNormInPlace(kHead, kHead, kNorm, headDim, eps);
             }
         }
     }

@@ -42,6 +42,9 @@ text-gate result for the non-RDC build.
 | [GigaChat3.1-10B-A1.8B `q4_K_M`](https://huggingface.co/ai-sage/GigaChat3.1-10B-A1.8B-GGUF) | 6.03 GB | resident GPU path (typed Q4_K/Q5_0 weights) | 2 734 | 199.6 | llama.cpp CUDA | **7 973** | **266.2** |
 | [NVIDIA-Nemotron-3.5-Bolt-E4B `Q4_K_M`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB) | 5.8 GB | resident GPU path (gemma4; decode CUDA graph + fused kernels) | 4 664 | 148.8 | llama.cpp | 8 573 | 141.9 |
 | [Qwen4-35B-A3B `UD-IQ4_XS` (2-part split), part 1](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf) · [part 2](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf) | 29.8 GB | streamed GPU path (2-part split; device front, GDN recurrence and experts); decode with the whole expert set resident and a fused MoE pass | **396** | **35.6** | llama.cpp | 278 | 22.2 |
+| [Muse-Glimmer-1.5-30B `INT4-Q4_K`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/resolve/main/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf) | 15.7 GB | full offload | n/r | n/r | llama.cpp | n/r | n/r |
+
+Muse-Glimmer-1.5-30B `INT4-Q4_K` is listed in this table but was not measured on this card: the only sm_75 card available was a 22 GB RTX 2080 Ti, whose measured row is in [BENCHMARKS-2080TI.md](BENCHMARKS-2080TI.md). The measured 22 GB row uses 49/52 fp16 Q+gate twins (20,728 MiB residency); the checkpoint is covered by `scripts/text_gate.sh muse`. The text engine is single-card; the vision encoder and the 1M context are not implemented (the granted window is the 2048-token local window).
 
 Qwen4-35B-A3B (`qwen4exp`) runs through the engine's streamed GPU path:
 `TINYCODER_QWEN4_GPU=0` selects the CPU path. On a card with more than 12 GiB

@@ -708,6 +708,9 @@ namespace tinycoder {
         /// unavailable, the caller then runs the CPU loop.
         tinycoder::Array<float> forwardGemma4Gpu(const std::vector<int32_t> &tokens,
                                                  bool computeAllLogits);
+        /// @brief Muse-Glimmer resident GPU forward (empty when unavailable).
+        tinycoder::Array<float> forwardMuseGpu(const std::vector<int32_t> &tokens,
+                                               bool computeAllLogits);
 
         /// @brief Debug: get dequantized embedding for a token.
         std::vector<float> debugGetEmbedding(int32_t tokenId) const {
@@ -1250,6 +1253,8 @@ namespace tinycoder {
         // Same for the gemma4 resident path (NVIDIA-Nemotron-3.5-Bolt): it also
         // bypasses the dense GPU adapter, so gpuPathActive() needs a flag.
         bool gemma4GpuRan_ = false;
+        // Same for the Muse-Glimmer resident path.
+        bool museGpuRan_ = false;
         // qwen4exp's streamed path: every GEMV runs on the device while the
         // control flow stays on the host.  Without this flag the bench labelled
         // such a run "compute path: CPU" and refused to publish it.
@@ -1394,7 +1399,7 @@ namespace tinycoder {
         ///        memcpy for the prefill store).
         void applyRoPE(float *q, float *k, uint32_t qSeqLen, uint32_t kSeqLen,
                        uint32_t qHeads, uint32_t kHeads, uint32_t pos,
-                       bool rotateK = true);
+                       bool rotateK = true, bool interleaved = false);
 
         /// @brief Store K and V into the KV cache, fusing the RoPE rotation
         /// into the K write (P3). Reads the *unrotated* K from kSrc, applies the
@@ -1523,7 +1528,8 @@ namespace tinycoder {
         /// Used by Gemma4 and Qwen35MoE architectures.
         void applyQKNorms(float *q, float *k, uint32_t seqLen,
                           uint32_t qHeads, uint32_t kHeads,
-                          const float *qNorm, const float *kNorm);
+                          const float *qNorm, const float *kNorm,
+                          float eps = 1e-6f);
 
         /// @brief Load weights from the model file (stores in native quantized
         /// format). Format-neutral: the loader materializes GGUF-named tensors.

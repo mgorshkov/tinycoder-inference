@@ -70,6 +70,17 @@ namespace tinycoder {
                     {"<pad>", 0},
                     {"<unk>", 3},
             };
+        } else if (architecture == "muse-glimmer") {
+            // GPT-2 / Llama-4 BPE: plain GPT-2 pre-tokenization (underscore is
+            // not part of the alpha class).  The real ids come from the GGUF
+            // metadata or tokenizer.json; these are only pre-load placeholders.
+            bosTokenId_ = -1;
+            eosTokenId_ = -1;
+            padTokenId_ = -1;
+            imStartId_ = -1;
+            imEndId_ = -1;
+            pretokenizeRegex_ = GEMMA4_PATTERN;
+            specialTokenTexts_.clear();
         } else if (architecture == "qwen35moe" ||
                    architecture == "qwen35") {
             // Qwen35MoE / Qwen35 (Qwen3.8 dense) use tiktoken-style BPE.
@@ -463,6 +474,26 @@ namespace tinycoder {
                     "<|content_invoke_tool_json|>",
                     "<|end_message|>",
                     "<|content_model_end_sampling|>",
+                    // Muse-Glimmer 1.5 role/channel framing (the GGUF
+                    // tokenizer pre-tokenizer is "inkling2"/GPT-2 style).
+                    // Without these the template's <|start|>/<|message|>/
+                    // <|eot|> markers are BPE-split and the model never sees
+                    // a turn structure.
+                    "<|begin_of_text|>",
+                    "<|end_of_text|>",
+                    "<|eom|>",
+                    "<|eot|>",
+                    "<|finetune_right_pad|>",
+                    "<|start|>",
+                    "<|message|>",
+                    "<|image_start|>",
+                    "<|image_end|>",
+                    "<|vid_start|>",
+                    "<|vid_end|>",
+                    "<|vid_frame_separator|>",
+                    "<|image|>",
+                    "<|video|>",
+                    "<|patch|>",
             };
             for (const char *sp: qwenSpecials) {
                 int32_t id = findTokenId(sp);
@@ -496,6 +527,13 @@ namespace tinycoder {
         if (imEnd >= 0) {
             eogTokens_.insert(imEnd);
         }
+        // Muse-Glimmer ends a reply on <|eot|> (200008) or <|end_of_text|>
+        // (200001); <|eom|> ends a message inside a multi-message turn and must
+        // not stop generation.
+        int32_t museEot = findTokenId("<|eot|>");
+        if (museEot >= 0) eogTokens_.insert(museEot);
+        int32_t museEnd = findTokenId("<|end_of_text|>");
+        if (museEnd >= 0) eogTokens_.insert(museEnd);
 
         // Set up special tokens
         specialTokens_.insert(bosTokenId_);
@@ -686,6 +724,22 @@ namespace tinycoder {
                 "<|fim_suffix|>",
                 "<|repo_name|>",
                 "<|file_sep|>",
+                // Muse-Glimmer 1.5 channel framing
+                "<|begin_of_text|>",
+                "<|end_of_text|>",
+                "<|eom|>",
+                "<|eot|>",
+                "<|finetune_right_pad|>",
+                "<|start|>",
+                "<|message|>",
+                "<|image_start|>",
+                "<|image_end|>",
+                "<|vid_start|>",
+                "<|vid_end|>",
+                "<|vid_frame_separator|>",
+                "<|image|>",
+                "<|video|>",
+                "<|patch|>",
         };
         for (const char *sp: specials) {
             const int32_t id = findId(sp);
@@ -699,6 +753,15 @@ namespace tinycoder {
         if (endText >= 0) {
             eosTokenId_ = endText;
         }
+        // Muse-Glimmer's real BOS/EOS/PAD ids live only in added_tokens (the
+        // generic <|endoftext|> marker does not exist there).
+        const int32_t museBos = findId("<|begin_of_text|>");
+        const int32_t museEos = findId("<|end_of_text|>");
+        const int32_t musePad = findId("<|finetune_right_pad|>");
+        const int32_t museEot = findId("<|eot|>");
+        if (museBos >= 0) bosTokenId_ = museBos;
+        if (museEos >= 0) eosTokenId_ = museEos;
+        if (musePad >= 0) padTokenId_ = musePad;
         if (imStart >= 0) {
             imStartId_ = imStart;
         }
@@ -717,6 +780,7 @@ namespace tinycoder {
         if (eosTokenId_ >= 0) eogTokens_.insert(eosTokenId_);
         if (endText >= 0) eogTokens_.insert(endText);
         if (imEnd >= 0) eogTokens_.insert(imEnd);
+        if (museEot >= 0) eogTokens_.insert(museEot);
 
         specialTokens_.clear();
         if (bosTokenId_ >= 0) specialTokens_.insert(bosTokenId_);

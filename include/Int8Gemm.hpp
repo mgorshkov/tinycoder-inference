@@ -70,6 +70,35 @@ namespace tinycoder::gpu {
                     uint32_t seqLen, uint32_t rows, uint32_t cols,
                     uint32_t blocksPerRow, void *stream);
 
+    /// @brief int8GemmQ8 with an explicit arithmetic tile width (32/64/128).
+    ///        The automatic dispatch chooses 128 at seqLen >= 64.  Muse-Glimmer
+    ///        uses this to keep 128 for its combined Q+gate GEMM and 64 for the
+    ///        small K+V projection, matching the whole-model A/B; the FFN shapes
+    ///        use the 128 default.
+    bool int8GemmQ8TileX(int type, const void *w, const void *yq, float *out,
+                         uint32_t seqLen, uint32_t rows, uint32_t cols,
+                         uint32_t blocksPerRow, int tileX, void *stream);
+
+    /// @brief Quantize a prefill activation batch into the Q8_1 layout the
+    ///        int8GemmQ8 caller must provide.  `rows` must be a whole number of
+    ///        128-row tiles; the caller owns the destination buffer (rows *
+    ///        ((cols/128)*144) bytes).  Q4_K-family types use the DS4 layout.
+    bool int8QuantizeActivations(int type, const float *x, void *yq,
+                                 uint32_t rows, uint32_t cols, void *stream);
+
+    /// @brief Quantize silu(gate) * up into the Q8_1 DS4 layout in one pass.
+    ///        Same contract as int8QuantizeActivations (rows multiple of 128,
+    ///        cols multiple of 128).  Used to feed the FFN-down GEMM without
+    ///        materialising the float SiLU activation.
+    bool int8QuantizeSiluActivations(const float *gate, const float *up, void *yq,
+                                     uint32_t rows, uint32_t cols, uint32_t rowStride,
+                                     void *stream);
+
+    /// @brief Quantize attn * sigmoid(gate) into the Q8_1 DS4 layout.
+    bool int8QuantizeSigmoidActivations(const float *a, const float *gate, void *yq,
+                                        uint32_t rows, uint32_t cols,
+                                        uint32_t gateStride, void *stream);
+
     /// @brief True when the int8 MMA path is MEASURED faster than the
     ///        cuBLAS-fp16-twin path for this exact (type, rows, cols).
     ///

@@ -89,6 +89,46 @@ namespace tinycoder {
             return result;
         }
 
+        // Muse-Glimmer 1.5 uses a channel/recipient framing
+        // (<|start|>role<|message|>...<|eot|>) with a reasoning-strength
+        // system block.  The lightweight ChatTemplateRenderer cannot evaluate
+        // the ~17 KB Jinja template, so build the same text framing directly.
+        // Reasoning strength 8 (the template's "low") keeps the first answer
+        // short enough for the text gate, and the generation prompt is the
+        // template's bare <|start|>assistant.
+        if (config_.architecture == ARCH_MUSE_GLIMMER) {
+            std::string instructions;
+            size_t first = 0;
+            bool haveSystem = false;
+            if (!messages.empty() &&
+                (messages[0].first == "system" || messages[0].first == "developer")) {
+                instructions = messages[0].second;
+                first = 1;
+                haveSystem = true;
+            }
+            std::string result = "<|begin_of_text|><|start|>system<|message|>";
+            result += "You are an open source large language model trained by Meta "
+                      "Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.";
+            if (haveSystem && !instructions.empty()) {
+                result += "\n\n" + instructions;
+            }
+            result += "\n\nReasoning strength: 8.\n\n"
+                      "# Valid recipients: \"self\", \"commentary\", \"user\".";
+            for (size_t i = first; i < messages.size(); ++i) {
+                const auto &msg = messages[i];
+                if (msg.first == "assistant") {
+                    result += "<|start|>assistant to=user<|message|>" + msg.second +
+                              "<|eot|>";
+                } else if (msg.first == "tool") {
+                    result += "<|start|>tool<|message|>" + msg.second + "<|eot|>";
+                } else {
+                    result += "<|start|>user<|message|>" + msg.second + "<|eot|>";
+                }
+            }
+            if (addGenerationPrompt) result += "<|start|>assistant";
+            return result;
+        }
+
         auto applyRefWrap = [&](std::string s) -> std::string {
             if (addGenerationPrompt &&
                 (config_.architecture == ARCH_QWEN2 || config_.architecture == ARCH_QWEN35MOE ||

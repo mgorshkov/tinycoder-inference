@@ -30,6 +30,9 @@ not installed on this machine.
 | Qwen2.5-0.5B-Instruct `q2_k` (local file `Qwen2.5-0.5B-Instruct-Q2_K.gguf`) | 0.34 GB | full offload (24 of 24 layers) | — ² | — ² | llama.cpp | n/r | n/r | — | — |
 | [Inkling-2-Mini `iq2_xxs`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/Inkling-2-Mini-UD-IQ2_XXS.gguf) | 8.49 GB | does not fit ³ | — | — | llama.cpp, Unsloth branch | n/r | n/r | — | — |
 | Qwen3.8-27B `iq1_m` (local file `Qwen3.8-27B-UD-IQ1_M.gguf`) | 6.73 GB | refused by the engine ⁴ | — | — | llama.cpp | n/r | n/r | — | — |
+| [Muse-Glimmer-1.5-30B `INT4-Q4_K`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/resolve/main/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf) | 15.7 GB | — | — | — | llama.cpp | — | — | — | — |
+
+Muse-Glimmer-1.5-30B `INT4-Q4_K` is listed in this table but was not measured on this card: the only sm_75 card available was a 22 GB RTX 2080 Ti, whose measured row is in [BENCHMARKS-2080TI.md](BENCHMARKS-2080TI.md). The measured 22 GB row uses 49/52 fp16 Q+gate twins (20,728 MiB residency); the checkpoint is covered by `scripts/text_gate.sh muse`. The text engine is single-card; the vision encoder and the 1M context are not implemented (the granted window is the 2048-token local window).
 
 `n/r` = not run on this card. Bold marks the faster engine for each metric. None of these rows has a baseline measured on this card.
 
