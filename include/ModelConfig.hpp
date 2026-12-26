@@ -66,6 +66,14 @@ namespace tinycoder {
     // start so the loader can bind and validate the checkpoint while the
     // forward pass is implemented; see docs/specs/2026-12-11-qwen4-35b-a3b.md.
     static constexpr const char *ARCH_QWEN4EXP = "qwen4exp";
+    // Muse-Glimmer-1.5-30B-INT4 (`general.architecture = "muse-glimmer"`):
+    // 52 dense blocks in a 3-local + 1-global pattern, 32 Q heads / 2 KV
+    // heads, head_dim 128, hidden 6656, FFN 19968.  Local blocks use RoPE
+    // (theta 500k) and a 2048-token window; global blocks are NoPE.  Attention
+    // has an output gate and the head applies an output multiplier plus a
+    // tanh softcap.  The first milestone is text-only, single card, 2048
+    // context (the local window, so full attention is exact there).
+    static constexpr const char *ARCH_MUSE_GLIMMER = "muse-glimmer";
 
     /// @brief Check if an architecture string is supported.
     inline bool isSupportedArchitecture(const std::string &arch) {
@@ -82,7 +90,8 @@ namespace tinycoder {
                arch == ARCH_GLM5_NEXT ||
                // Loader first: binds and validates the checkpoint; the forward
                // pass is the next milestone (see the design doc).
-               arch == ARCH_QWEN4EXP;
+               arch == ARCH_QWEN4EXP ||
+               arch == ARCH_MUSE_GLIMMER;
     }
 
     /// @brief Check if a model name is in the supported list.
@@ -120,6 +129,11 @@ namespace tinycoder {
         if (name == "Inkling-2-Mini" ||
             name == "Inkling 2 Mini" ||
             name.find("Inkling") != std::string::npos)
+            return true;
+        // Muse-Glimmer-1.5-30B (official INT4 / Q4_K GGUF)
+        if (name == "Muse-Glimmer-1.5-30B" ||
+            name == "Muse-Glimmer-1.5-30B-INT4" ||
+            name.find("Muse-Glimmer") != std::string::npos)
             return true;
         return false;
     }
@@ -159,7 +173,20 @@ namespace tinycoder {
 
         // Gemma4-specific parameters
         float finalLogitSoftcapping = 0.0f;// 0 = disabled
-        uint32_t expertCount = 0;          // 0 = dense (non-MoE)
+        // Head pre-scale before the softcap (Muse-Glimmer writes it as
+        // `logit_scale`: logits = cap * tanh(logit_scale * raw / cap)).
+        // 1.0 = no pre-scale.
+        float outputMultiplier = 1.0f;
+        // Epsilon of the post-attention / post-FFN sandwich norms.  0 = use
+        // the pre-norm epsilon.  Muse-Glimmer uses 1e-8 for the post norms and
+        // 1e-5 for the pre norms.
+        float postNormEpsilon = 0.0f;
+        // Muse-Glimmer: a local (sliding) block carries RoPE; a global block is
+        // NoPE.  swaPattern is true for the local blocks.
+        bool museRopeForLayer(uint32_t layer) const {
+            return layer < swaPattern.size() ? swaPattern[layer] : true;
+        }
+        uint32_t expertCount = 0;// 0 = dense (non-MoE)
         // DeepSeek router activation: 0 unset, 1 softmax, 2 sigmoid.  GigaChat3.1
         // declares expert_gating_func = 2; using softmax made the selected
         // weights far too peaked (top weight 0.96 against the reference's ~0.75).

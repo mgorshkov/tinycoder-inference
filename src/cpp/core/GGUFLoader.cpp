@@ -870,6 +870,8 @@ namespace tinycoder {
                     config_.vocabSize = std::stoul(metadata_[key]);
                 } else if (key == prefix + ".final_logit_softcapping") {
                     config_.finalLogitSoftcapping = std::stof(metadata_[key]);
+                } else if (key == prefix + ".logit_scale") {
+                    config_.outputMultiplier = std::stof(metadata_[key]);
                 } else if (key == prefix + ".expert_count") {
                     config_.expertCount = std::stoul(metadata_[key]);
                 } else if (key == prefix + ".expert_gating_func") {
@@ -1134,6 +1136,7 @@ namespace tinycoder {
             parseArchKey("deepseek2");
             parseArchKey("glm5-next");
             parseArchKey("qwen4exp");
+            parseArchKey("muse-glimmer");
         }
 
         // ---- Inkling-2-Mini looped layout -------------------------------
@@ -1198,16 +1201,27 @@ namespace tinycoder {
         // 2560 hidden and 8 heads (320 if derived), and its SWA blocks use 256.
         // Deriving 320 there under-sized every Q/K/V buffer -- the Q projection
         // wrote 4096 values per token into a 2560-wide buffer.
-        if ((config_.architecture == ARCH_QWEN35 ||
-             config_.architecture == ARCH_QWEN35MOE ||
-             config_.architecture == ARCH_INKLING2 ||
-             config_.architecture == ARCH_INKLING2_LOOP ||
-             config_.architecture == ARCH_GEMMA4 ||
-             config_.architecture == ARCH_QWEN4EXP) &&
-            config_.attentionKeyLength > 0) {
+        if (config_.architecture == ARCH_MUSE_GLIMMER &&
+            config_.ropeDimensionCount > 0) {
+            // Muse-Glimmer declares head_dim 128 through rope.dimension_count;
+            // hidden/heads (208) is not the head width.
+            config_.headDim = config_.ropeDimensionCount;
+        } else if ((config_.architecture == ARCH_QWEN35 ||
+                    config_.architecture == ARCH_QWEN35MOE ||
+                    config_.architecture == ARCH_INKLING2 ||
+                    config_.architecture == ARCH_INKLING2_LOOP ||
+                    config_.architecture == ARCH_GEMMA4 ||
+                    config_.architecture == ARCH_QWEN4EXP) &&
+                   config_.attentionKeyLength > 0) {
             config_.headDim = config_.attentionKeyLength;
         } else {
             config_.headDim = config_.hiddenSize / config_.numAttentionHeads;
+        }
+        // Muse-Glimmer's sandwich post norms use post_norm_eps = 1e-8 while
+        // every pre norm uses rms_norm_eps = 1e-5 (the GGUF stores only the
+        // latter, as attention.layer_norm_rms_epsilon).
+        if (config_.architecture == ARCH_MUSE_GLIMMER) {
+            config_.postNormEpsilon = 1e-8f;
         }
 
         // Gated-delta-net V-head layout: every GGUF of a qwen3.5-family model is

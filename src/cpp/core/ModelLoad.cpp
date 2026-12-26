@@ -43,6 +43,7 @@
 #endif
 
 #include "EXL3Loader.hpp"
+#include "MuseLoader.hpp"
 #include "GGMLDequantize.hpp"
 #include "GGMLQuantize.hpp"
 #include "GGUFLoader.hpp"
@@ -483,13 +484,16 @@ namespace tinycoder {
         // Pick the loader from the path (extension/magic based): a *.gguf file
         // (GGUF v3) or an EXL3/HF safetensors checkpoint. config_ is the only
         // thing needed up front (for the memory estimate), so read metadata only.
-        const bool isExl3 = EXL3Loader::isExl3Path(modelPath);
+        const bool isMuse = MuseLoader::isMusePath(modelPath);
+        const bool isExl3 = !isMuse && EXL3Loader::isExl3Path(modelPath);
         std::unique_ptr<IModelLoader> metaLoader =
-                isExl3 ? std::unique_ptr<IModelLoader>(new EXL3Loader())
-                       : std::unique_ptr<IModelLoader>(new GGUFLoader());
+                isExl3   ? std::unique_ptr<IModelLoader>(new EXL3Loader())
+                : isMuse ? std::unique_ptr<IModelLoader>(new MuseLoader())
+                         : std::unique_ptr<IModelLoader>(new GGUFLoader());
         if (!metaLoader->loadMetadata(modelPath)) {
-            setError(isExl3 ? "Failed to read EXL3 model config"
-                            : "Failed to read GGUF metadata");
+            setError(isExl3   ? "Failed to read EXL3 model config"
+                     : isMuse ? "Failed to read Muse packed checkpoint"
+                              : "Failed to read GGUF metadata");
             return false;
         }
         config_ = metaLoader->config();
@@ -523,7 +527,9 @@ namespace tinycoder {
                       << std::endl;
         }
 
-        reportProgress(0.1f, isExl3 ? "Loading EXL3 checkpoint..." : "Loading GGUF file...");
+        reportProgress(0.1f, isExl3   ? "Loading EXL3 checkpoint..."
+                             : isMuse ? "Loading Muse packed checkpoint..."
+                                      : "Loading GGUF file...");
 
         // Load the full model file. The loader is kept alive for the Model's
         // lifetime in weightLoader_ (declared before every weight field in
@@ -532,11 +538,13 @@ namespace tinycoder {
         // backing store (file-backed mmap for GGUF, loader-owned heap buffers
         // for EXL3), so the backing store must outlive every QuantizedMatrix
         // that borrows a pointer into it.
-        weightLoader_ = isExl3 ? std::unique_ptr<IModelLoader>(new EXL3Loader())
-                               : std::unique_ptr<IModelLoader>(new GGUFLoader());
+        weightLoader_ = isExl3   ? std::unique_ptr<IModelLoader>(new EXL3Loader())
+                        : isMuse ? std::unique_ptr<IModelLoader>(new MuseLoader())
+                                 : std::unique_ptr<IModelLoader>(new GGUFLoader());
         if (!weightLoader_->load(modelPath)) {
-            setError(isExl3 ? "Failed to parse EXL3 checkpoint"
-                            : "Failed to parse GGUF file (invalid or corrupted format)");
+            setError(isExl3   ? "Failed to parse EXL3 checkpoint"
+                     : isMuse ? "Failed to parse Muse packed checkpoint"
+                              : "Failed to parse GGUF file (invalid or corrupted format)");
             return false;
         }
         IModelLoader &loader = *weightLoader_;
@@ -592,6 +600,14 @@ namespace tinycoder {
                 req.forceKvSet = true;
             }
             req.weightBytes = fileSize;
+            // Muse-Glimmer's local blocks have a 2048-token sliding window.  At
+            // a granted window of <= 2048 the local blocks are exact with full
+            // causal attention (2048 is the window including the query), so the
+            // window is capped until a sliding-window attention path exists.
+            if (config_.architecture == ARCH_MUSE_GLIMMER) {
+                req.requested = std::min<uint32_t>(req.requested, 2048u);
+                req.modelMax = std::min<uint32_t>(req.modelMax, 2048u);
+            }
             // Inkling's CPU path owns the whole model and both K/V and conv
             // state live in host RAM (there is no GPU Inkling kernel yet), so
             // plan the window against RAM even when the weights would fit VRAM.
@@ -887,8 +903,10 @@ namespace tinycoder {
     }
 
     uint64_t Model::estimateMemory(const std::string &modelPath) {
+        const bool isMuse = MuseLoader::isMusePath(modelPath);
         std::unique_ptr<IModelLoader> loader =
-                EXL3Loader::isExl3Path(modelPath)
+                isMuse ? std::unique_ptr<IModelLoader>(new MuseLoader())
+                : EXL3Loader::isExl3Path(modelPath)
                         ? std::unique_ptr<IModelLoader>(new EXL3Loader())
                         : std::unique_ptr<IModelLoader>(new GGUFLoader());
         if (!loader->loadMetadata(modelPath)) {
@@ -1479,6 +1497,37 @@ namespace tinycoder {
                     layers_[i].attnV.empty() || layers_[i].attnO.empty()) {
                     std::cerr << "[TinyCoder] Missing attention weights for layer " << i
                               << std::endl;
+                    return false;
+                }
+            } else if (config_.architecture == ARCH_MUSE_GLIMMER) {
+                // ---- Muse-Glimmer 1.5 (dense, gated attention) ----
+                layers_[i].attnQ = loadQuantized(prefix + "attn_q.weight");
+                layers_[i].attnK = loadQuantized(prefix + "attn_k.weight");
+                layers_[i].attnV = loadQuantized(prefix + "attn_v.weight");
+                layers_[i].attnO = loadQuantized(prefix + "attn_output.weight");
+                layers_[i].attnGate = loadQuantized(prefix + "attn_gate.weight");
+                layers_[i].ffnGate = loadQuantized(prefix + "ffn_gate.weight");
+                layers_[i].ffnUp = loadQuantized(prefix + "ffn_up.weight");
+                layers_[i].ffnDown = loadQuantized(prefix + "ffn_down.weight");
+                layers_[i].rmsNormAttn = loadF32_1D(prefix + "attn_norm.weight");
+                layers_[i].rmsNormFFN = loadF32_1D(prefix + "ffn_norm.weight");
+                layers_[i].postAttnNorm =
+                        loadF32_1D(prefix + "post_attention_norm.weight");
+                layers_[i].postFFWNorm = loadF32_1D(prefix + "post_ffw_norm.weight");
+                layers_[i].attnQNorm = loadF32_1D(prefix + "attn_q_norm.weight");
+                layers_[i].attnKNorm = loadF32_1D(prefix + "attn_k_norm.weight");
+                if (layers_[i].attnQ.empty() || layers_[i].attnK.empty() ||
+                    layers_[i].attnV.empty() || layers_[i].attnO.empty() ||
+                    layers_[i].attnGate.empty() || layers_[i].ffnGate.empty() ||
+                    layers_[i].ffnUp.empty() || layers_[i].ffnDown.empty() ||
+                    layers_[i].rmsNormAttn.empty() ||
+                    layers_[i].rmsNormFFN.empty() ||
+                    layers_[i].postAttnNorm.empty() ||
+                    layers_[i].postFFWNorm.empty() ||
+                    layers_[i].attnQNorm.empty() ||
+                    layers_[i].attnKNorm.empty()) {
+                    std::cerr << "[TinyCoder] muse-glimmer: missing weights for layer "
+                              << i << std::endl;
                     return false;
                 }
             } else if (config_.architecture == ARCH_DEEPSEEK2) {
@@ -2926,7 +2975,8 @@ namespace tinycoder {
 
     bool Model::speculativeDefaultEnabled() const {
         return config_.architecture == ARCH_QWEN2 ||
-               config_.architecture == ARCH_GEMMA4;
+               config_.architecture == ARCH_GEMMA4 ||
+               config_.architecture == ARCH_MUSE_GLIMMER;
     }
 
     bool Model::speculativeSupported() const {
@@ -2940,6 +2990,7 @@ namespace tinycoder {
         // fails the greedy parity test even with the token CUDA graph disabled.
         if (config_.architecture != ARCH_QWEN2 &&
             config_.architecture != ARCH_GEMMA4 &&
+            config_.architecture != ARCH_MUSE_GLIMMER &&
             config_.architecture != ARCH_DEEPSEEK2 &&
             config_.architecture != ARCH_QWEN35 &&
             config_.architecture != ARCH_QWEN35MOE) {

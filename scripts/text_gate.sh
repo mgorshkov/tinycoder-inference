@@ -94,6 +94,12 @@ MODELS=(
   # Runs on the resident GPU path; TINYCODER_GEMMA4_GPU=0 keeps the CPU fallback,
   # so the gate that passes here is the device path (check the log for path=gpu).
   "/data/models/nemotron/NVIDIA-Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf|Paris|nemotron bolt e4b|TINYCODER_GEMMA4_GPU=1"
+  # Muse-Glimmer-1.5-30B-INT4 (official Q4_K GGUF and the packed INT4 folder;
+  # 52 dense blocks, 3 local + 1 global attention, gated attention, NoPE
+  # globals, logit softcap).  GPU path only: the resident Muse engine for the
+  # GGUF and for the packed folder (converted to Q4_K at load).
+  "/data/models/muse-glimmer/Muse-Glimmer-1.5-30B-INT4-GGUF/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf|Paris|muse-glimmer 30b gguf|"
+  "/data/models/muse-glimmer/Muse-Glimmer-1.5-30B-INT4|Paris|muse-glimmer 30b packed|"
 )
 
 # --list: print the rows a filter selects and exit without running anything.

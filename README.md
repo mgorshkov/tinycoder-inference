@@ -2,7 +2,7 @@
 
 **High-performant local inference engine** behind the [TinyCoder AI](https://github.com/mgorshkov/tinycoder) VS Code extension and the [TinyCoder OpenAI](https://github.com/mgorshkov/tinycoder-openai) API. This repository holds **only the engine**: the C++/CUDA core, headers, tests and benchmarks.
 
-The engine runs the **Qwen2.5** (`qwen2`), **Qwen3.5**, **Qwen3.6** and **Qwen3.8** (`qwen35` dense, `qwen35moe` mixture-of-experts), **Qwen4** (`qwen4exp` mixture-of-experts), **Ornith**, **Gemma 4** (including NVIDIA **Nemotron-3.5-Bolt** with its per-layer input embeddings, per-block sliding-window/full attention and shared-KV blocks), **GigaChat3.1** (`deepseek2`, MLA + MoE), Prism **Ternary-Bonsai**, and **Inkling-2-Mini** (`inkling2` / `inkling2_loop`, looped MoE) model families from **GGUF** or **EXL3** (`trellis` / `mul1`) checkpoints — e.g. `Qwen3.5-27B` at 1.60 bpw — with **mixed quantization**, **AMX/AVX-512/AVX2 CPU acceleration** (runtime SIMD dispatch), and a **CUDA GPU offload engine**. It is designed to run efficiently on limited hardware.
+The engine runs the **Qwen2.5** (`qwen2`), **Qwen3.5**, **Qwen3.6** and **Qwen3.8** (`qwen35` dense, `qwen35moe` mixture-of-experts), **Qwen4** (`qwen4exp` mixture-of-experts), **Ornith**, **Gemma 4** (including NVIDIA **Nemotron-3.5-Bolt** with its per-layer input embeddings, per-block sliding-window/full attention and shared-KV blocks), **GigaChat3.1** (`deepseek2`, MLA + MoE), Prism **Ternary-Bonsai**, **Muse-Glimmer 1.5** (`muse-glimmer`, dense local/global attention with gated attention), and **Inkling-2-Mini** (`inkling2` / `inkling2_loop`, looped MoE) model families from **GGUF**, **EXL3** (`trellis` / `mul1`) checkpoints, or Meta's **Muse-Glimmer packed INT4** folder — e.g. `Qwen3.5-27B` at 1.60 bpw — with **mixed quantization**, **AMX/AVX-512/AVX2 CPU acceleration** (runtime SIMD dispatch), and a **CUDA GPU offload engine**. It is designed to run efficiently on limited hardware.
 
 **Written from scratch — no inference libraries or engines.** Every part of
 TinyCoder is original code in this repository: the C++/CUDA kernels, GEMV/GEMM
@@ -210,6 +210,40 @@ All are fetched automatically; no system packages beyond a compiler, CMake, and 
 
 Supported formats, checkpoints and the Inkling-2-Mini specifics are in
 [MODELS.md](MODELS.md).
+
+### Muse-Glimmer-1.5-30B (`muse-glimmer`)
+
+A dense 30B text transformer with 52 blocks in a repeating 3-local + 1-global
+pattern, 32 query heads / 2 KV heads at head_dim 128, hidden 6656 and FFN
+19968. The local blocks use RoPE and a 2048-token window; the global blocks
+are NoPE. Attention has an output gate, Q/K carry per-head RMSNorm with the
+published `qk_scale_factor` folded into Q, and the head applies an output
+multiplier plus a tanh softcap.
+
+The engine reads both the official **`Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`**
+and Meta's **packed INT4 safetensors folder** (`packed_quant_config.json` +
+`config.json` + shards). The packed folder is dequantized and requantized to
+Q4_K at load; the GGUF is used as published. The GPU path is the resident
+`muse-glimmer` engine; the generic CPU forward remains an internal fallback
+and is not part of the gated or benchmarked path. The GPU-only text gate is
+`./scripts/text_gate.sh muse`; the prefill path combines the Q+gate, K+V and
+gate+up projections, uses a materialized fp16 cuBLAS attention, shared
+quantized activations, fused norm/SiLU/attention-gate quantizers and
+register-cached post-norm adds, and keeps resident fp16 Q+gate twins when the
+card has spare VRAM.
+
+The canonical row is in
+[BENCHMARKS-2080TI.md](benchmarks/gpu/BENCHMARKS-2080TI.md): *TinyCoder* 881.8
+pp512 / 66.3 tg128 against llama.cpp 867.4 / 31.75 on one 22 GB RTX 2080 Ti —
+TinyCoder is ~1.7% faster on prefill and ~2.09x faster on decode. The
+checkpoint is 14.6 GiB and does not fit the 11 GB reference card; 49/52 Q+gate
+fp16 twins fit in the 22 GB card's spare VRAM (20,728 MiB residency,
+`TINYCODER_MUSE_FP16=0` disables them). The decode figure includes the default
+n-gram speculation (`TINYCODER_SPEC=0` gives 29.7 tok/s). The implementation is
+text-only and single-card, the granted window is capped at the 2048-token local
+window, and the vision encoder, DFlash-2 drafter and multi-card split are not
+implemented. The design notes are in
+[docs/specs/2026-12-26-muse-glimmer.md](docs/specs/2026-12-26-muse-glimmer.md).
 
 ### Qwen4-35B-A3B (`qwen4exp`)
 

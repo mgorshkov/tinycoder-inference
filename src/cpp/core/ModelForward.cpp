@@ -95,6 +95,12 @@ namespace tinycoder {
             auto gpuLogits = forwardGemma4Gpu(tokens, computeAllLogits);
             if (!gpuLogits.empty()) return gpuLogits;
         }
+        // Muse-Glimmer: same contract as gemma4 -- the resident engine returns
+        // an empty array when it is unavailable and the CPU loop below runs.
+        if (config_.architecture == ARCH_MUSE_GLIMMER) {
+            auto gpuLogits = forwardMuseGpu(tokens, computeAllLogits);
+            if (!gpuLogits.empty()) return gpuLogits;
+        }
 
         // A request that would not fit the window is refused before anything
         // touches the cache.  This used to be unchecked: the position simply
@@ -317,6 +323,18 @@ namespace tinycoder {
         uint32_t nLayers = config_.numLayers;
         uint32_t maxSeqLen = config_.maxSeqLen;
         uint32_t vocabSize = config_.vocabSize;
+        // Muse-Glimmer uses rms_norm_eps 1e-5 for the pre norms and the QK
+        // norms, and post_norm_eps 1e-8 for the sandwich post norms.  Every
+        // other architecture keeps the historical 1e-6 default.
+        const bool museArch = config_.architecture == ARCH_MUSE_GLIMMER;
+        const float preNormEps =
+                (museArch && config_.layerNormEpsilon > 0.0f)
+                        ? config_.layerNormEpsilon
+                        : 1e-6f;
+        const float postNormEps =
+                (museArch && config_.postNormEpsilon > 0.0f)
+                        ? config_.postNormEpsilon
+                        : 1e-6f;
 
         // Fast path for single-token generation (seqLen == 1): run the per-token
         // work directly on the calling thread, bypassing ThreadPool dispatch
@@ -368,6 +386,17 @@ namespace tinycoder {
                                 std::sqrt(static_cast<float>(hiddenSize));
                         for (uint32_t d = 0; d < hiddenSize; ++d)
                             hRow[d] *= embScale;
+                    }
+                    // Muse-Glimmer has a scaleless RMSNorm right after the
+                    // embedding lookup (reference embed_norm, eps 1e-5).
+                    if (museArch) {
+                        double ss = 0.0;
+                        for (uint32_t d = 0; d < hiddenSize; ++d)
+                            ss += static_cast<double>(hRow[d]) * hRow[d];
+                        const float inv = 1.0f / std::sqrt(
+                                                         static_cast<float>(ss / hiddenSize) + preNormEps);
+                        for (uint32_t d = 0; d < hiddenSize; ++d)
+                            hRow[d] *= inv;
                     }
                 }
             });
@@ -629,8 +658,9 @@ namespace tinycoder {
                 // RMSNorm: attnNorm = rmsNorm(hidden, w.rmsNormAttn)
                 const float *rmsNormAttnData = w.rmsNormAttn.data();
                 runParallel([&](uint32_t s) {
-                    rmsNormSIMD(hiddenData + s * hiddenSize, attnNormData + s * hiddenSize,
-                                rmsNormAttnData, hiddenSize);
+                    rmsNormSIMD(hiddenData + s * hiddenSize,
+                                attnNormData + s * hiddenSize, rmsNormAttnData,
+                                hiddenSize, preNormEps);
                 });
                 {
                     char tag[48];
@@ -819,7 +849,23 @@ namespace tinycoder {
                     });
                 }
 
-                // Apply Q/K norms before RoPE (Gemma4 and Qwen35MoE)
+                // Muse-Glimmer's attention output gate is projected from the
+                // same pre-attention normalised input as Q/K/V.  gateData is
+                // reused by the FFN later, which is safe: the gate is consumed
+                // before the FFN overwrites it.
+                if (museArch) {
+                    if (seqLen > 1) {
+                        matMulVecBatchQuantized(w.attnGate, attnNormData, seqLen,
+                                                gateData);
+                    } else {
+                        runParallel([&](uint32_t s) {
+                            (void) s;
+                            w.attnGate.matMulVec(attnNormData, gateData);
+                        });
+                    }
+                }
+
+                // Apply Q/K norms before RoPE (Gemma4, Qwen35MoE and Muse)
                 if (config_.architecture == ARCH_GEMMA4) {
                     if (!w.attnQNorm.empty() && !w.attnKNorm.empty()) {
                         applyQKNorms(qData, kData, seqLen, nHeads, nKVHeads,
@@ -829,6 +875,12 @@ namespace tinycoder {
                     if (!w.attnQNormMoe.empty() && !w.attnKNormMoe.empty()) {
                         applyQKNorms(qData, kData, seqLen, nHeads, nKVHeads,
                                      w.attnQNormMoe.data(), w.attnKNormMoe.data());
+                    }
+                } else if (museArch) {
+                    if (!w.attnQNorm.empty() && !w.attnKNorm.empty()) {
+                        applyQKNorms(qData, kData, seqLen, nHeads, nKVHeads,
+                                     w.attnQNorm.data(), w.attnKNorm.data(),
+                                     preNormEps);
                     }
                 }
 
@@ -867,10 +919,22 @@ namespace tinycoder {
                     sumDbg(tag, vData, static_cast<size_t>(seqLen) * nKVHeads * headDim);
                 }
 
-                // Apply RoPE (P3: K rotation fused into the store below, so
-                // skip the separate K-rotation pass here).
-                applyRoPE(qData, kData, seqLen, seqLen, nHeads, nKVHeads,
-                          static_cast<uint32_t>(kvCache_.pos), /*rotateK=*/false);
+                // Muse-Glimmer: local (sliding-window) blocks carry RoPE, the
+                // global blocks are NoPE.  Every other architecture rotates all
+                // blocks.  P3 still fuses the K rotation into the store.
+                const bool museRope = !museArch || config_.museRopeForLayer(layer);
+                if (museArch) {
+                    // Muse GGUF Q/K rows are in llama.cpp's NORM (interleaved)
+                    // layout; rotate both Q and K here and store K raw below.
+                    if (museRope) {
+                        applyRoPE(qData, kData, seqLen, seqLen, nHeads, nKVHeads,
+                                  static_cast<uint32_t>(kvCache_.pos),
+                                  /*rotateK=*/true, /*interleaved=*/true);
+                    }
+                } else {
+                    applyRoPE(qData, kData, seqLen, seqLen, nHeads, nKVHeads,
+                              static_cast<uint32_t>(kvCache_.pos), /*rotateK=*/false);
+                }
 
                 // Store K, V in cache (K-RoPE fused into the K write, P3).
                 uint32_t cachePos = static_cast<uint32_t>(kvCache_.pos);
@@ -893,14 +957,43 @@ namespace tinycoder {
 
                 if (kvSrcLayer == layer) {
                     ScopedProfile spKv("layer_kvrope");
-                    storeKVWithRoPE(kData, vData, kCacheLayer, vCacheLayer, seqLen,
-                                    cachePos, nKVHeads);
+                    if (museArch) {
+                        // Both the local (already rotated above) and the global
+                        // (NoPE) layers store K/V verbatim here.
+                        const size_t kvSize =
+                                static_cast<size_t>(nKVHeads) * headDim;
+                        for (uint32_t s = 0; s < seqLen; ++s) {
+                            const size_t off =
+                                    (static_cast<size_t>(cachePos) + s) * kvSize;
+                            std::memcpy(kCacheLayer + off, kData + s * kvSize,
+                                        kvSize * sizeof(float));
+                            std::memcpy(vCacheLayer + off, vData + s * kvSize,
+                                        kvSize * sizeof(float));
+                        }
+                    } else {
+                        storeKVWithRoPE(kData, vData, kCacheLayer, vCacheLayer, seqLen,
+                                        cachePos, nKVHeads);
+                    }
                 }
 
                 // Attention with cached K, V
                 uint32_t totalCacheLen = cachePos + seqLen;
                 attentionFused(qData, kCacheLayer, vCacheLayer, attnOutData, seqLen,
                                cachePos, totalCacheLen, layer);
+                if (museArch) {
+                    // sigmoid(attn_gate) applied elementwise to the attention
+                    // output before o_proj.  The gate was projected from the
+                    // same pre-attention normalised input as Q/K/V.
+                    const uint32_t gateN = nHeads * headDim;
+                    for (uint32_t s = 0; s < seqLen; ++s) {
+                        float *ao = attnOutData + static_cast<size_t>(s) * gateN;
+                        const float *g =
+                                gateData + static_cast<size_t>(s) * gateN;
+                        for (uint32_t i = 0; i < gateN; ++i) {
+                            ao[i] *= 1.0f / (1.0f + std::exp(-g[i]));
+                        }
+                    }
+                }
                 if (const char *kvd = std::getenv("TINYCODER_KV_DBG")) {
                     if (kvd[0] != '0' && layer + 1 >= config_.nLayerKvFromStart) {
                         double acc = 0.0;
@@ -1019,7 +1112,8 @@ namespace tinycoder {
                     sumDbg(tag, attnProjData, static_cast<size_t>(seqLen) * hiddenSize);
                 }
                 // Attention residual + post-attention processing
-                if (config_.architecture == ARCH_GEMMA4 && !w.postAttnNorm.empty()) {
+                if ((config_.architecture == ARCH_GEMMA4 || museArch) &&
+                    !w.postAttnNorm.empty()) {
                     ScopedProfile spPost("layer_postattn");
                     for (uint32_t s = 0; s < seqLen; ++s) {
                         float *hPtr = hiddenData + s * hiddenSize;
@@ -1028,7 +1122,8 @@ namespace tinycoder {
                         // ADD(attn_post_norm-0, inp_scaled)): normalise the
                         // attention output, then add it to the residual.  The
                         // layer output scale is applied once, at block end.
-                        rmsNormSIMD(aPtr, aPtr, w.postAttnNorm.data(), hiddenSize);
+                        rmsNormSIMD(aPtr, aPtr, w.postAttnNorm.data(), hiddenSize,
+                                    postNormEps);
                         addSIMD(hPtr, aPtr, hiddenSize);
                     }
                     {
@@ -1072,7 +1167,7 @@ namespace tinycoder {
                 runParallel([&](uint32_t s) {
                     rmsNormSIMD(hiddenData + s * hiddenSize,
                                 ffnNormData + s * hiddenSize, rmsNormFFNData,
-                                hiddenSize);
+                                hiddenSize, preNormEps);
                 });
             }
 
@@ -1202,7 +1297,7 @@ namespace tinycoder {
                     // (the gain is `ffn_out` raw plus `ffn_post_norm`), which is
                     // what made the batched and token-at-a-time paths disagree
                     // from position 6 on Nemotron-3.5-Bolt.
-                    if (config_.architecture != ARCH_GEMMA4) {
+                    if (config_.architecture != ARCH_GEMMA4 && !museArch) {
                         for (uint32_t s = 0; s < seqLen; ++s) {
                             addSIMD(hiddenData + s * hiddenSize,
                                     scratch.ffnOut.data() + s * hiddenSize, hiddenSize);
@@ -1517,6 +1612,18 @@ namespace tinycoder {
 #undef DS2SUM
                     }
                 }
+                // Muse-Glimmer: the FFN output is post-normed (eps 1e-8)
+                // before it is added to the residual, the same sandwich shape
+                // as the attention block above.
+                if (museArch && !w.postFFWNorm.empty()) {
+                    for (uint32_t s = 0; s < seqLen; ++s) {
+                        float *hPtr = hiddenData + s * hiddenSize;
+                        float *fPtr = scratch.ffnOut.data() + s * hiddenSize;
+                        rmsNormSIMD(fPtr, fPtr, w.postFFWNorm.data(), hiddenSize,
+                                    postNormEps);
+                        addSIMD(hPtr, fPtr, hiddenSize);
+                    }
+                }
             }
         }
 
@@ -1524,7 +1631,7 @@ namespace tinycoder {
         const float *finalNormData = finalNorm_.data();
         runParallel([&](uint32_t s) {
             rmsNormSIMD(hiddenData + s * hiddenSize, hiddenData + s * hiddenSize,
-                        finalNormData, hiddenSize);
+                        finalNormData, hiddenSize, preNormEps);
         });
         // Native MTP drafter: capture the post-final-norm hidden rows for the
         // qwen35/qwen35moe nextn head (the MTP block pairs each committed token
@@ -1939,6 +2046,20 @@ namespace tinycoder {
             sumDbg(tag, hiddenData, static_cast<size_t>(seqLen) * hiddenSize);
             std::snprintf(tag, sizeof(tag), "result_output");
             sumDbg(tag, logitsData, static_cast<size_t>(seqLen) * vocabSize);
+        }
+        // Apply the final logit transform.  Muse-Glimmer scales by the
+        // checkpoint's output_multiplier before a tanh softcap:
+        //   logits = cap * tanh(output_multiplier * raw / cap)
+        if (museArch) {
+            const float cap = config_.finalLogitSoftcapping;
+            const float mult = config_.outputMultiplier;
+            for (uint32_t s = logitStart; s < logitStart + logitCount; ++s) {
+                float *logitRow = logitsData + s * vocabSize;
+                ThreadPool::current().parallelForSlab(0, vocabSize, [&](uint32_t i) {
+                    float v = logitRow[i] * mult;
+                    logitRow[i] = cap > 0.0f ? std::tanh(v / cap) * cap : v;
+                });
+            }
         }
         // Apply final logit softcapping (Gemma4 architecture)
         if (config_.architecture == ARCH_GEMMA4 && config_.finalLogitSoftcapping > 0.0f) {

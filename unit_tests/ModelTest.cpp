@@ -743,12 +743,13 @@ namespace {
         bool nemotronBolt = false;
         bool glm5Next = false;
         bool qwen4 = false;
+        bool museGlimmer = false;
 
         bool any() const {
             return gptQwen025B || qwen25Coder7B || qwen25Coder15B ||
                    qwen3527B || qwen354B || bonsai || qwen35Moe ||
                    ornith9B || inkling || gigaChat || nemotronBolt ||
-                   glm5Next || qwen4;
+                   glm5Next || qwen4 || museGlimmer;
         }
     };
 
@@ -798,6 +799,9 @@ namespace {
         // Qwen4-35B-A3B (qwen4exp): 41 blocks (40 trunk + the MTP head).
         s.qwen4 = (cfg.architecture == ARCH_QWEN4EXP &&
                    cfg.hiddenSize == 2048 && cfg.numLayers == 41);
+        // Muse-Glimmer-1.5-30B: 52 dense blocks, hidden 6656.
+        s.museGlimmer = (cfg.architecture == ARCH_MUSE_GLIMMER &&
+                         cfg.hiddenSize == 6656 && cfg.numLayers == 52);
         return s;
     }
 
@@ -810,6 +814,7 @@ namespace {
         if (s.glm5Next) return 16u;
         if (s.qwen25Coder7B) return 96u;
         if (s.ornith9B) return 384u;
+        if (s.museGlimmer) return 384u;
         if (s.qwen3527B || s.qwen354B || s.bonsai || s.qwen35Moe || s.inkling)
             return 160u;
         return 64u;
