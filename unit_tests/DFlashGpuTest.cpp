@@ -1678,3 +1678,244 @@ TEST_F(MuseLongContextTest, LlamaMuseLongContextReference) {
         EXPECT_NEAR(got[i], expected[i], 2.0e-2f) << "logit " << i;
     }
 }
+
+// ---------------------------------------------------------------------------
+// Task 3: two-card target layer split.  The one-card and split targets are
+// built in separate phases (card 0 cannot hold both) and compared on the same
+// 128-row chunk, where the pinned twins must make the logits and the five tap
+// layers bit-identical.  The split is opt-in; the default one-card path is
+// covered by the rest of the suite.
+// ---------------------------------------------------------------------------
+class MuseSplitTest : public ::testing::Test {
+protected:
+    static tinycoder::musegpu::Resident Rfull;
+    static tinycoder::musegpu::Resident R0;
+    static tinycoder::musegpu::Resident R1;
+    static bool museTarget;
+    static bool oneBuilt;
+    static bool splitBuilt;
+    static std::vector<float> oneCardLogits;
+    static bool oneCardReady;
+
+    static void SetUpTestSuite() {
+        museTarget = SharedTestEnv::modelLoaded && SharedTestEnv::model != nullptr &&
+                     SharedTestEnv::config.architecture == tinycoder::ARCH_MUSE_GLIMMER;
+        if (!museTarget) return;
+        size_t freeBytes = 0, totalBytes = 0;
+        if (cudaMemGetInfo(&freeBytes, &totalBytes) == cudaSuccess) {
+            const size_t need = 21ull * 1024 * 1024 * 1024;
+            if (freeBytes < need) {
+                std::fprintf(stderr,
+                             "[MuseSplitTest] skip: %.1f GiB free, need 21 GiB for a "
+                             "Muse target\n",
+                             static_cast<double>(freeBytes) / (1024.0 * 1024.0 * 1024.0));
+                museTarget = false;
+                return;
+            }
+        }
+        std::string err;
+        oneBuilt = tinycoder::musegpu::build(Rfull, *SharedTestEnv::model, err);
+        if (!oneBuilt) {
+            std::fprintf(stderr, "[MuseSplitTest] one-card build failed: %s\n", err.c_str());
+        }
+    }
+
+    static void TearDownTestSuite() {
+        if (splitBuilt) {
+            cudaSetDevice(0);
+            tinycoder::musegpu::clear(R0);
+            cudaSetDevice(1);
+            tinycoder::musegpu::clear(R1);
+            cudaSetDevice(0);
+            splitBuilt = false;
+        }
+        if (oneBuilt) {
+            cudaSetDevice(0);
+            tinycoder::musegpu::clear(Rfull);
+            oneBuilt = false;
+        }
+    }
+
+    void SetUp() override {
+        if (!museTarget) GTEST_SKIP() << "requires a Muse target model";
+    }
+
+    void TearDown() override {
+        if (splitBuilt) {
+            cudaSetDevice(0);
+            tinycoder::musegpu::freeDflashTapStage(R0);
+            R1.dflashTapStage = nullptr;
+            R1.dflashTapLayers.clear();
+            R1.dflashTapMaxRows = 0;
+            tinycoder::musegpu::clear(R0);
+            cudaSetDevice(1);
+            tinycoder::musegpu::clear(R1);
+            cudaSetDevice(0);
+            splitBuilt = false;
+        }
+        if (oneBuilt) {
+            cudaSetDevice(0);
+            tinycoder::musegpu::clear(Rfull);
+            oneBuilt = false;
+        }
+    }
+
+    static bool enablePeerAccess() {
+        int count = 0;
+        if (cudaGetDeviceCount(&count) != cudaSuccess || count < 2) return false;
+        int a = 0, b = 0;
+        if (cudaDeviceCanAccessPeer(&a, 0, 1) != cudaSuccess ||
+            cudaDeviceCanAccessPeer(&b, 1, 0) != cudaSuccess)
+            return false;
+        if (!a || !b) return false;
+        cudaSetDevice(0);
+        cudaError_t e0 = cudaDeviceEnablePeerAccess(1, 0);
+        if (e0 == cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
+        cudaSetDevice(1);
+        cudaError_t e1 = cudaDeviceEnablePeerAccess(0, 0);
+        if (e1 == cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
+        cudaSetDevice(0);
+        return (e0 == cudaSuccess || e0 == cudaErrorPeerAccessAlreadyEnabled) &&
+               (e1 == cudaSuccess || e1 == cudaErrorPeerAccessAlreadyEnabled);
+    }
+
+    static bool buildSplitTarget() {
+        if (splitBuilt) return true;
+        if (R0.built || R1.built) return false;
+        if (!enablePeerAccess()) return false;
+        const auto &layers = SharedTestEnv::model->debugGetLayers();
+        const uint32_t n = static_cast<uint32_t>(layers.size());
+        const uint32_t split = n / 2u;
+        std::string err;
+        {
+            device0 g;
+            if (!tinycoder::musegpu::build(R0, *SharedTestEnv::model, err, 0, 0, split, 0)) {
+                std::fprintf(stderr, "[MuseSplitTest] stage 0 build failed: %s\n",
+                             err.c_str());
+                return false;
+            }
+        }
+        {
+            device1 g;
+            const uint32_t twins0 = static_cast<uint32_t>(R0.fp16TwinLayers.size());
+            const uint32_t budget = twins0 < 49u ? 49u - twins0 : 0u;
+            if (!tinycoder::musegpu::build(R1, *SharedTestEnv::model, err, 0, split, n,
+                                           budget)) {
+                std::fprintf(stderr, "[MuseSplitTest] stage 1 build failed: %s\n",
+                             err.c_str());
+                std::fprintf(stderr, "[MuseSplitTest] stage 0 twins: %u\n", twins0);
+                return false;
+            }
+        }
+        splitBuilt = true;
+        return true;
+    }
+
+    static void runSplitPrefill(const std::vector<int32_t> &prompt, TapSink *tap,
+                                std::vector<float> &logits) {
+        logits.assign(SharedTestEnv::config.vocabSize, 0.0f);
+        std::string err;
+        const int rc = tinycoder::musegpu::enqueuePrefillSplit(
+                R0, R1, *SharedTestEnv::model, prompt.data(),
+                static_cast<uint32_t>(prompt.size()), 0u, logits.data(), err, false,
+                nullptr, tap);
+        ASSERT_EQ(rc, 1) << err;
+    }
+
+    struct device0 {
+        int prev = 0;
+        device0() {
+            cudaGetDevice(&prev);
+            cudaSetDevice(0);
+        }
+        ~device0() { cudaSetDevice(prev); }
+    };
+    struct device1 {
+        int prev = 0;
+        device1() {
+            cudaGetDevice(&prev);
+            cudaSetDevice(1);
+        }
+        ~device1() { cudaSetDevice(prev); }
+    };
+};
+
+tinycoder::musegpu::Resident MuseSplitTest::Rfull;
+tinycoder::musegpu::Resident MuseSplitTest::R0;
+tinycoder::musegpu::Resident MuseSplitTest::R1;
+bool MuseSplitTest::museTarget = false;
+bool MuseSplitTest::oneBuilt = false;
+bool MuseSplitTest::splitBuilt = false;
+std::vector<float> MuseSplitTest::oneCardLogits;
+bool MuseSplitTest::oneCardReady = false;
+
+TEST_F(MuseSplitTest, OneCardVsSplit) {
+    if (!oneBuilt) GTEST_SKIP() << "one-card target build is unavailable";
+    const std::vector<int32_t> prompt = makePrompt(128);
+    std::string err;
+    ASSERT_TRUE(tinycoder::musegpu::allocateDflashTapStage(
+            Rfull, kMuseTaps.data(), static_cast<uint32_t>(kMuseTaps.size()), 512u, err))
+            << err;
+    TapCollect oneTaps;
+    TapSink oneSink{collectTaps, &oneTaps, false};
+    oneCardLogits.assign(SharedTestEnv::config.vocabSize, 0.0f);
+    ASSERT_EQ(tinycoder::musegpu::enqueuePrefill(
+                      Rfull, *SharedTestEnv::model, prompt.data(),
+                      static_cast<uint32_t>(prompt.size()), 0u, oneCardLogits.data(), err,
+                      false, nullptr, &oneSink),
+              1)
+            << err;
+    oneCardReady = true;
+    const std::vector<uint32_t> oneTwins = Rfull.fp16TwinLayers;
+    tinycoder::musegpu::freeDflashTapStage(Rfull);
+    tinycoder::musegpu::reset(Rfull);
+    cudaSetDevice(0);
+    tinycoder::musegpu::clear(Rfull);
+    oneBuilt = false;
+
+    ASSERT_TRUE(buildSplitTarget());
+    ASSERT_TRUE(tinycoder::musegpu::allocateDflashTapStage(
+            R0, kMuseTaps.data(), static_cast<uint32_t>(kMuseTaps.size()), 512u, err))
+            << err;
+    // The tap stage lives on card 0 and is captured by both stages; the sink
+    // runs once from the last stage.
+    R1.dflashTapStage = R0.dflashTapStage;
+    R1.dflashTapLayers = R0.dflashTapLayers;
+    R1.dflashTapMaxRows = R0.dflashTapMaxRows;
+
+    TapCollect splitTaps;
+    TapSink splitSink{collectTaps, &splitTaps, false};
+    std::vector<float> splitLogits;
+    runSplitPrefill(prompt, &splitSink, splitLogits);
+
+    ASSERT_EQ(oneCardLogits.size(), splitLogits.size());
+    for (size_t i = 0; i < oneCardLogits.size(); ++i) {
+        ASSERT_EQ(oneCardLogits[i], splitLogits[i]) << "logit " << i;
+    }
+    EXPECT_EQ(splitTaps.rows, oneTaps.rows);
+    EXPECT_EQ(splitTaps.positions, oneTaps.positions);
+    ASSERT_EQ(splitTaps.values.size(), oneTaps.values.size());
+    for (size_t i = 0; i < oneTaps.values.size(); ++i) {
+        ASSERT_EQ(oneTaps.values[i], splitTaps.values[i]) << "tap value " << i;
+    }
+    std::vector<uint32_t> splitTwins = R0.fp16TwinLayers;
+    splitTwins.insert(splitTwins.end(), R1.fp16TwinLayers.begin(),
+                      R1.fp16TwinLayers.end());
+    EXPECT_EQ(splitTwins, oneTwins);
+    EXPECT_EQ(splitTwins.size(), 49u);
+}
+
+TEST_F(MuseSplitTest, SplitIsOptIn) {
+    if (!oneCardReady) GTEST_SKIP() << "needs the one-card baseline";
+    ASSERT_TRUE(oneCardLogits.size() == SharedTestEnv::config.vocabSize);
+    const std::vector<int32_t> prompt = makePrompt(128);
+    cudaSetDevice(0);
+    setenv("TINYCODER_GPUS", "2", 1);
+    const auto got = SharedTestEnv::model->forward(prompt, false);
+    unsetenv("TINYCODER_GPUS");
+    ASSERT_EQ(got.size(), oneCardLogits.size());
+    const float *row = got.data();
+    for (size_t i = 0; i < oneCardLogits.size(); ++i) {
+        ASSERT_EQ(oneCardLogits[i], row[i]) << "model split logit " << i;
+    }
+}

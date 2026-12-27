@@ -128,6 +128,31 @@ namespace tinycoder::musegpu {
             return dflash::placementUsable(count >= 2, targetToDrafter, drafterToTarget);
         }
 
+        struct SplitBridge {
+            const Model *owner = nullptr;
+            Resident R0;
+            Resident R1;
+            uint32_t split = 0;
+            bool built = false;
+        };
+
+        SplitBridge &splitBridge() {
+            static SplitBridge S;
+            return S;
+        }
+
+        void clearSplit() {
+            SplitBridge &S = splitBridge();
+            if (!S.built) return;
+            cudaSetDevice(0);
+            clear(S.R0);
+            cudaSetDevice(1);
+            clear(S.R1);
+            S.built = false;
+            S.owner = nullptr;
+            cudaSetDevice(0);
+        }
+
         struct DFlashBridge {
             const Model *owner = nullptr;
             std::unique_ptr<dflash::Loader> loader;
@@ -140,6 +165,61 @@ namespace tinycoder::musegpu {
         DFlashBridge &dflashBridge() {
             static DFlashBridge G;
             return G;
+        }
+
+        bool splitRequested(const Model &m) {
+            if (dflashBridge().captureActive) return false;
+            const char *gpu = std::getenv("TINYCODER_GPUS");
+            const bool gpu2 = gpu != nullptr && gpu[0] == '2' && gpu[1] == '\0';
+            return gpu2 || m.config().maxSeqLen > 2048u;
+        }
+
+        bool buildSplit(const Model &m, std::string &err) {
+            SplitBridge &S = splitBridge();
+            if (S.owner == &m && S.built) return true;
+            if (S.built) clearSplit();
+            if (!enablePeers()) {
+                err = "the two cards cannot peer";
+                return false;
+            }
+            const auto &layers = m.debugGetLayers();
+            if (layers.empty()) {
+                err = "no layers";
+                return false;
+            }
+            // The single-card target must not stay resident alongside the two
+            // split stages: card 0 cannot hold the full target plus stage 0.
+            Resident &single = targetResident();
+            if (single.built) {
+                cudaSetDevice(0);
+                clear(single);
+                targetOwner() = nullptr;
+            }
+            const uint32_t n = static_cast<uint32_t>(layers.size());
+            const uint32_t split = n / 2u;
+            {
+                DeviceGuard g0(0);
+                if (!build(S.R0, m, err, 0, 0, split, 0)) {
+                    clear(S.R0);
+                    return false;
+                }
+            }
+            {
+                DeviceGuard g1(1);
+                const uint32_t twins0 = static_cast<uint32_t>(S.R0.fp16TwinLayers.size());
+                const uint32_t budget = twins0 < 49u ? 49u - twins0 : 0u;
+                if (!build(S.R1, m, err, 0, split, n, budget)) {
+                    clear(S.R1);
+                    cudaSetDevice(0);
+                    clear(S.R0);
+                    return false;
+                }
+            }
+            S.owner = &m;
+            S.split = split;
+            S.built = true;
+            cudaSetDevice(0);
+            return true;
         }
 
         bool dflashSinkCallback(void *ctx, const float *taps, uint32_t rows,
@@ -199,6 +279,7 @@ namespace tinycoder::musegpu {
                                  std::string &err) {
             err.clear();
             DFlashBridge &G = dflashBridge();
+            if (on) clearSplit();
             if (!on) {
                 if (G.owner == &m) {
                     if (Resident *R = residentIfBuilt(m)) {
@@ -430,6 +511,45 @@ namespace tinycoder {
         if (!tinycoder::musegpu::residentEnabled()) return {};
         bool ok = false;
         std::string err;
+        if (tinycoder::musegpu::splitRequested(*this)) {
+            if (tinycoder::musegpu::buildSplit(*this, err)) {
+                auto &S = tinycoder::musegpu::splitBridge();
+                tinycoder::Array<float> logits(
+                        tinycoder::Shape{computeAllLogits ? tokens.size() : size_t{1},
+                                         config_.vocabSize});
+                const int src =
+                        (tokens.size() > 1 && !computeAllLogits)
+                                ? tinycoder::musegpu::enqueuePrefillSplit(
+                                          S.R0, S.R1, *this, tokens.data(),
+                                          static_cast<uint32_t>(tokens.size()),
+                                          static_cast<uint32_t>(kvCache_.pos), logits.data(),
+                                          err, false, nullptr, nullptr)
+                        : (tokens.size() > 1 && computeAllLogits)
+                                ? tinycoder::musegpu::enqueuePrefillSplit(
+                                          S.R0, S.R1, *this, tokens.data(),
+                                          static_cast<uint32_t>(tokens.size()),
+                                          static_cast<uint32_t>(kvCache_.pos), nullptr, err,
+                                          true, logits.data(), nullptr)
+                                : tinycoder::musegpu::enqueueTokenSplit(
+                                          S.R0, S.R1, *this, tokens.data(),
+                                          static_cast<uint32_t>(tokens.size()),
+                                          static_cast<uint32_t>(kvCache_.pos),
+                                          computeAllLogits, logits.data(), err, nullptr);
+                if (src == 1) {
+                    museGpuRan_ = true;
+                    kvCache_.pos += tokens.size();
+                    return logits;
+                }
+                if (std::getenv("TINYCODER_MUSE_DEBUG") != nullptr)
+                    std::fprintf(stderr, "[musegpu] split failed, single-card fallback: %s\n",
+                                 err.c_str());
+            } else if (std::getenv("TINYCODER_MUSE_DEBUG") != nullptr) {
+                std::fprintf(stderr, "[musegpu] split build failed, single-card fallback: %s\n",
+                             err.c_str());
+            }
+        } else {
+            tinycoder::musegpu::clearSplit();
+        }
         auto &R = tinycoder::musegpu::residentFor(*this, ok, err);
         if (!ok) {
             if (std::getenv("TINYCODER_MUSE_DEBUG") != nullptr)

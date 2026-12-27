@@ -215,6 +215,20 @@ namespace tinycoder::musegpu {
                        const TapSink *tap = nullptr, bool firstStage = true,
                        bool lastStage = true, const float *hiddenIn = nullptr);
 
+    /// Two-card target split: stage 0 runs layers [0, split), stage 1 runs the
+    /// rest.  The first stage leaves the hidden in its dHidden/bHidden; the
+    /// second stage reads it through the peer link.  The first stage captures
+    /// taps without sinking; the last stage sinks once so ingestion sees all
+    /// tap layers in order.
+    int enqueueTokenSplit(Resident &R0, Resident &R1, const Model &m,
+                          const int32_t *tokens, uint32_t n, uint32_t pos,
+                          bool allLogits, float *logits, std::string &err,
+                          const TapSink *tap = nullptr);
+    int enqueuePrefillSplit(Resident &R0, Resident &R1, const Model &m,
+                            const int32_t *tokens, uint32_t n, uint32_t pos,
+                            float *logitsLast, std::string &err, bool allLogits = false,
+                            float *logitsAll = nullptr, const TapSink *tap = nullptr);
+
     /// Allocate the lazy target tap stage and configure the ascending target
     /// layer-input indices. Fails without changing the target's fp16 twins if
     /// the stage would infringe the safety reserve.

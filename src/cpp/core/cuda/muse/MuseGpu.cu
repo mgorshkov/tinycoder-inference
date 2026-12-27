@@ -1168,7 +1168,7 @@ namespace tinycoder::musegpu {
                 return (v >= 128u && v <= Resident::mMax) ? v : Resident::mMax;
             }();
             uint32_t m32 = 0;
-            if (allLogits && logitsAll != nullptr) {
+            if (allLogits) {
                 m32 = std::min<uint32_t>(8u, n - done);
             } else {
                 m32 = std::min<uint32_t>(chunkCap, ((n - done) / 128u) * 128u);
@@ -1590,6 +1590,137 @@ namespace tinycoder::musegpu {
                 cudaGetLastError();
                 return err = "prefill stream", -1;
             }
+        }
+        return 1;
+    }
+
+    namespace {
+        int splitTokenOne(Resident &R0, Resident &R1, const Model &m,
+                          const int32_t *tokens, uint32_t n, uint32_t pos,
+                          bool allLogits, float *logits, std::string &err,
+                          const TapSink *tap) {
+            int prev = 0;
+            cudaGetDevice(&prev);
+            TapSink firstTap;
+            const TapSink *tap0 = nullptr;
+            if (tap != nullptr) {
+                firstTap = *tap;
+                firstTap.captureOnly = true;
+                tap0 = &firstTap;
+            }
+            for (uint32_t t = 0; t < n; ++t) {
+                const uint32_t p = pos + t;
+                cudaSetDevice(0);
+                int rc = enqueueToken(R0, m, tokens + t, 1u, p, false, nullptr, err,
+                                      tap0, true, false, nullptr);
+                if (rc != 1) {
+                    cudaSetDevice(prev);
+                    return rc;
+                }
+                cudaSetDevice(1);
+                rc = enqueueToken(R1, m, tokens + t, 1u, p, allLogits,
+                                  allLogits ? logits + static_cast<size_t>(t) * R1.vocab
+                                            : logits,
+                                  err, tap, false, true, R0.dHidden);
+                if (rc != 1) {
+                    cudaSetDevice(prev);
+                    return rc;
+                }
+            }
+            cudaSetDevice(prev);
+            return 1;
+        }
+    }// namespace
+
+    int enqueueTokenSplit(Resident &R0, Resident &R1, const Model &m,
+                          const int32_t *tokens, uint32_t n, uint32_t pos,
+                          bool allLogits, float *logits, std::string &err,
+                          const TapSink *tap) {
+        if (!R0.built || !R1.built) {
+            err = "split stage not built";
+            return 0;
+        }
+        if (R0.layerBase != 0 || R0.layerEnd != R1.layerBase ||
+            R1.layerEnd != R1.modelLayers) {
+            err = "split layers are not contiguous";
+            return -1;
+        }
+        return splitTokenOne(R0, R1, m, tokens, n, pos, allLogits, logits, err, tap);
+    }
+
+    int enqueuePrefillSplit(Resident &R0, Resident &R1, const Model &m,
+                            const int32_t *tokens, uint32_t n, uint32_t pos,
+                            float *logitsLast, std::string &err, bool allLogits,
+                            float *logitsAll, const TapSink *tap) {
+        if (!R0.built || !R1.built) {
+            err = "split stage not built";
+            return 0;
+        }
+        if (R0.layerBase != 0 || R0.layerEnd != R1.layerBase ||
+            R1.layerEnd != R1.modelLayers) {
+            err = "split layers are not contiguous";
+            return -1;
+        }
+        TapSink firstTap;
+        const TapSink *tap0 = nullptr;
+        if (tap != nullptr) {
+            firstTap = *tap;
+            firstTap.captureOnly = true;
+            tap0 = &firstTap;
+        }
+        const uint32_t chunkCap = [] {
+            const char *e = std::getenv("TINYCODER_MUSE_CHUNK");
+            const uint32_t v = e != nullptr ? static_cast<uint32_t>(std::atoi(e)) : 0u;
+            return (v >= 128u && v <= Resident::mMax) ? v : Resident::mMax;
+        }();
+        int prev = 0;
+        cudaGetDevice(&prev);
+        uint32_t done = 0;
+        while (done < n) {
+            uint32_t m32 = 0;
+            if (allLogits)
+                m32 = std::min<uint32_t>(8u, n - done);
+            else {
+                m32 = std::min<uint32_t>(chunkCap, ((n - done) / 128u) * 128u);
+                if (m32 < 128u) break;
+            }
+            if (m32 == 0) break;
+            const uint32_t p0 = pos + done;
+            cudaSetDevice(0);
+            int rc = enqueuePrefill(R0, m, tokens + done, m32, p0, nullptr, err,
+                                    allLogits, nullptr, tap0, true, false, nullptr);
+            if (rc != 1) {
+                cudaSetDevice(prev);
+                return rc;
+            }
+            // The first stage's layers are still in flight on card 0's stream;
+            // the peer copy that hands the hidden to card 1 must see them done.
+            if (cudaStreamSynchronize(static_cast<cudaStream_t>(R0.stream)) != cudaSuccess) {
+                cudaGetLastError();
+                cudaSetDevice(prev);
+                return err = "split stage 0 sync", -1;
+            }
+            cudaSetDevice(1);
+            rc = enqueuePrefill(
+                    R1, m, tokens + done, m32, p0, logitsLast, err, allLogits,
+                    allLogits ? logitsAll + static_cast<size_t>(done) * R1.vocab
+                              : nullptr,
+                    tap, false, true, R0.bHidden);
+            if (rc != 1) {
+                cudaSetDevice(prev);
+                return rc;
+            }
+            done += m32;
+        }
+        cudaSetDevice(prev);
+        if (done < n) {
+            return allLogits
+                           ? splitTokenOne(R0, R1, m, tokens + done, n - done, pos + done,
+                                           true,
+                                           logitsAll + static_cast<size_t>(done) * R1.vocab,
+                                           err, tap)
+                           : splitTokenOne(R0, R1, m, tokens + done, n - done, pos + done,
+                                           false, logitsLast, err, tap);
         }
         return 1;
     }
