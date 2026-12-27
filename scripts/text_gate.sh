@@ -24,7 +24,18 @@
 #
 set -uo pipefail
 
-TEST_BIN="${TEST_BIN:-./build/unit_tests/tinycoder_test}"
+# Use the Release tree by default: ./build is the Debug tree and goes stale
+# between builds, so a gate run against it can skip or crash on the current
+# code. The other gate scripts in this directory default to build-release too.
+if [ -z "${TEST_BIN:-}" ]; then
+  for cand in ./build-release/unit_tests/tinycoder_test ./build/unit_tests/tinycoder_test; do
+    if [ -x "$cand" ]; then
+      TEST_BIN="$cand"
+      break
+    fi
+  done
+  TEST_BIN="${TEST_BIN:-./build/unit_tests/tinycoder_test}"
+fi
 # Per-question cap. 2400 s is enough for every GPU/threaded CPU row, but not for
 # a 320B scalar CPU answer (GLM-5.3-Flash needs tens of minutes for 64 tokens);
 # raising this only makes the gate more permissive — it still has to answer.
