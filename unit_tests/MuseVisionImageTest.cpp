@@ -129,6 +129,11 @@ TEST(MuseVisionImageTest, DecodesPngFixture) {
     EXPECT_EQ(rgb[0], 30u);
     EXPECT_EQ(rgb[1], 180u);
     EXPECT_EQ(rgb[2], 90u);
+    for (size_t i = 0; i < rgb.size(); i += 3) {
+        ASSERT_EQ(rgb[i], 30u) << "pixel " << i / 3;
+        ASSERT_EQ(rgb[i + 1], 180u) << "pixel " << i / 3;
+        ASSERT_EQ(rgb[i + 2], 90u) << "pixel " << i / 3;
+    }
 }
 
 TEST(MuseVisionImageTest, DecodesJpegFixture) {

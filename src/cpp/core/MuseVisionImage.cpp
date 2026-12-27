@@ -684,50 +684,42 @@ namespace tinycoder::musevision {
     }// namespace
 
     namespace {
-        constexpr double kPi = 3.14159265358979323846;
-
-        double lanczos3(double x) {
-            if (x == 0.0) return 1.0;
-            if (x <= -3.0 || x >= 3.0) return 0.0;
-            const double px = kPi * x;
-            return 3.0 * std::sin(px) * std::sin(px / 3.0) / (px * px);
-        }
-
-        /// Stretch one axis with a LANCZOS3 kernel (anti-aliased when downscaling).
+        /// Stretch one axis with the reference's OpenCV-style bicubic (a = -0.75),
+        /// separable 4-tap filter with the float intermediate kept.
         std::vector<float> resampleAxis(const std::vector<float> &src, uint32_t srcN,
                                         uint32_t dstN, uint32_t lines, uint32_t stride,
                                         uint32_t offset) {
             const double ratio = static_cast<double>(srcN) / static_cast<double>(dstN);
-            const double support = 3.0 * std::max(1.0, ratio);
-            std::vector<float> dst(static_cast<size_t>(lines) * dstN * stride, 0.0f);
-            std::vector<double> weights;
+            std::vector<double> wAll(4 * static_cast<size_t>(dstN));
+            std::vector<int> iAll(4 * static_cast<size_t>(dstN));
             for (uint32_t d = 0; d < dstN; ++d) {
-                const double center = (static_cast<double>(d) + 0.5) * ratio - 0.5;
-                const int left = static_cast<int>(std::ceil(center - support));
-                const int right = static_cast<int>(std::floor(center + support));
-                weights.clear();
-                double total = 0.0;
-                for (int s = std::max(0, left); s <= std::min(static_cast<int>(srcN) - 1, right); ++s) {
-                    const double w = lanczos3((static_cast<double>(s) - center) / std::max(1.0, ratio));
-                    weights.push_back(w);
-                    total += w;
+                const double pos = (static_cast<double>(d) + 0.5) * ratio - 0.5;
+                const int base = static_cast<int>(std::floor(pos));
+                const double x = pos - base;
+                const double y = 1.0 - x;
+                constexpr double a = -0.75;
+                double w[4];
+                w[0] = a * x * y * y;
+                w[1] = ((a + 2.0) * x - (a + 3.0)) * x * x + 1.0;
+                w[2] = ((a + 2.0) * y - (a + 3.0)) * y * y + 1.0;
+                w[3] = 1.0 - w[0] - w[1] - w[2];
+                for (int j = 0; j < 4; ++j) {
+                    wAll[4 * d + j] = w[j];
+                    iAll[4 * d + j] =
+                            std::max(0, std::min(base + j - 1, static_cast<int>(srcN) - 1));
                 }
-                if (weights.empty()) {
-                    weights.push_back(1.0);
-                    total = 1.0;
-                }
-                if (total == 0.0) total = 1.0;
-                for (double &w: weights) w /= total;
-                const int start = std::max(0, left);
-                for (uint32_t line = 0; line < lines; ++line) {
-                    const float *srcLine = src.data() + static_cast<size_t>(line) * srcN * stride + offset;
-                    float *dstLine = dst.data() + static_cast<size_t>(line) * dstN * stride;
+            }
+            std::vector<float> dst(static_cast<size_t>(lines) * dstN * stride, 0.0f);
+            for (uint32_t line = 0; line < lines; ++line) {
+                const float *srcLine =
+                        src.data() + static_cast<size_t>(line) * srcN * stride + offset;
+                float *dstLine = dst.data() + static_cast<size_t>(line) * dstN * stride;
+                for (uint32_t d = 0; d < dstN; ++d) {
                     for (uint32_t c = 0; c < stride; ++c) {
                         double sum = 0.0;
-                        for (size_t i = 0; i < weights.size(); ++i) {
-                            const int s = start + static_cast<int>(i);
-                            sum += weights[i] * srcLine[static_cast<size_t>(s) * stride + c];
-                        }
+                        for (int j = 0; j < 4; ++j)
+                            sum += wAll[4 * d + j] *
+                                   srcLine[static_cast<size_t>(iAll[4 * d + j]) * stride + c];
                         dstLine[static_cast<size_t>(d) * stride + c] = static_cast<float>(sum);
                     }
                 }
