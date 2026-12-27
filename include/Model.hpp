@@ -728,6 +728,15 @@ namespace tinycoder {
                 const std::vector<std::vector<uint8_t>> &images, uint32_t width,
                 uint32_t height, bool computeAllLogits);
 
+        /// @brief Muse video input: caller supplies the 2 fps RGB frames and the
+        /// token stream carrying the video special tokens; the frames are
+        /// preprocessed, encoded, and their features replace the video-token
+        /// embeddings. Requires CUDA and a Muse target checkpoint.
+        tinycoder::Array<float> forwardVideo(
+                const std::vector<int32_t> &tokens,
+                const std::vector<std::vector<uint8_t>> &frames, uint32_t width,
+                uint32_t height, bool computeAllLogits);
+
         /// @brief Debug: get dequantized embedding for a token.
         std::vector<float> debugGetEmbedding(int32_t tokenId) const {
             if (tokenId >= 0 &&

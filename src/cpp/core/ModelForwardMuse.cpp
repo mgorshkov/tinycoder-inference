@@ -708,6 +708,62 @@ namespace tinycoder {
         return forwardMuseGpu(tokens, computeAllLogits, &rows, &positions);
     }
 
+    tinycoder::Array<float> Model::forwardVideo(
+            const std::vector<int32_t> &tokens,
+            const std::vector<std::vector<uint8_t>> &frames, uint32_t width, uint32_t height,
+            bool computeAllLogits) {
+        if (frames.empty()) return forwardMuseGpu(tokens, computeAllLogits);
+        std::string err;
+        if (!mediaVision_) {
+            auto vision = std::make_shared<musevision::MuseVisionGpu>();
+            if (!musevision::MuseVisionGpu::build(modelPath_, *vision, err)) {
+                if (std::getenv("TINYCODER_MUSE_DEBUG") != nullptr)
+                    std::fprintf(stderr, "[musegpu] vision build failed: %s\n", err.c_str());
+                return {};
+            }
+            mediaVision_ = std::move(vision);
+        }
+        const auto &cfg = mediaVision_->config();
+        std::vector<float> patches;
+        std::vector<uint32_t> vidTokens;
+        std::vector<std::string> stamps;
+        uint32_t gw = 0;
+        uint32_t gh = 0;
+        if (!musevision::preprocessMuseVideo(frames, width, height, cfg, patches, gw, gh,
+                                             vidTokens, stamps, err)) {
+            if (std::getenv("TINYCODER_MUSE_DEBUG") != nullptr)
+                std::fprintf(stderr, "[musegpu] video preprocess failed: %s\n", err.c_str());
+            return {};
+        }
+        // preprocessMuseVideo lays the patches out as [groups][2][gh][gw][...];
+        // encode each 2-frame group separately and concatenate its features.
+        const size_t groups = stamps.size();
+        const size_t perGroup = groups > 0 ? patches.size() / groups : patches.size();
+        std::vector<float> feats;
+        for (size_t g = 0; g < std::max<size_t>(1, groups); ++g) {
+            const std::vector<float> sub(patches.begin() + g * perGroup,
+                                         patches.begin() + (g + 1) * perGroup);
+            std::vector<float> f;
+            if (!mediaVision_->encodeImage(sub, gw, gh, f, err)) {
+                if (std::getenv("TINYCODER_MUSE_DEBUG") != nullptr)
+                    std::fprintf(stderr, "[musegpu] video encode failed: %s\n", err.c_str());
+                return {};
+            }
+            feats.insert(feats.end(), f.begin(), f.end());
+        }
+        std::vector<int32_t> positions;
+        for (size_t i = 0; i < tokens.size(); ++i)
+            if (static_cast<uint32_t>(tokens[i]) == cfg.videoTokenId)
+                positions.push_back(static_cast<int32_t>(i));
+        if (positions.size() * cfg.projectionDim != feats.size()) {
+            if (std::getenv("TINYCODER_MUSE_DEBUG") != nullptr)
+                std::fprintf(stderr, "[musegpu] video token/feature mismatch: %zu tokens, %zu rows\n",
+                             positions.size(), feats.size() / cfg.projectionDim);
+            return {};
+        }
+        return forwardMuseGpu(tokens, computeAllLogits, &feats, &positions);
+    }
+
     bool Model::dflashAvailable() const {
         return tinycoder::musegpu::dflashAvailableFor(*this, modelPath_);
     }
@@ -797,6 +853,12 @@ namespace tinycoder {
     }
 
     tinycoder::Array<float> Model::forwardMedia(
+            const std::vector<int32_t> &, const std::vector<std::vector<uint8_t>> &,
+            uint32_t, uint32_t, bool) {
+        return {};
+    }
+
+    tinycoder::Array<float> Model::forwardVideo(
             const std::vector<int32_t> &, const std::vector<std::vector<uint8_t>> &,
             uint32_t, uint32_t, bool) {
         return {};

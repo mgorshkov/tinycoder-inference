@@ -379,7 +379,8 @@ namespace tinycoder::musevision {
         std::vector<uint32_t> blockOf(n);
         std::vector<uint32_t> allKeys(n);
         for (uint32_t i = 0; i < n; ++i) allKeys[i] = i;
-        std::vector<std::vector<uint32_t>> blockKeys((gridHeight / win) * blocksX);
+        std::vector<std::vector<uint32_t>> blockKeys(
+                std::max(1u, (gridHeight / win) * blocksX));
         for (uint32_t y = 0; y < gridHeight; ++y)
             for (uint32_t xx = 0; xx < gridWidth; ++xx) {
                 const uint32_t i = y * gridWidth + xx;
@@ -408,7 +409,11 @@ namespace tinycoder::musevision {
             visionRope2d(k, posW, posH, n, heads, hd, theta);
             const auto at0 = std::chrono::steady_clock::now();
             std::vector<float> att;
-            if (!visionAttentionGpu(q, k, v, n, heads, hd, full, blockOf, win, blocksX,
+            // The windowed device kernel assumes the window divides the grid;
+            // smaller grids (e.g. tiny video frames) use the CPU path.
+            const bool gpuAttn = full || (win <= gridWidth && win <= gridHeight);
+            if (!gpuAttn ||
+                !visionAttentionGpu(q, k, v, n, heads, hd, full, blockOf, win, blocksX,
                                     gridWidth, att))
                 att = visionAttention(q, k, v, n, heads, hd, full, blockOf, allKeys, blockKeys);
             const double attnMs = std::chrono::duration<double, std::milli>(
