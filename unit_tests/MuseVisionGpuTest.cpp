@@ -145,6 +145,18 @@ TEST(MuseVisionGpuTest, BuildLoadsVisionWeights) {
     }
     EXPECT_EQ(q4, 200u);
     EXPECT_EQ(q8, 100u);
+    // The vision tower metadata: 50 blocks, 16 heads of headDim 96, patch 14.
+    const auto &cfg = vision.config();
+    EXPECT_EQ(cfg.blockCount, 50u);
+    EXPECT_EQ(cfg.embeddingLength, 1536u);
+    EXPECT_EQ(cfg.feedForwardLength, 8960u);
+    EXPECT_EQ(cfg.headCount, 16u);
+    EXPECT_EQ(cfg.headDim, 96u);
+    EXPECT_EQ(cfg.patchSize, 14u);
+    EXPECT_EQ(cfg.patchTemporal, 2u);
+    EXPECT_EQ(cfg.spatialMergeSize, 2u);
+    EXPECT_EQ(cfg.maxPosition, 1024u);
+    EXPECT_EQ(cfg.imageSize, 896u);
     // The mmproj weight payload is ~1.66 GB; zero-sized weights (tensorRecords
     // leaving size=0) must not regress.
     EXPECT_GT(totalBytes, 1500000000u);
