@@ -142,3 +142,94 @@ TEST(MuseVisionGpuTest, BuildLoadsVisionWeights) {
     EXPECT_EQ(q8, 100u);
 }
 #endif
+
+TEST(MuseVisionGpuTest, EncodeVisionCpuSmallTower) {
+    tinycoder::musevision::MuseVisionConfig cfg;
+    cfg.blockCount = 1;
+    cfg.embeddingLength = 8;
+    cfg.feedForwardLength = 16;
+    cfg.headCount = 2;
+    cfg.headDim = 4;
+    cfg.patchSize = 2;
+    cfg.patchTemporal = 2;
+    cfg.spatialMergeSize = 2;
+    cfg.imageSize = 4;
+    cfg.maxPosition = 4;
+    cfg.windowSide = 2;
+    cfg.fullEvery = 4;
+    cfg.ropeTheta = 10000;
+    cfg.layerNormEps = 1.0e-5f;
+
+    std::vector<tinycoder::musevision::MuseVisionWeight> weights;
+    uint32_t seed = 1;
+    auto add = [&](const std::string &name, uint32_t N, uint32_t K) {
+        tinycoder::musevision::MuseVisionWeight w;
+        w.name = name;
+        w.type = tinycoder::GGML_TYPE_F32;
+        w.shape = K == 1 ? std::vector<uint32_t>{N} : std::vector<uint32_t>{K, N};
+        w.bytes.resize(static_cast<size_t>(N) * K * 4);
+        auto *f = reinterpret_cast<float *>(w.bytes.data());
+        for (size_t i = 0; i < static_cast<size_t>(N) * K; ++i) {
+            seed = seed * 1664525u + 1013904223u;
+            f[i] = (static_cast<float>((seed >> 16) & 0x3FF) / 1024.0f) - 0.5f;
+        }
+        weights.push_back(std::move(w));
+    };
+    const uint32_t D = cfg.embeddingLength;
+    const uint32_t inPatch = 3 * cfg.patchSize * cfg.patchSize;
+    {
+        tinycoder::musevision::MuseVisionWeight w;
+        w.name = "v.patch_embd.weight";
+        w.type = tinycoder::GGML_TYPE_F32;
+        w.shape = {cfg.patchSize, cfg.patchSize, 3, D};
+        w.bytes.resize(static_cast<size_t>(D) * inPatch * 4);
+        auto *f = reinterpret_cast<float *>(w.bytes.data());
+        for (size_t i = 0; i < static_cast<size_t>(D) * inPatch; ++i) {
+            seed = seed * 1664525u + 1013904223u;
+            f[i] = (static_cast<float>((seed >> 16) & 0x3FF) / 1024.0f) - 0.5f;
+        }
+        weights.push_back(std::move(w));
+        w.name = "v.patch_embd.weight.1";
+        weights.push_back(std::move(w));
+    }
+    add("v.position_embd.weight", cfg.maxPosition, D);
+    add("v.pre_ln.weight", D, 1);
+    add("v.pre_ln.bias", D, 1);
+    add("v.post_ln.weight", D, 1);
+    add("v.post_ln.bias", D, 1);
+    add("v.blk.0.ln1.weight", D, 1);
+    add("v.blk.0.ln1.bias", D, 1);
+    add("v.blk.0.ln2.weight", D, 1);
+    add("v.blk.0.ln2.bias", D, 1);
+    add("v.blk.0.attn_q.weight", D, D);
+    add("v.blk.0.attn_q.bias", D, 1);
+    add("v.blk.0.attn_k.weight", D, D);
+    add("v.blk.0.attn_k.bias", D, 1);
+    add("v.blk.0.attn_v.weight", D, D);
+    add("v.blk.0.attn_v.bias", D, 1);
+    add("v.blk.0.attn_out.weight", D, D);
+    add("v.blk.0.attn_out.bias", D, 1);
+    add("v.blk.0.ffn_up.weight", cfg.feedForwardLength, D);
+    add("v.blk.0.ffn_up.bias", cfg.feedForwardLength, 1);
+    add("v.blk.0.ffn_down.weight", D, cfg.feedForwardLength);
+    add("v.blk.0.ffn_down.bias", D, 1);
+    const uint32_t mid = 6;
+    const uint32_t outDim = 5;
+    add("mm.0.weight", mid, 4 * D);
+    add("mm.1.weight", mid, mid);
+    add("mm.2.weight", outDim, mid);
+
+    const uint32_t frames = cfg.patchTemporal;
+    const uint32_t grid = 2;
+    std::vector<float> patches(static_cast<size_t>(frames) * grid * grid * 3 * cfg.patchSize *
+                                       cfg.patchSize,
+                               0.0f);
+    for (size_t i = 0; i < patches.size(); ++i) patches[i] = static_cast<float>(i % 7) * 0.1f;
+    std::vector<float> features;
+    std::string err;
+    ASSERT_TRUE(tinycoder::musevision::encodeVisionCpu(cfg, weights, patches, grid, grid,
+                                                       features, err))
+            << err;
+    EXPECT_EQ(features.size(), static_cast<size_t>(outDim));
+    for (float v: features) EXPECT_TRUE(std::isfinite(v));
+}

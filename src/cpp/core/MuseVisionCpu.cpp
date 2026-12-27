@@ -326,11 +326,14 @@ namespace tinycoder::musevision {
                                      ((static_cast<size_t>(oy) * ow + ox) * 4 + qq) * D;
                         std::memcpy(dst, src, static_cast<size_t>(D) * 4);
                     }
-            auto u = linear(merged, weight("mm.0.weight", 4096, 4 * D), {}, nTok, 4 * D, 4096);
+            const uint32_t mid0 = static_cast<uint32_t>(byName.at("mm.0.weight")->shape[1]);
+            const uint32_t mid1 = static_cast<uint32_t>(byName.at("mm.1.weight")->shape[1]);
+            const uint32_t outDim = static_cast<uint32_t>(byName.at("mm.2.weight")->shape[1]);
+            auto u = linear(merged, weight("mm.0.weight", mid0, 4 * D), {}, nTok, 4 * D, mid0);
             for (float &val: u) val = gelu(val);
-            u = linear(u, weight("mm.1.weight", 4096, 4096), {}, nTok, 4096, 4096);
+            u = linear(u, weight("mm.1.weight", mid1, mid0), {}, nTok, mid0, mid1);
             for (float &val: u) val = gelu(val);
-            features = linear(u, weight("mm.2.weight", 6656, 4096), {}, nTok, 4096, 6656);
+            features = linear(u, weight("mm.2.weight", outDim, mid1), {}, nTok, mid1, outDim);
             return true;
         } catch (const std::exception &e) {
             err = std::string("vision: CPU reference missing weight: ") + e.what();
