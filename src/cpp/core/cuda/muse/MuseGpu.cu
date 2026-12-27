@@ -307,7 +307,22 @@ namespace tinycoder::musegpu {
             err = "no context window";
             return false;
         }
-        R.nKvSlots = R.nLayers;
+        R.localWindow = cfg.slidingWindow;
+        R.localRing = R.localWindow != 0 ? R.localWindow + Resident::mMax - 1u
+                                         : R.maxSeqLen;
+        R.nKvSlots = 0;
+        R.layerSlotRows.resize(R.nLayers);
+        R.layerSlotOffset.resize(R.nLayers);
+        {
+            uint64_t totalRows = 0;
+            for (uint32_t l = 0; l < R.nLayers; ++l) {
+                const bool swa = l < cfg.swaPattern.size() && cfg.swaPattern[l] != 0;
+                R.layerSlotRows[l] = swa ? R.localRing : R.maxSeqLen;
+                R.layerSlotOffset[l] = static_cast<uint32_t>(totalRows);
+                totalRows += R.layerSlotRows[l];
+            }
+            R.nKvSlots = static_cast<uint32_t>(totalRows);
+        }
         R.headDimMax = cfg.headDim;
 
         cudaStream_t st = nullptr;
@@ -321,26 +336,28 @@ namespace tinycoder::musegpu {
 
         R.blocks.resize(R.nLayers);
 
-        // ---- K/V cache, f16, one slot per layer ----
-        const size_t slotBytes =
-                static_cast<size_t>(R.maxSeqLen) * R.nKVHeads * R.headDimMax * sizeof(__half);
+        // ---- K/V cache, f16: local layers keep a window+chunk ring, global
+        // layers keep the full granted window ----
+        const size_t rowBytes =
+                static_cast<size_t>(R.nKVHeads) * R.headDimMax * sizeof(__half);
+        const size_t totalBytes = rowBytes * R.nKvSlots;
         void *kvK = nullptr;
         void *kvV = nullptr;
-        if (cudaMalloc(&kvK, slotBytes * R.nKvSlots) != cudaSuccess ||
-            cudaMalloc(&kvV, slotBytes * R.nKvSlots) != cudaSuccess) {
+        if (cudaMalloc(&kvK, totalBytes) != cudaSuccess ||
+            cudaMalloc(&kvV, totalBytes) != cudaSuccess) {
             cudaGetLastError();
             if (kvK != nullptr) cudaFree(kvK);
             if (kvV != nullptr) cudaFree(kvV);
             releaseAll(R);
-            err = "K/V cache of " + std::to_string((slotBytes * R.nKvSlots) >> 20) +
+            err = "K/V cache of " + std::to_string(totalBytes >> 20) +
                   " MiB per tensor does not fit in device memory";
             return false;
         }
-        cudaMemsetAsync(kvK, 0, slotBytes * R.nKvSlots, st);
-        cudaMemsetAsync(kvV, 0, slotBytes * R.nKvSlots, st);
+        cudaMemsetAsync(kvK, 0, totalBytes, st);
+        cudaMemsetAsync(kvV, 0, totalBytes, st);
         R.kvK = kvK;
         R.kvV = kvV;
-        R.bytes += slotBytes * R.nKvSlots * 2;
+        R.bytes += totalBytes * 2;
 
         Uploader U;
         U.R = &R;
@@ -647,11 +664,11 @@ namespace tinycoder::musegpu {
 
     void reset(Resident &R) {
         if (!R.built || R.kvK == nullptr) return;
-        const size_t slotBytes =
-                static_cast<size_t>(R.maxSeqLen) * R.nKVHeads * R.headDimMax * sizeof(__half);
+        const size_t rowBytes =
+                static_cast<size_t>(R.nKVHeads) * R.headDimMax * sizeof(__half);
         cudaStream_t st = static_cast<cudaStream_t>(R.stream);
-        cudaMemsetAsync(R.kvK, 0, slotBytes * R.nKvSlots, st);
-        cudaMemsetAsync(R.kvV, 0, slotBytes * R.nKvSlots, st);
+        cudaMemsetAsync(R.kvK, 0, rowBytes * R.nKvSlots, st);
+        cudaMemsetAsync(R.kvV, 0, rowBytes * R.nKvSlots, st);
         cudaStreamSynchronize(st);
     }
 
@@ -873,12 +890,12 @@ namespace tinycoder::musegpu {
                     err = "rope(q) launch failed";
                     return -1;
                 }
-                const size_t slot = static_cast<size_t>(l) * R.maxSeqLen * R.nKVHeads *
-                                    R.headDimMax;
+                const size_t slot = static_cast<size_t>(R.layerSlotOffset[l]) * rowStride;
+                const uint32_t ring = R.layerSlotRows[l];
                 __half *kvK = static_cast<__half *>(R.kvK) + slot;
                 __half *kvV = static_cast<__half *>(R.kvV) + slot;
                 if (!launchStoreKV(R.dK, R.dV, kvK, kvV, R.nKVHeads, hd, rowStride, posArg,
-                                   1u, cosT, sinT, st, posDev)) {
+                                   1u, cosT, sinT, st, posDev, ring)) {
                     err = "KV store launch failed";
                     return -1;
                 }
@@ -1315,12 +1332,12 @@ namespace tinycoder::musegpu {
                 if (!launchRoPEQ(qBuf, cosT, sinT, R.nHeads, hd, p0, m32, st, nullptr,
                                  qStrideArg))
                     return err = "rope(q)", -1;
-                const size_t slot = static_cast<size_t>(l) * R.maxSeqLen * R.nKVHeads *
-                                    R.headDimMax;
+                const size_t slot = static_cast<size_t>(R.layerSlotOffset[l]) * rowStride;
+                const uint32_t ring = R.layerSlotRows[l];
                 __half *kvK = static_cast<__half *>(R.kvK) + slot;
                 __half *kvV = static_cast<__half *>(R.kvV) + slot;
                 if (!launchStoreKV(R.bK, R.bV, kvK, kvV, R.nKVHeads, hd, rowStride, p0,
-                                   m32, cosT, sinT, st))
+                                   m32, cosT, sinT, st, nullptr, ring))
                     return err = "KV store", -1;
                 prof.mark("rope store");
                 bool attnDone = false;
@@ -1329,13 +1346,14 @@ namespace tinycoder::musegpu {
                     attnDone = launchAttentionGemm(
                             qBuf, kvK, kvV, R.bAttnOut, R.attnQ16, R.attnScores,
                             R.attnP16, R.cublasHandle, R.nHeads, R.nKVHeads, hd,
-                            rowStride, m32, R.attnScale, st, qStrideArg);
+                            rowStride, m32, R.attnScale, st, qStrideArg, b.swa,
+                            R.localWindow);
                 }
                 if (!attnDone) {
                     if (qGateCombined) return err = "attention", -1;
                     if (!launchAttention(R.bQ, kvK, kvV, R.bAttnOut, R.nHeads,
                                          R.nKVHeads, hd, rowStride, p0, m32,
-                                         R.attnScale, st))
+                                         R.attnScale, st, b.swa, R.localWindow, ring))
                         return err = "attention", -1;
                 }
                 prof.mark("attention");
@@ -1681,7 +1699,7 @@ namespace tinycoder::musegpu {
     bool launchStoreKV(const float *kSrc, const float *vSrc, void *kDst, void *vDst,
                        uint32_t nKVHeads, uint32_t headDim, uint32_t rowStride, uint32_t pos,
                        uint32_t rows, const float *cosT, const float *sinT,
-                       cudaStream_t st, const uint32_t *posDev) {
+                       cudaStream_t st, const uint32_t *posDev, uint32_t ring) {
         if (kSrc == nullptr || vSrc == nullptr || kDst == nullptr || vDst == nullptr ||
             rows == 0)
             return false;
@@ -1690,14 +1708,14 @@ namespace tinycoder::musegpu {
         const dim3 grid((total + threads - 1u) / threads, rows);
         kMuseStoreKV<<<grid, threads, 0, st>>>(
                 kSrc, vSrc, static_cast<__half *>(kDst), static_cast<__half *>(vDst), nKVHeads,
-                headDim, rowStride, pos, cosT, sinT, posDev, rows);
+                headDim, rowStride, pos, cosT, sinT, posDev, rows, ring);
         return cudaGetLastError() == cudaSuccess;
     }
 
     bool launchAttention(const float *q, const void *kCache, const void *vCache, float *out,
                          uint32_t nHeads, uint32_t nKVHeads, uint32_t headDim,
                          uint32_t rowStride, uint32_t pos, uint32_t rows, float scale,
-                         cudaStream_t st) {
+                         cudaStream_t st, bool swa, uint32_t window, uint32_t ring) {
         if (q == nullptr || kCache == nullptr || vCache == nullptr || out == nullptr ||
             rows == 0)
             return false;
@@ -1707,13 +1725,16 @@ namespace tinycoder::musegpu {
         const __half *v = static_cast<const __half *>(vCache);
         if (headDim == 128u) {
             kMuseAttention<128><<<grid, block, 0, st>>>(q, k, v, out, nHeads, nKVHeads,
-                                                        rowStride, pos, rows, scale);
+                                                        rowStride, pos, rows, scale, swa,
+                                                        window, ring);
         } else if (headDim == 256u) {
             kMuseAttention<256><<<grid, block, 0, st>>>(q, k, v, out, nHeads, nKVHeads,
-                                                        rowStride, pos, rows, scale);
+                                                        rowStride, pos, rows, scale, swa,
+                                                        window, ring);
         } else if (headDim == 512u) {
             kMuseAttention<512><<<grid, block, 0, st>>>(q, k, v, out, nHeads, nKVHeads,
-                                                        rowStride, pos, rows, scale);
+                                                        rowStride, pos, rows, scale, swa,
+                                                        window, ring);
         } else {
             return false;
         }
@@ -1731,7 +1752,8 @@ namespace tinycoder::musegpu {
                              float *out, void *q16, void *scores, void *p16,
                              void *cublasHandle, uint32_t nHeads, uint32_t nKVHeads,
                              uint32_t headDim, uint32_t rowStride, uint32_t rows,
-                             float scale, cudaStream_t st, uint32_t qStride) {
+                             float scale, cudaStream_t st, uint32_t qStride,
+                             bool swa, uint32_t window) {
         if (q == nullptr || kCache == nullptr || vCache == nullptr || out == nullptr ||
             q16 == nullptr || scores == nullptr || p16 == nullptr ||
             cublasHandle == nullptr || rows < 2u || rows > Resident::mMax ||
@@ -1777,7 +1799,7 @@ namespace tinycoder::musegpu {
             const uint32_t total = rows * nHeads;
             const uint32_t blocks = (total + warpsPerBlock - 1u) / warpsPerBlock;
             kMuseAttnSoftmaxCausalWarp<<<blocks, 32u * warpsPerBlock, 0, st>>>(
-                    sc, p16h, rows, s2, 0u, scale, nHeads);
+                    sc, p16h, rows, s2, 0u, scale, nHeads, swa, window);
         }
         for (uint32_t g = 0; g < nKVHeads; ++g) {
             if (cublasGemmStridedBatchedEx(
@@ -1800,7 +1822,8 @@ namespace tinycoder::musegpu {
                               float *out, float *part, uint32_t nHeads, uint32_t nKVHeads,
                               uint32_t headDim, uint32_t rowStride, uint32_t pos,
                               uint32_t rows, float scale, cudaStream_t st,
-                              const uint32_t *posDev, uint8_t *q81) {
+                              const uint32_t *posDev, uint8_t *q81, bool swa,
+                              uint32_t window, uint32_t ring) {
         if (q == nullptr || kCache == nullptr || vCache == nullptr || out == nullptr ||
             part == nullptr || rows == 0 || nHeads == 0)
             return false;
@@ -1815,17 +1838,20 @@ namespace tinycoder::musegpu {
         if (headDim == 128u) {
             kMuseAttentionSplit<128><<<gridS, blockS, 0, st>>>(q, k, v, part, nHeads,
                                                                nKVHeads, rowStride, pos,
-                                                               posDev, rows, scale);
+                                                               posDev, rows, scale, swa,
+                                                               window, ring);
             kMuseAttentionCombine<128><<<gridC, blockC, 0, st>>>(part, out, nHeads, rows, q81);
         } else if (headDim == 256u) {
             kMuseAttentionSplit<256><<<gridS, blockS, 0, st>>>(q, k, v, part, nHeads,
                                                                nKVHeads, rowStride, pos,
-                                                               posDev, rows, scale);
+                                                               posDev, rows, scale, swa,
+                                                               window, ring);
             kMuseAttentionCombine<256><<<gridC, blockC, 0, st>>>(part, out, nHeads, rows, q81);
         } else if (headDim == 512u) {
             kMuseAttentionSplit<512><<<gridS, blockS, 0, st>>>(q, k, v, part, nHeads,
                                                                nKVHeads, rowStride, pos,
-                                                               posDev, rows, scale);
+                                                               posDev, rows, scale, swa,
+                                                               window, ring);
             kMuseAttentionCombine<512><<<gridC, blockC, 0, st>>>(part, out, nHeads, rows, q81);
         } else {
             return false;

@@ -96,8 +96,12 @@ namespace tinycoder::musegpu {
         uint32_t headDimMax = 0;
         uint32_t vocab = 0;
         uint32_t ffn = 0;
-        uint32_t nKvSlots = 0;
+        uint32_t nKvSlots = 0;///< total K/V rows (local rings + global windows)
         uint32_t maxSeqLen = 0;
+        uint32_t localWindow = 0;             ///< Muse sliding-window length, 2048
+        uint32_t localRing = 0;               ///< physical local ring (window + chunk - 1)
+        std::vector<uint32_t> layerSlotRows;  ///< rows per layer
+        std::vector<uint32_t> layerSlotOffset;///< row offset per layer
         float rmsEps = 1e-5f;
         float postEps = 1e-8f;
         float softcap = 0.0f;

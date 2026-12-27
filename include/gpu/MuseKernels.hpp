@@ -301,7 +301,8 @@ namespace tinycoder::musegpu {
                                         float *__restrict__ part,// [rows][nHeads][chunks][HD+2]
                                         uint32_t nHeads, uint32_t nKVHeads, uint32_t rowStride,
                                         uint32_t pos0, const uint32_t *posDev,
-                                        uint32_t rows, float scale) {
+                                        uint32_t rows, float scale, bool swa,
+                                        uint32_t window, uint32_t ring) {
         constexpr uint32_t NV = HD / 32u;
         const uint32_t s = blockIdx.x;
         const uint32_t warps = blockDim.y;
@@ -312,8 +313,9 @@ namespace tinycoder::musegpu {
         if (s >= rows || head >= nHeads) return;
         const uint32_t pos = (posDev != nullptr ? *posDev : pos0) + s;
         const uint32_t nPos = pos + 1u;
-        const uint32_t per = (nPos + kMuseSplitChunks - 1u) / kMuseSplitChunks;
-        const uint32_t lo = chunk * per;
+        const uint32_t loBase = (swa && nPos > window) ? nPos - window : 0u;
+        const uint32_t per = (nPos - loBase + kMuseSplitChunks - 1u) / kMuseSplitChunks;
+        const uint32_t lo = loBase + chunk * per;
         const uint32_t hi = min(lo + per, nPos);
         const uint32_t kvHead = head / (nHeads / nKVHeads);
         const float *qPtr = q + (static_cast<size_t>(s) * nHeads + head) * HD;
@@ -335,7 +337,8 @@ namespace tinycoder::musegpu {
         for (uint32_t i = 0; i < NV; ++i) acc[i] = 0.0f;
         float m = -1e30f, l = 0.0f;
         for (uint32_t cs = lo; cs < hi; ++cs) {
-            const __half *kRow = kCache + static_cast<size_t>(cs) * rowStride +
+            const size_t slot = swa ? static_cast<size_t>(cs % ring) : static_cast<size_t>(cs);
+            const __half *kRow = kCache + slot * rowStride +
                                  static_cast<size_t>(kvHead) * HD;
             float sc = 0.0f;
 #pragma unroll
@@ -344,7 +347,7 @@ namespace tinycoder::musegpu {
 #pragma unroll
             for (int o = 16; o > 0; o >>= 1) sc += __shfl_xor_sync(0xffffffffu, sc, o);
             sc *= scale;
-            const __half *vRow = vCache + static_cast<size_t>(cs) * rowStride +
+            const __half *vRow = vCache + slot * rowStride +
                                  static_cast<size_t>(kvHead) * HD;
             if (sc > m) {
                 const float al = exp2f((m - sc) * 1.4426950408889634f);
@@ -593,10 +596,11 @@ namespace tinycoder::musegpu {
                                  uint32_t nKVHeads, uint32_t headDim, uint32_t rowStride,
                                  uint32_t pos0, const float *__restrict__ cosT,
                                  const float *__restrict__ sinT, const uint32_t *posDev,
-                                 uint32_t rows) {
+                                 uint32_t rows, uint32_t ring) {
         const uint32_t row = blockIdx.y;
         if (row >= rows) return;
         const uint32_t pos = (posDev != nullptr ? *posDev : pos0) + row;
+        const uint32_t dstRow = ring != 0 ? pos % ring : pos;
         const uint32_t pairs = headDim / 2u;
         const float *c = cosT + static_cast<size_t>(pos) * pairs;
         const float *sn = sinT + static_cast<size_t>(pos) * pairs;
@@ -607,8 +611,8 @@ namespace tinycoder::musegpu {
              e += blockDim.x * gridDim.x) {
             const uint32_t h = e / headDim;
             const uint32_t d = e - h * headDim;
-            kDst[static_cast<size_t>(pos) * rowStride + e] = __float2half(kRowIn[e]);
-            vDst[static_cast<size_t>(pos) * rowStride + e] = __float2half(vRowIn[e]);
+            kDst[static_cast<size_t>(dstRow) * rowStride + e] = __float2half(kRowIn[e]);
+            vDst[static_cast<size_t>(dstRow) * rowStride + e] = __float2half(vRowIn[e]);
             (void) h;
             (void) d;
         }
@@ -621,9 +625,9 @@ namespace tinycoder::musegpu {
             const uint32_t j = idx - h * pairs;
             const uint32_t base = h * headDim + 2u * j;
             const float k0 = kRowIn[base], k1 = kRowIn[base + 1u];
-            kDst[static_cast<size_t>(pos) * rowStride + base] =
+            kDst[static_cast<size_t>(dstRow) * rowStride + base] =
                     __float2half(fmaf(k0, c[j], -k1 * sn[j]));
-            kDst[static_cast<size_t>(pos) * rowStride + base + 1u] =
+            kDst[static_cast<size_t>(dstRow) * rowStride + base + 1u] =
                     __float2half(fmaf(k0, sn[j], k1 * c[j]));
         }
     }
@@ -676,7 +680,8 @@ namespace tinycoder::musegpu {
                                    const __half *__restrict__ kCache,
                                    const __half *__restrict__ vCache, float *__restrict__ out,
                                    uint32_t nHeads, uint32_t nKVHeads, uint32_t rowStride,
-                                   uint32_t pos0, uint32_t rows, float scale) {
+                                   uint32_t pos0, uint32_t rows, float scale, bool swa,
+                                   uint32_t window, uint32_t ring) {
         constexpr uint32_t NV = HD / 32u;
         const uint32_t s = blockIdx.x;
         const uint32_t warpId = blockIdx.y * blockDim.y + threadIdx.y;
@@ -690,8 +695,10 @@ namespace tinycoder::musegpu {
 #pragma unroll
         for (uint32_t i = 0; i < NV; ++i) acc[i] = 0.0f;
         float m = -1e30f, l = 0.0f;
-        for (uint32_t cs = 0; cs <= pos; ++cs) {
-            const __half *kRow = kCache + static_cast<size_t>(cs) * rowStride +
+        const uint32_t lo = (swa && pos + 1u > window) ? pos + 1u - window : 0u;
+        for (uint32_t cs = lo; cs <= pos; ++cs) {
+            const size_t slot = swa ? static_cast<size_t>(cs % ring) : static_cast<size_t>(cs);
+            const __half *kRow = kCache + slot * rowStride +
                                  static_cast<size_t>(kvHead) * HD;
             float sc = 0.0f;
 #pragma unroll
@@ -709,7 +716,7 @@ namespace tinycoder::musegpu {
             l = l * al + exp2f((sc - mn) * 1.4426950408889634f);
             m = mn;
             const float p = exp2f((sc - m) * 1.4426950408889634f);
-            const __half *vRow = vCache + static_cast<size_t>(cs) * rowStride +
+            const __half *vRow = vCache + slot * rowStride +
                                  static_cast<size_t>(kvHead) * HD;
 #pragma unroll
             for (uint32_t i = 0; i < NV; ++i)
@@ -773,7 +780,8 @@ namespace tinycoder::musegpu {
                                                __half *__restrict__ pOut,
                                                uint32_t seqLen, uint32_t headStride,
                                                uint32_t cachePos, float scale,
-                                               uint32_t nHeads) {
+                                               uint32_t nHeads, bool swa,
+                                               uint32_t window) {
         const uint32_t lane = threadIdx.x & 31u;
         const uint32_t warp = threadIdx.x >> 5u;
         const uint32_t warpsPerBlock = blockDim.x >> 5u;
@@ -788,20 +796,25 @@ namespace tinycoder::musegpu {
         __half *p = pOut + base;
         uint32_t lim = cachePos + row;
         if (lim >= seqLen) lim = seqLen - 1u;
+        const uint32_t lo = (swa && cachePos + row + 1u > window)
+                                    ? cachePos + row + 1u - window
+                                    : 0u;
         float mx = -1e30f;
-        for (uint32_t c = lane; c <= lim; c += 32u) mx = fmaxf(mx, s[c]);
+        for (uint32_t c = lo + lane; c <= lim; c += 32u) mx = fmaxf(mx, s[c]);
 #pragma unroll
         for (int o = 16; o; o >>= 1)
             mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
         mx *= scale;
         float sum = 0.0f;
-        for (uint32_t c = lane; c <= lim; c += 32u)
+        for (uint32_t c = lo + lane; c <= lim; c += 32u)
             sum += exp2f((s[c] * scale - mx) * kMuseLog2E);
 #pragma unroll
         for (int o = 16; o; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
         const float inv = 1.0f / sum;
-        for (uint32_t c = lane; c <= lim; c += 32u)
+        for (uint32_t c = lo + lane; c <= lim; c += 32u)
             p[c] = __float2half(exp2f((s[c] * scale - mx) * kMuseLog2E) * inv);
+        for (uint32_t c = lane; c < lo; c += 32u)
+            p[c] = __float2half(0.0f);
         for (uint32_t c = lim + 1u + lane; c < seqLen; c += 32u)
             p[c] = __float2half(0.0f);
     }
@@ -1034,21 +1047,25 @@ namespace tinycoder::musegpu {
     bool launchStoreKV(const float *kSrc, const float *vSrc, void *kDst, void *vDst,
                        uint32_t nKVHeads, uint32_t headDim, uint32_t rowStride, uint32_t pos,
                        uint32_t rows, const float *cosT, const float *sinT,
-                       cudaStream_t st, const uint32_t *posDev = nullptr);
+                       cudaStream_t st, const uint32_t *posDev = nullptr,
+                       uint32_t ring = 0);
     bool launchAttention(const float *q, const void *kCache, const void *vCache, float *out,
                          uint32_t nHeads, uint32_t nKVHeads, uint32_t headDim,
                          uint32_t rowStride, uint32_t pos, uint32_t rows, float scale,
-                         cudaStream_t st);
+                         cudaStream_t st, bool swa = false, uint32_t window = 0,
+                         uint32_t ring = 0);
     bool launchAttentionGemm(const float *q, const void *kCache, const void *vCache,
                              float *out, void *q16, void *scores, void *p16,
                              void *cublasHandle, uint32_t nHeads, uint32_t nKVHeads,
                              uint32_t headDim, uint32_t rowStride, uint32_t rows,
-                             float scale, cudaStream_t st, uint32_t qStride = 0);
+                             float scale, cudaStream_t st, uint32_t qStride = 0,
+                             bool swa = false, uint32_t window = 0);
     bool launchAttentionSplit(const float *q, const void *kCache, const void *vCache,
                               float *out, float *part, uint32_t nHeads, uint32_t nKVHeads,
                               uint32_t headDim, uint32_t rowStride, uint32_t pos,
                               uint32_t rows, float scale, cudaStream_t st,
-                              const uint32_t *posDev = nullptr, uint8_t *q81 = nullptr);
+                              const uint32_t *posDev = nullptr, uint8_t *q81 = nullptr,
+                              bool swa = false, uint32_t window = 0, uint32_t ring = 0);
     bool launchDecodeAttnPrep(float *q, const float *qNorm, float *k,
                               const float *kNorm, float *v, void *kDst, void *vDst,
                               const float *cosT, const float *sinT, uint32_t pos,
