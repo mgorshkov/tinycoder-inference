@@ -42,6 +42,7 @@ set(TINYCODER_TEST_SOURCES
     ArchPolicyTest.cpp
     SpeculativeDecodeTest.cpp
     DFlashTest.cpp
+    MmprojTest.cpp
     SharedTestEnv.cpp
 )
 if(ENABLE_CUDA)
