@@ -164,7 +164,7 @@ for entry in "${MODELS[@]}"; do
   read -r -a extraEnvArr <<<"$extraEnv"
   out="$(env TINYCODER_MODEL_PATH="$model" "${extraEnvArr[@]}" timeout "$GATE_TIMEOUT" "$TEST_BIN" \
       --gtest_filter='FullQuestions/SampleQuestionTest.AnswersQuestion/1:LongPromptQuestionTest.AnswersLongPrompt' 2>&1 | tr -d '\000')"
-  if grep -qai "skipped" <<<"$out"; then
+  if grep -qa "\[  SKIPPED \]" <<<"$out"; then
     printf '%-14s FAIL (no text gate: shape missing from the FullQuestions allow-list)\n' "$label"
     fail=1
   elif grep -qa "\[  FAILED  \]" <<<"$out"; then
@@ -187,7 +187,7 @@ for entry in "${MODELS[@]}"; do
         CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0,1}" \
         timeout "$GATE_TIMEOUT" "$TEST_BIN" \
         --gtest_filter='MuseDflashGate.DrafterIsActive' 2>&1 | tr -d '\000')"
-    if grep -qai "skipped" <<<"$dfout"; then
+    if grep -qa "\[  SKIPPED \]" <<<"$dfout"; then
       printf '%-14s FAIL (DFlash gate skipped; requires Muse with both cards)\n' "$label"
       fail=1
     elif grep -qa "\[  FAILED  \]" <<<"$dfout"; then
