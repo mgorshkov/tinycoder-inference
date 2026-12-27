@@ -909,6 +909,14 @@ namespace tinycoder {
         /// @brief Build prefill tokens from prompt.
         std::vector<int32_t> tokenize(const std::string &prompt);
 
+        /// @brief Text form of token ids (for probes and CLIs).
+        std::string detokenize(const std::vector<int32_t> &tokens) const {
+            return tokenizer_.decode(tokens);
+        }
+
+        /// @brief True if the token is an end-of-generation token.
+        bool isEogToken(int32_t token) const { return tokenizer_.isEogToken(token); }
+
         /// @brief Format a chat prompt using the model's chat template.
         /// @param messages Vector of {role, content} pairs (e.g., {"user", "Hello"})
         /// @param addGenerationPrompt Whether to append the assistant prefix
