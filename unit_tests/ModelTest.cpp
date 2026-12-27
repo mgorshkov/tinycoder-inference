@@ -2015,6 +2015,33 @@ protected:
     }
 };
 
+TEST_F(MuseDflashGate, OneMillionSplitDrafter) {
+    tinycoder::Model m;
+    ASSERT_TRUE(m.setContextLength(1048576));
+    ::setenv("TINYCODER_GPUS", "2", 1);
+    std::string err;
+    const bool loaded = m.load(SharedTestEnv::modelPath, &err);
+    ::unsetenv("TINYCODER_GPUS");
+    ASSERT_TRUE(loaded) << err;
+    ASSERT_EQ(m.contextPlan().seqLen, 1048576u);
+    ASSERT_TRUE(m.setDflashCapture(true)) << "1M split DFlash capture";
+    const auto params = dflashParams();
+    DflashEnvSaver env;
+    ::setenv("TINYCODER_SPEC_DRAFTER", "dflash", 1);
+    auto run = [&]() {
+        return m.generate(kDflashCodePrompt, params,
+                          [](int32_t, const std::string &) { return true; });
+    };
+    ::setenv("TINYCODER_SPEC", "0", 1);
+    const auto plain = run();
+    ::setenv("TINYCODER_SPEC", "1", 1);
+    const auto dflash = run();
+    m.setDflashCapture(false);
+    m.clearKVCache();
+    ASSERT_GT(plain.size(), 1u);
+    EXPECT_EQ(dflash, plain);
+}
+
 TEST_F(MuseDflashGate, DrafterIsActive) {
     auto &m = *SharedTestEnv::model;
     EXPECT_TRUE(m.dflashAvailable());
