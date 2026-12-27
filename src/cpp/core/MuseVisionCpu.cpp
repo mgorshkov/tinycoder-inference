@@ -1,0 +1,340 @@
+/*
+ ⚡ TinyCoder AI
+
+ Copyright (c) 2026 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
+
+ Permission is hereby granted, free of charge, to any person obtaining a copy
+ of this software and associated documentation files (the "Software"), to deal
+ in the Software without restriction, including without limitation the rights
+ to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ copies of the Software, and to permit persons to whom the Software is
+ furnished to do so, subject to the following conditions:
+
+ The above copyright notice and this permission notice shall be included in all
+ copies or substantial portions of the Software.
+
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ SOFTWARE.
+*/
+
+#include "gpu/MuseVisionGpu.hpp"
+
+#include "IModelLoader.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <unordered_map>
+
+namespace tinycoder::musevision {
+    namespace {
+        float f16(const uint8_t *p) {
+            const uint32_t h = static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8);
+            const uint32_t sign = (h >> 15) & 1u;
+            const uint32_t exp = (h >> 10) & 0x1Fu;
+            const uint32_t man = h & 0x3FFu;
+            float v = 0.0f;
+            if (exp == 0) v = std::ldexp(static_cast<float>(man), -24);
+            else if (exp != 31)
+                v = std::ldexp(static_cast<float>(man | 0x400u), static_cast<int>(exp) - 25);
+            return sign ? -v : v;
+        }
+
+        std::vector<float> toF32(const MuseVisionWeight &w, uint32_t N, uint32_t K) {
+            std::vector<float> out(static_cast<size_t>(N) * K, 0.0f);
+            if (w.type == tinycoder::GGML_TYPE_F32) {
+                if (w.bytes.size() >= static_cast<size_t>(N) * K * 4)
+                    std::memcpy(out.data(), w.bytes.data(), static_cast<size_t>(N) * K * 4);
+                return out;
+            }
+            if (w.type == tinycoder::GGML_TYPE_BF16) {
+                const auto *src = reinterpret_cast<const uint16_t *>(w.bytes.data());
+                for (size_t i = 0; i < static_cast<size_t>(N) * K; ++i) {
+                    const uint32_t u = static_cast<uint32_t>(src[i]) << 16;
+                    std::memcpy(&out[i], &u, 4);
+                }
+                return out;
+            }
+            const size_t blocks = static_cast<size_t>(N) * K / 32;
+            if (w.type == tinycoder::GGML_TYPE_Q4_1) {
+                for (size_t b = 0; b < blocks; ++b) {
+                    const uint8_t *p = w.bytes.data() + b * 20;
+                    const float d = f16(p);
+                    const float m = f16(p + 2);
+                    for (size_t j = 0; j < 16; ++j) {
+                        out[b * 32 + j] = d * static_cast<float>(p[4 + j] & 0x0F) + m;
+                        out[b * 32 + 16 + j] = d * static_cast<float>(p[4 + j] >> 4) + m;
+                    }
+                }
+                return out;
+            }
+            if (w.type == tinycoder::GGML_TYPE_Q8_0) {
+                for (size_t b = 0; b < blocks; ++b) {
+                    const uint8_t *p = w.bytes.data() + b * 34;
+                    const float d = f16(p);
+                    const auto *q = reinterpret_cast<const int8_t *>(p + 2);
+                    for (size_t j = 0; j < 32; ++j) out[b * 32 + j] = d * static_cast<float>(q[j]);
+                }
+                return out;
+            }
+            return out;
+        }
+
+        std::vector<float> linear(const std::vector<float> &x, const std::vector<float> &w,
+                                  const std::vector<float> &bias, uint32_t n, uint32_t in,
+                                  uint32_t outN) {
+            std::vector<float> y(static_cast<size_t>(n) * outN, 0.0f);
+            for (uint32_t i = 0; i < n; ++i) {
+                const float *xr = x.data() + static_cast<size_t>(i) * in;
+                for (uint32_t o = 0; o < outN; ++o) {
+                    float sum = bias.empty() ? 0.0f : bias[o];
+                    const float *wr = w.data() + static_cast<size_t>(o) * in;
+                    for (uint32_t k = 0; k < in; ++k) sum += xr[k] * wr[k];
+                    y[static_cast<size_t>(i) * outN + o] = sum;
+                }
+            }
+            return y;
+        }
+
+        std::vector<float> layerNorm(const std::vector<float> &x, const std::vector<float> &w,
+                                     const std::vector<float> &b, uint32_t n, uint32_t c,
+                                     float eps) {
+            std::vector<float> y(static_cast<size_t>(n) * c);
+            for (uint32_t i = 0; i < n; ++i) {
+                const float *xr = x.data() + static_cast<size_t>(i) * c;
+                double mean = 0.0;
+                for (uint32_t k = 0; k < c; ++k) mean += xr[k];
+                mean /= c;
+                double var = 0.0;
+                for (uint32_t k = 0; k < c; ++k) var += (xr[k] - mean) * (xr[k] - mean);
+                var /= c;
+                const double inv = 1.0 / std::sqrt(var + eps);
+                for (uint32_t k = 0; k < c; ++k)
+                    y[static_cast<size_t>(i) * c + k] =
+                            static_cast<float>((xr[k] - mean) * inv * w[k] + b[k]);
+            }
+            return y;
+        }
+
+        float gelu(float x) {
+            return 0.5f * x * (1.0f + std::erf(x / std::sqrt(2.0f)));
+        }
+
+        void rope2d(std::vector<float> &v, const std::vector<int> &px, const std::vector<int> &py,
+                    uint32_t n, uint32_t heads, uint32_t headDim, double theta) {
+            const uint32_t half = headDim / 2;
+            const uint32_t pairs = half / 2;
+            for (uint32_t t = 0; t < n; ++t)
+                for (uint32_t h = 0; h < heads; ++h) {
+                    float *hp = v.data() + (static_cast<size_t>(t) * heads + h) * headDim;
+                    for (uint32_t i = 0; i < pairs; ++i) {
+                        const double freq = 1.0 / std::pow(theta, 2.0 * i / half);
+                        const double ax = px[t] * freq;
+                        const double ay = py[t] * freq;
+                        const float cx = static_cast<float>(std::cos(ax));
+                        const float sx = static_cast<float>(std::sin(ax));
+                        const float cy = static_cast<float>(std::cos(ay));
+                        const float sy = static_cast<float>(std::sin(ay));
+                        const float x0 = hp[2 * i];
+                        const float x1 = hp[2 * i + 1];
+                        hp[2 * i] = x0 * cx - x1 * sx;
+                        hp[2 * i + 1] = x1 * cx + x0 * sx;
+                        const float y0 = hp[half + 2 * i];
+                        const float y1 = hp[half + 2 * i + 1];
+                        hp[half + 2 * i] = y0 * cy - y1 * sy;
+                        hp[half + 2 * i + 1] = y1 * cy + y0 * sy;
+                    }
+                }
+        }
+
+        float dot(const float *a, const float *b, uint32_t k) {
+            float s = 0.0f;
+            for (uint32_t i = 0; i < k; ++i) s += a[i] * b[i];
+            return s;
+        }
+    }// namespace
+
+    bool encodeVisionCpu(const MuseVisionConfig &config,
+                         const std::vector<MuseVisionWeight> &weights,
+                         const std::vector<float> &patches, uint32_t gridWidth,
+                         uint32_t gridHeight, std::vector<float> &features, std::string &err) {
+        err.clear();
+        features.clear();
+        if (gridWidth == 0 || gridHeight == 0 || weights.empty()) {
+            err = "vision: invalid CPU reference input";
+            return false;
+        }
+        try {
+            std::unordered_map<std::string, const MuseVisionWeight *> byName;
+            for (const auto &w: weights) byName[w.name] = &w;
+            std::unordered_map<std::string, std::vector<float>> cache;
+            auto weight = [&](const std::string &name, uint32_t N,
+                              uint32_t K) -> const std::vector<float> & {
+                auto it = cache.find(name);
+                if (it == cache.end())
+                    it = cache.emplace(name, toF32(*byName.at(name), N, K)).first;
+                return it->second;
+            };
+            auto biasOf = [&](const std::string &name, uint32_t N) -> std::vector<float> {
+                return weight(name, N, 1);
+            };
+            const uint32_t n = gridWidth * gridHeight;
+            const uint32_t D = config.embeddingLength;
+            const uint32_t p = config.patchSize;
+            const uint32_t T = config.patchTemporal;
+            const uint32_t inter = config.feedForwardLength;
+            const uint32_t heads = config.headCount;
+            const uint32_t hd = config.headDim;
+            const uint32_t win = config.windowSide;
+            const uint32_t blocksX = gridWidth / std::max(1u, win);
+            const uint32_t inPatch = 3u * p * p;
+
+            // patch embed (temporal Conv3d: sum of the two frame projections)
+            std::vector<float> x(static_cast<size_t>(n) * D, 0.0f);
+            for (uint32_t t = 0; t < T; ++t) {
+                const std::string wn = t == 0 ? "v.patch_embd.weight" : "v.patch_embd.weight.1";
+                const auto &pw = weight(wn, D, inPatch);
+                for (uint32_t gy = 0; gy < gridHeight; ++gy)
+                    for (uint32_t gx = 0; gx < gridWidth; ++gx) {
+                        const float *pp = patches.data() +
+                                          (((static_cast<size_t>(t) * gridHeight + gy) * gridWidth + gx)) *
+                                                  inPatch;
+                        const size_t ti = (static_cast<size_t>(gy) * gridWidth + gx) * D;
+                        for (uint32_t o = 0; o < D; ++o) x[ti + o] += dot(pw.data() + o * inPatch, pp, inPatch);
+                    }
+            }
+            // bilinear-resized learned position table (32x32)
+            const uint32_t posSide = static_cast<uint32_t>(std::lround(std::sqrt(
+                    static_cast<double>(config.maxPosition))));
+            const auto &pe = weight("v.position_embd.weight", config.maxPosition, D);
+            for (uint32_t y = 0; y < gridHeight; ++y)
+                for (uint32_t xx = 0; xx < gridWidth; ++xx) {
+                    const float sx = (xx + 0.5f) * posSide / gridWidth - 0.5f;
+                    const float sy = (y + 0.5f) * posSide / gridHeight - 0.5f;
+                    const int x0 = static_cast<int>(std::floor(sx));
+                    const int y0 = static_cast<int>(std::floor(sy));
+                    const float fx = sx - x0;
+                    const float fy = sy - y0;
+                    const int x1 = std::min<int>(std::max<int>(x0 + 1, 0), posSide - 1);
+                    const int y1 = std::min<int>(std::max<int>(y0 + 1, 0), posSide - 1);
+                    const int cx0 = std::min<int>(std::max<int>(x0, 0), posSide - 1);
+                    const int cy0 = std::min<int>(std::max<int>(y0, 0), posSide - 1);
+                    const float *p00 = pe.data() + (static_cast<size_t>(cy0) * posSide + cx0) * D;
+                    const float *p10 = pe.data() + (static_cast<size_t>(cy0) * posSide + x1) * D;
+                    const float *p01 = pe.data() + (static_cast<size_t>(y1) * posSide + cx0) * D;
+                    const float *p11 = pe.data() + (static_cast<size_t>(y1) * posSide + x1) * D;
+                    float *dst = x.data() + (static_cast<size_t>(y) * gridWidth + xx) * D;
+                    for (uint32_t k = 0; k < D; ++k)
+                        dst[k] += (p00[k] * (1 - fx) + p10[k] * fx) * (1 - fy) +
+                                  (p01[k] * (1 - fx) + p11[k] * fx) * fy;
+                }
+            x = layerNorm(x, weight("v.pre_ln.weight", D, 1), weight("v.pre_ln.bias", D, 1), n, D,
+                          config.layerNormEps);
+
+            std::vector<int> posW(n), posH(n);
+            for (uint32_t y = 0; y < gridHeight; ++y)
+                for (uint32_t xx = 0; xx < gridWidth; ++xx) {
+                    const uint32_t i = y * gridWidth + xx;
+                    posW[i] = static_cast<int>(xx) + 1;
+                    posH[i] = static_cast<int>(y) + 1;
+                }
+            std::vector<uint32_t> blockOf(n);
+            for (uint32_t y = 0; y < gridHeight; ++y)
+                for (uint32_t xx = 0; xx < gridWidth; ++xx)
+                    blockOf[y * gridWidth + xx] = (y / win) * blocksX + (xx / win);
+
+            const float eps = config.layerNormEps;
+            const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+            const double theta = static_cast<double>(config.ropeTheta);
+            for (uint32_t l = 0; l < config.blockCount; ++l) {
+                const bool full = config.isFullLayer(l);
+                const std::string blk = "v.blk." + std::to_string(l) + ".";
+                const auto ln1 = layerNorm(x, weight(blk + "ln1.weight", D, 1),
+                                           weight(blk + "ln1.bias", D, 1), n, D, eps);
+                auto q = linear(ln1, weight(blk + "attn_q.weight", D, D),
+                                biasOf(blk + "attn_q.bias", D), n, D, D);
+                auto k = linear(ln1, weight(blk + "attn_k.weight", D, D),
+                                biasOf(blk + "attn_k.bias", D), n, D, D);
+                const auto v = linear(ln1, weight(blk + "attn_v.weight", D, D),
+                                      biasOf(blk + "attn_v.bias", D), n, D, D);
+                rope2d(q, posW, posH, n, heads, hd, theta);
+                rope2d(k, posW, posH, n, heads, hd, theta);
+
+                std::vector<float> att(static_cast<size_t>(n) * D, 0.0f);
+                std::vector<float> scores(n);
+                for (uint32_t h = 0; h < heads; ++h) {
+                    for (uint32_t i = 0; i < n; ++i) {
+                        const float *qi = q.data() + static_cast<size_t>(i) * D + h * hd;
+                        float mx = -1.0e30f;
+                        for (uint32_t j = 0; j < n; ++j) {
+                            if (!full && blockOf[i] != blockOf[j]) {
+                                scores[j] = -1.0e30f;
+                                continue;
+                            }
+                            const float *kj = k.data() + static_cast<size_t>(j) * D + h * hd;
+                            scores[j] = dot(qi, kj, hd) * scale;
+                            mx = std::max(mx, scores[j]);
+                        }
+                        double sum = 0.0;
+                        for (uint32_t j = 0; j < n; ++j) {
+                            scores[j] = std::exp(scores[j] - mx);
+                            sum += scores[j];
+                        }
+                        const float inv = static_cast<float>(1.0 / sum);
+                        for (uint32_t j = 0; j < n; ++j) scores[j] *= inv;
+                        for (uint32_t j = 0; j < n; ++j) {
+                            const float wgt = scores[j];
+                            const float *vj = v.data() + static_cast<size_t>(j) * D + h * hd;
+                            float *ai = att.data() + static_cast<size_t>(i) * D + h * hd;
+                            for (uint32_t d = 0; d < hd; ++d) ai[d] += wgt * vj[d];
+                        }
+                    }
+                }
+                const auto out = linear(att, weight(blk + "attn_out.weight", D, D),
+                                        biasOf(blk + "attn_out.bias", D), n, D, D);
+                for (size_t i = 0; i < x.size(); ++i) x[i] += out[i];
+
+                const auto ln2 = layerNorm(x, weight(blk + "ln2.weight", D, 1),
+                                           weight(blk + "ln2.bias", D, 1), n, D, eps);
+                auto up = linear(ln2, weight(blk + "ffn_up.weight", inter, D),
+                                 biasOf(blk + "ffn_up.bias", inter), n, D, inter);
+                for (float &u: up) u = gelu(u);
+                const auto down = linear(up, weight(blk + "ffn_down.weight", D, inter),
+                                         biasOf(blk + "ffn_down.bias", D), n, inter, D);
+                for (size_t i = 0; i < x.size(); ++i) x[i] += down[i];
+            }
+            x = layerNorm(x, weight("v.post_ln.weight", D, 1), weight("v.post_ln.bias", D, 1), n, D,
+                          eps);
+
+            // 2x2 pixel-shuffle merge
+            const uint32_t ow = gridWidth / 2;
+            const uint32_t oh = gridHeight / 2;
+            const uint32_t nTok = ow * oh;
+            std::vector<float> merged(static_cast<size_t>(nTok) * 4 * D);
+            for (uint32_t oy = 0; oy < oh; ++oy)
+                for (uint32_t ox = 0; ox < ow; ++ox)
+                    for (uint32_t qq = 0; qq < 4; ++qq) {
+                        const uint32_t iy = oy * 2 + qq / 2;
+                        const uint32_t ix = ox * 2 + qq % 2;
+                        const float *src = x.data() + (static_cast<size_t>(iy) * gridWidth + ix) * D;
+                        float *dst = merged.data() +
+                                     ((static_cast<size_t>(oy) * ow + ox) * 4 + qq) * D;
+                        std::memcpy(dst, src, static_cast<size_t>(D) * 4);
+                    }
+            auto u = linear(merged, weight("mm.0.weight", 4096, 4 * D), {}, nTok, 4 * D, 4096);
+            for (float &val: u) val = gelu(val);
+            u = linear(u, weight("mm.1.weight", 4096, 4096), {}, nTok, 4096, 4096);
+            for (float &val: u) val = gelu(val);
+            features = linear(u, weight("mm.2.weight", 6656, 4096), {}, nTok, 4096, 6656);
+            return true;
+        } catch (const std::exception &e) {
+            err = std::string("vision: CPU reference missing weight: ") + e.what();
+            return false;
+        }
+    }
+}// namespace tinycoder::musevision

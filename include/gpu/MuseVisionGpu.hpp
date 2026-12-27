@@ -28,6 +28,8 @@
 #include <string>
 #include <vector>
 
+#include "MmprojLoader.hpp"
+
 namespace tinycoder::musevision {
 
     /// One loaded vision weight (GGUF names v.* / mm.*).
@@ -54,5 +56,11 @@ namespace tinycoder::musevision {
     private:
         std::vector<MuseVisionWeight> weights_;
     };
+
+    /// Full CPU reference tower used to validate the GPU kernels.
+    bool encodeVisionCpu(const MuseVisionConfig &config,
+                         const std::vector<MuseVisionWeight> &weights,
+                         const std::vector<float> &patches, uint32_t gridWidth,
+                         uint32_t gridHeight, std::vector<float> &features, std::string &err);
 
 }// namespace tinycoder::musevision
