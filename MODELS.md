@@ -87,6 +87,9 @@ Supported now:
   encoder is implemented (hybrid device GEMM + tiled GPU attention; a 50-layer
   896x896 image encodes in about 43 s on one 22 GB card); `forwardMedia`,
   `forwardVideo` and `muse_vision_probe` accept images and 2 fps frame sequences.
+  The features match the llama.cpp reference's CPU path to within 0.2% (projector
+  correlation 0.9997); video frames are sized to that reference's aspect-preserving
+  grid; 1M + vision + DFlash runs on the two-card split.
 
 The canonical row is in
 [BENCHMARKS-2080TI.md](benchmarks/gpu/BENCHMARKS-2080TI.md): *TinyCoder* 881.8
