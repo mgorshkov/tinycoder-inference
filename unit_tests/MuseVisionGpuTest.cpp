@@ -137,12 +137,17 @@ TEST(MuseVisionGpuTest, BuildLoadsVisionWeights) {
             << err;
     ASSERT_EQ(vision.weights().size(), 810u);
     uint32_t q4 = 0, q8 = 0;
+    size_t totalBytes = 0;
     for (const auto &w: vision.weights()) {
         if (w.type == tinycoder::GGML_TYPE_Q4_1) ++q4;
         if (w.type == tinycoder::GGML_TYPE_Q8_0) ++q8;
+        totalBytes += w.bytes.size();
     }
     EXPECT_EQ(q4, 200u);
     EXPECT_EQ(q8, 100u);
+    // The mmproj weight payload is ~1.66 GB; zero-sized weights (tensorRecords
+    // leaving size=0) must not regress.
+    EXPECT_GT(totalBytes, 1500000000u);
 }
 TEST(MuseVisionModelTest, ForwardMediaFinite) {
     if (SharedTestEnv::model == nullptr) GTEST_SKIP() << "requires a model";
