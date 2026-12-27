@@ -25,10 +25,14 @@
 #include "gpu/MuseVisionGpu.hpp"
 
 #include "IModelLoader.hpp"
+#include "ThreadPool.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
 #include <thread>
 #include <unordered_map>
@@ -87,14 +91,13 @@ namespace tinycoder::musevision {
             return out;
         }
 
+        template<typename Fn>
+        void parallelFor(uint32_t n, uint32_t minPerThread, Fn fn);
+
         std::vector<float> linear(const std::vector<float> &x, const std::vector<float> &w,
                                   const std::vector<float> &bias, uint32_t n, uint32_t in,
                                   uint32_t outN) {
             std::vector<float> y(static_cast<size_t>(n) * outN, 0.0f);
-            const uint32_t hw = std::thread::hardware_concurrency();
-            const uint32_t threads =
-                    std::max(1u, std::min<uint32_t>(hw == 0 ? 4u : hw, n / 16u));
-            const uint32_t chunk = (n + threads - 1) / threads;
             auto work = [&](uint32_t b, uint32_t e) {
                 // Tile the output rows so the y working set stays cache
                 // resident while each weight row is read once per token
@@ -116,41 +119,31 @@ namespace tinycoder::musevision {
                     }
                 }
             };
-            if (threads <= 1) {
-                work(0, n);
-                return y;
-            }
-            std::vector<std::thread> pool;
-            for (uint32_t t = 0; t < threads; ++t) {
-                const uint32_t b = t * chunk;
-                const uint32_t e = std::min(n, b + chunk);
-                if (b >= e) break;
-                pool.emplace_back(work, b, e);
-            }
-            for (auto &th: pool) th.join();
+            parallelFor(n, 16, work);
             return y;
         }
 
 
         template<typename Fn>
         void parallelFor(uint32_t n, uint32_t minPerThread, Fn fn) {
-            const uint32_t hw = std::thread::hardware_concurrency();
+            if (n == 0) return;
+            // Use the engine's pool: its workers are pinned to distinct CPUs,
+            // while std::threads spawned from the main thread would inherit the
+            // main thread's single-CPU affinity (ThreadPool pins the main thread).
+            auto &pool = tinycoder::ThreadPool::current();
+            const uint32_t p = static_cast<uint32_t>(std::max<size_t>(1, pool.numThreads()));
             const uint32_t nt = std::max(
-                    1u, std::min<uint32_t>(hw == 0 ? 4u : hw,
-                                           n / std::max(1u, minPerThread)));
+                    1u, std::min<uint32_t>(p, n / std::max(1u, minPerThread)));
             if (nt <= 1) {
                 fn(0u, n);
                 return;
             }
             const uint32_t chunk = (n + nt - 1) / nt;
-            std::vector<std::thread> pool;
-            for (uint32_t t = 0; t < nt; ++t) {
-                const uint32_t b = t * chunk;
+            pool.parallelForChunks(nt, [&](uint32_t c) {
+                const uint32_t b = c * chunk;
                 const uint32_t e = std::min(n, b + chunk);
-                if (b >= e) break;
-                pool.emplace_back(fn, b, e);
-            }
-            for (auto &th: pool) th.join();
+                if (b < e) fn(b, e);
+            });
         }
 
         std::vector<float> layerNorm(const std::vector<float> &x, const std::vector<float> &w,
@@ -261,24 +254,42 @@ namespace tinycoder::musevision {
             const uint32_t win = config.windowSide;
             const uint32_t blocksX = gridWidth / std::max(1u, win);
             const uint32_t inPatch = 3u * p * p;
+            if (T != 2u) {
+                err = "vision: CPU reference expects patchTemporal 2";
+                return false;
+            }
+            if (std::getenv("TINYCODER_MUSE_DEBUG") != nullptr)
+                std::fprintf(stderr, "[vis] hw=%u\n",
+                             std::thread::hardware_concurrency());
+            auto tp0 = std::chrono::steady_clock::now();
+            auto stamp = [&](const char *what) {
+                if (std::getenv("TINYCODER_MUSE_DEBUG") == nullptr) return;
+                const auto now = std::chrono::steady_clock::now();
+                std::fprintf(stderr, "[vis] %s: %.1f ms\n", what,
+                             std::chrono::duration<double, std::milli>(now - tp0).count());
+                tp0 = now;
+            };
 
             // patch embed (temporal Conv3d: sum of the two frame projections)
             std::vector<float> x(static_cast<size_t>(n) * D, 0.0f);
             const uint32_t spatial = gridHeight * gridWidth;
+            // Resolve (and dequantize) both patch weights before the parallel
+            // region: the weight cache is not thread-safe.
+            const auto &pw0 = weight("v.patch_embd.weight", D, inPatch);
+            const auto &pw1 = weight("v.patch_embd.weight.1", D, inPatch);
             parallelFor(spatial, 8, [&](uint32_t sb, uint32_t se) {
                 for (uint32_t s = sb; s < se; ++s) {
                     float *xo = x.data() + static_cast<size_t>(s) * D;
-                    for (uint32_t t = 0; t < T; ++t) {
-                        const std::string wn =
-                                t == 0 ? "v.patch_embd.weight" : "v.patch_embd.weight.1";
-                        const auto &pw = weight(wn, D, inPatch);
-                        const float *pp =
-                                patches.data() + (static_cast<size_t>(t) * spatial + s) * inPatch;
-                        for (uint32_t o = 0; o < D; ++o)
-                            xo[o] += dot(pw.data() + o * inPatch, pp, inPatch);
+                    const float *pp0 = patches.data() + static_cast<size_t>(s) * inPatch;
+                    const float *pp1 = patches.data() +
+                                       (static_cast<size_t>(spatial) + s) * inPatch;
+                    for (uint32_t o = 0; o < D; ++o) {
+                        xo[o] += dot(pw0.data() + o * inPatch, pp0, inPatch) +
+                                 dot(pw1.data() + o * inPatch, pp1, inPatch);
                     }
                 }
             });
+            stamp("patch");
             // bilinear-resized learned position table (32x32)
             const uint32_t posSide = static_cast<uint32_t>(std::lround(std::sqrt(
                     static_cast<double>(config.maxPosition))));
@@ -306,6 +317,7 @@ namespace tinycoder::musevision {
                 }
             x = layerNorm(x, weight("v.pre_ln.weight", D, 1), weight("v.pre_ln.bias", D, 1), n, D,
                           config.layerNormEps);
+            stamp("position+ln_pre");
 
             std::vector<int> posW(n), posH(n);
             for (uint32_t y = 0; y < gridHeight; ++y)
@@ -323,6 +335,7 @@ namespace tinycoder::musevision {
             const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
             const double theta = static_cast<double>(config.ropeTheta);
             for (uint32_t l = 0; l < config.blockCount; ++l) {
+                stamp(("layer " + std::to_string(l)).c_str());
                 const bool full = config.isFullLayer(l);
                 const std::string blk = "v.blk." + std::to_string(l) + ".";
                 const auto ln1 = layerNorm(x, weight(blk + "ln1.weight", D, 1),
@@ -368,20 +381,7 @@ namespace tinycoder::musevision {
                         }
                     }
                 };
-                {
-                    const uint32_t hw = std::thread::hardware_concurrency();
-                    const uint32_t nt =
-                            std::max(1u, std::min<uint32_t>(hw == 0 ? 4u : hw, heads));
-                    const uint32_t chunk = (heads + nt - 1) / nt;
-                    std::vector<std::thread> pool;
-                    for (uint32_t t = 0; t < nt; ++t) {
-                        const uint32_t b = t * chunk;
-                        const uint32_t e = std::min(heads, b + chunk);
-                        if (b >= e) break;
-                        pool.emplace_back(attWork, b, e);
-                    }
-                    for (auto &th: pool) th.join();
-                }
+                parallelFor(heads, 1, attWork);
                 const auto out = linear(att, weight(blk + "attn_out.weight", D, D),
                                         biasOf(blk + "attn_out.bias", D), n, D, D);
                 for (size_t i = 0; i < x.size(); ++i) x[i] += out[i];
@@ -398,8 +398,10 @@ namespace tinycoder::musevision {
                                          biasOf(blk + "ffn_down.bias", D), n, inter, D);
                 for (size_t i = 0; i < x.size(); ++i) x[i] += down[i];
             }
+            stamp("blocks");
             x = layerNorm(x, weight("v.post_ln.weight", D, 1), weight("v.post_ln.bias", D, 1), n, D,
                           eps);
+            stamp("ln_post");
 
             // 2x2 pixel-shuffle merge
             const uint32_t ow = gridWidth / 2;
@@ -416,6 +418,7 @@ namespace tinycoder::musevision {
                                      ((static_cast<size_t>(oy) * ow + ox) * 4 + qq) * D;
                         std::memcpy(dst, src, static_cast<size_t>(D) * 4);
                     }
+            stamp("merge");
             const uint32_t mid0 = static_cast<uint32_t>(byName.at("mm.0.weight")->shape[1]);
             const uint32_t mid1 = static_cast<uint32_t>(byName.at("mm.1.weight")->shape[1]);
             const uint32_t outDim = static_cast<uint32_t>(byName.at("mm.2.weight")->shape[1]);
@@ -428,6 +431,7 @@ namespace tinycoder::musevision {
                 for (uint32_t i = b; i < e; ++i) u[i] = gelu(u[i]);
             });
             features = linear(u, weight("mm.2.weight", outDim, mid1), {}, nTok, mid1, outDim);
+            stamp("adapter");
             return true;
         } catch (const std::exception &e) {
             err = std::string("vision: CPU reference missing weight: ") + e.what();
