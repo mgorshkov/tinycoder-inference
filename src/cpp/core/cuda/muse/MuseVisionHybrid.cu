@@ -53,6 +53,34 @@ namespace tinycoder::musevision {
             }
         };
 
+        // Persistent activation scratch: the GEMMs are sequential, so a pair of
+        // grow-only buffers removes the per-call cudaMalloc/cudaFree.
+        struct Scratch {
+            float *x = nullptr;
+            float *y = nullptr;
+            size_t xb = 0;
+            size_t yb = 0;
+            ~Scratch() {
+                cudaFree(x);
+                cudaFree(y);
+            }
+            bool ensure(size_t nx, size_t ny) {
+                if (nx > xb) {
+                    cudaFree(x);
+                    x = nullptr;
+                    if (cudaMalloc(&x, nx) != cudaSuccess) return false;
+                    xb = nx;
+                }
+                if (ny > yb) {
+                    cudaFree(y);
+                    y = nullptr;
+                    if (cudaMalloc(&y, ny) != cudaSuccess) return false;
+                    yb = ny;
+                }
+                return true;
+            }
+        };
+
         size_t weightBytes(const MuseVisionWeight &w) {
             if (!w.bytes.empty()) return w.bytes.size();
             size_t elems = 1;
@@ -260,6 +288,7 @@ namespace tinycoder::musevision {
             return f32cache.emplace(name, visionWeightF32(*byName.at(name), N, K)).first->second;
         };
         DeviceWeights dev;
+        Scratch scratch;
         double gemmMs = 0.0;
         auto upload = [&](const std::string &name) -> void * {
             auto it = dev.map.find(name);
@@ -286,21 +315,15 @@ namespace tinycoder::musevision {
                 err = "vision: device weight upload failed for " + wname;
                 return {};
             }
-            float *dx = nullptr;
-            float *dy = nullptr;
-            if (cudaMalloc(&dx, static_cast<size_t>(n) * in * 4) != cudaSuccess) {
-                err = "vision: device input allocation failed";
+            if (!scratch.ensure(static_cast<size_t>(n) * in * 4,
+                                static_cast<size_t>(n) * outN * 4)) {
+                err = "vision: device scratch allocation failed";
                 return {};
             }
-            if (cudaMalloc(&dy, static_cast<size_t>(n) * outN * 4) != cudaSuccess) {
-                cudaFree(dx);
-                err = "vision: device output allocation failed";
-                return {};
-            }
+            float *dx = scratch.x;
+            float *dy = scratch.y;
             if (cudaMemcpy(dx, inX.data(), static_cast<size_t>(n) * in * 4,
                            cudaMemcpyHostToDevice) != cudaSuccess) {
-                cudaFree(dx);
-                cudaFree(dy);
                 err = "vision: device input upload failed";
                 return {};
             }
@@ -326,8 +349,6 @@ namespace tinycoder::musevision {
                 cudaMemcpy(y.data(), dy, static_cast<size_t>(n) * outN * 4,
                            cudaMemcpyDeviceToHost);
             }
-            cudaFree(dx);
-            cudaFree(dy);
             gemmMs += std::chrono::duration<double, std::milli>(
                               std::chrono::steady_clock::now() - gt0)
                               .count();
