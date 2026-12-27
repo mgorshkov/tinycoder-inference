@@ -26,6 +26,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
 #include <cstdlib>
 #include <vector>
 
@@ -198,6 +199,51 @@ TEST(MuseVisionGpuTest, AttentionGpuMatchesCpu) {
             maxDiff = std::max(maxDiff, static_cast<double>(std::fabs(cpu[i] - gpu[i])));
         EXPECT_LT(maxDiff, 1e-3) << "full=" << full;
     }
+}
+#endif
+
+
+#if defined(USE_CUDA)
+TEST(MuseVisionGpuTest, HybridMatchesCpuRealWeights) {
+    if (std::getenv("TINYCODER_TEST_SLOW") == nullptr) GTEST_SKIP();
+    const char *model = std::getenv("TINYCODER_MODEL_PATH");
+    if (model == nullptr) GTEST_SKIP();
+    std::string err;
+    std::vector<uint8_t> rgb;
+    uint32_t w = 0;
+    uint32_t h = 0;
+    const std::string image =
+            (std::filesystem::path(__FILE__).parent_path() / "fixtures" / "tiny.jpg").string();
+    ASSERT_TRUE(tinycoder::musevision::decodeImageFile(image, rgb, w, h, err)) << err;
+    tinycoder::musevision::MuseVisionGpu vision;
+    ASSERT_TRUE(tinycoder::musevision::MuseVisionGpu::build(model, vision, err)) << err;
+    std::vector<float> patches;
+    uint32_t gw = 0;
+    uint32_t gh = 0;
+    std::vector<uint32_t> tokens;
+    ASSERT_TRUE(tinycoder::musevision::preprocessMuseImage(rgb.data(), w, h, vision.config(),
+                                                           patches, gw, gh, tokens, err))
+            << err;
+    std::vector<float> hybrid;
+    ASSERT_TRUE(vision.encodeImage(patches, gw, gh, hybrid, err)) << err;
+    std::vector<float> cpu;
+    ASSERT_TRUE(tinycoder::musevision::encodeVisionCpu(vision.config(), vision.weights(),
+                                                       patches, gw, gh, cpu, err))
+            << err;
+    ASSERT_EQ(hybrid.size(), cpu.size());
+    double maxDiff = 0.0;
+    double sumHybrid = 0.0;
+    double sumCpu = 0.0;
+    for (size_t i = 0; i < hybrid.size(); ++i) {
+        maxDiff = std::max(maxDiff, static_cast<double>(std::fabs(hybrid[i] - cpu[i])));
+        sumHybrid += hybrid[i];
+        sumCpu += cpu[i];
+    }
+    std::printf("[vis-cmp] rows=%zu maxDiff=%.6g meanHybrid=%.6g meanCpu=%.6g\n",
+                hybrid.size() / vision.config().projectionDim, maxDiff,
+                sumHybrid / static_cast<double>(hybrid.size()),
+                sumCpu / static_cast<double>(cpu.size()));
+    EXPECT_LT(maxDiff, 5e-2);
 }
 #endif
 

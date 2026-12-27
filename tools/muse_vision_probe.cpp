@@ -40,19 +40,23 @@
 #include <vector>
 
 int main(int argc, char **argv) {
-    const bool video = argc >= 2 && std::string(argv[1]) == "--video";
-    if (argc < 5 || (!video && argc < 4)) {
-        std::fprintf(stderr,
-                     "usage: %s <model> <image> <question> [max_tokens]\n"
-                     "       %s --video <model> <frames_dir> <question> [max_tokens]\n",
-                     argv[0], argv[0]);
+    bool raw = false;
+    int argBase = 1;
+    if (argc < 3) {
+        std::fprintf(stderr, "usage: %s [--raw] [--video] <model> <image> <question> [max_tokens]\n",
+                     argv[0]);
         return 2;
     }
-    const int base = video ? 1 : 0;
-    const std::string modelPath = argv[base + 1];
-    const std::string imagePath = argv[base + 2];
-    const std::string question = argv[base + 3];
-    const int maxTokens = argc > base + 4 ? std::atoi(argv[base + 4]) : 32;
+    if (std::string(argv[argBase]) == "--raw") {
+        raw = true;
+        ++argBase;
+    }
+    const bool video = argc > argBase && std::string(argv[argBase]) == "--video";
+    if (video) ++argBase;
+    const std::string modelPath = argv[argBase];
+    const std::string imagePath = argv[argBase + 1];
+    const std::string question = argv[argBase + 2];
+    const int maxTokens = argc > argBase + 3 ? std::atoi(argv[argBase + 3]) : 32;
     std::string err;
 
     std::vector<uint8_t> rgb;
@@ -134,8 +138,11 @@ int main(int argc, char **argv) {
         const auto tail = model.tokenize(" " + question);
         out.insert(out.end(), tail.begin(), tail.end());
     } else {
-        const std::string prompt = model.formatChat(
-                {{"user", "<|image_start|><|image|><|image_end|> " + question}}, true);
+        const std::string prompt = raw ? ("<|image_start|><|image|><|image_end|> " + question)
+                                       : model.formatChat(
+                                                 {{"user", "<|image_start|><|image|><|image_end|> " +
+                                                                   question}},
+                                                 true);
         const auto tokens = model.tokenize(prompt);
         out.reserve(tokens.size() + imgTokens.size());
         bool inserted = false;

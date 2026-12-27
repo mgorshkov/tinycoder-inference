@@ -813,6 +813,51 @@ namespace tinycoder::musevision {
         return false;
     }
 
+    namespace {
+        /// Reference get_aspect_ratio_preserving_size: pick the merged-patch
+        /// grid (nph, npw) whose aspect ratio best matches the image, capped at
+        /// maxTokens merged tokens. patchHw = patch * merge.
+        void museImageGrid(uint32_t imgW, uint32_t imgH, uint32_t patchHw, uint32_t maxTokens,
+                           uint32_t &nph, uint32_t &npw) {
+            double i_nph = static_cast<double>(imgH) / static_cast<double>(patchHw);
+            double i_npw = static_cast<double>(imgW) / static_cast<double>(patchHw);
+            const double ratio = i_nph > 0.0 ? i_npw / i_nph : 1.0;
+            if (i_nph * i_npw > static_cast<double>(maxTokens)) {
+                i_nph = std::sqrt(static_cast<double>(maxTokens) / ratio);
+                i_npw = i_nph * ratio;
+            }
+            const int hs[2] = {static_cast<int>(std::floor(i_nph)),
+                               static_cast<int>(std::ceil(i_nph))};
+            const int ws[2] = {static_cast<int>(std::floor(i_npw)),
+                               static_cast<int>(std::ceil(i_npw))};
+            const double targetAr = static_cast<double>(imgH) / static_cast<double>(imgW);
+            int bestNph = -1;
+            int bestNpw = -1;
+            double bestD = 0.0;
+            for (int a = 0; a < 2; ++a)
+                for (int b = 0; b < 2; ++b) {
+                    const int nphV = hs[a];
+                    const int npwV = ws[b];
+                    if (nphV < 1 || npwV < 1 || static_cast<uint32_t>(nphV * npwV) > maxTokens)
+                        continue;
+                    const double d = std::fabs(static_cast<double>(nphV) / npwV - targetAr);
+                    const int nTokens = nphV * npwV;
+                    if (bestNph < 0 || d < bestD ||
+                        (d == bestD && nTokens > bestNph * bestNpw)) {
+                        bestNph = nphV;
+                        bestNpw = npwV;
+                        bestD = d;
+                    }
+                }
+            if (bestNph < 0) {
+                bestNph = std::max(1, static_cast<int>(std::lround(i_nph)));
+                bestNpw = std::max(1, static_cast<int>(std::lround(i_npw)));
+            }
+            nph = static_cast<uint32_t>(bestNph);
+            npw = static_cast<uint32_t>(bestNpw);
+        }
+    }// namespace
+
     bool preprocessMuseImage(const uint8_t *rgb, uint32_t width, uint32_t height,
                              const MuseVisionConfig &config, std::vector<float> &patches,
                              uint32_t &gridWidth, uint32_t &gridHeight,
@@ -838,35 +883,41 @@ namespace tinycoder::musevision {
             err = "image: image size must divide by patch and merge";
             return false;
         }
-        const uint32_t grid = size / patch;
-        const uint32_t merged = (grid / merge) * (grid / merge);
+        const uint32_t patchHw = patch * merge;
+        const uint32_t maxTokens = (size / patchHw) * (size / patchHw);
+        uint32_t nph = 0;
+        uint32_t npw = 0;
+        museImageGrid(width, height, patchHw, maxTokens, nph, npw);
+        const uint32_t gw = npw * merge;
+        const uint32_t gh = nph * merge;
+        const uint32_t targetW = gw * patch;
+        const uint32_t targetH = gh * patch;
+        const uint32_t merged = nph * npw;
 
-        // Stretch to imageSize x imageSize: rows then columns.
+        // Stretch to the aspect-preserving target: rows then columns.
         std::vector<float> src(static_cast<size_t>(width) * height * 3);
         for (size_t i = 0; i < src.size(); ++i) src[i] = static_cast<float>(rgb[i]);
-        const std::vector<float> rows = resampleAxis(src, height, size, width, 3, 0);
-        // rows is [width][size][3]; now resample its first dimension (width -> size).
-        // Treat it as `size` lines of `width` samples: transpose into [size][width][3].
-        std::vector<float> transposed(static_cast<size_t>(size) * width * 3);
-        for (uint32_t y = 0; y < size; ++y)
+        const std::vector<float> rows = resampleAxis(src, height, targetH, width, 3, 0);
+        std::vector<float> transposed(static_cast<size_t>(targetH) * width * 3);
+        for (uint32_t y = 0; y < targetH; ++y)
             for (uint32_t x = 0; x < width; ++x)
                 for (uint32_t c = 0; c < 3; ++c)
                     transposed[(static_cast<size_t>(y) * width + x) * 3 + c] =
-                            rows[(static_cast<size_t>(x) * size + y) * 3 + c];
-        const std::vector<float> cols = resampleAxis(transposed, width, size, size, 3, 0);
-        std::vector<float> resized(static_cast<size_t>(size) * size * 3);
-        for (uint32_t y = 0; y < size; ++y)
-            for (uint32_t x = 0; x < size; ++x)
+                            rows[(static_cast<size_t>(x) * targetH + y) * 3 + c];
+        const std::vector<float> cols = resampleAxis(transposed, width, targetW, targetH, 3, 0);
+        std::vector<float> resized(static_cast<size_t>(targetH) * targetW * 3);
+        for (uint32_t y = 0; y < targetH; ++y)
+            for (uint32_t x = 0; x < targetW; ++x)
                 for (uint32_t c = 0; c < 3; ++c)
-                    resized[(static_cast<size_t>(y) * size + x) * 3 + c] =
-                            cols[(static_cast<size_t>(y) * size + x) * 3 + c];
+                    resized[(static_cast<size_t>(y) * targetW + x) * 3 + c] =
+                            cols[(static_cast<size_t>(y) * targetW + x) * 3 + c];
 
         const uint32_t frames = config.patchTemporal;
-        patches.resize(static_cast<size_t>(frames) * grid * grid * 3 * patch * patch);
+        patches.resize(static_cast<size_t>(frames) * gh * gw * 3 * patch * patch);
         size_t out = 0;
         for (uint32_t t = 0; t < frames; ++t) {
-            for (uint32_t gy = 0; gy < grid; ++gy) {
-                for (uint32_t gx = 0; gx < grid; ++gx) {
+            for (uint32_t gy = 0; gy < gh; ++gy) {
+                for (uint32_t gx = 0; gx < gw; ++gx) {
                     for (uint32_t c = 0; c < 3; ++c) {
                         const float mean = config.imageMean[c];
                         const float std = config.imageStd[c];
@@ -874,7 +925,7 @@ namespace tinycoder::musevision {
                             const size_t sy = static_cast<size_t>(gy) * patch + py;
                             for (uint32_t px = 0; px < patch; ++px) {
                                 const size_t sx = static_cast<size_t>(gx) * patch + px;
-                                const float v = resized[(sy * size + sx) * 3 + c] / 255.0f;
+                                const float v = resized[(sy * targetW + sx) * 3 + c] / 255.0f;
                                 patches[out++] = (v - mean) / std;
                             }
                         }
@@ -882,8 +933,8 @@ namespace tinycoder::musevision {
                 }
             }
         }
-        gridWidth = grid;
-        gridHeight = grid;
+        gridWidth = gw;
+        gridHeight = gh;
         tokens.reserve(merged + 2);
         tokens.push_back(kImageStartToken);
         for (uint32_t i = 0; i < merged; ++i) tokens.push_back(config.imageTokenId);

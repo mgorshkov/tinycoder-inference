@@ -80,10 +80,10 @@ TEST(MuseVisionImageTest, DecodesPpmAndTokenLayout) {
     ASSERT_TRUE(tinycoder::musevision::preprocessMuseImage(decoded.data(), dw, dh, cfg, patches,
                                                            gw, gh, tokens, err))
             << err;
-    EXPECT_EQ(gw, 64u);
-    EXPECT_EQ(gh, 64u);
-    EXPECT_EQ(patches.size(), 2u * 64u * 64u * 3u * 14u * 14u);
-    ASSERT_EQ(tokens.size(), 1024u + 2u);
+    EXPECT_EQ(gw, 2u);
+    EXPECT_EQ(gh, 2u);
+    EXPECT_EQ(patches.size(), 2u * 2u * 2u * 3u * 14u * 14u);
+    ASSERT_EQ(tokens.size(), 1u + 2u);
     EXPECT_EQ(tokens.front(), tinycoder::musevision::kImageStartToken);
     EXPECT_EQ(tokens.back(), tinycoder::musevision::kImageEndToken);
     for (size_t i = 1; i + 1 < tokens.size(); ++i) EXPECT_EQ(tokens[i], 200092u);
@@ -102,9 +102,9 @@ TEST(MuseVisionImageTest, NonSquareStretchTokens) {
     ASSERT_TRUE(tinycoder::musevision::preprocessMuseImage(rgb.data(), w, h, cfg, patches, gw, gh,
                                                            tokens, err))
             << err;
-    EXPECT_EQ(gw, 64u);
-    EXPECT_EQ(gh, 64u);
-    EXPECT_EQ(tokens.size(), 1024u + 2u);
+    EXPECT_EQ(gw, 8u);
+    EXPECT_EQ(gh, 4u);
+    EXPECT_EQ(tokens.size(), 8u + 2u);
     double sum = 0.0;
     size_t count = 0;
     for (size_t i = 0; i < patches.size(); i += 1000) {
