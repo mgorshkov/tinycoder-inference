@@ -76,10 +76,15 @@ Supported now:
   spread; the target verification path and long-context draft acceptance are
   the limits. See the DFlash method in
   [BENCHMARKS-2080TI.md](benchmarks/gpu/BENCHMARKS-2080TI.md).
-- **Text only, 2048-token context.** The base engine is single-card; the
-  vision encoder, the 1M context and a multi-card target split are not
-  implemented. The granted window is capped at the 2048-token local window, so
-  full causal attention is exact for the local blocks.
+- **Text only; auto 2048, explicit 1M with a two-card split.** Auto context
+  stays the 2048-token window on one card (the published rows). An explicit
+  request above 2048 (up to 1M) or `TINYCODER_GPUS=2` splits the target 26/26
+  across both cards, pins the 49/52 fp16 Q+gate twins, keeps the 39 local blocks
+  in their 2048 ring and stores the 13 global blocks' K/V in f16 to the granted
+  window. `TINYCODER_GPUS=1` forces one card (1M request falls back to 389632).
+  DFlash-2 works across the split and at the 1M context with its uncompressed
+  2048-position target-feature ring and committed-only ingestion. The vision
+  encoder is not implemented.
 
 The canonical row is in
 [BENCHMARKS-2080TI.md](benchmarks/gpu/BENCHMARKS-2080TI.md): *TinyCoder* 881.8

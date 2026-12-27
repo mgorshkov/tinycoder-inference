@@ -250,11 +250,17 @@ the 512-token prompt the K=7 acceptance is mostly 1/7 and the target
 verification costs ~160 ms for 8 rows (~320 ms for 16), versus ~120/240 ms for
 the base target's 8/16 tokens; the DFlash row method is in
 [BENCHMARKS-2080TI.md](benchmarks/gpu/BENCHMARKS-2080TI.md). The base engine is
-text-only and single-card; the DFlash-2 path is two-card. The granted window is
-capped at the 2048-token local window; the vision encoder, the 1M context and a
-multi-card target split are not implemented. The design notes are in
+text-only. Auto context stays 2048; an explicit request above 2048 (up to 1M) or
+`TINYCODER_GPUS=2` splits the target 26/26 across the two cards, pins the 49/52
+fp16 Q+gate twins, keeps the 39 local blocks in their 2048 ring and stores the
+13 global blocks' K/V in f16 up to the granted window (1M granted: 13902 MB K/V;
+`TINYCODER_GPUS=1` forces one card and grants 389632). DFlash-2 works across the
+split and at the 1M context with its 2048-position target-feature ring and
+committed-only ingestion. The vision encoder is not implemented. The design
+notes are in
 [docs/specs/2026-12-26-muse-glimmer.md](docs/specs/2026-12-26-muse-glimmer.md)
-and [docs/specs/2026-12-26-muse-glimmer-dflash2.md](docs/specs/2026-12-26-muse-glimmer-dflash2.md).
+and [docs/specs/2026-12-26-muse-glimmer-dflash2.md](docs/specs/2026-12-26-muse-glimmer-dflash2.md)
+and [docs/specs/2026-12-27-muse-glimmer-1m-multicard.md](docs/specs/2026-12-27-muse-glimmer-1m-multicard.md).
 
 ### Qwen4-35B-A3B (`qwen4exp`)
 
