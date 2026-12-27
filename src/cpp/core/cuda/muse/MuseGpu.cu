@@ -276,7 +276,8 @@ namespace tinycoder::musegpu {
         return ok;
     }
 
-    bool build(Resident &R, const Model &m, std::string &err, uint32_t maxSeqLen) {
+    bool build(Resident &R, const Model &m, std::string &err, uint32_t maxSeqLen,
+               uint32_t layerBegin, uint32_t layerEnd, uint32_t twinBudget) {
         if (R.built) return true;
         if (!available()) {
             err = "no CUDA device";
@@ -288,9 +289,24 @@ namespace tinycoder::musegpu {
             err = "no layers";
             return false;
         }
+        const uint32_t modelLayers = static_cast<uint32_t>(layers.size());
+        if (layerBegin >= modelLayers) {
+            err = "layer range starts beyond the model";
+            return false;
+        }
+        if (layerEnd == 0 || layerEnd > modelLayers) layerEnd = modelLayers;
+        if (layerEnd <= layerBegin) {
+            err = "empty layer range";
+            return false;
+        }
 
         releaseAll(R);
-        R.nLayers = static_cast<uint32_t>(layers.size());
+        R.layerBase = layerBegin;
+        R.layerEnd = layerEnd;
+        R.modelLayers = modelLayers;
+        R.isFirstStage = layerBegin == 0;
+        R.isLastStage = layerEnd == modelLayers;
+        R.nLayers = layerEnd - layerBegin;
         R.hidden = cfg.hiddenSize;
         R.nHeads = cfg.numAttentionHeads;
         R.nKVHeads = cfg.numKVHeads;
@@ -515,13 +531,14 @@ namespace tinycoder::musegpu {
 
         // ---- per-block weights ----
         for (uint32_t l = 0; l < R.nLayers && !U.failed; ++l) {
-            const auto &w = layers[l];
+            const uint32_t layer = R.layerBase + l;
+            const auto &w = layers[layer];
             auto &b = R.blocks[l];
             b.headDim = cfg.headDim;
-            b.swa = l < cfg.swaPattern.size() && cfg.swaPattern[l];
+            b.swa = layer < cfg.swaPattern.size() && cfg.swaPattern[layer];
             b.attnRows = w.attnQ.rows;
             b.kvRows = w.attnK.rows;
-            const std::string p = "blk." + std::to_string(l) + ".";
+            const std::string p = "blk." + std::to_string(layer) + ".";
             if (!U.qmPair(w.attnQ, w.attnGate, (p + "attn_q+gate").c_str(),
                           b.attnQ, b.attnGate)) {
                 U.failed = false;
@@ -561,7 +578,7 @@ namespace tinycoder::musegpu {
             b.kNorm = U.f32(w.attnKNorm, (p + "attn_k_norm").c_str());
         }
 
-        if (!U.failed) {
+        if (!U.failed && R.isLastStage) {
             const float *fn = m.debugFinalNorm();
             if (fn == nullptr) {
                 U.failed = true;
@@ -572,7 +589,7 @@ namespace tinycoder::musegpu {
                              "output_norm"));
             }
         }
-        if (!U.failed) {
+        if (!U.failed && R.isLastStage) {
             const QuantizedMatrix &lm = m.debugGetLMHead();
             if (!lm.empty()) {
                 R.lmHead = U.qm(lm, "output.weight");
@@ -590,7 +607,7 @@ namespace tinycoder::musegpu {
                 }
             }
         }
-        if (!U.failed) {
+        if (!U.failed && R.isFirstStage) {
             const auto &emb = m.debugGetEmbeddings();
             if (!emb.empty() && emb.type == GGML_TYPE_Q4_K && emb.hiddenSize == R.hidden) {
                 R.tokenEmbd = U.up(emb.data.data(), emb.data.size(), "token_embd");
@@ -626,6 +643,7 @@ namespace tinycoder::musegpu {
                 const size_t reserve = 1024ull * 1024 * 1024;
                 uint32_t count = 0;
                 for (uint32_t l = 0; l < R.nLayers; ++l) {
+                    if (twinBudget != 0 && count >= twinBudget) break;
                     auto &b = R.blocks[l];
                     if (!b.qGateShared || b.attnQ == nullptr) continue;
                     const size_t bytes =
@@ -642,6 +660,7 @@ namespace tinycoder::musegpu {
                         break;
                     }
                     b.fp16QGate = twin;
+                    R.fp16TwinLayers.push_back(R.layerBase + l);
                     R.bytes += bytes;
                     freeBytes -= bytes;
                     ++count;
@@ -701,7 +720,7 @@ namespace tinycoder::musegpu {
             return false;
         }
         for (uint32_t i = 0; i < layerCount; ++i) {
-            if (layers[i] >= R.nLayers) {
+            if (layers[i] >= R.modelLayers) {
                 err = "DFlash tap layer is outside the target";
                 return false;
             }
@@ -836,10 +855,10 @@ namespace tinycoder::musegpu {
         int runDecodeTokenKernels(Resident &R, const Model &m, uint32_t posArg,
                                   const uint32_t *posDev, cudaStream_t st,
                                   std::string &err, const TapSink *tap,
-                                  uint32_t tapRowBase) {
+                                  uint32_t tapRowBase, bool firstStage, bool lastStage) {
             StageProf prof;
             if (std::getenv("TINYCODER_MUSE_NOGRAPH") != nullptr) prof.start(st);
-            if (R.tokenEmbd != nullptr) {
+            if (firstStage && R.tokenEmbd != nullptr) {
                 prof.mark("embed");
                 if (!launchEmbedQ4K(R.tokenEmbd, R.dToken, R.dHidden, 1u, R.hidden,
                                     R.tokenEmbdRows, R.rmsEps, st)) {
@@ -850,12 +869,13 @@ namespace tinycoder::musegpu {
             }
             const auto &lw = m.debugGetLayers();
             for (uint32_t l = 0; l < R.nLayers; ++l) {
-                if (!captureDflashTap(R, tap, l, R.dHidden, 1u, tapRowBase, st)) {
+                if (!captureDflashTap(R, tap, R.layerBase + l, R.dHidden, 1u, tapRowBase,
+                                      st)) {
                     err = "dflash tap capture failed";
                     return -1;
                 }
                 const DevBlock &b = R.blocks[l];
-                const auto &w = lw[l];
+                const auto &w = lw[R.layerBase + l];
                 const uint32_t hd = b.headDim;
                 const float *cosT = ropeCos(R, b.swa);
                 const float *sinT = ropeSin(R, b.swa);
@@ -961,6 +981,7 @@ namespace tinycoder::musegpu {
                 }
                 prof.mark("post-ffn add");
             }
+            if (!lastStage) return 1;
             if (!launchNormQ81(R.dHidden, R.finalNorm, R.dNorm, R.dQ81, R.hidden, 1,
                                R.rmsEps, st)) {
                 err = "final norm launch failed";
@@ -990,7 +1011,8 @@ namespace tinycoder::musegpu {
 
     int enqueueToken(Resident &R, const Model &m, const int32_t *tokens, uint32_t n,
                      uint32_t pos, bool allLogits, float *logits, std::string &err,
-                     const TapSink *tap) {
+                     const TapSink *tap, bool firstStage, bool lastStage,
+                     const float *hiddenIn) {
         if (!R.built) {
             err = "resident state not built";
             return 0;
@@ -1007,14 +1029,14 @@ namespace tinycoder::musegpu {
                 err = "position beyond the granted window";
                 return -1;
             }
-            if (R.tokenEmbd != nullptr) {
+            if (firstStage && R.tokenEmbd != nullptr) {
                 if (cudaMemcpyAsync(R.dToken, &tokens[t], sizeof(int32_t),
                                     cudaMemcpyHostToDevice, st) != cudaSuccess) {
                     cudaGetLastError();
                     err = "token upload failed";
                     return -1;
                 }
-            } else {
+            } else if (firstStage) {
                 embRow = m.debugGetEmbedding(tokens[t]);
                 if (embRow.size() != R.hidden) {
                     err = "embedding row missing for token " +
@@ -1028,6 +1050,13 @@ namespace tinycoder::musegpu {
                     err = "embedding upload failed";
                     return -1;
                 }
+            } else if (hiddenIn != nullptr) {
+                if (cudaMemcpyAsync(R.dHidden, hiddenIn, R.hidden * sizeof(float),
+                                    cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
+                    cudaGetLastError();
+                    err = "hidden handoff upload failed";
+                    return -1;
+                }
             }
             if (cudaMemcpyAsync(R.dPos, &p, sizeof(uint32_t), cudaMemcpyHostToDevice, st) !=
                 cudaSuccess) {
@@ -1037,8 +1066,8 @@ namespace tinycoder::musegpu {
             }
 
             const bool wantGraph =
-                    (n == 1u) && !allLogits && decodeGraphAllowed() &&
-                    R.stream != nullptr && tap == nullptr;
+                    (n == 1u) && !allLogits && firstStage && lastStage &&
+                    decodeGraphAllowed() && R.stream != nullptr && tap == nullptr;
             if (wantGraph) {
                 if (!R.decodeGraphTried) {
                     R.decodeGraphTried = true;
@@ -1054,7 +1083,7 @@ namespace tinycoder::musegpu {
                         std::string berr;
                         const int brc =
                                 runDecodeTokenKernels(R, m, 0u, R.dPos, st, berr,
-                                                      nullptr, 0u);
+                                                      nullptr, 0u, firstStage, lastStage);
                         const cudaError_t endErr = cudaStreamEndCapture(st, &g);
                         if (brc == 1 && endErr == cudaSuccess && g != nullptr &&
                             cudaGraphInstantiate(&ge, g, 0) == cudaSuccess &&
@@ -1078,19 +1107,19 @@ namespace tinycoder::musegpu {
                         cudaGetLastError();
                         cudaStreamSynchronize(st);
                         if (runDecodeTokenKernels(R, m, p, nullptr, st, err, tap,
-                                                  tapRowBase) != 1)
+                                                  tapRowBase, firstStage, lastStage) != 1)
                             return -1;
                     }
                 } else if (runDecodeTokenKernels(R, m, p, nullptr, st, err, tap,
-                                                 tapRowBase) != 1) {
+                                                 tapRowBase, firstStage, lastStage) != 1) {
                     return -1;
                 }
             } else if (runDecodeTokenKernels(R, m, p, nullptr, st, err, tap,
-                                             tapRowBase) != 1) {
+                                             tapRowBase, firstStage, lastStage) != 1) {
                 return -1;
             }
 
-            if (allLogits || t + 1u == n)
+            if (lastStage && (allLogits || t + 1u == n))
                 cudaMemcpyAsync(logits + (allLogits ? static_cast<size_t>(t) * R.vocab : 0u),
                                 R.dLogits, static_cast<size_t>(R.vocab) * sizeof(float),
                                 cudaMemcpyDeviceToHost, st);
@@ -1114,7 +1143,8 @@ namespace tinycoder::musegpu {
 
     int enqueuePrefill(Resident &R, const Model &m, const int32_t *tokens, uint32_t n,
                        uint32_t pos, float *logitsLast, std::string &err,
-                       bool allLogits, float *logitsAll, const TapSink *tap) {
+                       bool allLogits, float *logitsAll, const TapSink *tap,
+                       bool firstStage, bool lastStage, const float *hiddenIn) {
         if (!R.built) {
             err = "resident state not built";
             return 0;
@@ -1150,7 +1180,16 @@ namespace tinycoder::musegpu {
             const bool prequant = m32 >= 128u && (m32 & 127u) == 0u &&
                                   R.bActQ8 != nullptr;
 
-            if (R.tokenEmbd != nullptr) {
+            if (!firstStage) {
+                if (hiddenIn != nullptr) {
+                    if (cudaMemcpyAsync(R.bHidden, hiddenIn,
+                                        static_cast<size_t>(m32) * R.hidden * 4,
+                                        cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
+                        cudaGetLastError();
+                        return err = "hidden handoff upload", -1;
+                    }
+                }
+            } else if (R.tokenEmbd != nullptr) {
                 for (uint32_t i = 0; i < m32; ++i) hostIds[i] = tokens[done + i];
                 if (cudaMemcpyAsync(R.dTokens, hostIds.data(), m32 * sizeof(int32_t),
                                     cudaMemcpyHostToDevice, st) != cudaSuccess) {
@@ -1182,12 +1221,13 @@ namespace tinycoder::musegpu {
 
             const auto &lw = m.debugGetLayers();
             for (uint32_t l = 0; l < R.nLayers; ++l) {
-                if (!captureDflashTap(R, tap, l, R.bHidden, m32, tapRowBase, st)) {
+                if (!captureDflashTap(R, tap, R.layerBase + l, R.bHidden, m32,
+                                      tapRowBase, st)) {
                     err = "dflash tap capture failed";
                     return -1;
                 }
                 const DevBlock &b = R.blocks[l];
-                const auto &w = lw[l];
+                const auto &w = lw[R.layerBase + l];
                 const uint32_t hd = b.headDim;
                 const float *cosT = ropeCos(R, b.swa);
                 const float *sinT = ropeSin(R, b.swa);
@@ -1470,7 +1510,7 @@ namespace tinycoder::musegpu {
                     return err = "post-ffn add", -1;
                 prof.mark("post-ffn add");
             }
-            if (allLogits && logitsAll != nullptr) {
+            if (lastStage && allLogits && logitsAll != nullptr) {
                 // Verification batch: normalize all rows and read the
                 // (202048 x 6656) LM head ONCE for the whole batch.  The
                 // per-row loop this replaces read the head m times and made
@@ -1520,10 +1560,12 @@ namespace tinycoder::musegpu {
         }
         if (done < n) {
             const int rc = enqueueToken(R, m, tokens + done, n - done, pos + done,
-                                        /*allLogits=*/false, logitsLast, err, tap);
+                                        /*allLogits=*/false, logitsLast, err, tap,
+                                        firstStage, lastStage, hiddenIn);
             if (rc != 1) return rc;
             return 1;
         }
+        if (!lastStage) return 1;
         {
             const uint32_t lastIdx = lastChunkRows - 1u;
             const float *row = R.bHidden + static_cast<size_t>(lastIdx) * R.hidden;

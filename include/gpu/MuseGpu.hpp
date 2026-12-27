@@ -102,6 +102,12 @@ namespace tinycoder::musegpu {
         uint32_t localRing = 0;               ///< physical local ring (window + chunk - 1)
         std::vector<uint32_t> layerSlotRows;  ///< rows per layer
         std::vector<uint32_t> layerSlotOffset;///< row offset per layer
+        uint32_t layerBase = 0;               ///< absolute first layer of this stage
+        uint32_t layerEnd = 0;                ///< absolute end (exclusive)
+        uint32_t modelLayers = 0;             ///< total model layers
+        bool isFirstStage = true;             ///< owns token embedding
+        bool isLastStage = true;              ///< owns final norm and LM head
+        std::vector<uint32_t> fp16TwinLayers; ///< absolute layers with fp16 Q+gate
         float rmsEps = 1e-5f;
         float postEps = 1e-8f;
         float softcap = 0.0f;
@@ -182,7 +188,11 @@ namespace tinycoder::musegpu {
     };
 
     /// Upload every weight once and allocate the K/V cache.  Idempotent.
-    bool build(Resident &R, const Model &m, std::string &err, uint32_t maxSeqLen = 0);
+    /// layerBegin/layerEnd select a layer range for the two-card split; the
+    /// default is the whole model.  twinBudget caps the pinned fp16 Q+gate
+    /// twins (0 = fit as many as the card allows).
+    bool build(Resident &R, const Model &m, std::string &err, uint32_t maxSeqLen = 0,
+               uint32_t layerBegin = 0, uint32_t layerEnd = 0, uint32_t twinBudget = 0);
 
     /// Zero the K/V cache so a new conversation starts at position 0.
     void reset(Resident &R);
@@ -194,14 +204,16 @@ namespace tinycoder::musegpu {
     /// Returns 1 on success, 0 when unavailable, -1 on a device error.
     int enqueueToken(Resident &R, const Model &m, const int32_t *tokens, uint32_t n,
                      uint32_t pos, bool allLogits, float *logits, std::string &err,
-                     const TapSink *tap = nullptr);
+                     const TapSink *tap = nullptr, bool firstStage = true,
+                     bool lastStage = true, const float *hiddenIn = nullptr);
 
     /// Prompt of any length: whole chunks on the device, the remainder through
     /// the per-token path.  Leaves the last token's logits in `logitsLast`.
     int enqueuePrefill(Resident &R, const Model &m, const int32_t *tokens, uint32_t n,
                        uint32_t pos, float *logitsLast, std::string &err,
                        bool allLogits = false, float *logitsAll = nullptr,
-                       const TapSink *tap = nullptr);
+                       const TapSink *tap = nullptr, bool firstStage = true,
+                       bool lastStage = true, const float *hiddenIn = nullptr);
 
     /// Allocate the lazy target tap stage and configure the ascending target
     /// layer-input indices. Fails without changing the target's fp16 twins if
