@@ -448,16 +448,18 @@ namespace tinycoder::musevision {
         const uint32_t nTok = ow * oh;
         std::vector<float> merged(static_cast<size_t>(nTok) * 4 * D);
         for (uint32_t oy = 0; oy < oh; ++oy)
-            for (uint32_t ox = 0; ox < ow; ++ox)
+            for (uint32_t ox = 0; ox < ow; ++ox) {
+                // Reference encoder_out is [d][s] order: index 4*d + s.
+                const size_t base = (static_cast<size_t>(oy) * ow + ox) * 4 * D;
                 for (uint32_t qq = 0; qq < 4; ++qq) {
                     const uint32_t iy = oy * 2 + qq / 2;
                     const uint32_t ix = ox * 2 + qq % 2;
                     const float *src =
                             x.data() + (static_cast<size_t>(iy) * gridWidth + ix) * D;
-                    float *dst = merged.data() +
-                                 ((static_cast<size_t>(oy) * ow + ox) * 4 + qq) * D;
-                    std::copy(src, src + D, dst);
+                    float *dst = merged.data() + base;
+                    for (uint32_t d = 0; d < D; ++d) dst[d * 4 + qq] = src[d];
                 }
+            }
         const uint32_t mid0 = static_cast<uint32_t>(byName.at("mm.0.weight")->shape[1]);
         const uint32_t mid1 = static_cast<uint32_t>(byName.at("mm.1.weight")->shape[1]);
         const uint32_t outDim = static_cast<uint32_t>(byName.at("mm.2.weight")->shape[1]);

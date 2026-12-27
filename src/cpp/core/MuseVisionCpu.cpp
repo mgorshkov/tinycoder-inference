@@ -173,6 +173,25 @@ namespace tinycoder::musevision {
             return 0.5f * x * (1.0f + std::erf(x / std::sqrt(2.0f)));
         }
 
+        // Debug-only stage dump matching the reference dumper: int32 nd, int64 ne[],
+        // int32 type (0 = f32), then floats. Gated by TINYCODER_MUSE_DUMP=<dir>.
+        void dumpStage(const char *name, const std::vector<float> &data, uint32_t rows,
+                       uint32_t cols) {
+            const char *dir = std::getenv("TINYCODER_MUSE_DUMP");
+            if (dir == nullptr) return;
+            const std::string path = std::string(dir) + "/" + name + ".f32";
+            std::FILE *f = std::fopen(path.c_str(), "wb");
+            if (f == nullptr) return;
+            const int32_t nd = 3;
+            const int64_t ne[3] = {static_cast<int64_t>(cols), static_cast<int64_t>(rows), 1};
+            const int32_t ty = 0;
+            std::fwrite(&nd, 4, 1, f);
+            std::fwrite(ne, 8, 3, f);
+            std::fwrite(&ty, 4, 1, f);
+            std::fwrite(data.data(), 4, data.size(), f);
+            std::fclose(f);
+        }
+
         void rope2d(std::vector<float> &v, const std::vector<int> &px, const std::vector<int> &py,
                     uint32_t n, uint32_t heads, uint32_t headDim, double theta) {
             const uint32_t half = headDim / 2;
@@ -316,6 +335,7 @@ namespace tinycoder::musevision {
                         dst[k] += (p00[k] * (1 - fx) + p10[k] * fx) * (1 - fy) +
                                   (p01[k] * (1 - fx) + p11[k] * fx) * fy;
                 }
+            dumpStage("after_posemb", x, n, D);
             x = layerNorm(x, weight("v.pre_ln.weight", D, 1), weight("v.pre_ln.bias", D, 1), n, D,
                           config.layerNormEps);
             stamp("position+ln_pre");
@@ -408,6 +428,7 @@ namespace tinycoder::musevision {
             stamp("blocks");
             x = layerNorm(x, weight("v.post_ln.weight", D, 1), weight("v.post_ln.bias", D, 1), n, D,
                           eps);
+            dumpStage("after_inv_perm", x, n, D);
             stamp("ln_post");
 
             // 2x2 pixel-shuffle merge
@@ -416,15 +437,18 @@ namespace tinycoder::musevision {
             const uint32_t nTok = ow * oh;
             std::vector<float> merged(static_cast<size_t>(nTok) * 4 * D);
             for (uint32_t oy = 0; oy < oh; ++oy)
-                for (uint32_t ox = 0; ox < ow; ++ox)
+                for (uint32_t ox = 0; ox < ow; ++ox) {
+                    // Reference encoder_out is [d][s] order: index 4*d + s.
+                    const size_t base = (static_cast<size_t>(oy) * ow + ox) * 4 * D;
                     for (uint32_t qq = 0; qq < 4; ++qq) {
                         const uint32_t iy = oy * 2 + qq / 2;
                         const uint32_t ix = ox * 2 + qq % 2;
                         const float *src = x.data() + (static_cast<size_t>(iy) * gridWidth + ix) * D;
-                        float *dst = merged.data() +
-                                     ((static_cast<size_t>(oy) * ow + ox) * 4 + qq) * D;
-                        std::memcpy(dst, src, static_cast<size_t>(D) * 4);
+                        float *dst = merged.data() + base;
+                        for (uint32_t d = 0; d < D; ++d) dst[d * 4 + qq] = src[d];
                     }
+                }
+            dumpStage("encoder_out", merged, nTok, 4 * D);
             stamp("merge");
             const uint32_t mid0 = static_cast<uint32_t>(byName.at("mm.0.weight")->shape[1]);
             const uint32_t mid1 = static_cast<uint32_t>(byName.at("mm.1.weight")->shape[1]);
@@ -438,6 +462,7 @@ namespace tinycoder::musevision {
                 for (uint32_t i = b; i < e; ++i) u[i] = gelu(u[i]);
             });
             features = linear(u, weight("mm.2.weight", outDim, mid1), {}, nTok, mid1, outDim);
+            dumpStage("projected", features, nTok, outDim);
             stamp("adapter");
             return true;
         } catch (const std::exception &e) {
@@ -571,6 +596,7 @@ namespace tinycoder::musevision {
                     dst[k] += (p00[k] * (1 - fx) + p10[k] * fx) * (1 - fy) +
                               (p01[k] * (1 - fx) + p11[k] * fx) * fy;
             }
+        dumpStage("after_posemb", x, n, D);
         x = layerNorm(x, weight("v.pre_ln.weight", D, 1), weight("v.pre_ln.bias", D, 1), n, D,
                       config.layerNormEps);
         return true;
