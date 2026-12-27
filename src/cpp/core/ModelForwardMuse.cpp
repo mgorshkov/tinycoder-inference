@@ -170,6 +170,7 @@ namespace tinycoder::musegpu {
         bool splitRequested(const Model &m) {
             if (dflashBridge().captureActive) return false;
             const char *gpu = std::getenv("TINYCODER_GPUS");
+            if (gpu != nullptr && gpu[0] == '1' && gpu[1] == '\0') return false;
             const bool gpu2 = gpu != nullptr && gpu[0] == '2' && gpu[1] == '\0';
             return gpu2 || m.config().maxSeqLen > 2048u;
         }

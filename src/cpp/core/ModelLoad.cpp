@@ -38,6 +38,7 @@
 #include "ThreadPool.hpp"
 #include "gpu/InklingGPU.hpp"
 #ifdef USE_CUDA
+#include <cuda_runtime.h>
 #include "gpu/Qwen4Runtime.hpp"
 #include "gpu/Qwen4GdnState.hpp"
 #endif
@@ -64,6 +65,42 @@ namespace tinycoder {
     // less per token; decode is DRAM-bound at 31.7 GB/s on this box, so that is
     // ~8 ms/token.  The trade is precision on the down projection, which is why
     // it is opt-in via TINYCODER_REQUANT_DOWN=1 and must pass both text gates.
+    static bool museTwoCardRequested(const ModelConfig &cfg, uint32_t requested) {
+        if (cfg.architecture != ARCH_MUSE_GLIMMER) return false;
+        const char *g = std::getenv("TINYCODER_GPUS");
+        const bool gpu1 = g != nullptr && g[0] == '1' && g[1] == '\0';
+        if (gpu1) return false;
+        const bool gpu2 = g != nullptr && g[0] == '2' && g[1] == '\0';
+        return gpu2 || requested > 2048u;
+    }
+
+    static uint64_t secondCardFreeVram() {
+#ifdef USE_CUDA
+        int count = 0;
+        if (cudaGetDeviceCount(&count) != cudaSuccess || count < 2) {
+            cudaGetLastError();
+            return 0;
+        }
+        int prev = 0;
+        if (cudaGetDevice(&prev) != cudaSuccess) {
+            cudaGetLastError();
+            return 0;
+        }
+        if (cudaSetDevice(1) != cudaSuccess) {
+            cudaGetLastError();
+            cudaSetDevice(prev);
+            return 0;
+        }
+        size_t freeBytes = 0, totalBytes = 0;
+        const bool ok = cudaMemGetInfo(&freeBytes, &totalBytes) == cudaSuccess;
+        if (!ok) cudaGetLastError();
+        cudaSetDevice(prev);
+        return ok ? static_cast<uint64_t>(freeBytes) : 0;
+#else
+        return 0;
+#endif
+    }
+
     static bool requantDownToQ4K(QuantizedMatrix &m) {
         if (m.type != GGML_TYPE_Q6_K || (m.cols % 256) != 0 || m.rows == 0) {
             return false;
@@ -617,7 +654,19 @@ namespace tinycoder {
             // Inkling's CPU path owns the whole model and both K/V and conv
             // state live in host RAM (there is no GPU Inkling kernel yet), so
             // plan the window against RAM even when the weights would fit VRAM.
-            req.freeVram = inklingArch ? 0 : detail::probeFreeVramBytes();
+            uint64_t freeVram = inklingArch ? 0 : detail::probeFreeVramBytes();
+            // The Muse 1M opt-in splits the target across both cards; budget the
+            // pair and reserve the DFlash-2 engine's ~3 GB on card 1.
+            if (!inklingArch && freeVram != 0 &&
+                museTwoCardRequested(config_, requestedSeqLen)) {
+                const uint64_t second = secondCardFreeVram();
+                if (second != 0) {
+                    freeVram += second;
+                    const uint64_t dflashReserve = 3ull << 30;
+                    if (freeVram > dflashReserve) freeVram -= dflashReserve;
+                }
+            }
+            req.freeVram = freeVram;
             // The RAM probe runs after the weights are resident, so it already
             // accounts for them; planContext must not subtract them again.
             req.availableRam = req.freeVram == 0 ? detail::probeAvailableRamBytes() : 0;

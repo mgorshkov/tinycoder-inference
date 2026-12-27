@@ -211,6 +211,30 @@ TEST_F(ModelTest, ModelLoaded) {
 // and every per-model context_length in the server were silently ignored.
 // ---------------------------------------------------------------------------
 
+// The Muse 1M request is granted from the two-card budget (target split, DFlash
+// reserve included); TINYCODER_GPUS=1 is the explicit single-card fallback and
+// must grant a smaller window instead of failing the load.
+TEST_F(ModelTest, MuseTwoCardGrantsExplicitOneMillion) {
+    if (SharedTestEnv::config.architecture != tinycoder::ARCH_MUSE_GLIMMER)
+        GTEST_SKIP() << "requires a Muse-Glimmer target";
+    std::string err;
+    tinycoder::Model two;
+    ASSERT_TRUE(two.setContextLength(1048576));
+    setenv("TINYCODER_GPUS", "2", 1);
+    ASSERT_TRUE(two.load(SharedTestEnv::modelPath, &err)) << err;
+    unsetenv("TINYCODER_GPUS");
+    EXPECT_EQ(two.contextPlan().seqLen, 1048576u);
+    EXPECT_EQ(two.contextLength(), 1048576u);
+    tinycoder::Model one;
+    ASSERT_TRUE(one.setContextLength(1048576));
+    setenv("TINYCODER_GPUS", "1", 1);
+    ASSERT_TRUE(one.load(SharedTestEnv::modelPath, &err)) << err;
+    unsetenv("TINYCODER_GPUS");
+    EXPECT_LT(one.contextPlan().seqLen, 1048576u);
+    EXPECT_GT(one.contextPlan().seqLen, 0u);
+    EXPECT_EQ(one.contextLength(), one.contextPlan().seqLen);
+}
+
 TEST_F(ModelTest, ContextLengthRequestIsHonored) {
     tinycoder::Model m;
     ASSERT_TRUE(m.setContextLength(4096));
