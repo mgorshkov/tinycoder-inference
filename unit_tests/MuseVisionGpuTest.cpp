@@ -25,8 +25,11 @@
 #include <gtest/gtest.h>
 
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <vector>
 
+#include "MuseVisionImage.hpp"
 #include "SharedTestEnv.hpp"
 #include "gpu/MuseVisionGpu.hpp"
 
@@ -141,6 +144,41 @@ TEST(MuseVisionGpuTest, BuildLoadsVisionWeights) {
     EXPECT_EQ(q4, 200u);
     EXPECT_EQ(q8, 100u);
 }
+TEST(MuseVisionModelTest, ForwardMediaFinite) {
+    if (SharedTestEnv::model == nullptr) GTEST_SKIP() << "requires a model";
+    if (SharedTestEnv::config.architecture != tinycoder::ARCH_MUSE_GLIMMER)
+        GTEST_SKIP() << "requires a Muse target";
+    if (std::getenv("TINYCODER_TEST_SLOW") == nullptr)
+        GTEST_SKIP() << "set TINYCODER_TEST_SLOW=1 (full 50-layer image encode)";
+    const std::filesystem::path fixture =
+            std::filesystem::path(__FILE__).parent_path() / "fixtures" / "tiny.jpg";
+    std::vector<uint8_t> rgb;
+    uint32_t w = 0;
+    uint32_t h = 0;
+    std::string err;
+    ASSERT_TRUE(tinycoder::musevision::decodeImageFile(fixture.string(), rgb, w, h, err)) << err;
+    std::vector<int32_t> tokens;
+    tokens.push_back(200080);
+    for (int i = 0; i < 1024; ++i) tokens.push_back(200092);
+    tokens.push_back(200081);
+    std::vector<int32_t> question =
+            SharedTestEnv::model->tokenize("What is the dominant color of this image?");
+    tokens.insert(tokens.end(), question.begin(), question.end());
+    const auto out = SharedTestEnv::model->forwardMedia(tokens, {rgb}, w, h, false);
+    ASSERT_FALSE(out.empty());
+    const float *p = out.data();
+    float best = -1.0e30f;
+    size_t bestId = 0;
+    for (size_t i = 0; i < out.size(); ++i) {
+        if (std::isfinite(p[i]) && p[i] > best) {
+            best = p[i];
+            bestId = i;
+        }
+    }
+    EXPECT_TRUE(std::isfinite(best));
+    std::printf("[vision] top token %zu logit %.4f\n", bestId, best);
+}
+
 #endif
 
 TEST(MuseVisionGpuTest, EncodeVisionCpuSmallTower) {

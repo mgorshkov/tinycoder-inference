@@ -42,7 +42,19 @@ namespace tinycoder::musevision {
             w.name = r.name;
             w.type = r.type;
             w.shape = r.shape;
-            w.bytes.assign(data, data + r.size);
+            size_t elems = 1;
+            for (uint32_t d: r.shape) elems *= d;
+            size_t bytes = r.size;
+            if (bytes == 0) {
+                if (r.type == 0) bytes = elems * 4;
+                else if (r.type == 30)
+                    bytes = elems * 2;
+                else if (r.type == 3)
+                    bytes = elems / 32 * 20;
+                else if (r.type == 8)
+                    bytes = elems / 32 * 34;
+            }
+            w.bytes.assign(data, data + bytes);
             out.weights_.push_back(std::move(w));
         };
         if (source.kind == MuseLoader::VisionSourceKind::Mmproj) {

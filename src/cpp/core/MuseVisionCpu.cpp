@@ -29,6 +29,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <stdexcept>
 #include <thread>
 #include <unordered_map>
 
@@ -195,8 +196,20 @@ namespace tinycoder::musevision {
             auto weight = [&](const std::string &name, uint32_t N,
                               uint32_t K) -> const std::vector<float> & {
                 auto it = cache.find(name);
-                if (it == cache.end())
-                    it = cache.emplace(name, toF32(*byName.at(name), N, K)).first;
+                if (it != cache.end()) return it->second;
+                const MuseVisionWeight &w = *byName.at(name);
+                const size_t elems = static_cast<size_t>(N) * K;
+                const size_t need =
+                        w.type == tinycoder::GGML_TYPE_F32    ? elems * 4
+                        : w.type == tinycoder::GGML_TYPE_BF16 ? elems * 2
+                        : w.type == tinycoder::GGML_TYPE_Q4_1 ? elems / 32 * 20
+                        : w.type == tinycoder::GGML_TYPE_Q8_0 ? elems / 32 * 34
+                                                              : 0;
+                if (need == 0 || w.bytes.size() < need)
+                    throw std::runtime_error(name + " has " +
+                                             std::to_string(w.bytes.size()) +
+                                             " bytes, expected " + std::to_string(need));
+                it = cache.emplace(name, toF32(w, N, K)).first;
                 return it->second;
             };
             auto biasOf = [&](const std::string &name, uint32_t N) -> std::vector<float> {
