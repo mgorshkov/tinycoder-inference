@@ -867,6 +867,20 @@ namespace tinycoder::musegpu {
                 }
                 prof.mark("embed done");
             }
+            if (firstStage && !R.mediaRows.empty()) {
+                for (size_t mi = 0; mi < R.mediaPositions.size(); ++mi) {
+                    if (R.mediaPositions[mi] != static_cast<int32_t>(posArg)) continue;
+                    if (cudaMemcpyAsync(R.dHidden,
+                                        R.mediaRows.data() + mi * R.hidden,
+                                        static_cast<size_t>(R.hidden) * sizeof(float),
+                                        cudaMemcpyHostToDevice, st) != cudaSuccess) {
+                        cudaGetLastError();
+                        err = "media row upload";
+                        return -1;
+                    }
+                    break;
+                }
+            }
             const auto &lw = m.debugGetLayers();
             for (uint32_t l = 0; l < R.nLayers; ++l) {
                 if (!captureDflashTap(R, tap, R.layerBase + l, R.dHidden, 1u, tapRowBase,
@@ -1215,6 +1229,20 @@ namespace tinycoder::musegpu {
                 cudaMemcpyAsync(R.bHidden, host.data(),
                                 static_cast<size_t>(m32) * R.hidden * 4,
                                 cudaMemcpyHostToDevice, st);
+            }
+            if (!R.mediaRows.empty()) {
+                for (size_t mi = 0; mi < R.mediaPositions.size(); ++mi) {
+                    const uint32_t mp = static_cast<uint32_t>(R.mediaPositions[mi]);
+                    if (mp < p0 || mp >= p0 + m32) continue;
+                    if (cudaMemcpyAsync(R.bHidden + static_cast<size_t>(mp - p0) * R.hidden,
+                                        R.mediaRows.data() + mi * R.hidden,
+                                        static_cast<size_t>(R.hidden) * sizeof(float),
+                                        cudaMemcpyHostToDevice, st) != cudaSuccess) {
+                        cudaGetLastError();
+                        err = "media row upload";
+                        return -1;
+                    }
+                }
             }
             cudaMemcpyAsync(R.dPos, &p0, sizeof(uint32_t), cudaMemcpyHostToDevice, st);
             prof.mark("embed");

@@ -124,6 +124,9 @@ namespace tinycoder::musegpu {
         uint32_t tokenEmbdRows = 0;
         int32_t *dToken = nullptr;
         int32_t *dTokens = nullptr;
+        // Vision feature rows (host) and their absolute token positions.
+        std::vector<float> mediaRows;
+        std::vector<int32_t> mediaPositions;
         // Materialised prefill attention: fp16 Q, fp32 scores, fp16 P.
         void *attnQ16 = nullptr;
         float *attnScores = nullptr;

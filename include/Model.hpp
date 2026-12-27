@@ -48,6 +48,10 @@
 
 namespace tinycoder {
 
+    namespace musevision {
+        class MuseVisionGpu;
+    }
+
     namespace gpu {
         class InklingGPU;
     }
@@ -709,8 +713,20 @@ namespace tinycoder {
         tinycoder::Array<float> forwardGemma4Gpu(const std::vector<int32_t> &tokens,
                                                  bool computeAllLogits);
         /// @brief Muse-Glimmer resident GPU forward (empty when unavailable).
-        tinycoder::Array<float> forwardMuseGpu(const std::vector<int32_t> &tokens,
-                                               bool computeAllLogits);
+        /// `mediaRows`/`mediaPositions` optionally override the token embeddings
+        /// for the vision feature rows at those absolute positions.
+        tinycoder::Array<float> forwardMuseGpu(
+                const std::vector<int32_t> &tokens, bool computeAllLogits,
+                const std::vector<float> *mediaRows = nullptr,
+                const std::vector<int32_t> *mediaPositions = nullptr);
+
+        /// @brief Muse image input: encode each raw RGB image, then forward the
+        /// token stream with the vision features replacing the `imageTokenId`
+        /// embedding rows. Requires CUDA and a Muse target checkpoint.
+        tinycoder::Array<float> forwardMedia(
+                const std::vector<int32_t> &tokens,
+                const std::vector<std::vector<uint8_t>> &images, uint32_t width,
+                uint32_t height, bool computeAllLogits);
 
         /// @brief Debug: get dequantized embedding for a token.
         std::vector<float> debugGetEmbedding(int32_t tokenId) const {
@@ -1593,6 +1609,8 @@ namespace tinycoder {
         /// Called after loadWeights() to avoid per-token dequantization overhead.
         bool buildDequantizedEmbeddings();
 
+        /// Vision tower/encoder, built lazily on the first media call.
+        std::shared_ptr<musevision::MuseVisionGpu> mediaVision_;
         // GPU offload adapter pokes the private weights/KV cache.
         friend class ModelGPUAdapter;
         // Inkling full-device decode graph: uploads the physical-layer
