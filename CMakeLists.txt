@@ -735,6 +735,16 @@ if(ENABLE_CUDA)
     target_link_libraries(muse_vision_probe PRIVATE CUDA::cudart)
 endif()
 
+add_executable(muse_vision_dump tools/muse_vision_dump.cpp)
+target_link_libraries(muse_vision_dump PRIVATE tinycoder_core)
+set_target_properties(muse_vision_dump PROPERTIES
+    CXX_STANDARD 20
+    CXX_STANDARD_REQUIRED ON
+)
+if(ENABLE_CUDA)
+    target_link_libraries(muse_vision_dump PRIVATE CUDA::cudart)
+endif()
+
 add_executable(qwen4_load_probe tools/qwen4_load_probe.cpp)
 target_link_libraries(qwen4_load_probe PRIVATE tinycoder_core)
 set_target_properties(qwen4_load_probe PROPERTIES
