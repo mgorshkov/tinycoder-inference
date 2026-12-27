@@ -95,7 +95,7 @@ namespace tinycoder {
         bool emitAllTensors();
         bool buildVisionTable();
         void addVisionRecord(const std::string &name, uint32_t type,
-                             const std::vector<uint32_t> &shape);
+                             const std::vector<uint32_t> &shape, std::vector<uint8_t> bytes = {});
 
         // Emit one packed INT4 linear as Q4_K.  `rowMap` maps an output row in
         // the engine's layout to a source row (null = identity).

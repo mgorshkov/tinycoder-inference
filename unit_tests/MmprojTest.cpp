@@ -170,3 +170,39 @@ TEST(MmprojTest, VisionSourceSelector) {
     EXPECT_FALSE(err.empty());
     std::filesystem::remove_all(mixed);
 }
+
+TEST(MmprojTest, PackedVisionDataPresent) {
+    if (SharedTestEnv::modelPath.empty() ||
+        SharedTestEnv::config.architecture != tinycoder::ARCH_MUSE_GLIMMER)
+        GTEST_SKIP() << "requires a Muse target model";
+    const std::filesystem::path target(SharedTestEnv::modelPath);
+    const std::filesystem::path packed =
+            target.parent_path().parent_path() / "Muse-Glimmer-1.5-30B-INT4";
+    if (!std::filesystem::exists(packed / "packed_quant_config.json"))
+        GTEST_SKIP() << "packed folder not found at " << packed;
+    tinycoder::MuseLoader loader;
+    std::string err;
+    ASSERT_TRUE(loader.loadMetadata(packed.string())) << err;
+
+    const auto *q4Info = loader.getTensorInfo("v.blk.0.attn_q.weight");
+    ASSERT_NE(q4Info, nullptr);
+    EXPECT_EQ(q4Info->type, static_cast<uint32_t>(tinycoder::GGML_TYPE_Q4_1));
+    EXPECT_EQ(q4Info->size, static_cast<uint64_t>(20) * 1536 * 1536 / 32);
+    EXPECT_NE(loader.getTensor("v.blk.0.attn_q.weight"), nullptr);
+
+    const auto *q8Info = loader.getTensorInfo("v.blk.0.attn_v.weight");
+    ASSERT_NE(q8Info, nullptr);
+    EXPECT_EQ(q8Info->type, static_cast<uint32_t>(tinycoder::GGML_TYPE_Q8_0));
+    EXPECT_EQ(q8Info->size, static_cast<uint64_t>(34) * 1536 * 1536 / 32);
+    EXPECT_NE(loader.getTensor("v.blk.0.attn_v.weight"), nullptr);
+
+    const auto *biasInfo = loader.getTensorInfo("v.blk.0.attn_q.bias");
+    ASSERT_NE(biasInfo, nullptr);
+    EXPECT_EQ(biasInfo->type, static_cast<uint32_t>(tinycoder::GGML_TYPE_F32));
+    EXPECT_EQ(biasInfo->size, static_cast<uint64_t>(4) * 1536);
+
+    const auto *mmInfo = loader.getTensorInfo("mm.0.weight");
+    ASSERT_NE(mmInfo, nullptr);
+    EXPECT_EQ(mmInfo->type, static_cast<uint32_t>(tinycoder::GGML_TYPE_BF16));
+    EXPECT_EQ(mmInfo->size, static_cast<uint64_t>(2) * 4096 * 6144);
+}

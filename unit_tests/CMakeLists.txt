@@ -43,6 +43,7 @@ set(TINYCODER_TEST_SOURCES
     SpeculativeDecodeTest.cpp
     DFlashTest.cpp
     MuseVisionImageTest.cpp
+    MuseVisionGpuTest.cpp
     MmprojTest.cpp
     SharedTestEnv.cpp
 )

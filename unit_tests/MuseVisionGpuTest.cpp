@@ -1,0 +1,144 @@
+/*
+ ⚡ TinyCoder AI
+
+ Copyright (c) 2026 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
+
+ Permission is hereby granted, free of charge, to any person obtaining a copy
+ of this software and associated documentation files (the "Software"), to deal
+ in the Software without restriction, including without limitation the rights
+ to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ copies of the Software, and to permit persons to whom the Software is
+ furnished to do so, subject to the following conditions:
+
+ The above copyright notice and this permission notice shall be included in all
+ copies or substantial portions of the Software.
+
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ SOFTWARE.
+*/
+
+#include <gtest/gtest.h>
+
+#include <cmath>
+#include <vector>
+
+#include "SharedTestEnv.hpp"
+#include "gpu/MuseVisionGpu.hpp"
+
+namespace {
+    // Small CPU reference pieces matching the Muse tower math.
+    std::vector<float> layerNorm(const std::vector<float> &x, const std::vector<float> &w,
+                                 const std::vector<float> &b, float eps) {
+        double mean = 0.0;
+        for (float v: x) mean += v;
+        mean /= static_cast<double>(x.size());
+        double var = 0.0;
+        for (float v: x) var += (v - mean) * (v - mean);
+        var /= static_cast<double>(x.size());
+        std::vector<float> out(x.size());
+        for (size_t i = 0; i < x.size(); ++i)
+            out[i] = static_cast<float>((x[i] - mean) / std::sqrt(var + eps) * w[i] + b[i]);
+        return out;
+    }
+
+    float erfGelu(float x) {
+        return 0.5f * x * (1.0f + std::erf(x / std::sqrt(2.0f)));
+    }
+
+    // 2x2 pixel-shuffle: [t?][gy][gx][4][C] -> [2*gy][2*gx][4*C] per guide row.
+    std::vector<float> pixelShuffle(const std::vector<float> &in, int gy, int gx, int c) {
+        std::vector<float> out(static_cast<size_t>(gy * 2) * (gx * 2) * (c * 4), 0.0f);
+        for (int y = 0; y < gy; ++y)
+            for (int x = 0; x < gx; ++x)
+                for (int q = 0; q < 4; ++q) {
+                    const int oy = y * 2 + q / 2;
+                    const int ox = x * 2 + q % 2;
+                    for (int k = 0; k < c; ++k)
+                        out[(static_cast<size_t>(oy) * (gx * 2) + ox) * (c * 4) + k] =
+                                in[((static_cast<size_t>(y) * gx + x) * 4 + q) * c + k];
+                }
+        return out;
+    }
+
+    std::vector<float> patchEmbed(const std::vector<float> &patches, int gx, int gy, int frames,
+                                  int patch, int out) {
+        // patches: [frames][gy][gx][3][patch][patch]; weight is identity-like for the test.
+        std::vector<float> outv(static_cast<size_t>(frames) * gy * gx * out, 0.0f);
+        const int perPatch = 3 * patch * patch;
+        for (int t = 0; t < frames; ++t)
+            for (int y = 0; y < gy; ++y)
+                for (int x = 0; x < gx; ++x) {
+                    const float *p = patches.data() +
+                                     ((static_cast<size_t>(t) * gy + y) * gx + x) * perPatch;
+                    for (int o = 0; o < out; ++o) {
+                        float sum = 0.0f;
+                        for (int i = 0; i < perPatch; ++i) sum += p[i] * (i == o % perPatch ? 1.0f : 0.0f);
+                        outv[((static_cast<size_t>(t) * gy + y) * gx + x) * out + o] = sum;
+                    }
+                }
+        return outv;
+    }
+}// namespace
+
+TEST(MuseVisionGpuTest, LayerNormReference) {
+    const std::vector<float> x{1.0f, 2.0f, 3.0f, 4.0f};
+    const std::vector<float> w{1.0f, 1.0f, 1.0f, 1.0f};
+    const std::vector<float> b{0.0f, 0.0f, 0.0f, 0.0f};
+    const auto y = layerNorm(x, w, b, 1.0e-5f);
+    EXPECT_NEAR(y[0], -1.3416f, 1.0e-3f);
+    EXPECT_NEAR(y[3], 1.3416f, 1.0e-3f);
+}
+
+TEST(MuseVisionGpuTest, ErfGeluReference) {
+    EXPECT_NEAR(erfGelu(0.0f), 0.0f, 1.0e-6f);
+    EXPECT_NEAR(erfGelu(1.0f), 0.8413447f, 1.0e-5f);
+}
+
+TEST(MuseVisionGpuTest, PixelShuffleReference) {
+    // 1x1 patch, 4 positions, 1 channel: [4][1] -> [2][2][4].
+    const std::vector<float> in{10.0f, 20.0f, 30.0f, 40.0f};
+    const auto out = pixelShuffle(in, 1, 1, 1);
+    ASSERT_EQ(out.size(), 16u);
+    EXPECT_EQ(out[0], 10.0f);
+    EXPECT_EQ(out[4], 20.0f);
+    EXPECT_EQ(out[8], 30.0f);
+    EXPECT_EQ(out[12], 40.0f);
+}
+
+TEST(MuseVisionGpuTest, PatchEmbedReference) {
+    const int frames = 2, gy = 1, gx = 1, patch = 2, out = 4;
+    std::vector<float> patches(static_cast<size_t>(frames) * 3 * patch * patch, 0.0f);
+    for (size_t i = 0; i < patches.size(); ++i) patches[i] = static_cast<float>(i + 1);
+    const auto o = patchEmbed(patches, gx, gy, frames, patch, out);
+    ASSERT_EQ(o.size(), static_cast<size_t>(frames) * out);
+    EXPECT_EQ(o[0], 1.0f);
+    EXPECT_EQ(o[1], 2.0f);
+    EXPECT_EQ(o[2], 3.0f);
+    EXPECT_EQ(o[3], 4.0f);
+    EXPECT_EQ(o[4], 13.0f);
+}
+
+#if defined(USE_CUDA)
+TEST(MuseVisionGpuTest, BuildLoadsVisionWeights) {
+    if (SharedTestEnv::modelPath.empty() ||
+        SharedTestEnv::config.architecture != tinycoder::ARCH_MUSE_GLIMMER)
+        GTEST_SKIP() << "requires a Muse target model";
+    tinycoder::musevision::MuseVisionGpu vision;
+    std::string err;
+    ASSERT_TRUE(tinycoder::musevision::MuseVisionGpu::build(SharedTestEnv::modelPath, vision, err))
+            << err;
+    ASSERT_EQ(vision.weights().size(), 810u);
+    uint32_t q4 = 0, q8 = 0;
+    for (const auto &w: vision.weights()) {
+        if (w.type == tinycoder::GGML_TYPE_Q4_1) ++q4;
+        if (w.type == tinycoder::GGML_TYPE_Q8_0) ++q8;
+    }
+    EXPECT_EQ(q4, 200u);
+    EXPECT_EQ(q8, 100u);
+}
+#endif

@@ -604,19 +604,90 @@ namespace tinycoder {
                 type = isMm ? GGML_TYPE_BF16 : GGML_TYPE_F32;
                 shape = {static_cast<uint32_t>(d.shape[1]), static_cast<uint32_t>(d.shape[0])};
             }
-            addVisionRecord(name, type, shape);
+            std::vector<uint8_t> bytes;
+            if (isPackedWeight) {
+                const std::string prefix = hf.substr(0, hf.size() - std::strlen("weight_packed"));
+                const auto *scaleDesc = st_->find(prefix + "weight_scale");
+                const auto *minDesc = st_->find(prefix + "weight_min");
+                if (!scaleDesc || !minDesc) return false;
+                const uint32_t N = static_cast<uint32_t>(d.shape[0]);
+                const uint32_t K = static_cast<uint32_t>(d.shape[1]) * 2;
+                const uint32_t blocks = K / 32;
+                const uint8_t *pk = st_->data(d);
+                const uint8_t *sc = st_->data(*scaleDesc);
+                const uint8_t *mn = st_->data(*minDesc);
+                bytes.resize(static_cast<size_t>(N) * blocks * 20);
+                for (uint32_t n = 0; n < N; ++n) {
+                    for (uint32_t b = 0; b < blocks; ++b) {
+                        const uint8_t *pkRow = pk + (static_cast<size_t>(n) * blocks + b) * 16;
+                        const uint8_t *s = sc + (static_cast<size_t>(n) * blocks + b) * 2;
+                        const uint8_t *m = mn + (static_cast<size_t>(n) * blocks + b) * 2;
+                        uint8_t *o = bytes.data() + (static_cast<size_t>(n) * blocks + b) * 20;
+                        o[0] = s[0];
+                        o[1] = s[1];
+                        o[2] = m[0];
+                        o[3] = m[1];
+                        for (uint32_t j = 0; j < 16; ++j) {
+                            const auto nib = [&](uint32_t col) -> uint8_t {
+                                return static_cast<uint8_t>((pkRow[col / 2] >> ((col % 2) ? 4u : 0u)) & 0x0Fu);
+                            };
+                            o[4 + j] = static_cast<uint8_t>(nib(j) | (nib(j + 16) << 4));
+                        }
+                    }
+                }
+            } else if (isInt8Module && isWeight) {
+                const std::string prefix = hf.substr(0, hf.size() - std::strlen("weight"));
+                const auto *scaleDesc = st_->find(prefix + "weight_scale");
+                if (!scaleDesc) return false;
+                const uint32_t N = static_cast<uint32_t>(d.shape[0]);
+                const uint32_t K = static_cast<uint32_t>(d.shape[1]);
+                const uint32_t blocks = K / 32;
+                const uint8_t *w = st_->data(d);
+                const uint8_t *sc = st_->data(*scaleDesc);
+                bytes.resize(static_cast<size_t>(N) * blocks * 34);
+                for (uint32_t n = 0; n < N; ++n) {
+                    for (uint32_t b = 0; b < blocks; ++b) {
+                        uint8_t *o = bytes.data() + (static_cast<size_t>(n) * blocks + b) * 34;
+                        const uint8_t *s = sc + (static_cast<size_t>(n) * blocks + b) * 2;
+                        o[0] = s[0];
+                        o[1] = s[1];
+                        std::memcpy(o + 2, w + (static_cast<size_t>(n) * K + b * 32), 32);
+                    }
+                }
+            } else if (isMm) {
+                const size_t n = st_->numel(d) * 2;
+                const uint8_t *src = st_->data(d);
+                bytes.assign(src, src + n);
+            } else {
+                const size_t n = st_->numel(d);
+                const uint8_t *src = st_->data(d);
+                if (d.dtype == SafetensorsReader::DType::BF16) {
+                    bytes.resize(n * 4);
+                    for (size_t i = 0; i < n; ++i) {
+                        const uint32_t u = (static_cast<uint32_t>(src[2 * i]) << 16) |
+                                           (static_cast<uint32_t>(src[2 * i + 1]) << 24);
+                        std::memcpy(bytes.data() + i * 4, &u, 4);
+                    }
+                } else {
+                    bytes.assign(src, src + n * 4);
+                }
+            }
+            addVisionRecord(name, type, shape, std::move(bytes));
         }
         return true;
     }
 
     void MuseLoader::addVisionRecord(const std::string &name, uint32_t type,
-                                     const std::vector<uint32_t> &shape) {
+                                     const std::vector<uint32_t> &shape,
+                                     std::vector<uint8_t> bytes) {
         TensorInfo info;
         info.name = name;
         info.type = type;
         info.shape = shape;
-        info.size = 0;
-        buffers_.push_back(std::make_unique<std::vector<uint8_t>>());
+        info.size = bytes.size();
+        auto buf = std::make_unique<std::vector<uint8_t>>(std::move(bytes));
+        info.offset = reinterpret_cast<uint64_t>(buf->data());
+        buffers_.push_back(std::move(buf));
         recIndex_[name] = records_.size();
         records_.push_back(std::move(info));
     }
