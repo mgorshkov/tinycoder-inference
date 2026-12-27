@@ -809,8 +809,8 @@ bool launchQGemm(int type, const void *wq, const float *x, float *out,
     // 512 launches/layer).
     // TINYCODER_INT8_GEMM=0 or TINYCODER_PREFILL_EXACT=1 falls back to the
     // bit-exact integer GEMM.
-    if ((type == kTypeQ4K || type == kTypeQ5K || type == kTypeQ6K ||
-         type == kTypeQ8_0 || type == kTypeIQ2S ||
+    if ((type == kTypeQ4_1 || type == kTypeQ4K || type == kTypeQ5K ||
+         type == kTypeQ6K || type == kTypeQ8_0 || type == kTypeIQ2S ||
          type == kTypeIQ3_XXS || type == kTypeIQ4XS) &&
         seqLen >= 8 && (cols & 127u) == 0u &&
         int8Gemm(type, wq, x, out, seqLen, rows, cols, blocksPerRow,

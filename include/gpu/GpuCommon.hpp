@@ -39,6 +39,7 @@ constexpr uint32_t kTypeQ5_0 = 6;
 constexpr uint32_t kTypeQ8_0 = 8;
 constexpr uint32_t kTypeQ2K = 10;
 constexpr uint32_t kTypeQ3K = 11;
+constexpr uint32_t kTypeQ4_1 = 3;
 constexpr uint32_t kTypeQ4K = 12;
 constexpr uint32_t kTypeQ5K = 13;
 constexpr uint32_t kTypeQ6K = 14;

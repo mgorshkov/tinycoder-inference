@@ -109,6 +109,15 @@ extern "C" {
     __global__ void int8GemmFixupQ80Tile##N(                                     \
             float *dst, const float *tmp_fixup, const int ncols_x,               \
             const int nrows_x, const int ncols_dst, const int stride_col_dst,    \
+            const int ncols_max);                                                \
+    __global__ void int8GemmStreamKQ4_1Tile##N(                                  \
+            const char *x, const int *y, float *dst, float *tmp_fixup,           \
+            const int ncols_x, const int nrows_x, const int ncols_dst,           \
+            const int stride_row_x, const int ncols_y, const int stride_col_dst, \
+            const int ncols_max);                                                \
+    __global__ void int8GemmFixupQ4_1Tile##N(                                    \
+            float *dst, const float *tmp_fixup, const int ncols_x,               \
+            const int nrows_x, const int ncols_dst, const int stride_col_dst,    \
             const int ncols_max);
 
 DECL_INT8_SK(32)
@@ -286,6 +295,7 @@ DECL_GEMV_EXPERT4(IQ1S)
 
 namespace tinycoder::gpu {
     namespace {
+        constexpr int kTypeQ4_1_ = 3;
         constexpr int kTypeQ4K_ = 12;
         constexpr int kTypeQ5K_ = 13;
         constexpr int kTypeQ6K_ = 14;
@@ -395,6 +405,14 @@ namespace tinycoder::gpu {
 
         bool setSmemAttr(int tileX, int type) {
             const int bytes = static_cast<int>(gemmSmemBytes(tileX, type));
+            if (type == kTypeQ4_1_) {
+                if (tileX == 128)
+                    setSmemAttrImpl(int8GemmStreamKQ4_1Tile128, bytes);
+                else if (tileX == 64)
+                    setSmemAttrImpl(int8GemmStreamKQ4_1Tile64, bytes);
+                else
+                    setSmemAttrImpl(int8GemmStreamKQ4_1Tile32, bytes);
+            }
             if (type == kTypeQ4K_) {
                 if (tileX == 128)
                     setSmemAttrImpl(int8GemmStreamKQ4KTile128, bytes);
@@ -569,7 +587,17 @@ namespace tinycoder::gpu {
             const dim3 block(32, 8, 1);
             const dim3 grid(nblocks, 1, 1);
             const char *wc = static_cast<const char *>(w);
-            if (type == kTypeQ4K_) {
+            if (type == kTypeQ4_1_) {
+                if (tileX == 128)
+                    int8GemmStreamKQ4_1Tile128<<<grid, block, smem, s>>>(
+                            wc, yq, out, fixup, k, n, m, strideRowX, m, n, m);
+                else if (tileX == 64)
+                    int8GemmStreamKQ4_1Tile64<<<grid, block, smem, s>>>(
+                            wc, yq, out, fixup, k, n, m, strideRowX, m, n, m);
+                else
+                    int8GemmStreamKQ4_1Tile32<<<grid, block, smem, s>>>(
+                            wc, yq, out, fixup, k, n, m, strideRowX, m, n, m);
+            } else if (type == kTypeQ4K_) {
                 if (tileX == 128)
                     int8GemmStreamKQ4KTile128<<<grid, block, smem, s>>>(
                             wc, yq, out, fixup, k, n, m, strideRowX, m, n, m);
@@ -1047,8 +1075,9 @@ namespace tinycoder::gpu {
         // IQ4_XS is handled by int8Gemm for the prefill path but deliberately
         // stays out of this predicate so the uploader's fp16-twin and decode
         // decisions are unchanged (int8Gemv has no IQ4_XS kernel).
-        return type == kTypeQ4K_ || type == kTypeQ5K_ || type == kTypeQ6K_ ||
-               type == kTypeQ8_0_ || type == kTypeIQ2S_ || type == kTypeIQ3XXS_ ||
+        return type == kTypeQ4_1_ || type == kTypeQ4K_ || type == kTypeQ5K_ ||
+               type == kTypeQ6K_ || type == kTypeQ8_0_ || type == kTypeIQ2S_ ||
+               type == kTypeIQ3XXS_ ||
                type == kTypeIQ3S_ || type == kTypeIQ2XS_ ||
                type == kTypePQ2_0_ || type == kTypePTQ1_0_;
     }
