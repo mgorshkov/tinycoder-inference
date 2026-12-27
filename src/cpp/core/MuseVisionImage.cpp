@@ -956,21 +956,21 @@ namespace tinycoder::musevision {
             err = "video: need at least 2 frames";
             return false;
         }
-        const uint32_t pw = width / 2;
-        const uint32_t ph = height / 2;
-        if (pw % config.patchSize != 0 || ph % config.patchSize != 0) {
-            err = "video: pooled size must divide by patch";
-            return false;
-        }
-        const uint32_t gw = pw / config.patchSize;
-        const uint32_t gh = ph / config.patchSize;
-        if (gw % config.spatialMergeSize != 0 || gh % config.spatialMergeSize != 0) {
-            err = "video: patch grid must divide by merge";
-            return false;
-        }
+        // Reference preprocess_video_frame: resize each frame to the
+        // aspect-preserving grid in units of patch*merge*2 (56 px), capped at
+        // video_max_frame_tokens, then 2x2 average-pool before patchify.
+        const uint32_t patchHw = config.patchSize * config.spatialMergeSize * 2;
+        uint32_t nph = 0;
+        uint32_t npw = 0;
+        museImageGrid(width, height, patchHw, config.videoMaxFrameTokens, nph, npw);
+        const uint32_t targetW = npw * patchHw;
+        const uint32_t targetH = nph * patchHw;
+        const uint32_t gw = targetW / (2 * config.patchSize);
+        const uint32_t gh = targetH / (2 * config.patchSize);
         const uint32_t patch = config.patchSize;
         patches.resize(static_cast<size_t>(groups) * 2 * gh * gw * 3 * patch * patch);
         size_t out = 0;
+        std::vector<float> src;
         for (uint32_t g = 0; g < groups; ++g) {
             for (uint32_t t = 0; t < 2; ++t) {
                 const auto &frame = frames[g * 2 + t];
@@ -978,6 +978,23 @@ namespace tinycoder::musevision {
                     err = "video: frame too small";
                     return false;
                 }
+                src.resize(static_cast<size_t>(width) * height * 3);
+                for (size_t i = 0; i < src.size(); ++i) src[i] = static_cast<float>(frame[i]);
+                const std::vector<float> rows = resampleAxis(src, height, targetH, width, 3, 0);
+                std::vector<float> transposed(static_cast<size_t>(targetH) * width * 3);
+                for (uint32_t y = 0; y < targetH; ++y)
+                    for (uint32_t x = 0; x < width; ++x)
+                        for (uint32_t c = 0; c < 3; ++c)
+                            transposed[(static_cast<size_t>(y) * width + x) * 3 + c] =
+                                    rows[(static_cast<size_t>(x) * targetH + y) * 3 + c];
+                const std::vector<float> cols =
+                        resampleAxis(transposed, width, targetW, targetH, 3, 0);
+                std::vector<float> resized(static_cast<size_t>(targetH) * targetW * 3);
+                for (uint32_t y = 0; y < targetH; ++y)
+                    for (uint32_t x = 0; x < targetW; ++x)
+                        for (uint32_t c = 0; c < 3; ++c)
+                            resized[(static_cast<size_t>(y) * targetW + x) * 3 + c] =
+                                    cols[(static_cast<size_t>(y) * targetW + x) * 3 + c];
                 for (uint32_t gy = 0; gy < gh; ++gy)
                     for (uint32_t gx = 0; gx < gw; ++gx)
                         for (uint32_t c = 0; c < 3; ++c)
@@ -988,7 +1005,7 @@ namespace tinycoder::musevision {
                                     double sum = 0.0;
                                     for (uint32_t dy = 0; dy < 2; ++dy)
                                         for (uint32_t dx = 0; dx < 2; ++dx)
-                                            sum += frame[((py0 + dy) * width + (px0 + dx)) * 3 + c];
+                                            sum += resized[((py0 + dy) * targetW + (px0 + dx)) * 3 + c];
                                     const float v = static_cast<float>(sum / 4.0 / 255.0);
                                     patches[out++] = (v - config.imageMean[c]) / config.imageStd[c];
                                 }

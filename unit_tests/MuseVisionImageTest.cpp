@@ -153,6 +153,31 @@ TEST(MuseVisionImageTest, DecodesJpegFixture) {
     EXPECT_NEAR(rgb[2], 50.0, 20.0);
 }
 
+
+TEST(MuseVisionImageTest, VideoAspectGrid) {
+    // 100x50 frames: cell 56 -> (npw,nph) = (2,1) -> target 112x56,
+    // 2x2-pooled grid 4x2, merged 2 tokens per group.
+    const uint32_t w = 100;
+    const uint32_t h = 50;
+    std::vector<std::vector<uint8_t>> frames;
+    for (uint32_t f = 0; f < 4; ++f)
+        frames.emplace_back(static_cast<size_t>(w) * h * 3, static_cast<uint8_t>(40 + f * 10));
+    const auto cfg = museVisionConfig();
+    std::vector<float> patches;
+    uint32_t gw = 0;
+    uint32_t gh = 0;
+    std::vector<uint32_t> tokens;
+    std::vector<std::string> stamps;
+    std::string err;
+    ASSERT_TRUE(tinycoder::musevision::preprocessMuseVideo(frames, w, h, cfg, patches, gw, gh,
+                                                           tokens, stamps, err))
+            << err;
+    EXPECT_EQ(gw, 4u);
+    EXPECT_EQ(gh, 2u);
+    EXPECT_EQ(patches.size(), 2u * 2u * 2u * 4u * 3u * 14u * 14u);
+    EXPECT_EQ(tokens.size(), 1u + 2u * 2u + 1u + 1u);
+}
+
 TEST(MuseVisionImageTest, VideoGroupsPoolAndTokens) {
     const uint32_t w = 56;
     const uint32_t h = 56;

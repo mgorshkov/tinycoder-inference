@@ -43,6 +43,8 @@ namespace tinycoder::musevision {
         uint32_t imageSize = 0;
         uint32_t projectionDim = 0;
         uint32_t maxPosition = 0;
+        /// Reference video_max_frame_tokens: cap on merged tokens per two-frame group.
+        uint32_t videoMaxFrameTokens = 256;
         uint32_t windowSide = 0;
         uint32_t fullEvery = 4;
         uint32_t ropeTheta = 10000;
