@@ -84,7 +84,9 @@ Supported now:
   window. `TINYCODER_GPUS=1` forces one card (1M request falls back to 389632).
   DFlash-2 works across the split and at the 1M context with its uncompressed
   2048-position target-feature ring and committed-only ingestion. The vision
-  encoder is not implemented.
+  encoder is implemented (hybrid device GEMM + tiled GPU attention; a 50-layer
+  896x896 image encodes in about 43 s on one 22 GB card); `forwardMedia`,
+  `forwardVideo` and `muse_vision_probe` accept images and 2 fps frame sequences.
 
 The canonical row is in
 [BENCHMARKS-2080TI.md](benchmarks/gpu/BENCHMARKS-2080TI.md): *TinyCoder* 881.8
