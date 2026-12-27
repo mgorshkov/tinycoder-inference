@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "IModelLoader.hpp"
+#include "MmprojLoader.hpp"
 #include "SafetensorsReader.hpp"
 
 namespace tinycoder {
@@ -74,6 +75,9 @@ namespace tinycoder {
 
         const std::string &directory() const { return directory_; }
 
+        /// Vision geometry parsed from the packed folder's config/preprocessor.
+        const musevision::MuseVisionConfig &visionConfig() const { return visionConfig_; }
+
         /// Vision source of a model folder: the mmproj sibling or the packed tensors.
         enum class VisionSourceKind { None,
                                       Mmproj,
@@ -94,6 +98,7 @@ namespace tinycoder {
         bool parseConfig(const std::string &configPath);
         bool emitAllTensors();
         bool buildVisionTable();
+        bool parseVisionConfig(const std::string &configPath);
         void addVisionRecord(const std::string &name, uint32_t type,
                              const std::vector<uint32_t> &shape, std::vector<uint8_t> bytes = {});
 
@@ -120,6 +125,7 @@ namespace tinycoder {
         std::vector<std::unique_ptr<std::vector<uint8_t>>> buffers_;
         std::vector<TensorInfo> records_;
         std::unordered_map<std::string, size_t> recIndex_;
+        musevision::MuseVisionConfig visionConfig_;
         mutable TensorInfo infoScratch_;
 
         uint32_t hidden_ = 0;

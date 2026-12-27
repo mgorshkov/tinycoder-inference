@@ -206,3 +206,30 @@ TEST(MmprojTest, PackedVisionDataPresent) {
     EXPECT_EQ(mmInfo->type, static_cast<uint32_t>(tinycoder::GGML_TYPE_BF16));
     EXPECT_EQ(mmInfo->size, static_cast<uint64_t>(2) * 4096 * 6144);
 }
+
+TEST(MmprojTest, PackedVisionConfig) {
+    if (SharedTestEnv::modelPath.empty() ||
+        SharedTestEnv::config.architecture != tinycoder::ARCH_MUSE_GLIMMER)
+        GTEST_SKIP() << "requires a Muse target model";
+    const std::filesystem::path target(SharedTestEnv::modelPath);
+    const std::filesystem::path packed =
+            target.parent_path().parent_path() / "Muse-Glimmer-1.5-30B-INT4";
+    if (!std::filesystem::exists(packed / "packed_quant_config.json"))
+        GTEST_SKIP() << "packed folder not found at " << packed;
+    tinycoder::MuseLoader loader;
+    std::string err;
+    ASSERT_TRUE(loader.loadMetadata(packed.string())) << err;
+    const auto &cfg = loader.visionConfig();
+    EXPECT_EQ(cfg.blockCount, 50u);
+    EXPECT_EQ(cfg.embeddingLength, 1536u);
+    EXPECT_EQ(cfg.feedForwardLength, 8960u);
+    EXPECT_EQ(cfg.headCount, 16u);
+    EXPECT_EQ(cfg.headDim, 96u);
+    EXPECT_EQ(cfg.patchSize, 14u);
+    EXPECT_EQ(cfg.patchTemporal, 2u);
+    EXPECT_EQ(cfg.spatialMergeSize, 2u);
+    EXPECT_EQ(cfg.maxPosition, 1024u);
+    EXPECT_EQ(cfg.imageSize, 896u);
+    EXPECT_EQ(cfg.imageTokenId, 200092u);
+    EXPECT_EQ(cfg.videoTokenId, 200091u);
+}

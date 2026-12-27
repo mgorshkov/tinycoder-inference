@@ -73,6 +73,7 @@ namespace tinycoder::musevision {
                 const uint8_t *data = loader.getTensor(r.name);
                 if (data != nullptr) addWeight(r, data);
             }
+            out.config_ = loader.visionConfig();
         }
         if (out.weights_.empty()) {
             err = "vision: no loaded vision weights";

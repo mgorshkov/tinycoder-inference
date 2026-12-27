@@ -189,6 +189,10 @@ namespace tinycoder {
         inter_ = cfgU32(root, "intermediate_size", 0);
         qkScale_ = cfgF32(root, "qk_scale_factor", 1.0f);
 
+        if (!parseVisionConfig(configPath)) {
+            std::cerr << "[Muse] Failed to parse the vision config" << std::endl;
+            return false;
+        }
         const float ropeTheta = cfgF32Rope(root, "rope_theta", 500000.0f);
         config_.architecture = ARCH_MUSE_GLIMMER;
         config_.modelPath = directory_;
@@ -721,6 +725,70 @@ namespace tinycoder {
             result.kind = VisionSourceKind::Packed;
         }
         return result;
+    }
+
+    bool MuseLoader::parseVisionConfig(const std::string &configPath) {
+        std::ifstream f(configPath, std::ios::binary);
+        if (!f.is_open()) return false;
+        std::stringstream ss;
+        ss << f.rdbuf();
+        JsonValue root;
+        std::string perr;
+        if (!JsonValue::parse(ss.str(), root, &perr) || root.type != JsonValue::Type::Object)
+            return false;
+        auto u32 = [](const JsonValue &obj, const char *key, uint32_t def) {
+            const JsonValue *v = obj.find(key);
+            if (!v) return def;
+            return static_cast<uint32_t>(v->asNumber());
+        };
+        auto f32 = [](const JsonValue &obj, const char *key, float def) {
+            const JsonValue *v = obj.find(key);
+            if (!v) return def;
+            return static_cast<float>(v->asNumber());
+        };
+        musevision::MuseVisionConfig cfg;
+        const JsonValue *vc = root.find("vision_config");
+        if (vc && vc->type == JsonValue::Type::Object) {
+            cfg.blockCount = u32(*vc, "num_hidden_layers", 50);
+            cfg.embeddingLength = u32(*vc, "hidden_size", 1536);
+            cfg.feedForwardLength = u32(*vc, "intermediate_size", 8960);
+            cfg.headCount = u32(*vc, "num_attention_heads", 16);
+            cfg.patchSize = u32(*vc, "patch_size", 14);
+            cfg.patchTemporal = u32(*vc, "patch_temporal", 2);
+            cfg.spatialMergeSize = u32(*vc, "merge_size", 2);
+            cfg.maxPosition = u32(*vc, "max_position_embeddings", 1024);
+            cfg.layerNormEps = f32(*vc, "layer_norm_eps", 1.0e-5f);
+            if (const JsonValue *rp = vc->find("rope_parameters");
+                rp && rp->type == JsonValue::Type::Object)
+                cfg.ropeTheta = u32(*rp, "rope_theta", 10000);
+            const JsonValue *ac = vc->find("hidden_act");
+            if (ac && ac->type == JsonValue::Type::String) cfg.useGelu = ac->asString() == "gelu";
+        }
+        cfg.headDim = cfg.headCount ? cfg.embeddingLength / cfg.headCount : 96;
+        cfg.windowSide = static_cast<uint32_t>(std::lround(std::sqrt(
+                static_cast<double>(cfg.maxPosition))));
+        cfg.imageTokenId = u32(root, "image_token_id", 200092);
+        cfg.videoTokenId = u32(root, "video_token_id", 200091);
+        const std::filesystem::path pre =
+                std::filesystem::path(configPath).parent_path() / "preprocessor_config.json";
+        std::ifstream pf(pre, std::ios::binary);
+        if (pf.is_open()) {
+            std::stringstream pss;
+            pss << pf.rdbuf();
+            JsonValue proot;
+            if (JsonValue::parse(pss.str(), proot, &perr) && proot.type == JsonValue::Type::Object) {
+                cfg.imageSize = u32(proot, "image_size", cfg.imageSize);
+                if (const JsonValue *v = proot.find("image_mean");
+                    v && v->type == JsonValue::Type::Array && !v->array.empty())
+                    for (float &m: cfg.imageMean) m = static_cast<float>(v->array[0].asNumber());
+                if (const JsonValue *v = proot.find("image_std");
+                    v && v->type == JsonValue::Type::Array && !v->array.empty())
+                    for (float &sd: cfg.imageStd) sd = static_cast<float>(v->array[0].asNumber());
+            }
+        }
+        if (cfg.imageSize == 0) cfg.imageSize = 896;
+        visionConfig_ = cfg;
+        return true;
     }
 
 }// namespace tinycoder
