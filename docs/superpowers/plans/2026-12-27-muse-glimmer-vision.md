@@ -68,6 +68,7 @@
 **Files:**
 - Create: `include/MuseVisionImage.hpp`, `src/cpp/core/MuseVisionImage.cpp`
 - Test: `unit_tests/MuseVisionImageTest.cpp`
+- Decode in-tree (no third-party header): PNG, baseline JPEG, PPM/PGM
 
 **Interfaces:**
 - Consumes: the Task 1 config; `stb_image` (vendored header).

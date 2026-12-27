@@ -113,7 +113,7 @@ correctness gates, or the two-card 1M/split budget.
   fit falls back to a smaller context without failing the load.
 - **API and CLI.** A Model-level image/video input that produces the text
   tokens and injects the vision features, the tokenizer's image/video
-  placeholders, and `--image` (files, `stb_image`) / `--video` (caller-supplied
+  placeholders, and `--image` (files, in-tree decoders) / `--video` (caller-supplied
   RGB frame arrays) on the CLI/server surface. Text-only calls are unchanged.
 - **Kernels.** New CUDA kernels for the patch/conv, layer norms, QKV/FFN
   GEMMs, window/full attention, RoPE, merge and projector, with a CPU reference
@@ -139,9 +139,10 @@ Q4_1 / 100 Q8_0.
 
 ## Resolved decisions
 
-1. **Media input:** encoded image files decoded with `stb_image` (header-only,
-   no ffmpeg); video is supplied by the caller as pre-decoded RGB frames; one
-   request may carry multiple images.
+1. **Media input:** encoded image files decoded by in-tree code (no
+   third-party header, no ffmpeg): PNG (8-bit RGB/RGBA/gray/palette),
+   baseline JPEG, and PPM/PGM; video is supplied by the caller as pre-decoded
+   RGB frames; one request may carry multiple images.
 2. **Vision residency:** lazy on the first media request. Text-only loads, the
    1M/DFlash budget and the published rows stay unchanged; the first media
    request pays the 1.66 GB card-1 load.
