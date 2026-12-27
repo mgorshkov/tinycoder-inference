@@ -23,6 +23,7 @@
 */
 
 #include "gpu/MuseVisionGpu.hpp"
+#include "MuseVisionCpuOps.hpp"
 
 #include "IModelLoader.hpp"
 #include "ThreadPool.hpp"
@@ -444,4 +445,135 @@ namespace tinycoder::musevision {
             return false;
         }
     }
+    std::vector<float> visionWeightF32(const MuseVisionWeight &w, uint32_t N, uint32_t K) {
+        return toF32(w, N, K);
+    }
+
+    std::vector<float> visionLayerNorm(const std::vector<float> &x, const std::vector<float> &w,
+                                       const std::vector<float> &b, uint32_t n, uint32_t c,
+                                       float eps) {
+        return layerNorm(x, w, b, n, c, eps);
+    }
+
+    void visionRope2d(std::vector<float> &v, const std::vector<int> &px,
+                      const std::vector<int> &py, uint32_t n, uint32_t heads,
+                      uint32_t headDim, double theta) {
+        rope2d(v, px, py, n, heads, headDim, theta);
+    }
+
+    void visionGeluInPlace(std::vector<float> &x) {
+        parallelFor(static_cast<uint32_t>(x.size()), 65536, [&](uint32_t b, uint32_t e) {
+            for (uint32_t i = b; i < e; ++i) x[i] = gelu(x[i]);
+        });
+    }
+
+    std::vector<float> visionAttention(const std::vector<float> &q,
+                                       const std::vector<float> &k,
+                                       const std::vector<float> &v, uint32_t n, uint32_t heads,
+                                       uint32_t hd, bool full,
+                                       const std::vector<uint32_t> &blockOf,
+                                       const std::vector<uint32_t> &allKeys,
+                                       const std::vector<std::vector<uint32_t>> &blockKeys) {
+        const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+        const uint32_t chunks = 4;
+        std::vector<float> att(static_cast<size_t>(n) * heads * hd, 0.0f);
+        auto attTask = [&](uint32_t tb, uint32_t te) {
+            std::vector<float> scores(n);
+            for (uint32_t task = tb; task < te; ++task) {
+                const uint32_t h = task / chunks;
+                const uint32_t qb = task % chunks;
+                const uint32_t i0 = qb * n / chunks;
+                const uint32_t i1 = (qb + 1) * n / chunks;
+                for (uint32_t i = i0; i < i1; ++i) {
+                    const std::vector<uint32_t> &ks = full ? allKeys : blockKeys[blockOf[i]];
+                    const float *qi = q.data() + static_cast<size_t>(i) * heads * hd + h * hd;
+                    float mx = -1.0e30f;
+                    for (size_t kk = 0; kk < ks.size(); ++kk) {
+                        const float *kj =
+                                k.data() + static_cast<size_t>(ks[kk]) * heads * hd + h * hd;
+                        scores[kk] = dot(qi, kj, hd) * scale;
+                        mx = std::max(mx, scores[kk]);
+                    }
+                    double sum = 0.0;
+                    for (size_t kk = 0; kk < ks.size(); ++kk) {
+                        scores[kk] = std::exp(scores[kk] - mx);
+                        sum += scores[kk];
+                    }
+                    const float inv = static_cast<float>(1.0 / sum);
+                    float *ai = att.data() + static_cast<size_t>(i) * heads * hd + h * hd;
+                    for (size_t kk = 0; kk < ks.size(); ++kk) {
+                        const float wgt = scores[kk] * inv;
+                        const float *vj =
+                                v.data() + static_cast<size_t>(ks[kk]) * heads * hd + h * hd;
+                        for (uint32_t d = 0; d < hd; ++d) ai[d] += wgt * vj[d];
+                    }
+                }
+            }
+        };
+        parallelFor(heads * chunks, 1, attTask);
+        return att;
+    }
+
+    bool visionTowerInput(const MuseVisionConfig &config, const VisionWeightLookup &weight,
+                          const std::vector<float> &patches, uint32_t gridWidth,
+                          uint32_t gridHeight, std::vector<float> &x, std::string &err) {
+        err.clear();
+        const uint32_t n = gridWidth * gridHeight;
+        const uint32_t D = config.embeddingLength;
+        const uint32_t p = config.patchSize;
+        const uint32_t T = config.patchTemporal;
+        const uint32_t inPatch = 3u * p * p;
+        const uint32_t spatial = gridHeight * gridWidth;
+        if (T != 2u) {
+            err = "vision: CPU reference expects patchTemporal 2";
+            return false;
+        }
+        if (patches.size() < static_cast<size_t>(spatial) * 2u * inPatch) {
+            err = "vision: patch buffer too small";
+            return false;
+        }
+        x.assign(static_cast<size_t>(n) * D, 0.0f);
+        const auto &pw0 = weight("v.patch_embd.weight", D, inPatch);
+        const auto &pw1 = weight("v.patch_embd.weight.1", D, inPatch);
+        parallelFor(spatial, 8, [&](uint32_t sb, uint32_t se) {
+            for (uint32_t s = sb; s < se; ++s) {
+                float *xo = x.data() + static_cast<size_t>(s) * D;
+                const float *pp0 = patches.data() + static_cast<size_t>(s) * inPatch;
+                const float *pp1 =
+                        patches.data() + (static_cast<size_t>(spatial) + s) * inPatch;
+                for (uint32_t o = 0; o < D; ++o) {
+                    xo[o] += dot(pw0.data() + o * inPatch, pp0, inPatch) +
+                             dot(pw1.data() + o * inPatch, pp1, inPatch);
+                }
+            }
+        });
+        const uint32_t posSide = static_cast<uint32_t>(std::lround(
+                std::sqrt(static_cast<double>(config.maxPosition))));
+        const auto &pe = weight("v.position_embd.weight", config.maxPosition, D);
+        for (uint32_t y = 0; y < gridHeight; ++y)
+            for (uint32_t xx = 0; xx < gridWidth; ++xx) {
+                const float sx = (xx + 0.5f) * posSide / gridWidth - 0.5f;
+                const float sy = (y + 0.5f) * posSide / gridHeight - 0.5f;
+                const int x0 = static_cast<int>(std::floor(sx));
+                const int y0 = static_cast<int>(std::floor(sy));
+                const float fx = sx - x0;
+                const float fy = sy - y0;
+                const int x1 = std::min<int>(std::max<int>(x0 + 1, 0), posSide - 1);
+                const int y1 = std::min<int>(std::max<int>(y0 + 1, 0), posSide - 1);
+                const int cx0 = std::min<int>(std::max<int>(x0, 0), posSide - 1);
+                const int cy0 = std::min<int>(std::max<int>(y0, 0), posSide - 1);
+                const float *p00 = pe.data() + (static_cast<size_t>(cy0) * posSide + cx0) * D;
+                const float *p10 = pe.data() + (static_cast<size_t>(cy0) * posSide + x1) * D;
+                const float *p01 = pe.data() + (static_cast<size_t>(y1) * posSide + cx0) * D;
+                const float *p11 = pe.data() + (static_cast<size_t>(y1) * posSide + x1) * D;
+                float *dst = x.data() + (static_cast<size_t>(y) * gridWidth + xx) * D;
+                for (uint32_t k = 0; k < D; ++k)
+                    dst[k] += (p00[k] * (1 - fx) + p10[k] * fx) * (1 - fy) +
+                              (p01[k] * (1 - fx) + p11[k] * fx) * fy;
+            }
+        x = layerNorm(x, weight("v.pre_ln.weight", D, 1), weight("v.pre_ln.bias", D, 1), n, D,
+                      config.layerNormEps);
+        return true;
+    }
+
 }// namespace tinycoder::musevision

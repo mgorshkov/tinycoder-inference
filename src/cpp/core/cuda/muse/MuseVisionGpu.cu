@@ -97,7 +97,10 @@ namespace tinycoder::musevision {
     bool MuseVisionGpu::encodeImage(const std::vector<float> &patches, uint32_t gridWidth,
                                     uint32_t gridHeight, std::vector<float> &features,
                                     std::string &err) {
-        // CPU reference path until the GPU kernels land; same features, slower.
+        // Device GEMMs first; the CPU reference remains the fallback when the
+        // device path is unavailable or a GEMM is refused.
+        if (encodeVisionHybrid(config_, weights_, patches, gridWidth, gridHeight, features, err))
+            return true;
         return encodeVisionCpu(config_, weights_, patches, gridWidth, gridHeight, features, err);
     }
 }// namespace tinycoder::musevision

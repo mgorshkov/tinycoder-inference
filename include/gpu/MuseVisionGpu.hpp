@@ -65,4 +65,11 @@ namespace tinycoder::musevision {
                          const std::vector<float> &patches, uint32_t gridWidth,
                          uint32_t gridHeight, std::vector<float> &features, std::string &err);
 
+    /// GPU hybrid encoder: projection GEMMs on the device, the rest on the
+    /// CPU reference helpers. Used by MuseVisionGpu::encodeImage.
+    bool encodeVisionHybrid(const MuseVisionConfig &config,
+                            const std::vector<MuseVisionWeight> &weights,
+                            const std::vector<float> &patches, uint32_t gridWidth,
+                            uint32_t gridHeight, std::vector<float> &features, std::string &err);
+
 }// namespace tinycoder::musevision
