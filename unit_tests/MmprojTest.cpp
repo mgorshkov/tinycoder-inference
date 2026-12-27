@@ -25,11 +25,15 @@
 #include <gtest/gtest.h>
 
 #include <filesystem>
+#include <fstream>
+#include <map>
+#include <utility>
 #include <string>
 #include <vector>
 
 #include "IModelLoader.hpp"
 #include "MmprojLoader.hpp"
+#include "MuseLoader.hpp"
 #include "SharedTestEnv.hpp"
 
 namespace {
@@ -96,4 +100,73 @@ TEST(MmprojTest, RejectsTextOnlyTarget) {
     EXPECT_FALSE(tinycoder::musevision::MmprojLoader::load(SharedTestEnv::modelPath,
                                                            cfg, tensors, err));
     EXPECT_FALSE(err.empty());
+}
+
+TEST(MmprojTest, PackedVisionSourceMatchesMmproj) {
+    if (SharedTestEnv::modelPath.empty() ||
+        SharedTestEnv::config.architecture != tinycoder::ARCH_MUSE_GLIMMER)
+        GTEST_SKIP() << "requires a Muse target model";
+    const std::filesystem::path target(SharedTestEnv::modelPath);
+    const std::filesystem::path packed =
+            target.parent_path().parent_path() / "Muse-Glimmer-1.5-30B-INT4";
+    if (!std::filesystem::exists(packed / "packed_quant_config.json"))
+        GTEST_SKIP() << "packed folder not found at " << packed;
+    const auto mmproj = mmprojPath();
+    if (mmproj.empty() || !std::filesystem::exists(mmproj))
+        GTEST_SKIP() << "mmproj not found at " << mmproj;
+
+    tinycoder::MuseLoader loader;
+    std::string err;
+    ASSERT_TRUE(loader.loadMetadata(packed.string())) << err;
+    tinycoder::musevision::MuseVisionConfig cfg;
+    std::vector<tinycoder::musevision::MuseVisionTensor> vision;
+    ASSERT_TRUE(tinycoder::musevision::MmprojLoader::load(mmproj.string(), cfg, vision, err))
+            << err;
+
+    std::map<std::string, std::pair<uint32_t, std::vector<uint32_t>>> expected;
+    for (const auto &t: vision) expected[t.name] = {t.type, t.shape};
+    std::map<std::string, std::pair<uint32_t, std::vector<uint32_t>>> actual;
+    for (const auto &r: loader.tensorRecords()) actual[r.name] = {r.type, r.shape};
+
+    EXPECT_EQ(actual.size(), 810u);
+    EXPECT_EQ(expected.size(), actual.size());
+    for (const auto &[name, value]: expected) {
+        const auto it = actual.find(name);
+        ASSERT_NE(it, actual.end()) << name;
+        EXPECT_EQ(it->second.first, value.first) << name;
+        EXPECT_EQ(it->second.second, value.second) << name;
+    }
+}
+
+TEST(MmprojTest, VisionSourceSelector) {
+    if (SharedTestEnv::modelPath.empty() ||
+        SharedTestEnv::config.architecture != tinycoder::ARCH_MUSE_GLIMMER)
+        GTEST_SKIP() << "requires a Muse target model";
+    const std::filesystem::path target(SharedTestEnv::modelPath);
+    const std::filesystem::path packed =
+            target.parent_path().parent_path() / "Muse-Glimmer-1.5-30B-INT4";
+    if (!std::filesystem::exists(packed / "packed_quant_config.json"))
+        GTEST_SKIP() << "packed folder not found at " << packed;
+
+    std::string err;
+    const auto ggufSource = tinycoder::MuseLoader::selectVisionSource(target.string(), err);
+    EXPECT_EQ(ggufSource.kind, tinycoder::MuseLoader::VisionSourceKind::Mmproj) << err;
+    EXPECT_FALSE(ggufSource.mmprojPath.empty());
+
+    const auto packedSource = tinycoder::MuseLoader::selectVisionSource(packed.string(), err);
+    EXPECT_EQ(packedSource.kind, tinycoder::MuseLoader::VisionSourceKind::Packed) << err;
+
+    const std::filesystem::path mixed =
+            std::filesystem::temp_directory_path() / "tinycoder-muse-vision-mixed";
+    std::filesystem::remove_all(mixed);
+    std::filesystem::create_directories(mixed);
+    {
+        std::ofstream(mixed / "packed_quant_config.json") << "{}";
+        std::ofstream(mixed / "config.json") << "{}";
+        std::ofstream(mixed / "mmproj-test.gguf") << "";
+    }
+    const auto mixedSource = tinycoder::MuseLoader::selectVisionSource(mixed.string(), err);
+    EXPECT_EQ(mixedSource.kind, tinycoder::MuseLoader::VisionSourceKind::None);
+    EXPECT_FALSE(err.empty());
+    std::filesystem::remove_all(mixed);
 }

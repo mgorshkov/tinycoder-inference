@@ -74,11 +74,28 @@ namespace tinycoder {
 
         const std::string &directory() const { return directory_; }
 
+        /// Vision source of a model folder: the mmproj sibling or the packed tensors.
+        enum class VisionSourceKind { None,
+                                      Mmproj,
+                                      Packed };
+
+        struct VisionSource {
+            VisionSourceKind kind = VisionSourceKind::None;
+            std::string mmprojPath;
+        };
+
+        /// Pick one vision source for `path` (file or folder); a folder carrying
+        /// both an mmproj and the packed vision tensors is rejected.
+        static VisionSource selectVisionSource(const std::string &path, std::string &err);
+
     private:
         bool discoverFiles(const std::string &path, std::string &configPath,
                            std::string &tokenizerPath, std::vector<std::string> &shards);
         bool parseConfig(const std::string &configPath);
         bool emitAllTensors();
+        bool buildVisionTable();
+        void addVisionRecord(const std::string &name, uint32_t type,
+                             const std::vector<uint32_t> &shape);
 
         // Emit one packed INT4 linear as Q4_K.  `rowMap` maps an output row in
         // the engine's layout to a source row (null = identity).

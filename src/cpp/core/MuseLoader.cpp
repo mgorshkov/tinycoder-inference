@@ -433,7 +433,13 @@ namespace tinycoder {
         std::vector<std::string> shards;
         if (!discoverFiles(path, configPath, tokenizerPath, shards)) return false;
         tokenizerPath_ = tokenizerPath;
-        return parseConfig(configPath);
+        if (!parseConfig(configPath)) return false;
+        st_ = std::make_unique<SafetensorsReader>();
+        if (!st_->open(shards)) {
+            std::cerr << "[Muse] Failed to open safetensors shards" << std::endl;
+            return false;
+        }
+        return buildVisionTable();
     }
 
     bool MuseLoader::load(const std::string &path) {
@@ -486,6 +492,7 @@ namespace tinycoder {
             std::cerr << "[Muse] Failed to materialize tensors" << std::endl;
             return false;
         }
+        if (!buildVisionTable()) return false;
         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                 std::chrono::steady_clock::now() - t0)
                                 .count();
@@ -505,6 +512,144 @@ namespace tinycoder {
         if (it == recIndex_.end()) return nullptr;
         infoScratch_ = records_[it->second];
         return &infoScratch_;
+    }
+
+
+    bool MuseLoader::buildVisionTable() {
+        if (!st_ || !st_->isOpen()) return false;
+        const auto endsWith = [](const std::string &text, const std::string &suffix) {
+            return text.size() >= suffix.size() &&
+                   text.compare(text.size() - suffix.size(), suffix.size(), suffix) == 0;
+        };
+        auto mapRest = [&endsWith](const std::string &rest) -> std::string {
+            static const std::pair<const char *, const char *> modules[] = {
+                    {"attn.q_proj.", "attn_q."},
+                    {"attn.k_proj.", "attn_k."},
+                    {"attn.v_proj.", "attn_v."},
+                    {"attn.proj.", "attn_out."},
+                    {"mlp.fc1.", "ffn_up."},
+                    {"mlp.fc2.", "ffn_down."},
+                    {"norm1.", "ln1."},
+                    {"norm2.", "ln2."},
+            };
+            std::string out = rest;
+            for (const auto &[from, to]: modules) {
+                const std::string prefix(from);
+                if (out.rfind(prefix, 0) == 0) {
+                    out = std::string(to) + out.substr(prefix.size());
+                    break;
+                }
+            }
+            if (endsWith(out, "weight_packed")) {
+                out = out.substr(0, out.size() - std::strlen("weight_packed")) + "weight";
+            }
+            return out;
+        };
+        for (const SafetensorsReader::TensorDesc &d: st_->tensors()) {
+            const std::string &hf = d.name;
+            if (hf.rfind("model.vision", 0) != 0) continue;
+            if (endsWith(hf, "weight_scale") || endsWith(hf, "weight_min")) continue;
+
+            const bool isMm = hf.rfind("model.vision_adapter.", 0) == 0 ||
+                              hf == "model.vision_projection.weight";
+            const bool isPatch = hf == "model.vision_tower.patch_embedder.patch_embedding.weight";
+            const bool isPackedWeight = endsWith(hf, "weight_packed");
+            const bool isWeight = endsWith(hf, "weight") && !isPackedWeight;
+            const bool isInt8Module = hf.find("attn.v_proj.") != std::string::npos ||
+                                      hf.find("mlp.fc2.") != std::string::npos;
+
+            if (isPatch) {
+                const uint32_t out = static_cast<uint32_t>(d.shape[0]);
+                const uint32_t side = static_cast<uint32_t>(std::lround(std::sqrt(
+                        static_cast<double>(d.shape[1]) / 6.0)));
+                const std::vector<uint32_t> shape{side, side, 3u, out};
+                addVisionRecord("v.patch_embd.weight", GGML_TYPE_F32, shape);
+                addVisionRecord("v.patch_embd.weight.1", GGML_TYPE_F32, shape);
+                continue;
+            }
+
+            std::string name;
+            if (hf.rfind("model.vision_adapter.fc1.", 0) == 0) {
+                name = "mm.0." + hf.substr(std::strlen("model.vision_adapter.fc1."));
+            } else if (hf.rfind("model.vision_adapter.fc2.", 0) == 0) {
+                name = "mm.1." + hf.substr(std::strlen("model.vision_adapter.fc2."));
+            } else if (hf.rfind("model.vision_projection.", 0) == 0) {
+                name = "mm.2." + hf.substr(std::strlen("model.vision_projection."));
+            } else if (hf.rfind("model.vision_tower.ln_pre.", 0) == 0) {
+                name = "v.pre_ln." + hf.substr(std::strlen("model.vision_tower.ln_pre."));
+            } else if (hf.rfind("model.vision_tower.ln_post.", 0) == 0) {
+                name = "v.post_ln." + hf.substr(std::strlen("model.vision_tower.ln_post."));
+            } else if (hf == "model.vision_tower.patch_embedder.position_embedding_table.weight") {
+                name = "v.position_embd.weight";
+            } else if (hf.rfind("model.vision_tower.layers.", 0) == 0) {
+                const std::string after = hf.substr(std::strlen("model.vision_tower.layers."));
+                const std::size_t dot = after.find('.');
+                if (dot == std::string::npos) return false;
+                name = "v.blk." + after.substr(0, dot) + "." + mapRest(after.substr(dot + 1));
+            } else {
+                return false;
+            }
+
+            uint32_t type = GGML_TYPE_F32;
+            std::vector<uint32_t> shape;
+            if (isPackedWeight) {
+                type = GGML_TYPE_Q4_1;
+                shape = {static_cast<uint32_t>(d.shape[1] * 2), static_cast<uint32_t>(d.shape[0])};
+            } else if (isInt8Module && isWeight) {
+                type = GGML_TYPE_Q8_0;
+                shape = {static_cast<uint32_t>(d.shape[1]), static_cast<uint32_t>(d.shape[0])};
+            } else if (d.shape.size() == 1) {
+                shape = {static_cast<uint32_t>(d.shape[0])};
+            } else {
+                type = isMm ? GGML_TYPE_BF16 : GGML_TYPE_F32;
+                shape = {static_cast<uint32_t>(d.shape[1]), static_cast<uint32_t>(d.shape[0])};
+            }
+            addVisionRecord(name, type, shape);
+        }
+        return true;
+    }
+
+    void MuseLoader::addVisionRecord(const std::string &name, uint32_t type,
+                                     const std::vector<uint32_t> &shape) {
+        TensorInfo info;
+        info.name = name;
+        info.type = type;
+        info.shape = shape;
+        info.size = 0;
+        buffers_.push_back(std::make_unique<std::vector<uint8_t>>());
+        recIndex_[name] = records_.size();
+        records_.push_back(std::move(info));
+    }
+
+    MuseLoader::VisionSource MuseLoader::selectVisionSource(const std::string &path,
+                                                            std::string &err) {
+        err.clear();
+        VisionSource result;
+        std::error_code ec;
+        const std::filesystem::path input(path);
+        const std::filesystem::path dir = std::filesystem::is_directory(input, ec) ? input
+                                                                                   : input.parent_path();
+        std::string mmproj;
+        for (const auto &entry: std::filesystem::directory_iterator(dir, ec)) {
+            const std::string fn = entry.path().filename().string();
+            if (fn.rfind("mmproj-", 0) == 0 && fn.size() > 12 &&
+                fn.compare(fn.size() - 5, 5, ".gguf") == 0) {
+                mmproj = entry.path().string();
+                break;
+            }
+        }
+        const bool packed = isMusePath(dir.string());
+        if (!mmproj.empty() && packed) {
+            err = "vision: both an mmproj and packed vision tensors in " + dir.string();
+            return result;
+        }
+        if (!mmproj.empty()) {
+            result.kind = VisionSourceKind::Mmproj;
+            result.mmprojPath = mmproj;
+        } else if (packed) {
+            result.kind = VisionSourceKind::Packed;
+        }
+        return result;
     }
 
 }// namespace tinycoder
