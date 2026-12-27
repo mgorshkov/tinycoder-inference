@@ -29,6 +29,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <thread>
 #include <unordered_map>
 
 namespace tinycoder::musevision {
@@ -89,15 +90,33 @@ namespace tinycoder::musevision {
                                   const std::vector<float> &bias, uint32_t n, uint32_t in,
                                   uint32_t outN) {
             std::vector<float> y(static_cast<size_t>(n) * outN, 0.0f);
-            for (uint32_t i = 0; i < n; ++i) {
-                const float *xr = x.data() + static_cast<size_t>(i) * in;
-                for (uint32_t o = 0; o < outN; ++o) {
-                    float sum = bias.empty() ? 0.0f : bias[o];
-                    const float *wr = w.data() + static_cast<size_t>(o) * in;
-                    for (uint32_t k = 0; k < in; ++k) sum += xr[k] * wr[k];
-                    y[static_cast<size_t>(i) * outN + o] = sum;
+            const uint32_t hw = std::thread::hardware_concurrency();
+            const uint32_t threads =
+                    std::max(1u, std::min<uint32_t>(hw == 0 ? 4u : hw, n / 16u));
+            const uint32_t chunk = (n + threads - 1) / threads;
+            auto work = [&](uint32_t b, uint32_t e) {
+                for (uint32_t i = b; i < e; ++i) {
+                    const float *xr = x.data() + static_cast<size_t>(i) * in;
+                    for (uint32_t o = 0; o < outN; ++o) {
+                        float sum = bias.empty() ? 0.0f : bias[o];
+                        const float *wr = w.data() + static_cast<size_t>(o) * in;
+                        for (uint32_t k = 0; k < in; ++k) sum += xr[k] * wr[k];
+                        y[static_cast<size_t>(i) * outN + o] = sum;
+                    }
                 }
+            };
+            if (threads <= 1) {
+                work(0, n);
+                return y;
             }
+            std::vector<std::thread> pool;
+            for (uint32_t t = 0; t < threads; ++t) {
+                const uint32_t b = t * chunk;
+                const uint32_t e = std::min(n, b + chunk);
+                if (b >= e) break;
+                pool.emplace_back(work, b, e);
+            }
+            for (auto &th: pool) th.join();
             return y;
         }
 
@@ -266,34 +285,50 @@ namespace tinycoder::musevision {
                 rope2d(k, posW, posH, n, heads, hd, theta);
 
                 std::vector<float> att(static_cast<size_t>(n) * D, 0.0f);
-                std::vector<float> scores(n);
-                for (uint32_t h = 0; h < heads; ++h) {
-                    for (uint32_t i = 0; i < n; ++i) {
-                        const float *qi = q.data() + static_cast<size_t>(i) * D + h * hd;
-                        float mx = -1.0e30f;
-                        for (uint32_t j = 0; j < n; ++j) {
-                            if (!full && blockOf[i] != blockOf[j]) {
-                                scores[j] = -1.0e30f;
-                                continue;
+                auto attWork = [&](uint32_t hb, uint32_t he) {
+                    std::vector<float> scores(n);
+                    for (uint32_t h = hb; h < he; ++h) {
+                        for (uint32_t i = 0; i < n; ++i) {
+                            const float *qi = q.data() + static_cast<size_t>(i) * D + h * hd;
+                            float mx = -1.0e30f;
+                            for (uint32_t j = 0; j < n; ++j) {
+                                if (!full && blockOf[i] != blockOf[j]) {
+                                    scores[j] = -1.0e30f;
+                                    continue;
+                                }
+                                const float *kj = k.data() + static_cast<size_t>(j) * D + h * hd;
+                                scores[j] = dot(qi, kj, hd) * scale;
+                                mx = std::max(mx, scores[j]);
                             }
-                            const float *kj = k.data() + static_cast<size_t>(j) * D + h * hd;
-                            scores[j] = dot(qi, kj, hd) * scale;
-                            mx = std::max(mx, scores[j]);
-                        }
-                        double sum = 0.0;
-                        for (uint32_t j = 0; j < n; ++j) {
-                            scores[j] = std::exp(scores[j] - mx);
-                            sum += scores[j];
-                        }
-                        const float inv = static_cast<float>(1.0 / sum);
-                        for (uint32_t j = 0; j < n; ++j) scores[j] *= inv;
-                        for (uint32_t j = 0; j < n; ++j) {
-                            const float wgt = scores[j];
-                            const float *vj = v.data() + static_cast<size_t>(j) * D + h * hd;
-                            float *ai = att.data() + static_cast<size_t>(i) * D + h * hd;
-                            for (uint32_t d = 0; d < hd; ++d) ai[d] += wgt * vj[d];
+                            double sum = 0.0;
+                            for (uint32_t j = 0; j < n; ++j) {
+                                scores[j] = std::exp(scores[j] - mx);
+                                sum += scores[j];
+                            }
+                            const float inv = static_cast<float>(1.0 / sum);
+                            for (uint32_t j = 0; j < n; ++j) scores[j] *= inv;
+                            for (uint32_t j = 0; j < n; ++j) {
+                                const float wgt = scores[j];
+                                const float *vj = v.data() + static_cast<size_t>(j) * D + h * hd;
+                                float *ai = att.data() + static_cast<size_t>(i) * D + h * hd;
+                                for (uint32_t d = 0; d < hd; ++d) ai[d] += wgt * vj[d];
+                            }
                         }
                     }
+                };
+                {
+                    const uint32_t hw = std::thread::hardware_concurrency();
+                    const uint32_t nt =
+                            std::max(1u, std::min<uint32_t>(hw == 0 ? 4u : hw, heads));
+                    const uint32_t chunk = (heads + nt - 1) / nt;
+                    std::vector<std::thread> pool;
+                    for (uint32_t t = 0; t < nt; ++t) {
+                        const uint32_t b = t * chunk;
+                        const uint32_t e = std::min(heads, b + chunk);
+                        if (b >= e) break;
+                        pool.emplace_back(attWork, b, e);
+                    }
+                    for (auto &th: pool) th.join();
                 }
                 const auto out = linear(att, weight(blk + "attn_out.weight", D, D),
                                         biasOf(blk + "attn_out.bias", D), n, D, D);
