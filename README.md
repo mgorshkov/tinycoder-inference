@@ -256,7 +256,7 @@ fp16 Q+gate twins, keeps the 39 local blocks in their 2048 ring and stores the
 13 global blocks' K/V in f16 up to the granted window (1M granted: 13902 MB K/V;
 `TINYCODER_GPUS=1` forces one card and grants 389632). DFlash-2 works across the
 split and at the 1M context with its 2048-position target-feature ring and
-committed-only ingestion. The vision encoder is not implemented. The design
+committed-only ingestion. The vision image/video preprocessing (mmproj/packed metadata, in-tree PNG/baseline-JPEG/PPM decode, LANCZOS, patch/merge/token layout, video groups/timestamps) and a CPU reference tower are implemented; the GPU tower kernels and the model/CLI image/video injection are not yet implemented. The design
 notes are in
 [docs/specs/2026-12-26-muse-glimmer.md](docs/specs/2026-12-26-muse-glimmer.md)
 and [docs/specs/2026-12-26-muse-glimmer-dflash2.md](docs/specs/2026-12-26-muse-glimmer-dflash2.md)
