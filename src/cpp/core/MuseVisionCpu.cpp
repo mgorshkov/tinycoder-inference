@@ -131,23 +131,47 @@ namespace tinycoder::musevision {
             return y;
         }
 
+
+        template<typename Fn>
+        void parallelFor(uint32_t n, uint32_t minPerThread, Fn fn) {
+            const uint32_t hw = std::thread::hardware_concurrency();
+            const uint32_t nt = std::max(
+                    1u, std::min<uint32_t>(hw == 0 ? 4u : hw,
+                                           n / std::max(1u, minPerThread)));
+            if (nt <= 1) {
+                fn(0u, n);
+                return;
+            }
+            const uint32_t chunk = (n + nt - 1) / nt;
+            std::vector<std::thread> pool;
+            for (uint32_t t = 0; t < nt; ++t) {
+                const uint32_t b = t * chunk;
+                const uint32_t e = std::min(n, b + chunk);
+                if (b >= e) break;
+                pool.emplace_back(fn, b, e);
+            }
+            for (auto &th: pool) th.join();
+        }
+
         std::vector<float> layerNorm(const std::vector<float> &x, const std::vector<float> &w,
                                      const std::vector<float> &b, uint32_t n, uint32_t c,
                                      float eps) {
             std::vector<float> y(static_cast<size_t>(n) * c);
-            for (uint32_t i = 0; i < n; ++i) {
-                const float *xr = x.data() + static_cast<size_t>(i) * c;
-                double mean = 0.0;
-                for (uint32_t k = 0; k < c; ++k) mean += xr[k];
-                mean /= c;
-                double var = 0.0;
-                for (uint32_t k = 0; k < c; ++k) var += (xr[k] - mean) * (xr[k] - mean);
-                var /= c;
-                const double inv = 1.0 / std::sqrt(var + eps);
-                for (uint32_t k = 0; k < c; ++k)
-                    y[static_cast<size_t>(i) * c + k] =
-                            static_cast<float>((xr[k] - mean) * inv * w[k] + b[k]);
-            }
+            parallelFor(n, 16, [&](uint32_t ib, uint32_t ie) {
+                for (uint32_t i = ib; i < ie; ++i) {
+                    const float *xr = x.data() + static_cast<size_t>(i) * c;
+                    double mean = 0.0;
+                    for (uint32_t k = 0; k < c; ++k) mean += xr[k];
+                    mean /= c;
+                    double var = 0.0;
+                    for (uint32_t k = 0; k < c; ++k) var += (xr[k] - mean) * (xr[k] - mean);
+                    var /= c;
+                    const double inv = 1.0 / std::sqrt(var + eps);
+                    for (uint32_t k = 0; k < c; ++k)
+                        y[static_cast<size_t>(i) * c + k] =
+                                static_cast<float>((xr[k] - mean) * inv * w[k] + b[k]);
+                }
+            });
             return y;
         }
 
@@ -159,27 +183,29 @@ namespace tinycoder::musevision {
                     uint32_t n, uint32_t heads, uint32_t headDim, double theta) {
             const uint32_t half = headDim / 2;
             const uint32_t pairs = half / 2;
-            for (uint32_t t = 0; t < n; ++t)
-                for (uint32_t h = 0; h < heads; ++h) {
-                    float *hp = v.data() + (static_cast<size_t>(t) * heads + h) * headDim;
-                    for (uint32_t i = 0; i < pairs; ++i) {
-                        const double freq = 1.0 / std::pow(theta, 2.0 * i / half);
-                        const double ax = px[t] * freq;
-                        const double ay = py[t] * freq;
-                        const float cx = static_cast<float>(std::cos(ax));
-                        const float sx = static_cast<float>(std::sin(ax));
-                        const float cy = static_cast<float>(std::cos(ay));
-                        const float sy = static_cast<float>(std::sin(ay));
-                        const float x0 = hp[2 * i];
-                        const float x1 = hp[2 * i + 1];
-                        hp[2 * i] = x0 * cx - x1 * sx;
-                        hp[2 * i + 1] = x1 * cx + x0 * sx;
-                        const float y0 = hp[half + 2 * i];
-                        const float y1 = hp[half + 2 * i + 1];
-                        hp[half + 2 * i] = y0 * cy - y1 * sy;
-                        hp[half + 2 * i + 1] = y1 * cy + y0 * sy;
+            parallelFor(n, 16, [&](uint32_t tb, uint32_t te) {
+                for (uint32_t t = tb; t < te; ++t)
+                    for (uint32_t h = 0; h < heads; ++h) {
+                        float *hp = v.data() + (static_cast<size_t>(t) * heads + h) * headDim;
+                        for (uint32_t i = 0; i < pairs; ++i) {
+                            const double freq = 1.0 / std::pow(theta, 2.0 * i / half);
+                            const double ax = px[t] * freq;
+                            const double ay = py[t] * freq;
+                            const float cx = static_cast<float>(std::cos(ax));
+                            const float sx = static_cast<float>(std::sin(ax));
+                            const float cy = static_cast<float>(std::cos(ay));
+                            const float sy = static_cast<float>(std::sin(ay));
+                            const float x0 = hp[2 * i];
+                            const float x1 = hp[2 * i + 1];
+                            hp[2 * i] = x0 * cx - x1 * sx;
+                            hp[2 * i + 1] = x1 * cx + x0 * sx;
+                            const float y0 = hp[half + 2 * i];
+                            const float y1 = hp[half + 2 * i + 1];
+                            hp[half + 2 * i] = y0 * cy - y1 * sy;
+                            hp[half + 2 * i + 1] = y1 * cy + y0 * sy;
+                        }
                     }
-                }
+            });
         }
 
         float dot(const float *a, const float *b, uint32_t k) {
@@ -238,18 +264,21 @@ namespace tinycoder::musevision {
 
             // patch embed (temporal Conv3d: sum of the two frame projections)
             std::vector<float> x(static_cast<size_t>(n) * D, 0.0f);
-            for (uint32_t t = 0; t < T; ++t) {
-                const std::string wn = t == 0 ? "v.patch_embd.weight" : "v.patch_embd.weight.1";
-                const auto &pw = weight(wn, D, inPatch);
-                for (uint32_t gy = 0; gy < gridHeight; ++gy)
-                    for (uint32_t gx = 0; gx < gridWidth; ++gx) {
-                        const float *pp = patches.data() +
-                                          (((static_cast<size_t>(t) * gridHeight + gy) * gridWidth + gx)) *
-                                                  inPatch;
-                        const size_t ti = (static_cast<size_t>(gy) * gridWidth + gx) * D;
-                        for (uint32_t o = 0; o < D; ++o) x[ti + o] += dot(pw.data() + o * inPatch, pp, inPatch);
+            const uint32_t spatial = gridHeight * gridWidth;
+            parallelFor(spatial, 8, [&](uint32_t sb, uint32_t se) {
+                for (uint32_t s = sb; s < se; ++s) {
+                    float *xo = x.data() + static_cast<size_t>(s) * D;
+                    for (uint32_t t = 0; t < T; ++t) {
+                        const std::string wn =
+                                t == 0 ? "v.patch_embd.weight" : "v.patch_embd.weight.1";
+                        const auto &pw = weight(wn, D, inPatch);
+                        const float *pp =
+                                patches.data() + (static_cast<size_t>(t) * spatial + s) * inPatch;
+                        for (uint32_t o = 0; o < D; ++o)
+                            xo[o] += dot(pw.data() + o * inPatch, pp, inPatch);
                     }
-            }
+                }
+            });
             // bilinear-resized learned position table (32x32)
             const uint32_t posSide = static_cast<uint32_t>(std::lround(std::sqrt(
                     static_cast<double>(config.maxPosition))));
@@ -361,7 +390,10 @@ namespace tinycoder::musevision {
                                            weight(blk + "ln2.bias", D, 1), n, D, eps);
                 auto up = linear(ln2, weight(blk + "ffn_up.weight", inter, D),
                                  biasOf(blk + "ffn_up.bias", inter), n, D, inter);
-                for (float &u: up) u = gelu(u);
+                parallelFor(static_cast<uint32_t>(up.size()), 65536,
+                            [&](uint32_t b, uint32_t e) {
+                                for (uint32_t i = b; i < e; ++i) up[i] = gelu(up[i]);
+                            });
                 const auto down = linear(up, weight(blk + "ffn_down.weight", D, inter),
                                          biasOf(blk + "ffn_down.bias", D), n, inter, D);
                 for (size_t i = 0; i < x.size(); ++i) x[i] += down[i];
@@ -388,9 +420,13 @@ namespace tinycoder::musevision {
             const uint32_t mid1 = static_cast<uint32_t>(byName.at("mm.1.weight")->shape[1]);
             const uint32_t outDim = static_cast<uint32_t>(byName.at("mm.2.weight")->shape[1]);
             auto u = linear(merged, weight("mm.0.weight", mid0, 4 * D), {}, nTok, 4 * D, mid0);
-            for (float &val: u) val = gelu(val);
+            parallelFor(static_cast<uint32_t>(u.size()), 65536, [&](uint32_t b, uint32_t e) {
+                for (uint32_t i = b; i < e; ++i) u[i] = gelu(u[i]);
+            });
             u = linear(u, weight("mm.1.weight", mid1, mid0), {}, nTok, mid0, mid1);
-            for (float &val: u) val = gelu(val);
+            parallelFor(static_cast<uint32_t>(u.size()), 65536, [&](uint32_t b, uint32_t e) {
+                for (uint32_t i = b; i < e; ++i) u[i] = gelu(u[i]);
+            });
             features = linear(u, weight("mm.2.weight", outDim, mid1), {}, nTok, mid1, outDim);
             return true;
         } catch (const std::exception &e) {
