@@ -348,6 +348,7 @@ namespace tinycoder::musevision {
                                       biasOf(blk + "attn_v.bias", D), n, D, D);
                 rope2d(q, posW, posH, n, heads, hd, theta);
                 rope2d(k, posW, posH, n, heads, hd, theta);
+                stamp("  qkv+rope");
 
                 std::vector<float> att(static_cast<size_t>(n) * D, 0.0f);
                 auto attWork = [&](uint32_t hb, uint32_t he) {
@@ -382,20 +383,25 @@ namespace tinycoder::musevision {
                     }
                 };
                 parallelFor(heads, 1, attWork);
+                stamp("  attn");
                 const auto out = linear(att, weight(blk + "attn_out.weight", D, D),
                                         biasOf(blk + "attn_out.bias", D), n, D, D);
                 for (size_t i = 0; i < x.size(); ++i) x[i] += out[i];
+                stamp("  out");
 
                 const auto ln2 = layerNorm(x, weight(blk + "ln2.weight", D, 1),
                                            weight(blk + "ln2.bias", D, 1), n, D, eps);
                 auto up = linear(ln2, weight(blk + "ffn_up.weight", inter, D),
                                  biasOf(blk + "ffn_up.bias", inter), n, D, inter);
+                stamp("  ffn_up");
                 parallelFor(static_cast<uint32_t>(up.size()), 65536,
                             [&](uint32_t b, uint32_t e) {
                                 for (uint32_t i = b; i < e; ++i) up[i] = gelu(up[i]);
                             });
+                stamp("  gelu");
                 const auto down = linear(up, weight(blk + "ffn_down.weight", D, inter),
                                          biasOf(blk + "ffn_down.bias", D), n, inter, D);
+                stamp("  ffn_down");
                 for (size_t i = 0; i < x.size(); ++i) x[i] += down[i];
             }
             stamp("blocks");
