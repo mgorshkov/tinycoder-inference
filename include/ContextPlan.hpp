@@ -39,6 +39,7 @@ namespace tinycoder::detail {
     /// K/V storage precision.  I8 is a real store (prefill writes it, attention
     /// reads it), not a decode-only mirror.
     enum class KvPrecision { F32,
+                             F16,
                              I8 };
 
     /// Everything the planner needs that comes from the checkpoint or the machine.
@@ -47,6 +48,10 @@ namespace tinycoder::detail {
         uint32_t modelMax = 0;          ///< GGUF *.context_length; 0 = unknown
         uint32_t numLayers = 0;         ///< all layers (for per-layer weight share)
         uint32_t numAttentionLayers = 0;///< layers that own K/V slots
+        /// Muse local/global split: `localLayers` attention layers keep a
+        /// sliding window of `localWindow`; the rest grow with the granted window.
+        uint32_t localLayers = 0;
+        uint32_t localWindow = 0;
         uint32_t numKVHeads = 0;
         uint32_t headDim = 0;
         uint32_t ropeDims = 0;       ///< headDim + mrope dims (cos/sin row width)

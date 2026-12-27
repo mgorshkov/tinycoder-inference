@@ -77,6 +77,26 @@ namespace {
         return r;
     }
 
+    // Muse-Glimmer-1.5-30B: 52 layers all attention, 39 local (sliding 2048,
+    // RoPE) and 13 global (NoPE), 2 K/V heads of 128, hidden 6656.  The GPU
+    // store is F16; the planner must charge the per-layer windows.
+    ContextRequest muse() {
+        ContextRequest r;
+        r.modelMax = 1048576u;
+        r.numLayers = 52;
+        r.numAttentionLayers = 52;
+        r.numKVHeads = 2;
+        r.headDim = 128;
+        r.ropeDims = 128;
+        r.localWindow = 2048;
+        r.localLayers = 39;
+        r.int8KvSupported = false;
+        r.gpuFixedOverhead = 900ull << 20;
+        r.weightBytes = 20 * GiB;
+        r.freeVram = 44 * GiB;
+        return r;
+    }
+
 }// namespace
 
 // ---------------------------------------------------------------------------
@@ -356,4 +376,48 @@ TEST(ContextPlan, ResultIsAlwaysRoundedAndBounded) {
     e.weightBytes = 1 * GiB;
     e.freeVram = 40 * GiB;
     check(e);
+}
+
+TEST(ContextPlan, KvBytesF16Muse) {
+    const auto r = muse();
+    EXPECT_EQ(kvStoreBytesPerToken(r, KvPrecision::F16, false), 1024u);
+    EXPECT_EQ(kvBytesPerToken(r, KvPrecision::F16, false), 53760u);
+}
+
+TEST(ContextPlan, MuseAutoIs2048F16) {
+    const auto p = planContext(muse());
+    EXPECT_EQ(p.seqLen, 2048u);
+    EXPECT_EQ(p.kv, KvPrecision::F16);
+    EXPECT_FALSE(p.kvMirror);
+    EXPECT_NE(p.reason.find("f16"), std::string::npos);
+    const uint64_t local = 39ull * 2048ull * 1024ull;
+    const uint64_t global = 13ull * 2048ull * 1024ull;
+    const uint64_t rope = 4ull * 2048ull * 128ull;
+    EXPECT_EQ(p.kvBytes, local + global + rope);
+}
+
+TEST(ContextPlan, MuseExplicit1MChargesLocalAndGlobal) {
+    auto r = muse();
+    r.requested = 1u << 20;
+    const auto p = planContext(r);
+    EXPECT_EQ(p.seqLen, 1u << 20);
+    EXPECT_EQ(p.kv, KvPrecision::F16);
+    EXPECT_EQ(p.kvBytes, 39ull * 2048ull * 1024ull + 13ull * (1u << 20) * 1024ull +
+                                 4ull * (1u << 20) * 128ull);
+    EXPECT_NE(p.reason.find("f16"), std::string::npos);
+}
+
+TEST(ContextPlan, MuseOneCardGrantsLessThanTwoCards) {
+    auto one = muse();
+    one.freeVram = 22 * GiB;
+    one.requested = 1u << 20;
+    auto two = muse();
+    two.freeVram = 44 * GiB;
+    two.requested = 1u << 20;
+    const auto p1 = planContext(one);
+    const auto p2 = planContext(two);
+    EXPECT_LT(p1.seqLen, p2.seqLen);
+    EXPECT_EQ(p2.seqLen, 1u << 20);
+    EXPECT_EQ(p1.kv, KvPrecision::F16);
+    EXPECT_NE(p1.reason.find("VRAM"), std::string::npos);
 }

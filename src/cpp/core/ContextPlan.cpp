@@ -82,7 +82,9 @@ namespace tinycoder::detail {
     uint64_t kvStoreBytesPerToken(const ContextRequest &r, KvPrecision p, bool mirror) {
         const uint64_t kvHeads = r.numKVHeads;
         const uint64_t hd = r.headDim;
-        const uint64_t elem = (p == KvPrecision::I8) ? 1ull : 4ull;
+        const uint64_t elem = p == KvPrecision::I8    ? 1ull
+                              : p == KvPrecision::F16 ? 2ull
+                                                      : 4ull;
         // K and V.
         uint64_t perLayer = 2ull * kvHeads * hd * elem;
         // The int8 store carries one f32 scale per (token, kv head), for K and V.
@@ -132,22 +134,40 @@ namespace tinycoder::detail {
                             ? r.weightBytes / r.numLayers
                             : r.weightBytes;
             const uint64_t budget = satSub(baseBudget, gpu ? weights : 0);
-            const uint64_t bytes = kvBytesPerToken(r, kv, mirror);
+            const bool perWindow = r.localWindow != 0 && r.localLayers != 0;
+            const uint64_t localBytes =
+                    perWindow ? static_cast<uint64_t>(r.localLayers) *
+                                        static_cast<uint64_t>(r.localWindow) *
+                                        kvStoreBytesPerToken(r, kv, mirror)
+                              : 0ull;
+            const uint64_t perToken =
+                    perWindow ? static_cast<uint64_t>(r.numAttentionLayers - r.localLayers) *
+                                                kvStoreBytesPerToken(r, kv, mirror) +
+                                        4ull * static_cast<uint64_t>(r.ropeDims)
+                              : kvBytesPerToken(r, kv, mirror);
             Rung rung{kv, mirror, minResidency, 0};
-            rung.fit = bytes == 0 ? ceiling
-                                  : floor256(budget / bytes, ceiling);
+            rung.fit = perToken == 0 ? ceiling
+                                     : floor256(satSub(budget, localBytes) / perToken,
+                                                ceiling);
             rungs.push_back(rung);
         };
 
+        const bool perWindow = r.localWindow != 0 && r.localLayers != 0;
         if (gpu) {
-            // The int8 mirror is a qwen35-family capability (`kv8_`), so it shares
-            // the flag with the int8 store: a qwen2 session pays f32 only.
-            if (r.int8KvSupported) {
-                addRung(KvPrecision::F32, /*mirror=*/true, /*minResidency=*/false);
-            }
-            addRung(KvPrecision::F32, /*mirror=*/false, /*minResidency=*/false);
-            if (r.int8KvSupported) {
-                addRung(KvPrecision::I8, /*mirror=*/false, /*minResidency=*/false);
+            if (perWindow) {
+                // Muse's GPU store is F16 (its local/global windows are charged
+                // per layer); there is no F32 or int8 Muse attention store.
+                addRung(KvPrecision::F16, /*mirror=*/false, /*minResidency=*/false);
+            } else {
+                // The int8 mirror is a qwen35-family capability (`kv8_`), so it shares
+                // the flag with the int8 store: a qwen2 session pays f32 only.
+                if (r.int8KvSupported) {
+                    addRung(KvPrecision::F32, /*mirror=*/true, /*minResidency=*/false);
+                }
+                addRung(KvPrecision::F32, /*mirror=*/false, /*minResidency=*/false);
+                if (r.int8KvSupported) {
+                    addRung(KvPrecision::I8, /*mirror=*/false, /*minResidency=*/false);
+                }
             }
             // No minimum-residency rung: it assumed ONE layer's weights resident, so
             // a request that only it could satisfy was granted and then ran with
@@ -235,15 +255,32 @@ namespace tinycoder::detail {
         // land on made the same model report 41984 for an 8k request and 196352 for
         // a 64k one.  The precision that achieves it is named in `reason`.
         plan.maxAllowed = bestFit;
-        plan.kvBytes = static_cast<uint64_t>(plan.seqLen) *
-                       kvBytesPerToken(r, plan.kv, plan.kvMirror);
+        if (perWindow) {
+            plan.kvBytes =
+                    static_cast<uint64_t>(r.localLayers) *
+                            static_cast<uint64_t>(r.localWindow) *
+                            kvStoreBytesPerToken(r, plan.kv, plan.kvMirror) +
+                    static_cast<uint64_t>(plan.seqLen) *
+                            (static_cast<uint64_t>(r.numAttentionLayers - r.localLayers) *
+                                     kvStoreBytesPerToken(r, plan.kv, plan.kvMirror) +
+                             4ull * static_cast<uint64_t>(r.ropeDims));
+        } else {
+            plan.kvBytes = static_cast<uint64_t>(plan.seqLen) *
+                           kvBytesPerToken(r, plan.kv, plan.kvMirror);
+        }
 
         // ---- The sentence that reports it ------------------------------------
+        const char *precision =
+                plan.kv == KvPrecision::I8    ? "int8 K/V"
+                : plan.kv == KvPrecision::F16 ? "f16 K/V"
+                                              : "f32 K/V";
         if (r.requested) {
             reason = "requested " + std::to_string(r.requested);
             if (clampedByModel) {
                 reason += ", clamped to model max " + std::to_string(ceiling);
             }
+            reason += std::string(" at ") + precision +
+                      (plan.kvMirror ? " + mirror" : "");
         } else {
             reason = "auto";
             if (bestFit > plan.seqLen) {
@@ -260,9 +297,12 @@ namespace tinycoder::detail {
                     }
                 }
                 if (widest == nullptr) widest = chosen;
+                const char *widestName =
+                        widest->kv == KvPrecision::I8    ? "int8 K/V"
+                        : widest->kv == KvPrecision::F16 ? "f16 K/V"
+                                                         : "f32 K/V";
                 reason += "; memory allows up to " + std::to_string(bestFit) + " at " +
-                          (widest->kv == KvPrecision::I8 ? "int8 K/V" : "f32 K/V") +
-                          (widest->mirror ? " + mirror" : "");
+                          widestName + (widest->mirror ? " + mirror" : "");
             }
         }
         if (reduced) {

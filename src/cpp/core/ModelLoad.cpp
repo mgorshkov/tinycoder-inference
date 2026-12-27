@@ -601,13 +601,18 @@ namespace tinycoder {
                 req.forceKvSet = true;
             }
             req.weightBytes = fileSize;
-            // Muse-Glimmer's local blocks have a 2048-token sliding window.  At
-            // a granted window of <= 2048 the local blocks are exact with full
-            // causal attention (2048 is the window including the query), so the
-            // window is capped until a sliding-window attention path exists.
+            // Muse-Glimmer's 39 local blocks keep a 2048 sliding window (RoPE);
+            // the 13 global NoPE blocks attend the full granted context.  The
+            // planner charges those windows per layer at the F16 GPU store; the
+            // auto request still resolves to 2048, while an explicit request can
+            // go above 2048 once the sliding path and the two-card split exist.
             if (config_.architecture == ARCH_MUSE_GLIMMER) {
-                req.requested = std::min<uint32_t>(req.requested, 2048u);
-                req.modelMax = std::min<uint32_t>(req.modelMax, 2048u);
+                uint32_t localLayers = 0;
+                for (const uint8_t swa: config_.swaPattern) {
+                    if (swa != 0) ++localLayers;
+                }
+                req.localWindow = config_.slidingWindow;
+                req.localLayers = localLayers;
             }
             // Inkling's CPU path owns the whole model and both K/V and conv
             // state live in host RAM (there is no GPU Inkling kernel yet), so
@@ -656,9 +661,11 @@ namespace tinycoder {
                                  req.numAttentionLayers, req.numKVHeads, req.headDim,
                                  req.ropeDims, req.int8KvSupported ? 1 : 0);
                     std::fprintf(stderr,
-                                 "[ctx] perToken f32=%llu f32+mirror=%llu int8=%llu\n",
+                                 "[ctx] perToken f32=%llu f16=%llu f32+mirror=%llu int8=%llu\n",
                                  (unsigned long long) detail::kvBytesPerToken(
                                          req, detail::KvPrecision::F32, false),
+                                 (unsigned long long) detail::kvBytesPerToken(
+                                         req, detail::KvPrecision::F16, false),
                                  (unsigned long long) detail::kvBytesPerToken(
                                          req, detail::KvPrecision::F32, true),
                                  (unsigned long long) detail::kvBytesPerToken(
@@ -674,8 +681,9 @@ namespace tinycoder {
 
             std::cout << "[TinyCoder] context window: " << contextPlan_.seqLen
                       << " tokens (" << contextPlan_.reason << "; "
-                      << (contextPlan_.kv == detail::KvPrecision::I8 ? "K/V int8"
-                                                                     : "K/V f32")
+                      << (contextPlan_.kv == detail::KvPrecision::I8    ? "K/V int8"
+                          : contextPlan_.kv == detail::KvPrecision::F16 ? "K/V f16"
+                                                                        : "K/V f32")
                       << (contextPlan_.kvMirror ? " + int8 mirror" : "")
                       << ", " << (contextPlan_.kvBytes / (1024 * 1024)) << " MB, "
                       << (contextPlan_.kvOnGpu ? "on GPU" : "in host RAM") << ")"
