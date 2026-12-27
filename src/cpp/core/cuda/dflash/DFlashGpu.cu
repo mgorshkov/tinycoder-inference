@@ -558,6 +558,10 @@ namespace tinycoder::dflash {
             err = "DFlash: target and drafter must be on different cards";
             return false;
         }
+        if (src.lmHeadDevice != 0 && src.lmHeadDevice != 1) {
+            err = "DFlash: target LM head device must be card 0 or 1";
+            return false;
+        }
 
         DeviceGuard guard(1);
         D.impl = std::make_unique<Drafter::Impl>();
@@ -622,8 +626,15 @@ namespace tinycoder::dflash {
             clear(D);
             return false;
         }
-        if (cudaMemcpyPeerAsync(head, 1, src.lmHead, src.targetDevice, headBytes,
-                                I.stream) != cudaSuccess ||
+        // The split target keeps the LM head on card 1 (the drafter's card),
+        // so that copy is a local D2D; the token embedding stays on card 0.
+        const cudaError_t headCopy =
+                src.lmHeadDevice == 1
+                        ? cudaMemcpyAsync(head, src.lmHead, headBytes,
+                                          cudaMemcpyDeviceToDevice, I.stream)
+                        : cudaMemcpyPeerAsync(head, 1, src.lmHead, src.lmHeadDevice,
+                                              headBytes, I.stream);
+        if (headCopy != cudaSuccess ||
             cudaMemcpyPeerAsync(embed, 1, src.tokenEmbd, src.targetDevice, embedBytes,
                                 I.stream) != cudaSuccess) {
             cudaGetLastError();

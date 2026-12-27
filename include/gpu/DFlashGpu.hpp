@@ -46,7 +46,8 @@ namespace tinycoder::dflash {
         const void *tokenEmbd = nullptr;
         uint32_t tokenEmbdRows = 0;
         float logitScale = 1.0f, softcap = 0.0f;
-        int targetDevice = 0;
+        int targetDevice = 0;///< token embedding and tap stage device (0)
+        int lmHeadDevice = 0;///< LM head device; the split target keeps it on card 1
     };
 
     /// Self-contained DFlash-2 drafter. The implementation lives in
