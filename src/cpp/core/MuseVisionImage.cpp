@@ -26,6 +26,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <string>
@@ -889,4 +890,83 @@ namespace tinycoder::musevision {
         tokens.push_back(kImageEndToken);
         return true;
     }
+
+    bool preprocessMuseVideo(const std::vector<std::vector<uint8_t>> &frames, uint32_t width,
+                             uint32_t height, const MuseVisionConfig &config,
+                             std::vector<float> &patches, uint32_t &gridWidth, uint32_t &gridHeight,
+                             std::vector<uint32_t> &tokens, std::vector<std::string> &timestamps,
+                             std::string &err) {
+        err.clear();
+        patches.clear();
+        tokens.clear();
+        timestamps.clear();
+        gridWidth = 0;
+        gridHeight = 0;
+        if (frames.empty() || width == 0 || height == 0 || config.patchSize == 0 ||
+            config.patchTemporal != 2 || config.spatialMergeSize != 2) {
+            err = "video: invalid input or geometry";
+            return false;
+        }
+        const uint32_t count = std::min<uint32_t>(static_cast<uint32_t>(frames.size()), 600);
+        const uint32_t groups = count / 2;
+        if (groups == 0) {
+            err = "video: need at least 2 frames";
+            return false;
+        }
+        const uint32_t pw = width / 2;
+        const uint32_t ph = height / 2;
+        if (pw % config.patchSize != 0 || ph % config.patchSize != 0) {
+            err = "video: pooled size must divide by patch";
+            return false;
+        }
+        const uint32_t gw = pw / config.patchSize;
+        const uint32_t gh = ph / config.patchSize;
+        if (gw % config.spatialMergeSize != 0 || gh % config.spatialMergeSize != 0) {
+            err = "video: patch grid must divide by merge";
+            return false;
+        }
+        const uint32_t patch = config.patchSize;
+        patches.resize(static_cast<size_t>(groups) * 2 * gh * gw * 3 * patch * patch);
+        size_t out = 0;
+        for (uint32_t g = 0; g < groups; ++g) {
+            for (uint32_t t = 0; t < 2; ++t) {
+                const auto &frame = frames[g * 2 + t];
+                if (frame.size() < static_cast<size_t>(width) * height * 3) {
+                    err = "video: frame too small";
+                    return false;
+                }
+                for (uint32_t gy = 0; gy < gh; ++gy)
+                    for (uint32_t gx = 0; gx < gw; ++gx)
+                        for (uint32_t c = 0; c < 3; ++c)
+                            for (uint32_t py = 0; py < patch; ++py)
+                                for (uint32_t px = 0; px < patch; ++px) {
+                                    const uint32_t px0 = (gx * patch + px) * 2;
+                                    const uint32_t py0 = (gy * patch + py) * 2;
+                                    double sum = 0.0;
+                                    for (uint32_t dy = 0; dy < 2; ++dy)
+                                        for (uint32_t dx = 0; dx < 2; ++dx)
+                                            sum += frame[((py0 + dy) * width + (px0 + dx)) * 3 + c];
+                                    const float v = static_cast<float>(sum / 4.0 / 255.0);
+                                    patches[out++] = (v - config.imageMean[c]) / config.imageStd[c];
+                                }
+            }
+        }
+        gridWidth = gw;
+        gridHeight = gh;
+        const uint32_t merged =
+                (gw / config.spatialMergeSize) * (gh / config.spatialMergeSize);
+        tokens.push_back(kVideoStartToken);
+        for (uint32_t g = 0; g < groups; ++g) {
+            if (g != 0) tokens.push_back(kVideoFrameSeparator);
+            for (uint32_t i = 0; i < merged; ++i) tokens.push_back(config.videoTokenId);
+        }
+        tokens.push_back(kVideoEndToken);
+        for (uint32_t g = 0; g < groups; ++g) {
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), "Time: %.1fs", static_cast<double>(g));
+            timestamps.emplace_back(buf);
+        }
+        return true;
+    }
+
 }// namespace tinycoder::musevision

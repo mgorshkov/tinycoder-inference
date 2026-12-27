@@ -35,6 +35,9 @@ namespace tinycoder::musevision {
     /// Special tokens around an image in the Muse text stream.
     constexpr uint32_t kImageStartToken = 200080;
     constexpr uint32_t kImageEndToken = 200081;
+    constexpr uint32_t kVideoStartToken = 200082;
+    constexpr uint32_t kVideoEndToken = 200083;
+    constexpr uint32_t kVideoFrameSeparator = 200087;
 
     /// Decode an encoded image (PNG/JPEG/PPM via stb_image) into 8-bit RGB.
     bool decodeImageFile(const std::string &path, std::vector<uint8_t> &rgb,
@@ -47,5 +50,15 @@ namespace tinycoder::musevision {
                              const MuseVisionConfig &config, std::vector<float> &patches,
                              uint32_t &gridWidth, uint32_t &gridHeight,
                              std::vector<uint32_t> &tokens, std::string &err);
+
+    /// Video: 2 fps (frames at 2 fps), capped at 600 frames, 2-frame groups;
+    /// each frame is 2x2 average-pooled before patch/merge; token layout
+    /// vid_start(200082) + videoTokenId*N per group separated by vid_frame_separator(200087)
+    /// + vid_end(200083); `timestamps` carries the "Time: X.Xs" text per group.
+    bool preprocessMuseVideo(const std::vector<std::vector<uint8_t>> &frames, uint32_t width,
+                             uint32_t height, const MuseVisionConfig &config,
+                             std::vector<float> &patches, uint32_t &gridWidth, uint32_t &gridHeight,
+                             std::vector<uint32_t> &tokens, std::vector<std::string> &timestamps,
+                             std::string &err);
 
 }// namespace tinycoder::musevision

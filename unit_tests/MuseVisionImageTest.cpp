@@ -147,3 +147,34 @@ TEST(MuseVisionImageTest, DecodesJpegFixture) {
     EXPECT_NEAR(rgb[1], 100.0, 20.0);
     EXPECT_NEAR(rgb[2], 50.0, 20.0);
 }
+
+TEST(MuseVisionImageTest, VideoGroupsPoolAndTokens) {
+    const uint32_t w = 56;
+    const uint32_t h = 56;
+    std::vector<std::vector<uint8_t>> frames;
+    for (uint32_t f = 0; f < 6; ++f)
+        frames.emplace_back(static_cast<size_t>(w) * h * 3, static_cast<uint8_t>(50 + f * 20));
+    const auto cfg = museVisionConfig();
+    std::vector<float> patches;
+    uint32_t gw = 0;
+    uint32_t gh = 0;
+    std::vector<uint32_t> tokens;
+    std::vector<std::string> stamps;
+    std::string err;
+    ASSERT_TRUE(tinycoder::musevision::preprocessMuseVideo(frames, w, h, cfg, patches, gw, gh,
+                                                           tokens, stamps, err))
+            << err;
+    EXPECT_EQ(gw, 2u);
+    EXPECT_EQ(gh, 2u);
+    EXPECT_EQ(patches.size(), 3u * 2u * 2u * 2u * 3u * 14u * 14u);
+    ASSERT_EQ(tokens.size(), 3u + 2u + 1u + 1u);
+    EXPECT_EQ(tokens.front(), 200082u);
+    EXPECT_EQ(tokens[1], 200091u);
+    EXPECT_EQ(tokens[2], 200087u);
+    EXPECT_EQ(tokens[5], 200091u);
+    EXPECT_EQ(tokens.back(), 200083u);
+    EXPECT_EQ(stamps.size(), 3u);
+    EXPECT_EQ(stamps[0], std::string("Time: 0.0s"));
+    EXPECT_EQ(stamps[1], std::string("Time: 1.0s"));
+    EXPECT_EQ(stamps[2], std::string("Time: 2.0s"));
+}
