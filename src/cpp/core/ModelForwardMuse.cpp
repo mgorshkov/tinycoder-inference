@@ -77,6 +77,31 @@ namespace tinycoder::musegpu {
             return owner;
         }
 
+        struct SplitBridge {
+            const Model *owner = nullptr;
+            Resident R0;
+            Resident R1;
+            uint32_t split = 0;
+            bool built = false;
+        };
+
+        SplitBridge &splitBridge() {
+            static SplitBridge S;
+            return S;
+        }
+
+        void clearSplit() {
+            SplitBridge &S = splitBridge();
+            if (!S.built) return;
+            cudaSetDevice(0);
+            clear(S.R0);
+            cudaSetDevice(1);
+            clear(S.R1);
+            S.built = false;
+            S.owner = nullptr;
+            cudaSetDevice(0);
+        }
+
         Resident &residentFor(const Model &m, bool &ok, std::string &err) {
             Resident &R = targetResident();
             const void *&owner = targetOwner();
@@ -93,6 +118,8 @@ namespace tinycoder::musegpu {
         }
 
         Resident *residentIfBuilt(const Model &m) {
+            SplitBridge &S = splitBridge();
+            if (S.owner == &m && S.built) return &S.R0;
             Resident &R = targetResident();
             if (targetOwner() == &m && R.built) return &R;
             return nullptr;
@@ -128,31 +155,6 @@ namespace tinycoder::musegpu {
             return dflash::placementUsable(count >= 2, targetToDrafter, drafterToTarget);
         }
 
-        struct SplitBridge {
-            const Model *owner = nullptr;
-            Resident R0;
-            Resident R1;
-            uint32_t split = 0;
-            bool built = false;
-        };
-
-        SplitBridge &splitBridge() {
-            static SplitBridge S;
-            return S;
-        }
-
-        void clearSplit() {
-            SplitBridge &S = splitBridge();
-            if (!S.built) return;
-            cudaSetDevice(0);
-            clear(S.R0);
-            cudaSetDevice(1);
-            clear(S.R1);
-            S.built = false;
-            S.owner = nullptr;
-            cudaSetDevice(0);
-        }
-
         struct DFlashBridge {
             const Model *owner = nullptr;
             std::unique_ptr<dflash::Loader> loader;
@@ -168,7 +170,6 @@ namespace tinycoder::musegpu {
         }
 
         bool splitRequested(const Model &m) {
-            if (dflashBridge().captureActive) return false;
             const char *gpu = std::getenv("TINYCODER_GPUS");
             if (gpu != nullptr && gpu[0] == '1' && gpu[1] == '\0') return false;
             const bool gpu2 = gpu != nullptr && gpu[0] == '2' && gpu[1] == '\0';
@@ -266,6 +267,23 @@ namespace tinycoder::musegpu {
             return src;
         }
 
+        dflash::TargetSource targetSourceSplit(const Resident &R0, const Resident &R1) {
+            dflash::TargetSource src;
+            src.hidden = R0.hidden;
+            src.vocab = R0.vocab;
+            src.nLayers = R0.modelLayers;
+            src.lmHead = R1.lmHead;
+            src.lmHeadType = R1.lmHeadType;
+            src.lmHeadRows = R1.lmHeadRows;
+            src.tokenEmbd = R0.tokenEmbd;
+            src.tokenEmbdRows = R0.tokenEmbdRows;
+            src.logitScale = R0.logitScale;
+            src.softcap = R0.softcap;
+            src.targetDevice = 0;
+            src.lmHeadDevice = 1;
+            return src;
+        }
+
         bool dflashAvailableFor(const Model &m, const std::string &targetPath) {
             if (m.config().architecture != ARCH_MUSE_GLIMMER) return false;
             DFlashBridge &G = dflashBridge();
@@ -280,11 +298,16 @@ namespace tinycoder::musegpu {
                                  std::string &err) {
             err.clear();
             DFlashBridge &G = dflashBridge();
-            if (on) clearSplit();
             if (!on) {
                 if (G.owner == &m) {
                     if (Resident *R = residentIfBuilt(m)) {
                         DeviceGuard guard(0);
+                        SplitBridge &S = splitBridge();
+                        if (S.owner == &m && S.built) {
+                            S.R1.dflashTapStage = nullptr;
+                            S.R1.dflashTapLayers.clear();
+                            S.R1.dflashTapMaxRows = 0;
+                        }
                         freeDflashTapStage(*R);
                     }
                     G.captureActive = false;
@@ -326,9 +349,13 @@ namespace tinycoder::musegpu {
                     G.loader.reset();
                 }
                 G.captureActive = false;
-                bool ok = false;
-                residentFor(m, ok, err);
-                if (!ok) return false;
+                if (splitRequested(m)) {
+                    if (!buildSplit(m, err)) return false;
+                } else {
+                    bool ok = false;
+                    residentFor(m, ok, err);
+                    if (!ok) return false;
+                }
                 if (!enablePeers()) {
                     err = "DFlash: the two cards cannot peer";
                     return false;
@@ -344,9 +371,16 @@ namespace tinycoder::musegpu {
             if (!G.engineBuilt) {
                 DeviceGuard guard(0);
                 bool ok = false;
-                Resident &R = residentFor(m, ok, err);
-                if (!ok) return false;
-                if (!dflash::build(G.drafter, *G.loader, targetSource(R), err)) {
+                dflash::TargetSource src;
+                if (splitRequested(m)) {
+                    SplitBridge &S = splitBridge();
+                    src = targetSourceSplit(S.R0, S.R1);
+                } else {
+                    Resident &R = residentFor(m, ok, err);
+                    if (!ok) return false;
+                    src = targetSource(R);
+                }
+                if (!dflash::build(G.drafter, *G.loader, src, err)) {
                     G.loader.reset();
                     return false;
                 }
@@ -354,14 +388,27 @@ namespace tinycoder::musegpu {
             }
             {
                 DeviceGuard guard(0);
-                bool ok = false;
-                Resident &R = residentFor(m, ok, err);
-                if (!ok) return false;
+                Resident *R = nullptr;
+                SplitBridge *S = nullptr;
+                if (splitRequested(m)) {
+                    S = &splitBridge();
+                    R = &S->R0;
+                } else {
+                    bool ok = false;
+                    Resident &single = residentFor(m, ok, err);
+                    if (!ok) return false;
+                    R = &single;
+                }
                 const auto &cfg = G.loader->config();
                 if (!allocateDflashTapStage(
-                            R, cfg.targetLayers.data(),
+                            *R, cfg.targetLayers.data(),
                             static_cast<uint32_t>(cfg.targetLayers.size()), 512u, err)) {
                     return false;
+                }
+                if (S != nullptr) {
+                    S->R1.dflashTapStage = R->dflashTapStage;
+                    S->R1.dflashTapLayers = R->dflashTapLayers;
+                    S->R1.dflashTapMaxRows = R->dflashTapMaxRows;
                 }
             }
             G.sink.fn = dflashSinkCallback;
@@ -515,6 +562,8 @@ namespace tinycoder {
         if (tinycoder::musegpu::splitRequested(*this)) {
             if (tinycoder::musegpu::buildSplit(*this, err)) {
                 auto &S = tinycoder::musegpu::splitBridge();
+                const tinycoder::musegpu::TapSink *splitTap =
+                        tinycoder::musegpu::dflashTargetTapSink(*this);
                 tinycoder::Array<float> logits(
                         tinycoder::Shape{computeAllLogits ? tokens.size() : size_t{1},
                                          config_.vocabSize});
@@ -524,18 +573,18 @@ namespace tinycoder {
                                           S.R0, S.R1, *this, tokens.data(),
                                           static_cast<uint32_t>(tokens.size()),
                                           static_cast<uint32_t>(kvCache_.pos), logits.data(),
-                                          err, false, nullptr, nullptr)
+                                          err, false, nullptr, splitTap)
                         : (tokens.size() > 1 && computeAllLogits)
                                 ? tinycoder::musegpu::enqueuePrefillSplit(
                                           S.R0, S.R1, *this, tokens.data(),
                                           static_cast<uint32_t>(tokens.size()),
                                           static_cast<uint32_t>(kvCache_.pos), nullptr, err,
-                                          true, logits.data(), nullptr)
+                                          true, logits.data(), splitTap)
                                 : tinycoder::musegpu::enqueueTokenSplit(
                                           S.R0, S.R1, *this, tokens.data(),
                                           static_cast<uint32_t>(tokens.size()),
                                           static_cast<uint32_t>(kvCache_.pos),
-                                          computeAllLogits, logits.data(), err, nullptr);
+                                          computeAllLogits, logits.data(), err, splitTap);
                 if (src == 1) {
                     museGpuRan_ = true;
                     kvCache_.pos += tokens.size();
