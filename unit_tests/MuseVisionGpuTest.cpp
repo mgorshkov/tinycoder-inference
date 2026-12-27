@@ -30,6 +30,7 @@
 #include <cstdlib>
 #include <vector>
 
+#include "Model.hpp"
 #include "MuseVisionCpuOps.hpp"
 #include "MuseVisionImage.hpp"
 #include "SharedTestEnv.hpp"
@@ -244,6 +245,70 @@ TEST(MuseVisionGpuTest, HybridMatchesCpuRealWeights) {
                 sumHybrid / static_cast<double>(hybrid.size()),
                 sumCpu / static_cast<double>(cpu.size()));
     EXPECT_LT(maxDiff, 5e-2);
+}
+#endif
+
+
+#if defined(USE_CUDA)
+TEST(MuseVisionGpuTest, ForwardMediaOneMillionSplit) {
+    if (std::getenv("TINYCODER_TEST_SLOW") == nullptr) GTEST_SKIP();
+    const char *modelPath = std::getenv("TINYCODER_MODEL_PATH");
+    if (modelPath == nullptr) GTEST_SKIP();
+    std::string err;
+    tinycoder::Model m;
+    ASSERT_TRUE(m.setContextLength(1048576)) << "1M request";
+    ::setenv("TINYCODER_GPUS", "2", 1);
+    const bool loaded = m.load(modelPath, &err);
+    ::unsetenv("TINYCODER_GPUS");
+    ASSERT_TRUE(loaded) << err;
+    ASSERT_EQ(m.contextPlan().seqLen, 1048576u);
+    ASSERT_TRUE(m.setDflashCapture(true)) << "1M split DFlash capture";
+    std::vector<uint8_t> rgb;
+    uint32_t w = 0;
+    uint32_t h = 0;
+    const std::string image =
+            (std::filesystem::path(__FILE__).parent_path() / "fixtures" / "tiny.jpg").string();
+    ASSERT_TRUE(tinycoder::musevision::decodeImageFile(image, rgb, w, h, err)) << err;
+    tinycoder::musevision::MuseVisionGpu vision;
+    ASSERT_TRUE(tinycoder::musevision::MuseVisionGpu::build(modelPath, vision, err)) << err;
+    std::vector<float> patches;
+    uint32_t gw = 0;
+    uint32_t gh = 0;
+    std::vector<uint32_t> imgTokens;
+    ASSERT_TRUE(tinycoder::musevision::preprocessMuseImage(rgb.data(), w, h, vision.config(),
+                                                           patches, gw, gh, imgTokens, err))
+            << err;
+    const std::string prompt = m.formatChat(
+            {{"user", "<|image_start|><|image|><|image_end|> What is the dominant color of this image?"}},
+            true);
+    const auto text = m.tokenize(prompt);
+    std::vector<int32_t> tokens;
+    bool inserted = false;
+    for (size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == static_cast<int32_t>(tinycoder::musevision::kImageStartToken)) {
+            for (uint32_t t: imgTokens) tokens.push_back(static_cast<int32_t>(t));
+            inserted = true;
+            while (i + 1 < text.size() &&
+                   text[i + 1] != static_cast<int32_t>(tinycoder::musevision::kImageEndToken))
+                ++i;
+            continue;
+        }
+        tokens.push_back(text[i]);
+    }
+    ASSERT_TRUE(inserted);
+    auto logits = m.forwardMedia(tokens, {rgb}, w, h, false);
+    m.setDflashCapture(false);
+    m.clearKVCache();
+    ASSERT_GT(logits.size(), 0u);
+    float mx = -1.0e30f;
+    int best = 0;
+    for (size_t i = 0; i < logits.size(); ++i)
+        if (logits[i] > mx) {
+            mx = logits[i];
+            best = static_cast<int>(i);
+        }
+    std::printf("[vis-1m] top token %d logit %.4f\n", best, mx);
+    EXPECT_TRUE(std::isfinite(mx));
 }
 #endif
 
