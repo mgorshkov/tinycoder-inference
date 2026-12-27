@@ -65,6 +65,180 @@ namespace tinycoder::musevision {
         }
     }// namespace
 
+
+    namespace {
+        // Tiled attention: one block per (head, 16-query tile). Online softmax
+        // over 16-key tiles; windowed layers iterate only the query's window
+        // block (win*win keys), full layers iterate all n.
+        constexpr int kQT = 16;
+        constexpr int kKT = 16;
+        __global__ void visionAttentionKernel(
+                const float *__restrict__ q, const float *__restrict__ k,
+                const float *__restrict__ v, float *__restrict__ out,
+                int n, int heads, int hd, int D, bool full, int win, int blocksX,
+                int gridW, const uint32_t *__restrict__ blockOf, float scale) {
+            const int h = blockIdx.y;
+            const int q0 = blockIdx.x * kQT;
+            const int tid = threadIdx.x;
+            const int hdP = hd + 1;
+            extern __shared__ float smem[];
+            float *Qs = smem;
+            float *Ks = Qs + kQT * hdP;
+            float *Vs = Ks + kKT * hdP;
+            float *Os = Vs + kKT * hdP;
+            float *Ss = Os + kQT * hdP;
+            float *mrow = Ss + kQT * kKT;
+            float *lrow = mrow + kQT;
+            float *sc = lrow + kQT;
+            const int blk = full ? -1 : static_cast<int>(blockOf[q0]);
+            for (int idx = tid; idx < kQT * hd; idx += blockDim.x) {
+                const int qi = idx / hd;
+                const int d = idx % hd;
+                Qs[qi * hdP + d] =
+                        (q0 + qi < n) ? q[static_cast<size_t>(q0 + qi) * D + h * hd + d] : 0.0f;
+                Os[qi * hdP + d] = 0.0f;
+            }
+            if (tid < kQT) {
+                mrow[tid] = -1.0e30f;
+                lrow[tid] = 0.0f;
+            }
+            __syncthreads();
+            const int nKeys = full ? n : win * win;
+            const int base = full ? 0 : ((blk / blocksX) * win * gridW + (blk % blocksX) * win);
+            for (int kt = 0; kt < nKeys; kt += kKT) {
+                for (int idx = tid; idx < kKT * hd; idx += blockDim.x) {
+                    const int ki = idx / hd;
+                    const int d = idx % hd;
+                    const int kk = kt + ki;
+                    int j = kk;
+                    if (!full) {
+                        const int ky = kk / win;
+                        const int kx = kk % win;
+                        j = base + ky * gridW + kx;
+                    }
+                    if (kk < nKeys) {
+                        Ks[ki * hdP + d] = k[static_cast<size_t>(j) * D + h * hd + d];
+                        Vs[ki * hdP + d] = v[static_cast<size_t>(j) * D + h * hd + d];
+                    } else {
+                        Ks[ki * hdP + d] = 0.0f;
+                        Vs[ki * hdP + d] = 0.0f;
+                    }
+                }
+                __syncthreads();
+                for (int sp = tid; sp < kQT * kKT; sp += blockDim.x) {
+                    const int qi = sp / kKT;
+                    const int ki = sp % kKT;
+                    const int kk = kt + ki;
+                    float dot = 0.0f;
+                    if (kk < nKeys)
+                        for (int d = 0; d < hd; ++d)
+                            dot += Qs[qi * hdP + d] * Ks[ki * hdP + d];
+                    Ss[sp] = dot * scale;
+                }
+                __syncthreads();
+                if (tid < kQT) {
+                    const int kk0 = kt;
+                    float mx = mrow[tid];
+                    for (int ki = 0; ki < kKT; ++ki)
+                        if (kk0 + ki < nKeys) mx = fmaxf(mx, Ss[tid * kKT + ki]);
+                    const float old = mrow[tid];
+                    const float s = expf(old - mx);
+                    float sum = 0.0f;
+                    for (int ki = 0; ki < kKT; ++ki) {
+                        const float e = (kk0 + ki < nKeys) ? expf(Ss[tid * kKT + ki] - mx) : 0.0f;
+                        Ss[tid * kKT + ki] = e;
+                        sum += e;
+                    }
+                    lrow[tid] = lrow[tid] * s + sum;
+                    sc[tid] = s;
+                    mrow[tid] = mx;
+                }
+                __syncthreads();
+                for (int idx = tid; idx < kQT * hd; idx += blockDim.x) {
+                    const int qi = idx / hd;
+                    const int d = idx % hd;
+                    float acc = Os[qi * hdP + d] * sc[qi];
+                    for (int ki = 0; ki < kKT; ++ki)
+                        acc += Ss[qi * kKT + ki] * Vs[ki * hdP + d];
+                    Os[qi * hdP + d] = acc;
+                }
+                __syncthreads();
+            }
+            for (int idx = tid; idx < kQT * hd; idx += blockDim.x) {
+                const int qi = idx / hd;
+                const int d = idx % hd;
+                if (q0 + qi < n)
+                    out[static_cast<size_t>(q0 + qi) * D + h * hd + d] =
+                            (lrow[qi] > 0.0f) ? Os[qi * hdP + d] / lrow[qi] : 0.0f;
+            }
+        }
+    }// namespace
+
+    bool visionAttentionGpu(const std::vector<float> &q, const std::vector<float> &k,
+                            const std::vector<float> &v, uint32_t n, uint32_t heads,
+                            uint32_t hd, bool full, const std::vector<uint32_t> &blockOf,
+                            uint32_t win, uint32_t blocksX, uint32_t gridW,
+                            std::vector<float> &out) {
+        const uint32_t D = heads * hd;
+        float *dq = nullptr;
+        float *dk = nullptr;
+        float *dv = nullptr;
+        float *dout = nullptr;
+        uint32_t *dblk = nullptr;
+        bool ok = true;
+        ok = ok && cudaMalloc(&dq, static_cast<size_t>(n) * D * 4) == cudaSuccess;
+        ok = ok && cudaMalloc(&dk, static_cast<size_t>(n) * D * 4) == cudaSuccess;
+        ok = ok && cudaMalloc(&dv, static_cast<size_t>(n) * D * 4) == cudaSuccess;
+        ok = ok && cudaMalloc(&dout, static_cast<size_t>(n) * D * 4) == cudaSuccess;
+        ok = ok && cudaMalloc(&dblk, static_cast<size_t>(n) * 4) == cudaSuccess;
+        if (!ok) {
+            cudaFree(dq);
+            cudaFree(dk);
+            cudaFree(dv);
+            cudaFree(dout);
+            cudaFree(dblk);
+            return false;
+        }
+        ok = ok && cudaMemcpy(dq, q.data(), static_cast<size_t>(n) * D * 4,
+                              cudaMemcpyHostToDevice) == cudaSuccess;
+        ok = ok && cudaMemcpy(dk, k.data(), static_cast<size_t>(n) * D * 4,
+                              cudaMemcpyHostToDevice) == cudaSuccess;
+        ok = ok && cudaMemcpy(dv, v.data(), static_cast<size_t>(n) * D * 4,
+                              cudaMemcpyHostToDevice) == cudaSuccess;
+        ok = ok && cudaMemcpy(dblk, blockOf.data(), static_cast<size_t>(n) * 4,
+                              cudaMemcpyHostToDevice) == cudaSuccess;
+        if (ok) {
+            const size_t smem = static_cast<size_t>((2 * kQT + 2 * kKT) * (hd + 1) +
+                                                    kQT * kKT + 3 * kQT) *
+                                4;
+            static bool attrSet = false;
+            if (!attrSet) {
+                cudaFuncSetAttribute(visionAttentionKernel,
+                                     cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                     static_cast<int>(smem));
+                attrSet = true;
+            }
+            const dim3 grid((n + kQT - 1) / kQT, heads);
+            visionAttentionKernel<<<grid, 128, smem>>>(
+                    dq, dk, dv, dout, static_cast<int>(n), static_cast<int>(heads),
+                    static_cast<int>(hd), static_cast<int>(D), full, static_cast<int>(win),
+                    static_cast<int>(blocksX), static_cast<int>(gridW), dblk,
+                    1.0f / std::sqrt(static_cast<float>(hd)));
+            ok = cudaDeviceSynchronize() == cudaSuccess;
+        }
+        if (ok) {
+            out.resize(static_cast<size_t>(n) * D);
+            ok = cudaMemcpy(out.data(), dout, static_cast<size_t>(n) * D * 4,
+                            cudaMemcpyDeviceToHost) == cudaSuccess;
+        }
+        cudaFree(dq);
+        cudaFree(dk);
+        cudaFree(dv);
+        cudaFree(dout);
+        cudaFree(dblk);
+        return ok;
+    }
+
     bool encodeVisionHybrid(const MuseVisionConfig &config,
                             const std::vector<MuseVisionWeight> &weights,
                             const std::vector<float> &patches, uint32_t gridWidth,
@@ -206,8 +380,10 @@ namespace tinycoder::musevision {
             visionRope2d(q, posW, posH, n, heads, hd, theta);
             visionRope2d(k, posW, posH, n, heads, hd, theta);
             const auto at0 = std::chrono::steady_clock::now();
-            const auto att = visionAttention(q, k, v, n, heads, hd, full, blockOf, allKeys,
-                                             blockKeys);
+            std::vector<float> att;
+            if (!visionAttentionGpu(q, k, v, n, heads, hd, full, blockOf, win, blocksX,
+                                    gridWidth, att))
+                att = visionAttention(q, k, v, n, heads, hd, full, blockOf, allKeys, blockKeys);
             const double attnMs = std::chrono::duration<double, std::milli>(
                                           std::chrono::steady_clock::now() - at0)
                                           .count();

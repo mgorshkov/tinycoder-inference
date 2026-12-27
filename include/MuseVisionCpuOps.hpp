@@ -63,6 +63,14 @@ namespace tinycoder::musevision {
                                        const std::vector<uint32_t> &allKeys,
                                        const std::vector<std::vector<uint32_t>> &blockKeys);
 
+    /// Device tiled attention (online softmax). Returns false when CUDA fails,
+    /// so the caller falls back to visionAttention.
+    bool visionAttentionGpu(const std::vector<float> &q, const std::vector<float> &k,
+                            const std::vector<float> &v, uint32_t n, uint32_t heads,
+                            uint32_t hd, bool full, const std::vector<uint32_t> &blockOf,
+                            uint32_t win, uint32_t blocksX, uint32_t gridW,
+                            std::vector<float> &out);
+
     /// Patch embed (temporal sum), bilinear position table, and ln_pre.
     bool visionTowerInput(const MuseVisionConfig &config, const VisionWeightLookup &weight,
                           const std::vector<float> &patches, uint32_t gridWidth,

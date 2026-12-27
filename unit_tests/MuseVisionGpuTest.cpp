@@ -29,6 +29,7 @@
 #include <cstdlib>
 #include <vector>
 
+#include "MuseVisionCpuOps.hpp"
 #include "MuseVisionImage.hpp"
 #include "SharedTestEnv.hpp"
 #include "gpu/MuseVisionGpu.hpp"
@@ -161,6 +162,45 @@ TEST(MuseVisionGpuTest, BuildLoadsVisionWeights) {
     // leaving size=0) must not regress.
     EXPECT_GT(totalBytes, 1500000000u);
 }
+
+#if defined(USE_CUDA)
+TEST(MuseVisionGpuTest, AttentionGpuMatchesCpu) {
+    const uint32_t n = 1024, heads = 16, hd = 96, D = heads * hd;
+    std::vector<float> q(static_cast<size_t>(n) * D), k(static_cast<size_t>(n) * D),
+            v(static_cast<size_t>(n) * D);
+    uint32_t seed = 7;
+    auto rnd = [&]() {
+        seed = seed * 1664525u + 1013904223u;
+        return (static_cast<float>((seed >> 8) & 0xFFFF) / 32768.0f) - 1.0f;
+    };
+    for (float &x: q) x = rnd() * 0.5f;
+    for (float &x: k) x = rnd() * 0.5f;
+    for (float &x: v) x = rnd() * 0.5f;
+    const uint32_t gridW = 32;
+    const uint32_t win = 16;
+    std::vector<uint32_t> blockOf(n), allKeys(n);
+    std::vector<std::vector<uint32_t>> blockKeys(4);
+    for (uint32_t i = 0; i < n; ++i) {
+        allKeys[i] = i;
+        const uint32_t y = i / gridW, x = i % gridW;
+        blockOf[i] = (y / win) * 2 + (x / win);
+        blockKeys[blockOf[i]].push_back(i);
+    }
+    for (bool full: {true, false}) {
+        const auto cpu = tinycoder::musevision::visionAttention(q, k, v, n, heads, hd, full,
+                                                                blockOf, allKeys, blockKeys);
+        std::vector<float> gpu;
+        ASSERT_TRUE(tinycoder::musevision::visionAttentionGpu(q, k, v, n, heads, hd, full,
+                                                              blockOf, win, 2, gridW, gpu));
+        ASSERT_EQ(gpu.size(), cpu.size());
+        double maxDiff = 0.0;
+        for (size_t i = 0; i < cpu.size(); ++i)
+            maxDiff = std::max(maxDiff, static_cast<double>(std::fabs(cpu[i] - gpu[i])));
+        EXPECT_LT(maxDiff, 1e-3) << "full=" << full;
+    }
+}
+#endif
+
 TEST(MuseVisionModelTest, ForwardMediaFinite) {
     if (SharedTestEnv::model == nullptr) GTEST_SKIP() << "requires a model";
     if (SharedTestEnv::config.architecture != tinycoder::ARCH_MUSE_GLIMMER)
