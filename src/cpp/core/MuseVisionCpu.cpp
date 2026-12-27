@@ -96,18 +96,23 @@ namespace tinycoder::musevision {
                     std::max(1u, std::min<uint32_t>(hw == 0 ? 4u : hw, n / 16u));
             const uint32_t chunk = (n + threads - 1) / threads;
             auto work = [&](uint32_t b, uint32_t e) {
-                // Read each weight row once and reuse it across the token
-                // chunk; same per-element summation order as the naive form.
-                for (uint32_t o = 0; o < outN; ++o) {
-                    const float bv = bias.empty() ? 0.0f : bias[o];
+                // Tile the output rows so the y working set stays cache
+                // resident while each weight row is read once per token
+                // chunk; same per-element summation order.
+                constexpr uint32_t kOTile = 32;
+                for (uint32_t o0 = 0; o0 < outN; o0 += kOTile) {
+                    const uint32_t o1 = std::min(outN, o0 + kOTile);
                     for (uint32_t i = b; i < e; ++i)
-                        y[static_cast<size_t>(i) * outN + o] = bv;
-                    const float *wr = w.data() + static_cast<size_t>(o) * in;
+                        for (uint32_t o = o0; o < o1; ++o)
+                            y[static_cast<size_t>(i) * outN + o] =
+                                    bias.empty() ? 0.0f : bias[o];
                     for (uint32_t k = 0; k < in; ++k) {
-                        const float wk = wr[k];
-                        for (uint32_t i = b; i < e; ++i)
-                            y[static_cast<size_t>(i) * outN + o] +=
-                                    x[static_cast<size_t>(i) * in + k] * wk;
+                        for (uint32_t o = o0; o < o1; ++o) {
+                            const float wk = w[static_cast<size_t>(o) * in + k];
+                            for (uint32_t i = b; i < e; ++i)
+                                y[static_cast<size_t>(i) * outN + o] +=
+                                        x[static_cast<size_t>(i) * in + k] * wk;
+                        }
                     }
                 }
             };
