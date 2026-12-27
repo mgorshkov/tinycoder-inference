@@ -568,6 +568,10 @@ namespace tinycoder {
                 auto &S = tinycoder::musegpu::splitBridge();
                 const tinycoder::musegpu::TapSink *splitTap =
                         tinycoder::musegpu::dflashTargetTapSink(*this);
+                if (mediaRows != nullptr && mediaPositions != nullptr) {
+                    S.R0.mediaRows = *mediaRows;
+                    S.R0.mediaPositions = *mediaPositions;
+                }
                 tinycoder::Array<float> logits(
                         tinycoder::Shape{computeAllLogits ? tokens.size() : size_t{1},
                                          config_.vocabSize});
@@ -589,6 +593,8 @@ namespace tinycoder {
                                           static_cast<uint32_t>(tokens.size()),
                                           static_cast<uint32_t>(kvCache_.pos),
                                           computeAllLogits, logits.data(), err, splitTap);
+                S.R0.mediaRows.clear();
+                S.R0.mediaPositions.clear();
                 if (src == 1) {
                     museGpuRan_ = true;
                     kvCache_.pos += tokens.size();
