@@ -46,6 +46,12 @@ namespace tinycoder::musevision {
             out.weights_.push_back(std::move(w));
         };
         if (source.kind == MuseLoader::VisionSourceKind::Mmproj) {
+            std::vector<MuseVisionTensor> mmprojTable;
+            std::string cfgErr;
+            if (!MmprojLoader::load(source.mmprojPath, out.config_, mmprojTable, cfgErr)) {
+                err = cfgErr;
+                return false;
+            }
             GGUFLoader loader;
             if (!loader.load(source.mmprojPath)) {
                 err = "vision: cannot load " + source.mmprojPath;
@@ -78,11 +84,7 @@ namespace tinycoder::musevision {
     bool MuseVisionGpu::encodeImage(const std::vector<float> &patches, uint32_t gridWidth,
                                     uint32_t gridHeight, std::vector<float> &features,
                                     std::string &err) {
-        (void) patches;
-        (void) gridWidth;
-        (void) gridHeight;
-        (void) features;
-        err = "vision: GPU tower kernels are not implemented yet";
-        return false;
+        // CPU reference path until the GPU kernels land; same features, slower.
+        return encodeVisionCpu(config_, weights_, patches, gridWidth, gridHeight, features, err);
     }
 }// namespace tinycoder::musevision

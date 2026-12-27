@@ -52,9 +52,11 @@ namespace tinycoder::musevision {
                          uint32_t gridHeight, std::vector<float> &features, std::string &err);
 
         const std::vector<MuseVisionWeight> &weights() const { return weights_; }
+        const MuseVisionConfig &config() const { return config_; }
 
     private:
         std::vector<MuseVisionWeight> weights_;
+        MuseVisionConfig config_;
     };
 
     /// Full CPU reference tower used to validate the GPU kernels.
