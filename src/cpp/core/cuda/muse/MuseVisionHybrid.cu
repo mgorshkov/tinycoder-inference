@@ -260,6 +260,7 @@ namespace tinycoder::musevision {
             return f32cache.emplace(name, visionWeightF32(*byName.at(name), N, K)).first->second;
         };
         DeviceWeights dev;
+        double gemmMs = 0.0;
         auto upload = [&](const std::string &name) -> void * {
             auto it = dev.map.find(name);
             if (it != dev.map.end()) return it->second;
@@ -315,6 +316,7 @@ namespace tinycoder::musevision {
                 blocks = 0;
                 rowBytes = in * 2;
             }
+            const auto gt0 = std::chrono::steady_clock::now();
             const bool ok = tinycoder::gpu::launchQGemm(
                     static_cast<int>(w.type), dw, dx, dy, n, outN, in, rowBytes, blocks,
                     nullptr, 0);
@@ -326,6 +328,9 @@ namespace tinycoder::musevision {
             }
             cudaFree(dx);
             cudaFree(dy);
+            gemmMs += std::chrono::duration<double, std::milli>(
+                              std::chrono::steady_clock::now() - gt0)
+                              .count();
             if (!ok || syncErr != cudaSuccess) {
                 err = "vision: device GEMM failed for " + wname;
                 return {};
@@ -367,6 +372,7 @@ namespace tinycoder::musevision {
         const bool dbg = std::getenv("TINYCODER_MUSE_DEBUG") != nullptr;
         for (uint32_t l = 0; l < config.blockCount; ++l) {
             const auto lt0 = std::chrono::steady_clock::now();
+            const double g0 = gemmMs;
             const bool full = config.isFullLayer(l);
             const std::string blk = "v.blk." + std::to_string(l) + ".";
             const auto ln1 = visionLayerNorm(x, lookup(blk + "ln1.weight", D, 1),
@@ -405,8 +411,8 @@ namespace tinycoder::musevision {
                 const double total = std::chrono::duration<double, std::milli>(
                                              std::chrono::steady_clock::now() - lt0)
                                              .count();
-                std::fprintf(stderr, "[vis-h] layer %u: %.0f ms attn=%.0f ms\n", l,
-                             total, attnMs);
+                std::fprintf(stderr, "[vis-h] layer %u: %.0f ms gemm=%.0f attn=%.0f (rest=%.0f)\n",
+                             l, total, gemmMs - g0, attnMs, total - (gemmMs - g0) - attnMs);
             }
         }
         x = visionLayerNorm(x, lookup("v.post_ln.weight", D, 1),
