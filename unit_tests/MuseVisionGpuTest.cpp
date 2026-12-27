@@ -226,9 +226,9 @@ TEST(MuseVisionGpuTest, EncodeVisionCpuSmallTower) {
             seed = seed * 1664525u + 1013904223u;
             f[i] = (static_cast<float>((seed >> 16) & 0x3FF) / 1024.0f) - 0.5f;
         }
-        weights.push_back(std::move(w));
+        weights.push_back(w);
         w.name = "v.patch_embd.weight.1";
-        weights.push_back(std::move(w));
+        weights.push_back(w);
     }
     add("v.position_embd.weight", cfg.maxPosition, D);
     add("v.pre_ln.weight", D, 1);

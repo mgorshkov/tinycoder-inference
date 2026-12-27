@@ -96,13 +96,18 @@ namespace tinycoder::musevision {
                     std::max(1u, std::min<uint32_t>(hw == 0 ? 4u : hw, n / 16u));
             const uint32_t chunk = (n + threads - 1) / threads;
             auto work = [&](uint32_t b, uint32_t e) {
-                for (uint32_t i = b; i < e; ++i) {
-                    const float *xr = x.data() + static_cast<size_t>(i) * in;
-                    for (uint32_t o = 0; o < outN; ++o) {
-                        float sum = bias.empty() ? 0.0f : bias[o];
-                        const float *wr = w.data() + static_cast<size_t>(o) * in;
-                        for (uint32_t k = 0; k < in; ++k) sum += xr[k] * wr[k];
-                        y[static_cast<size_t>(i) * outN + o] = sum;
+                // Read each weight row once and reuse it across the token
+                // chunk; same per-element summation order as the naive form.
+                for (uint32_t o = 0; o < outN; ++o) {
+                    const float bv = bias.empty() ? 0.0f : bias[o];
+                    for (uint32_t i = b; i < e; ++i)
+                        y[static_cast<size_t>(i) * outN + o] = bv;
+                    const float *wr = w.data() + static_cast<size_t>(o) * in;
+                    for (uint32_t k = 0; k < in; ++k) {
+                        const float wk = wr[k];
+                        for (uint32_t i = b; i < e; ++i)
+                            y[static_cast<size_t>(i) * outN + o] +=
+                                    x[static_cast<size_t>(i) * in + k] * wk;
                     }
                 }
             };
