@@ -173,10 +173,23 @@ TEST(GpuArchPolicyTest, TheDeviceNameBeatsTheComputeCapability) {
     EXPECT_EQ(memoryRoofGbpsForName("NVIDIA L4", 890), 300);
     EXPECT_EQ(memoryRoofGbpsForName("NVIDIA L40S", 890), 864);
     EXPECT_EQ(memoryRoofGbpsForName("NVIDIA H200", 900), 4800);
+    // Two cards whose compute capability is shared with a much faster part:
+    // sm_120 also contains the RTX PRO 6000 (1792 GB/s), sm_89 the RTX 4090
+    // (1008 GB/s).  Using the arch ceiling for them inflated the physics check.
+    EXPECT_EQ(memoryRoofGbpsForName("NVIDIA RTX PRO 4500 Blackwell", 1200), 896);
+    EXPECT_EQ(memoryRoofGbpsForName("NVIDIA GeForce RTX 4080 SUPER", 890), 736);
     EXPECT_EQ(memoryRoofGbpsForName("NVIDIA B300", 1030), 8000);
     EXPECT_EQ(memoryRoofGbpsForName("NVIDIA GB200", 1000), 8000);
     // A name nobody knows falls back to the arch ceiling, never to zero.
     EXPECT_EQ(memoryRoofGbpsForName("NVIDIA Something 9000", 900), 4800);
+}
+
+TEST(GpuArchPolicyTest, UnknownInt8CeilingIsReportedAsUnknown) {
+    // 0 is archInt8Tops' "no published figure" sentinel.  Printing "0 TOPS"
+    // reads like a measured zero and invites someone to compare against it.
+    char buffer[32] = {};
+    EXPECT_STREQ(tinycoder::gpu::int8TopsLabel(0, buffer, sizeof(buffer)), "unknown");
+    EXPECT_STREQ(tinycoder::gpu::int8TopsLabel(4500, buffer, sizeof(buffer)), "4500 TOPS");
 }
 
 TEST(GpuArchPolicyTest, NoPolicyEnablesAPathTheArchitectureCannotAssemble) {

@@ -1203,11 +1203,19 @@ namespace tinycoder {
         // 2560 hidden and 8 heads (320 if derived), and its SWA blocks use 256.
         // Deriving 320 there under-sized every Q/K/V buffer -- the Q projection
         // wrote 4096 values per token into a 2560-wide buffer.
-        if (config_.architecture == ARCH_MUSE_GLIMMER &&
-            config_.ropeDimensionCount > 0) {
-            // Muse-Glimmer declares head_dim 128 through rope.dimension_count;
-            // hidden/heads (208) is not the head width.
-            config_.headDim = config_.ropeDimensionCount;
+        if (config_.architecture == ARCH_MUSE_GLIMMER) {
+            // The official Muse-Glimmer GGUF declares head_dim 128 through
+            // rope.dimension_count; converted variants such as AtomicChat's
+            // carry only attention.key_length.  Falling through to
+            // hidden/heads (6656/32 = 208) makes every Muse attention launch
+            // fail, because the kernels support only 128/256/512.
+            if (config_.ropeDimensionCount > 0) {
+                config_.headDim = config_.ropeDimensionCount;
+            } else if (config_.attentionKeyLength > 0) {
+                config_.headDim = config_.attentionKeyLength;
+            } else {
+                config_.headDim = config_.hiddenSize / config_.numAttentionHeads;
+            }
         } else if ((config_.architecture == ARCH_QWEN35 ||
                     config_.architecture == ARCH_QWEN35MOE ||
                     config_.architecture == ARCH_INKLING2 ||

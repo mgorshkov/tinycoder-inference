@@ -715,15 +715,18 @@ int main(int argc, char **argv) {
     if (dev.have) {
         const tinycoder::gpu::GpuCaps caps = tinycoder::gpu::gpuCaps();
         const tinycoder::gpu::ArchPolicy pol = tinycoder::gpu::archPolicyForCc(caps.cc);
+        char int8Ceiling[32];
+        const char *int8CeilingText = tinycoder::gpu::int8TopsLabel(
+                dev.int8Tops, int8Ceiling, sizeof(int8Ceiling));
         std::fprintf(stderr,
                      "[bench] device: %s | sm_%d.%d | %d SMs | %s%s | driver CUDA %s, "
-                     "runtime %s | roof %d GB/s | int8 ceiling %d TOPS\n",
+                     "runtime %s | roof %d GB/s | int8 ceiling %s\n",
                      dev.name.c_str(), dev.cc / 100, (dev.cc % 100) / 10, dev.sms,
                      dev.mig ? "MIG instance" : "full device",
                      dev.integrated ? ", unified memory" : "",
                      cudaVersionText(dev.driverVer).c_str(),
                      cudaVersionText(dev.runtimeVer).c_str(), dev.roofGbps,
-                     dev.int8Tops);
+                     int8CeilingText);
         std::fprintf(stderr,
                      "[bench] policy: iq-int8=%d iq2xs-int8=%d twin-skip=%d "
                      "sm86-table=%d (dispatch answers for sm_%d.%d)\n",

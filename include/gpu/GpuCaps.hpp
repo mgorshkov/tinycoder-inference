@@ -47,6 +47,8 @@
 
 #pragma once
 
+#include <cstddef>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
@@ -219,6 +221,15 @@ namespace tinycoder::gpu {
         }
     }
 
+    /// Human-facing label for the dense INT8 ceiling.  A 0 is the sentinel
+    /// archInt8Tops returns for "no figure this tree can stand behind"; say
+    /// "unknown" rather than "0 TOPS", which reads like a measured zero.
+    inline const char *int8TopsLabel(int tops, char *buffer, std::size_t size) noexcept {
+        if (tops <= 0) return "unknown";
+        std::snprintf(buffer, size, "%d TOPS", tops);
+        return buffer;
+    }
+
     /// The memory roof of the product `name` is, when the name is recognised, and
     /// the arch ceiling otherwise.  Product names matter because a compute
     /// capability is a family: sm_80 is a 1 555 GB/s A100 40 GB, a 2 039 GB/s
@@ -232,6 +243,11 @@ namespace tinycoder::gpu {
             // Most specific first: "A100" must not swallow "A100 ... 80GB".
             constexpr Named kNames[] = {
                     {"2080 Ti", 616},
+                    // Cards whose compute capability also contains a faster
+                    // part: the arch ceiling (sm_120 = 1792, sm_89 = 1008)
+                    // inflated the physics check for these.
+                    {"RTX PRO 4500", 896},
+                    {"4080 SUPER", 736},
                     {"T4", 320},
                     {"A100-SXM4-80GB", 2039},
                     {"A100 80GB", 2039},

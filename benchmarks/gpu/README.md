@@ -52,7 +52,9 @@ flags, the memory roof and the int8 ceiling — and every real run repeats those
 `[bench] device:` / `[bench] policy:` banner and checks its own numbers against them
 (`[bench] physics: ... ok`). A decode row more than 2x above the card's roof exits **3**: that
 is the signature of a forward that skipped work, and a scripted session cannot record it as a
-result.
+result. When no published dense-INT8 figure exists for the card, `int8_tops` is `0`, the human
+banner says `int8 ceiling unknown`, and the bench/receipt skip the prefill TFLOPS comparison
+rather than guessing.
 
 The receipt refuses a binary without that architecture's cubin, audits the static kernel
 budgets, runs the kernel self-test, all four parity probes and the text gate, benches each

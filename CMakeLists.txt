@@ -673,6 +673,50 @@ if(ENABLE_CUDA)
     # include directories and the link line for the toolkit nvcc was found in.
     find_package(CUDAToolkit QUIET)
     if(CUDAToolkit_FOUND)
+        # A build directory configured once against one toolkit keeps
+        # FindCUDAToolkit's per-library find_library results in the cache
+        # (CUDA_CUDART, CUDA_cudart_LIBRARY, CUDA_cublas_LIBRARY, ...).  Point
+        # CMAKE_CUDA_COMPILER at a newer toolkit and the imported targets can
+        # still carry the old runtime, so the binary links libcudart 12 against
+        # CUDA 13 headers.  The cudaDeviceProp layout mismatch then made
+        # --print-caps report "1 SMs" for an 82-SM card.  Reject a cached
+        # library whose SONAME major.minor is not the selected toolkit's.
+        foreach(_tc_cuda_lib_var IN ITEMS
+                CUDA_CUDART
+                CUDA_cudart_LIBRARY
+                CUDA_cublas_LIBRARY
+                CUDA_cublasLt_LIBRARY)
+            if(DEFINED ${_tc_cuda_lib_var} AND NOT "${${_tc_cuda_lib_var}}" STREQUAL "")
+                get_filename_component(_tc_cuda_lib_real "${${_tc_cuda_lib_var}}" REALPATH)
+                get_filename_component(_tc_cuda_lib_name "${_tc_cuda_lib_real}" NAME)
+                set(_tc_cuda_lib_version "")
+                if(_tc_cuda_lib_name MATCHES "\\.so\\.([0-9]+)\\.([0-9]+)")
+                    set(_tc_cuda_lib_version "${CMAKE_MATCH_1}.${CMAKE_MATCH_2}")
+                elseif(_tc_cuda_lib_name MATCHES "\\.so\\.([0-9]+)")
+                    set(_tc_cuda_lib_version "${CMAKE_MATCH_1}")
+                endif()
+                if(_tc_cuda_lib_version)
+                    set(_tc_cuda_toolkit_version
+                        "${CUDAToolkit_VERSION_MAJOR}.${CUDAToolkit_VERSION_MINOR}")
+                    if(_tc_cuda_lib_version MATCHES "^[0-9]+$")
+                        set(_tc_cuda_toolkit_version "${CUDAToolkit_VERSION_MAJOR}")
+                    endif()
+                    if(NOT _tc_cuda_lib_version STREQUAL _tc_cuda_toolkit_version)
+                        message(FATAL_ERROR
+                            "${_tc_cuda_lib_var}=${${_tc_cuda_lib_var}} is CUDA "
+                            "${_tc_cuda_lib_version}, but CUDAToolkit "
+                            "${CUDAToolkit_VERSION} (nvcc ${CMAKE_CUDA_COMPILER}) "
+                            "is selected.  A runtime and headers from different "
+                            "CUDA versions misread cudaDeviceProp (an 82-SM card "
+                            "reported 1 SM).  This is a stale CMake cache: delete "
+                            "the build directory, or re-run cmake with "
+                            "-U${_tc_cuda_lib_var} (and set -DCUDAToolkit_ROOT "
+                            "to the toolkit in use if the compiler search found "
+                            "the wrong one).")
+                    endif()
+                endif()
+            endif()
+        endforeach()
         target_link_libraries(tinycoder_core PRIVATE CUDA::cudart)
         target_include_directories(tinycoder_core PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
         target_link_libraries(tinycoder_core PRIVATE CUDA::cublas)

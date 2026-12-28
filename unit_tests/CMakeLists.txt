@@ -28,6 +28,7 @@ FetchContent_MakeAvailable(googletest)
 set(TINYCODER_TEST_SOURCES
     Main.cpp
     ModelTest.cpp
+    GgufConfigTest.cpp
     DequantizeTest.cpp
     ContextPlanTest.cpp
     BudgetPolicyTest.cpp

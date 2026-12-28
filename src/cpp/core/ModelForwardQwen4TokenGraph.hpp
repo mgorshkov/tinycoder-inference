@@ -116,6 +116,12 @@ auto syncGraphHostKv = [&](uint32_t begin,
     return true;
 };
 #endif
+#ifndef USE_CUDA
+// runTokenLayers below reads the PLE graph switch in its graphMode branch.  A
+// CPU-only build can never enter graph mode, but the name must still exist for
+// the lambda to compile; without this ENABLE_CUDA=OFF fails on this line.
+const bool pleTokenGraphEnabled = false;
+#endif
 
 auto runTokenLayers = [&](uint32_t begin, uint32_t end,
                           bool graphMode) -> bool {
