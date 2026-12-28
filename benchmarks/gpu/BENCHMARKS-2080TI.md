@@ -55,8 +55,9 @@ from the invalidated speculative default; the verified no-spec decode is
 the decode kernel, whole matrices are cached resident up to a 7 GiB budget, and
 the routed experts' row slices are staged through pinned memory per call, so a
 30 GB checkpoint runs on an 11 GB card. The 7 GiB band now uses per-slice
-expert entries (2026-12-25) instead of whole expert matrices; the 15.77 row
-predates that change and needs remeasurement on this card. The forced-budget
+expert entries (2026-12-25) instead of whole expert matrices, with a 1 GiB
+free-device headroom cap (2026-12-28); the 15.77 row predates both and needs
+remeasurement on this card. The forced-budget
 A/B is in
 [docs/specs/2026-12-25-qwen4-low-budget-slice-cache.md](../../docs/specs/2026-12-25-qwen4-low-budget-slice-cache.md).
 `TINYCODER_QWEN4_GPU=0` takes the CPU path (its pp16 0.70 / tg1 0.68 row is in

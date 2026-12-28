@@ -1589,7 +1589,12 @@ TEST(DFlashKernelTest, TopK16Ties) {
                 const float raw = group[static_cast<size_t>(r) * vocab + order[k]];
                 const float expected = tinycoder::dflash::applyTargetLogitTransform(
                         raw, scale, softcap);
-                EXPECT_FLOAT_EQ(unary[r * 16 + k], expected)
+                // The ids and their tie order above are exact.  The unary
+                // value goes through tanhf on the device and std::tanh on the
+                // host; sm_86's device tanhf differs from the host by about
+                // 4.5e-6, so allow one transform-tolerance band rather than
+                // asserting bit equality across architectures.
+                EXPECT_NEAR(unary[r * 16 + k], expected, 1e-5f)
                         << "row " << (beg + r) << " k " << k;
             }
         }

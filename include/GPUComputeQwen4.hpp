@@ -32,6 +32,11 @@
  * must remain a sequence of member declarations, with no namespace or access
  * specifier of its own.
  */
+/// @brief True if allocating `bytes` more of per-slice expert cache leaves the
+///        1 GiB device headroom.  Once the cap is reached the decode stops
+///        adding slice entries and streams the misses instead of risking OOM.
+bool qwen4SliceCacheHasRoom(uint64_t bytes);
+
 /// @brief Whether the stream cache is allowed to hold whole expert matrices
 ///        (false below the low-budget policy line, where the decode uses
 ///        per-slice entries and packs the selected slices).  Graph capture

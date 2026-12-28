@@ -1274,6 +1274,7 @@ namespace tinycoder::gpu {
         // matrices do not fit the slow-card cache budget.
         void *q4DecPackW_ = nullptr;
         uint64_t q4DecPackWCap_ = 0;
+        bool qwen4SliceCacheCapped_ = false;
         float *q4DecAcc_ = nullptr;
         // Accumulated wall time of the profiled qwen4 decode MoE GPU pass.
         double qwen4MoeDecodeGpuMs_ = 0.0;

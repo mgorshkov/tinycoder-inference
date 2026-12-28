@@ -1,16 +1,22 @@
 # Benchmarking on RTX 3070 (8 GB): GPU Performance (TinyCoder vs llama.cpp)
 
-**Status: one row is reported; none is published yet.** The row was measured by
-the reporter on an RTX 3070 desktop with `--n-prompts 512 --n-gen 128 --threads 16
---gpu` at commit `dd5f9c1`; it includes a llama.cpp baseline from the same
-machine. The reporter's build was warning-free, CTest 1/1 passed and the local
-text gate answered "Paris" (exit 0). The session did not record the card's
-measured memory/int8 roofs, per-run clocks or temperatures, and did not run the
-kernel parity probes, so this is a *reported* row, not a published one. It also
-predates the later Qwen4 changes on `main` (`91b913e`) and the 2026-12-25
-low-budget per-slice expert cache, which have not been measured on this card.
-The per-slice change targets this card's 3 GiB budget; its forced-budget A/B is
-recorded in
+**Status: one paired row is reported, plus a newer unpaired 1.1.0 update; none
+is published yet.** The paired row was measured by the reporter on an RTX 3070
+desktop with `--n-prompts 512 --n-gen 128 --threads 16 --gpu` at commit
+`dd5f9c1`; it includes a llama.cpp baseline from the same machine. The reporter's
+`dd5f9c1` build was warning-free, CTest 1/1 passed and the local text gate
+answered "Paris" (exit 0). The reporter then reran the same card on `1.1.0`,
+which contains the 2026-12-25 low-budget per-slice expert cache; that update is
+the last two rows of the history table below and has no fresh llama baseline in
+the same session. The `1.1.0` build had 0 warnings and a PASS text gate, but
+CTest was red only on `DFlashKernelTest.TopK16Ties` (an unrelated sm_86 tanhf
+difference of about 4.5e-6; the current tree relaxes that unary check to 1e-5).
+The `1.1.0` run's `CACHE=4000` hit an OOM in the first per-slice build; the
+current tree caps the per-slice fill to keep 1 GiB of free device memory
+(2026-12-28), and the card still needs a retest. Neither session recorded the
+card's measured memory/int8 roofs, per-run clocks or temperatures, and neither
+ran the kernel parity probes, so numbers from this page are *reported*, not
+published. The per-slice change and its forced-budget A/B are recorded in
 [docs/specs/2026-12-25-qwen4-low-budget-slice-cache.md](../../docs/specs/2026-12-25-qwen4-low-budget-slice-cache.md).
 A number from this page may be quoted as *reported* with those gaps named.
 
@@ -49,7 +55,7 @@ also not available from this session, so the two roof-percentage columns are
 omitted rather than filled with nominal figures.
 
 The reporter's TinyCoder runs were `--n-prompts 512 --n-gen 128 --threads 16
---gpu` with five repetitions. The three cache settings were:
+--gpu` with five repetitions. The `dd5f9c1` cache settings were:
 
 | Cache setting | pp512 | tg128 | Resident | Result |
 |---|---|---|---|---|
@@ -72,12 +78,25 @@ the build had 0 warnings and 0 errors.
 | `45b7d76` | `4000` | 353.8 | 9.66 |
 | `2fe56f1` | adaptive 3072 | 411.3 | 9.34 |
 | `dd5f9c1` | adaptive 3072 | **418.7** | **10.39** |
+| `1.1.0` | adaptive 3072, per-slice | 625–630 (first run 564) | 15.68 / 17.84 / 15.99 |
+| `1.1.0` | `CACHE=3072`, `FULL_EXPS=1` (whole-expert path) | 623.4 | 10.61 ± 0.10 |
 
 So on the same reporting sequence the adaptive 3072 MiB default improved
 prefill by 18% and decode by 7.6% over `45b7d76`, and 4000 MiB remained noisier
 and slower on decode than the adaptive default. The `dd5f9c1` tree disabled Qwen4
 speculation; the older `45b7d76` 9.66 decode is the pre-disable row and is kept
 only for the reporter's comparison.
+
+On `1.1.0` the default per-slice path measured 625–630 pp512 (first run 564) and
+tg128 15.68 / 17.84 / 15.99 (mean 16.50; half-range 1.08 from the three runs),
+against the same tree's
+`FULL_EXPS=1` whole-expert path at 623.4 / 10.61 ± 0.10: decode ×1.6 with
+prefill flat. The text gate and `scripts/qwen4_low_budget_cache_gate.sh` both
+passed; `CACHE=7168` still refused cleanly with exit 1. `CACHE=4000` failed
+with `fused moe decode unavailable: launch: out of memory` (exit 1) before the
+headroom cap; the current tree stops adding per-slice entries once free device
+memory would fall below 1 GiB. The `1.1.0` run had no new llama.cpp baseline, so
+the table keeps the `dd5f9c1` paired baseline as the comparison for the card.
 
 ### Thread count
 
@@ -167,8 +186,8 @@ four checks is `scripts/qwen4_3070_test.sh`; it expects adaptive 3072 MiB,
 | Host CPU | AMD Ryzen 9 5950X, 16C/32T; `--threads 16` |
 | Driver | 620.73.04 (driver CUDA 13.5, runtime 13.1) |
 | Toolkit | CUDA 13.1 (`nvcc` 13.1.115) |
-| Engine tree | `dd5f9c1` (`1.0.14-5-gdd5f9c1`), clean `./scripts/build.sh` |
+| Engine tree | `dd5f9c1` (`1.0.14-5-gdd5f9c1`) for the paired row; `1.1.0` for the reported update |
 | Model | `Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf` |
-| Checks | build 0 warnings/errors; CTest 1/1 passed; local text gate PASS (answers "Paris"), exit 0 |
+| Checks | `dd5f9c1`: build 0 warnings/errors, CTest 1/1, text gate PASS. `1.1.0`: build 0 warnings, CTest red only on `DFlashKernelTest.TopK16Ties` (fixed in the current tree), text gate PASS |
 
 Back to the [README](../../README.md).

@@ -121,8 +121,58 @@ suite reported 208 tests, 177 passed, 31 skipped, 0 failed.
 - `include/GPUComputeQwen4.hpp`
 - `tools/qwen4_gpu_gemv_parity.cpp`
 - `unit_tests/BudgetPolicyTest.cpp`
+- `unit_tests/DFlashGpuTest.cpp` (cross-architecture tanh tolerance)
 - `scripts/qwen4_low_budget_cache_gate.sh` (policy tests, parity, 3072 MiB gate)
 - `scripts/qwen4_low_budget_cache_ab.sh` (the forced-budget A/B table)
-- `benchmarks/gpu/BENCHMARKS-3070.md` (provenance note)
+- `benchmarks/gpu/BENCHMARKS-3070.md` (provenance note and 1.1.0 update)
 - `benchmarks/gpu/BENCHMARKS-2080TI.md` (provenance note)
-- `ENVIRONMENT.md` (the `TINYCODER_QWEN4_FULL_EXPS` knob)
+- `ENVIRONMENT.md` (the `TINYCODER_QWEN4_FULL_EXPS` knob and headroom cap)
+
+## 2026-12-28 RTX 3070 reporter follow-up (1.1.0)
+
+The reporter reran the 3070 on the released `1.1.0` tree, same command
+(`--n-prompts 512 --n-gen 128 --threads 16 --gpu`, reps 5):
+
+- adaptive 3072 MiB, per-slice default: pp512 625–630 (first run 564), tg128
+  15.68 / 17.84 / 15.99 (mean 16.50, half-range 1.08).
+- `TINYCODER_QWEN4_FULL_EXPS=1` (whole-expert path on the same tree): pp512
+  623.4, tg128 10.61 ± 0.10. Decode ×1.6 with prefill flat.
+- text gate PASS; `scripts/qwen4_low_budget_cache_gate.sh` PASS (policy 9/9,
+  packed-vs-full parity 0.0, 3072 MiB gate PASS); `CACHE=7168` still refused
+  cleanly with exit 1.
+- **Regression found:** `CACHE=4000` now failed with
+  `fused moe decode unavailable: launch: out of memory`, forward refused, exit
+  1. It worked on `dd5f9c1` because the whole-expert path did not fill the
+  requested budget; the per-slice cache did, leaving only about 240 MiB on the
+  7858 MiB card.
+- The `1.1.0` build had 0 warnings, but CTest was red on
+  `DFlashKernelTest.TopK16Ties` only (a ~4.5e-6 unary difference, unrelated to
+  Qwen4).
+
+### Headroom cap (fix for CACHE=4000)
+
+`qwen4SliceCacheHasRoom()` now checks `cudaMemGetInfo` before a new per-slice
+cache entry. It stops adding entries once allocating another slice would take
+free device memory below `qwen4SliceCacheHeadroomBytes` (1 GiB, the same
+headroom the budget warning uses), and logs once:
+
+```
+[qwen4] slice cache capped at <used> MiB of <budget> MiB budget:
+keeping 1024 MiB device headroom
+```
+
+The adaptive 3072 MiB path ends above that headroom, so its decode fill is
+unchanged. Explicit 4000 MiB (8 GB cards) and the 7168 MiB band on 11 GB cards
+now stop at the headroom instead of running the device out of memory. The exact
+8 GB failure was not reproducible on this box's 22 GB cards; the guard is
+placed at the failure point the reporter identified, and the 3070 needs a retest
+of `CACHE=4000` on the next reporter run.
+
+### DFlash tolerance
+
+`DFlashKernelTest.TopK16Ties` keeps the exact top-k id and tie-order checks but
+compares the transformed unary value with `EXPECT_NEAR(..., 1e-5f)` instead of
+`EXPECT_FLOAT_EQ`. The device uses `tanhf`; the host reference uses `std::tanh`,
+and sm_86's device result differed by about 4.5e-6. The test passes on the
+sm_75 box and the tolerance covers the reported sm_86 value; the Qwen4 work does
+not touch the DFlash path.

@@ -660,7 +660,8 @@ namespace tinycoder::gpu {
             bool needScratch = false;
             for (uint32_t s = 0; s < nSlices; ++s) {
                 if (wPtrs[s] != nullptr) continue;
-                if (streamCacheBytes_ + sliceBytes <= streamCacheBudget_) {
+                if (streamCacheBytes_ + sliceBytes <= streamCacheBudget_ &&
+                    qwen4SliceCacheHasRoom(sliceBytes)) {
                     void *dev = nullptr;
                     if (cudaMalloc(&dev, sliceBytes) == cudaSuccess) {
                         cudaError_t ce = cudaMemcpyAsync(
@@ -1093,6 +1094,22 @@ namespace tinycoder::gpu {
         return qwen4CacheWholeExpertMatrices(streamCacheBudget_);
     }
 
+    bool GPUModel::qwen4SliceCacheHasRoom(uint64_t bytes) {
+        if (qwen4SliceCacheCapped_) return false;
+        size_t freeB = 0, totalB = 0;
+        if (cudaMemGetInfo(&freeB, &totalB) != cudaSuccess) return false;
+        if (freeB >= qwen4SliceCacheHeadroomBytes + bytes) return true;
+        qwen4SliceCacheCapped_ = true;
+        std::fprintf(stderr,
+                     "[qwen4] slice cache capped at %llu MiB of %llu MiB "
+                     "budget: keeping %llu MiB device headroom\n",
+                     static_cast<unsigned long long>(streamCacheBytes_ >> 20),
+                     static_cast<unsigned long long>(streamCacheBudget_ >> 20),
+                     static_cast<unsigned long long>(
+                             qwen4SliceCacheHeadroomBytes >> 20));
+        return false;
+    }
+
     bool GPUModel::qwen4MoeDecode(
             uint32_t gateType, const uint8_t *gateW, uint32_t gateRowBytes,
             uint32_t gateRows, uint32_t upType, const uint8_t *upW,
@@ -1369,7 +1386,8 @@ namespace tinycoder::gpu {
                 // The copy into the entry is issued after the H2D that fills
                 // the packed destination, so it is never used before it is
                 // valid.
-                if (streamCacheBytes_ + bytes <= streamCacheBudget_) {
+                if (streamCacheBytes_ + bytes <= streamCacheBudget_ &&
+                    qwen4SliceCacheHasRoom(bytes)) {
                     void *dev = nullptr;
                     if (cudaMalloc(&dev, bytes) == cudaSuccess) {
                         StreamCacheEntry ent;

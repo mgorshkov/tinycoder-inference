@@ -53,6 +53,13 @@
 
 namespace tinycoder::gpu {
 
+    /// Device memory kept free when the per-slice expert cache grows.  The
+    /// same 1 GiB the budget warning treats as the minimum activation space;
+    /// a full explicit budget on an 8 GB card otherwise leaves too little for
+    /// a kernel launch and the packed decode scratch.
+    inline constexpr uint64_t qwen4SliceCacheHeadroomBytes =
+            1024ull * 1024ull * 1024ull;
+
     /// @brief Whether the qwen4 stream cache may hold a layer's whole expert
     ///        matrices.  A whole matrix reserves ~150 MiB per projection for
     ///        all 256 experts of one layer while a token touches only K=8 of
