@@ -551,6 +551,34 @@ namespace tinycoder::musegpu {
 
     }// namespace
 
+    void release(const Model &m) {
+        DFlashBridge &G = dflashBridge();
+        if (G.owner == &m) {
+            if (G.engineBuilt) {
+                DeviceGuard guard(1);
+                dflash::clear(G.drafter);
+            }
+            G.loader.reset();
+            G.engineBuilt = false;
+            G.captureActive = false;
+            G.sink = TapSink{};
+            G.owner = nullptr;
+        }
+        SplitBridge &S = splitBridge();
+        if (S.owner == &m) {
+            if (S.built) clearSplit();
+            else
+                S.owner = nullptr;
+        }
+        if (targetOwner() == &m) {
+            if (targetResident().built) {
+                DeviceGuard guard(0);
+                clear(targetResident());
+            }
+            targetOwner() = nullptr;
+        }
+    }
+
 }// namespace tinycoder::musegpu
 
 namespace tinycoder {
@@ -843,6 +871,10 @@ namespace tinycoder {
 }// namespace tinycoder
 
 #else
+
+namespace tinycoder::musegpu {
+    void release(const Model &) {}
+}// namespace tinycoder::musegpu
 
 namespace tinycoder {
 

@@ -38,6 +38,11 @@ namespace tinycoder::musegpu {
     /// True when a CUDA device is present and TINYCODER_MUSE_GPU is not "0".
     bool available();
 
+    /// Release the process-wide Muse GPU state owned by `m` (single-card or
+    /// split target, DFlash drafter). Called from Model destruction when the
+    /// server unloads a model, so its VRAM is not leaked into the next model.
+    void release(const Model &m);
+
     /// One block's device-resident weights.  All Muse-Glimmer blocks have
     /// hidden 6656, 32 Q heads, 2 K/V heads and head_dim 128; the local/global
     /// split only changes whether RoPE is applied (and the attention window,

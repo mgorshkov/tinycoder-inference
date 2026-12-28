@@ -30,6 +30,7 @@
 #include "GPUCompute.hpp"
 #include "gpu/GpuCaps.hpp"
 #include "gpu/GpuFault.hpp"
+#include "gpu/MuseGpu.hpp"
 #include "ModelInternal.hpp"
 
 #include <algorithm>
@@ -1799,8 +1800,14 @@ namespace tinycoder {
         // what made `--gpu` refuse a run the Inkling path had already computed
         // (it reported "compute path: CPU" over 1 657 tok/s).  Report success
         // and let the first forward take the Inkling branch.
+        // Muse-Glimmer likewise uses its own resident engine (single-card or
+        // the two-card split).  A dense upload would copy the whole 15.7 GB
+        // checkpoint onto card 0 first; at the base window it succeeds and
+        // then leaves too little VRAM for the resident engine, silently
+        // forcing the model onto the CPU path.
         if (config_.architecture == ARCH_INKLING2 ||
-            config_.architecture == ARCH_INKLING2_LOOP)
+            config_.architecture == ARCH_INKLING2_LOOP ||
+            config_.architecture == ARCH_MUSE_GLIMMER)
             return true;
         if (!gpuState_) gpuState_ = new ModelGPUState();
         if (!gpuState_->adapter) gpuState_->adapter = new ModelGPUAdapter();
@@ -1865,6 +1872,10 @@ namespace tinycoder {
     }
 
     void Model::gpuShutdown() {
+        // Muse-Glimmer's resident/split weights and DFlash drafter are
+        // process-wide caches keyed by Model address. Drop them with the Model
+        // so an unload frees the VRAM before another model is loaded.
+        musegpu::release(*this);
         if (gpuState_) {
             delete gpuState_;
             gpuState_ = nullptr;

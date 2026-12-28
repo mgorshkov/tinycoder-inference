@@ -235,6 +235,62 @@ TEST_F(ModelTest, MuseTwoCardGrantsExplicitOneMillion) {
     EXPECT_EQ(one.contextLength(), one.contextPlan().seqLen);
 }
 
+#ifdef USE_CUDA
+// Muse-Glimmer uses its own resident GPU engine, not the dense GPUModel upload.
+// The eager generic upload must not claim card 0 first: on a 22 GB card it
+// either fails after copying the whole checkpoint or leaves the resident engine
+// without enough VRAM, which silently drops the model to the CPU path.
+TEST_F(ModelTest, MuseSkipsGenericDenseGpuUpload) {
+    if (SharedTestEnv::config.architecture != tinycoder::ARCH_MUSE_GLIMMER)
+        GTEST_SKIP() << "requires a Muse-Glimmer target";
+    tinycoder::Model m;
+    std::string err;
+    ASSERT_TRUE(m.load(SharedTestEnv::modelPath, &err)) << err;
+    std::string upErr;
+    EXPECT_TRUE(m.gpuUploadIfEnabled(&upErr)) << upErr;
+    EXPECT_EQ(m.gpuNGpuLayers(), 0u);
+    const auto toks = m.tokenize("hi");
+    ASSERT_FALSE(toks.empty());
+    ASSERT_NE(m.forward({toks.front()}, false).size(), 0u);
+    EXPECT_TRUE(m.gpuPathActive());
+}
+
+// The Muse resident/split GPU state is process-wide and keyed by the Model
+// address. Destroying the Model (the server unloads idle models) must release
+// it: otherwise the next model in the gateway process sees the leaked VRAM and
+// its CUDA setup/upload fails, dropping it to the CPU path.
+TEST_F(ModelTest, MuseGpuResidentIsReleasedOnModelDestruction) {
+    if (SharedTestEnv::config.architecture != tinycoder::ARCH_MUSE_GLIMMER)
+        GTEST_SKIP() << "requires a Muse-Glimmer target";
+    auto freeBytes = [](int device) {
+        EXPECT_EQ(cudaSetDevice(device), cudaSuccess);
+        size_t free = 0, total = 0;
+        EXPECT_EQ(cudaMemGetInfo(&free, &total), cudaSuccess);
+        return free;
+    };
+    const size_t before0 = freeBytes(0);
+    const size_t before1 = freeBytes(1);
+    {
+        tinycoder::Model m;
+        // An explicit window above 2048 builds the two-card split.
+        ASSERT_TRUE(m.setContextLength(262144));
+        std::string err;
+        ASSERT_TRUE(m.load(SharedTestEnv::modelPath, &err)) << err;
+        const auto toks = m.tokenize("hi");
+        ASSERT_FALSE(toks.empty());
+        ASSERT_NE(m.forward({toks.front()}, false).size(), 0u);
+        EXPECT_TRUE(m.gpuPathActive());
+    }
+    const size_t after0 = freeBytes(0);
+    const size_t after1 = freeBytes(1);
+    constexpr size_t tolerance = 512ull << 20;
+    EXPECT_GE(after0 + tolerance, before0)
+            << "GPU0 free bytes before=" << before0 << " after=" << after0;
+    EXPECT_GE(after1 + tolerance, before1)
+            << "GPU1 free bytes before=" << before1 << " after=" << after1;
+}
+#endif
+
 TEST_F(ModelTest, ContextLengthRequestIsHonored) {
     tinycoder::Model m;
     ASSERT_TRUE(m.setContextLength(4096));
