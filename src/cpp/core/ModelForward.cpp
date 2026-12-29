@@ -48,8 +48,21 @@ namespace tinycoder {
 
     using namespace detail;
 
+    void Model::setForwardError(std::string message) {
+        lastForwardError_ = std::move(message);
+    }
+
     tinycoder::Array<float> Model::forward(const std::vector<int32_t> &tokens,
                                            bool computeAllLogits) {
+        lastForwardError_.clear();
+        if (forwardFaultForTest_ == 1) {
+            setForwardError("injected forward failure (test seam)");
+            return tinycoder::Array<float>{};
+        }
+        if (forwardFaultForTest_ == 2) {
+            setForwardError("injected incomplete logits (test seam)");
+            return tinycoder::Array<float>(config_.vocabSize / 2);
+        }
         const size_t posBefore = kvCache_.pos;
         const bool mtpWanted = mtpCaptureRequested_ && mtpHeadCandidate();
         if (mtpWanted) lastFwdHiddenValid_ = false;
@@ -61,6 +74,23 @@ namespace tinycoder {
                 lastFwdTokens_ = tokens;
             } else {
                 lastFwdHiddenValid_ = false;
+            }
+        }
+        // A refusal with no cooperative-abort or context-full latch is an
+        // engine failure, even when some prefix of the logits was produced.
+        // Callers (generate()) must not mistake that for a clean stop.
+        if (!tokens.empty() && !abortRequested() && !contextFull_) {
+            const size_t vocab = config_.vocabSize;
+            const size_t expectedRows =
+                    computeAllLogits ? tokens.size() : static_cast<size_t>(1);
+            const size_t expected = expectedRows * vocab;
+            if (logits.size() < expected && lastForwardError_.empty()) {
+                lastForwardError_ =
+                        "forward for architecture '" + config_.architecture +
+                        "' returned " + std::to_string(logits.size()) +
+                        " logits for " + std::to_string(tokens.size()) +
+                        " token(s); expected at least " +
+                        std::to_string(expected);
             }
         }
         return logits;

@@ -777,6 +777,8 @@ namespace tinycoder::glm5gpu {
         // ==================================================================
         struct Ctx {
             GGUFLoader *loader = nullptr;
+            // Cooperative cancellation, polled between tokens/layers/blocks.
+            std::function<bool()> abort;
 
             uint32_t n_embd = 0, n_layer = 0, n_head = 0, head_dim = 0, d_inner = 0;
             uint32_t hc = 0, hc_mix = 0;
@@ -1620,6 +1622,7 @@ namespace tinycoder::glm5gpu {
 
         // One token through the whole decoder, in the CPU's order.
         bool forwardToken(Ctx &g, int32_t tok, float *dLogits) {
+            if (g.abort && g.abort()) return false;
             const uint8_t *rowp =
                     g.emb_host + static_cast<size_t>(tok) * g.emb_row_bytes;
             if (g.emb_type == GGML_TYPE_F32) {
@@ -1659,8 +1662,10 @@ namespace tinycoder::glm5gpu {
             }
 
             for (uint32_t il = 0; il < g.n_layer; ++il) {
+                if (g.abort && g.abort()) return false;
                 GpuLayer &L = g.layers[il];
                 for (int block = 0; block < 2; ++block) {
+                    if (g.abort && g.abort()) return false;
                     const bool attn = block == 0;
                     const DMat &fn = attn ? L.hc_attn_fn : L.hc_ffn_fn;
                     const float *scale = (attn ? L.hc_attn_scale : L.hc_ffn_scale).p;
@@ -2168,15 +2173,43 @@ namespace tinycoder::glm5gpu {
         return true;
     }
 
+    void Engine::armAbortPredicate(std::function<bool()> pred) {
+        if (impl_) impl_->c.abort = std::move(pred);
+    }
+
     bool Engine::forward(const std::vector<int32_t> &tokens,
                          std::vector<float> *lastLogits) {
-        if (!impl_ || !impl_->c.built || tokens.empty()) return false;
+        return forward(tokens, lastLogits, nullptr);
+    }
+
+    bool Engine::forward(const std::vector<int32_t> &tokens,
+                         std::vector<float> *lastLogits,
+                         std::string *error) {
+        auto fail = [&](const std::string &message) {
+            if (error) *error = message;
+            return false;
+        };
+        if (!impl_ || !impl_->c.built)
+            return fail("glm5 CUDA: engine is not loaded");
+        if (tokens.empty()) return fail("glm5 CUDA: empty token batch");
         Ctx &g = impl_->c;
         for (int32_t tok: tokens) {
-            if (tok < 0 || tok >= static_cast<int32_t>(g.vocab)) return false;
+            if (tok < 0 || tok >= static_cast<int32_t>(g.vocab)) {
+                return fail("glm5 CUDA: token id " + std::to_string(tok) +
+                            " is outside the vocabulary [0, " +
+                            std::to_string(g.vocab) + ")");
+            }
         }
+        auto aborted = [&] {
+            return static_cast<bool>(g.abort) && g.abort();
+        };
+        if (aborted()) return fail("cancelled");
         for (int32_t tok: tokens) {
-            if (!forwardToken(g, tok, g.dLogits)) return false;
+            if (aborted()) return fail("cancelled");
+            if (!forwardToken(g, tok, g.dLogits)) {
+                if (aborted()) return fail("cancelled");
+                return fail("glm5 CUDA: forward failed");
+            }
             for (GpuLayer &L: g.layers)
                 if (!L.kda) ++L.pos;
         }
@@ -2186,8 +2219,11 @@ namespace tinycoder::glm5gpu {
             if (!cudaOk(cudaMemcpy(lastLogits->data(), g.dLogits,
                                    static_cast<size_t>(g.vocab) * sizeof(float),
                                    cudaMemcpyDeviceToHost),
-                        "logits download", nullptr))
+                        "logits download", nullptr)) {
+                if (error && error->empty())
+                    *error = "glm5 CUDA: logits download failed";
                 return false;
+            }
         }
         return true;
     }

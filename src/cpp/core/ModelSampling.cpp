@@ -280,6 +280,23 @@ namespace tinycoder {
     }// namespace
 #endif
 
+    namespace {
+        /// Greedy argmax over the supplied logits.  Ties keep the lowest token
+        /// index because only a strictly greater value replaces the winner.
+        int32_t argmaxTokenIndex(const float *logits, uint32_t vocabSize) {
+            if (vocabSize == 0) return 0;
+            int32_t best = 0;
+            float bestValue = logits[0];
+            for (uint32_t i = 1; i < vocabSize; ++i) {
+                if (logits[i] > bestValue) {
+                    bestValue = logits[i];
+                    best = static_cast<int32_t>(i);
+                }
+            }
+            return best;
+        }
+    }// namespace
+
     // Apply temperature scaling + softmax, then top-K/top-P filtering, in the
     // EXACT legacy control flow and float arithmetic (see the per-op comments)
     // so the sampled distribution is bit-identical to the original sampler.
@@ -300,7 +317,21 @@ namespace tinycoder {
         const float *src = logits.data();
         float *dst = result.data();
 
-        // Apply temperature
+        // temperature <= 0 (and NaN) is deterministic greedy decoding: a
+        // one-hot distribution on the argmax, with ties going to the lowest
+        // index.  This also keeps the speculative verifier's target
+        // distribution exact without drawing from the RNG.
+        if (!(params.temperature > 0.0f)) {
+            std::fill(dst, dst + vocabSize, 0.0f);
+            const int32_t best = argmaxTokenIndex(src, vocabSize);
+            if (best >= 0 && static_cast<uint32_t>(best) < vocabSize) {
+                dst[best] = 1.0f;
+            }
+            return result;
+        }
+
+        // Apply temperature (positive temperatures keep the historical 0.01
+        // floor; temperature <= 0 already returned the exact argmax above).
         float invTemp = 1.0f / std::max(params.temperature, 0.01f);
         float maxLogit = -std::numeric_limits<float>::infinity();
 
@@ -502,6 +533,13 @@ namespace tinycoder {
 
     int32_t Model::sampleToken(const tinycoder::Array<float> &logits,
                                const InferenceParams &params) {
+        if (forcedSampleTokenForTest_ >= 0) return forcedSampleTokenForTest_;
+        // Greedy decoding is the argmax itself: no temperature scaling, no
+        // softmax, and no RNG draw.  Callers get a deterministic token and a
+        // reproducible RNG state even when seed is 0.
+        if (!(params.temperature > 0.0f)) {
+            return argmaxTokenIndex(logits.data(), config_.vocabSize);
+        }
         // NOTE: reads only; applySamplingParams returns a fresh array.
         auto probs = applySamplingParams(logits, params);
 

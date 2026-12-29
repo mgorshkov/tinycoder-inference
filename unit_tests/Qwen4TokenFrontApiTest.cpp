@@ -42,6 +42,7 @@
 #include "gpu/Qwen4Router.hpp"
 #include "gpu/Qwen4Shexp.hpp"
 
+#include <cstdlib>
 #include <string>
 #include <type_traits>
 
@@ -214,6 +215,27 @@ TEST(Qwen4CardRequest, ParsesDefaultAsAllCardsAndRejectsGarbage) {
     EXPECT_FALSE(qwen4ParseCardRequest("abc").valid);
     EXPECT_FALSE(qwen4ParseCardRequest("2x").valid);
     EXPECT_FALSE(qwen4ParseCardRequest("-1").valid);
+}
+
+TEST(Qwen4PeerEnabled, InvalidGpuEnvReportsErrorInsteadOfExiting) {
+    const char *previous = std::getenv("TINYCODER_GPUS");
+    const bool hadPrevious = previous != nullptr;
+    const std::string saved = hadPrevious ? previous : "";
+    struct RestoreEnv {
+        bool had = false;
+        std::string value;
+        ~RestoreEnv() {
+            if (had) ::setenv("TINYCODER_GPUS", value.c_str(), 1);
+            else
+                ::unsetenv("TINYCODER_GPUS");
+        }
+    } restore{hadPrevious, saved};
+
+    ::setenv("TINYCODER_GPUS", "not-a-card-count", 1);
+    std::string error;
+    EXPECT_FALSE(tinycoder::Qwen4Peer::instance().enabled(&error));
+    EXPECT_NE(error.find("TINYCODER_GPUS"), std::string::npos);
+    EXPECT_NE(error.find("not-a-card-count"), std::string::npos);
 }
 
 TEST(Qwen4CardRequest, ResolvesAutoToEveryDetectedCard) {

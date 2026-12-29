@@ -52,6 +52,14 @@ namespace tinycoder::glm5gpu {
         return false;
     }
 
+    bool Engine::forward(const std::vector<int32_t> &, std::vector<float> *,
+                         std::string *error) {
+        if (error) *error = "this build has no CUDA support";
+        return false;
+    }
+
+    void Engine::armAbortPredicate(std::function<bool()>) {}
+
     void Engine::reset() {}
 
     uint32_t Engine::vocabSize() const {

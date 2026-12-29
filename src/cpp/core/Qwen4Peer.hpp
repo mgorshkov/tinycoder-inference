@@ -38,6 +38,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -94,6 +95,9 @@ namespace tinycoder {
         /// single-card path; N starts workers for devices 1..N-1.  The main
         /// thread keeps device 0.
         bool enabled();
+        /// @brief Error-returning variant: an invalid TINYCODER_GPUS value is
+        /// reported through `error` instead of terminating the process.
+        bool enabled(std::string *error);
 
         /// @brief Total cards in the split (1 when no peer is active).
         uint32_t cardCount() const { return cards_; }
@@ -183,6 +187,8 @@ namespace tinycoder {
     /// the single-card path.  A requested count above the detected count stays
     /// single-card.
     bool qwen4PeerEnabled();
+    /// @brief Error-returning variant for an invalid TINYCODER_GPUS value.
+    bool qwen4PeerEnabled(std::string *error);
 
     /// @brief Set the calling thread's qwen4 front GPUModel (each peer worker
     /// sets its own card's model; the main thread keeps the card-0 singleton).

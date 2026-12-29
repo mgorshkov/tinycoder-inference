@@ -39,6 +39,7 @@
 #include "gpu/InklingGPU.hpp"
 #ifdef USE_CUDA
 #include <cuda_runtime.h>
+#include "Qwen4Peer.hpp"
 #include "gpu/Qwen4Runtime.hpp"
 #include "gpu/Qwen4GdnState.hpp"
 #endif
@@ -458,6 +459,21 @@ namespace tinycoder {
         return true;
     }
 
+    bool Model::setThreadCount(uint32_t threads) {
+        if (loaded_) {
+            // The pool is created once during load(); resizing it afterwards
+            // would race with work already dispatched to its workers.
+            return false;
+        }
+        requestedThreads_ = threads;
+        config_.nThreads = threads;
+        return true;
+    }
+
+    size_t Model::threadCount() const {
+        return pool_ ? pool_->numThreads() : 0;
+    }
+
     bool Model::load(const std::string &modelPath, std::string *outError,
                      ProgressCallback progressCb) {
         std::cout << "[TinyCoder] Loading model from: " << modelPath << std::endl;
@@ -470,6 +486,12 @@ namespace tinycoder {
         // used to disappear before being clamped to 2048.
         const uint32_t requestedSeqLen = requestedSeqLen_ ? requestedSeqLen_
                                                           : config_.maxSeqLen;
+
+        // The same capture for CPU worker threads: loader.config() replaces
+        // config_ wholesale twice below, so the request otherwise disappeared
+        // before the pool was created.
+        const uint32_t requestedThreads = requestedThreads_ ? requestedThreads_
+                                                            : config_.nThreads;
 
         auto reportProgress = [&](float p, const std::string &stage) {
             std::cout << "[TinyCoder] " << stage << " (" << static_cast<int>(p * 100) << "%)" << std::endl;
@@ -535,6 +557,24 @@ namespace tinycoder {
             return false;
         }
         config_ = metaLoader->config();
+        if (requestedThreads > 0) config_.nThreads = requestedThreads;
+
+#ifdef USE_CUDA
+        // TINYCODER_GPUS is a model parameter for qwen4exp's peer path.  Parse
+        // it here (the peer workers themselves are still started lazily on the
+        // first forward) so a malformed value fails the load with a named
+        // error instead of terminating the process from Qwen4Peer::enabled().
+        if (config_.architecture == ARCH_QWEN4EXP) {
+            const char *gpuEnv = std::getenv("TINYCODER_GPUS");
+            const Qwen4CardRequest cardRequest = qwen4ParseCardRequest(gpuEnv);
+            if (!cardRequest.valid) {
+                setError("invalid TINYCODER_GPUS=\"" +
+                         std::string(gpuEnv != nullptr ? gpuEnv : "") +
+                         "\": expected 0 (all cards), 1 (single card), or N");
+                return false;
+            }
+        }
+#endif
 
         // Estimate total memory needed at the window that will actually be
         // granted: the caller's request, or the 2048 auto default.  Charging
@@ -588,6 +628,7 @@ namespace tinycoder {
         IModelLoader &loader = *weightLoader_;
 
         config_ = loader.config();
+        if (requestedThreads > 0) config_.nThreads = requestedThreads;
 
         // ---- Resolve the context window -----------------------------------
         // The request survived the loader overwrite above; the checkpoint's own
@@ -835,7 +876,13 @@ namespace tinycoder {
             if (!glm5_->load(*glmGguf, config_, &glmErr)) {
                 setError(glmErr.empty() ? "failed to build the glm5-next weight map"
                                         : glmErr);
+                // The engine's load is RAII-safe, but do not leave a failed
+                // engine attached to the model after a refused load.
+                glm5_.reset();
                 return false;
+            }
+            if (abortPredicate_) {
+                glm5_->armAbortPredicate([this] { return abortRequested(); });
             }
 #if defined(__linux__)
             // The engine's ThreadPool pins the calling thread (TINYCODER_AFFINITY)

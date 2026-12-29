@@ -25,6 +25,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -53,7 +54,20 @@ namespace tinycoder {
         bool load(GGUFLoader &loader, const ModelConfig &config, std::string *error);
 
         /// @brief Feed tokens in order; writes the last token's logits.
-        bool forward(const std::vector<int32_t> &tokens, std::vector<float> *lastLogits);
+        bool forward(const std::vector<int32_t> &tokens,
+                     std::vector<float> *lastLogits);
+        /// @brief Feed tokens in order and report why a failed forward failed.
+        /// `*error` names the device/forward error or cancellation.  A
+        /// cancelled forward clears the engine's partial state so the next
+        /// session starts clean.
+        bool forward(const std::vector<int32_t> &tokens,
+                     std::vector<float> *lastLogits,
+                     std::string *error);
+
+        /// @brief Arm (or clear, with nullptr) the cooperative abort predicate.
+        /// Polled between layers and attention/FFN blocks, including during
+        /// batched prefill, so cancellation is observed before the first token.
+        void armAbortPredicate(std::function<bool()> pred);
 
         /// @brief Clear conv/recurrent state and the MLA latent cache.
         void reset();
@@ -67,6 +81,8 @@ namespace tinycoder {
     private:
         struct Impl;
         std::unique_ptr<Impl> impl_;
+        // Kept outside Impl so armAbortPredicate() also works before load().
+        std::function<bool()> abortPredicate_;
     };
 
 }// namespace tinycoder

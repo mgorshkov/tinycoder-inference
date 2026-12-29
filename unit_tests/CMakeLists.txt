@@ -6,10 +6,13 @@ project(${PROJECT_NAME} VERSION 0.5.0 DESCRIPTION "TinyCoder Inference Unit Test
 
 include(FetchContent)
 
+set(TINYCODER_GTEST_GIT_TAG
+    "163739d459d87f4ff3b7ca3095309dea461e1d70"
+    CACHE STRING "Pinned revision of GoogleTest")
 FetchContent_Declare(
     googletest
     GIT_REPOSITORY https://github.com/google/googletest.git
-    GIT_TAG main
+    GIT_TAG ${TINYCODER_GTEST_GIT_TAG}
 )
 
 set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
@@ -28,6 +31,7 @@ FetchContent_MakeAvailable(googletest)
 set(TINYCODER_TEST_SOURCES
     Main.cpp
     ModelTest.cpp
+    ModelEngineReviewTest.cpp
     GgufConfigTest.cpp
     DequantizeTest.cpp
     ContextPlanTest.cpp

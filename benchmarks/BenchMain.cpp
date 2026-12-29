@@ -96,6 +96,20 @@ namespace {
                 .count();
     }
 
+    // Sample standard deviation (n-1 denominator).  One measurement has no
+    // spread estimate, so report 0.0; the summary already prints the same 0.0
+    // for a single-rep decode sample.
+    double sampleStdev(const std::vector<double> &values) {
+        if (values.size() < 2) return 0.0;
+        double mean = 0.0;
+        for (double v: values) mean += v;
+        mean /= static_cast<double>(values.size());
+        double var = 0.0;
+        for (double v: values) var += (v - mean) * (v - mean);
+        var /= static_cast<double>(values.size() - 1);
+        return std::sqrt(var);
+    }
+
     std::vector<int32_t> buildPrompt(int32_t nTokens) {
         std::vector<int32_t> t;
         t.reserve(nTokens);
@@ -955,12 +969,13 @@ int main(int argc, char **argv) {
 
     double meanPp = 0.0;
     for (double v: prefillTokPerSec) meanPp += v;
-    meanPp /= static_cast<double>(opt.reps);
+    meanPp /= static_cast<double>(prefillTokPerSec.size());
+    const double stdevPp = sampleStdev(prefillTokPerSec);
 
     std::printf("tg%d | %d threads | %.2f +/- %.2f tok/s | %.1f ms/decode (mean) || "
                 "pp%d | %.1f +/- %.1f tok/s | %.1f ms (mean)\n",
                 opt.nGen, static_cast<int>(threads), mean, stdev, meanMs,
-                opt.nPrompts, meanPp, 0.0, meanPrefillMs);
+                opt.nPrompts, meanPp, stdevPp, meanPrefillMs);
 
     // Physics.  Decode compares resident/checkpoint bytes against the card's
     // memory roof; prefill (when --params-b is given) compares the implied
@@ -1026,7 +1041,7 @@ int main(int argc, char **argv) {
             "[bench-parity] pp %d tok @ %.2f tok/s (cold warmup) || %.2f +/- %.2f "
             "tok/s (warm reps) || tg %d tok @ %.2f tok/s (cold warmup) || "
             "%.2f +/- %.2f tok/s (warm reps)\n",
-            opt.nPrompts, coldPp, meanPp, 0.0, opt.nGen, coldTg, mean, stdev);
+            opt.nPrompts, coldPp, meanPp, stdevPp, opt.nGen, coldTg, mean, stdev);
 
     if (physics >= 2) {
         std::fprintf(stderr,

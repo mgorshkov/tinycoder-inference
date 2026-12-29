@@ -28,11 +28,13 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <iostream>
 #include <limits>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -40,6 +42,38 @@
 namespace tinycoder {
 
     namespace {
+
+        /// Escape a rendered prompt for one-line diagnostic output.
+        std::string escapePromptForLog(const std::string &s) {
+            std::string escaped;
+            escaped.reserve(s.size());
+            for (char c: s) {
+                if (c == '\n') escaped += "\\n";
+                else if (c == '\r')
+                    escaped += "\\r";
+                else if (c == '\t')
+                    escaped += "\\t";
+                else
+                    escaped += c;
+            }
+            return escaped;
+        }
+
+        /// Log only technical metadata by default.  The rendered prompt body is
+        /// user content and must not be written to stdout (or stderr) unless the
+        /// operator explicitly opts in with TINYCODER_PROMPT_DBG=1.
+        void logRenderedPrompt(const std::string &prompt) {
+            const char *dbg = std::getenv("TINYCODER_PROMPT_DBG");
+            const bool body = dbg != nullptr && dbg[0] != '\0' && dbg[0] != '0';
+            if (!body) {
+                std::cout << "[TinyCoder] Rendered prompt (" << prompt.size()
+                          << " chars)" << std::endl;
+                return;
+            }
+            std::cerr << "[TinyCoder] Rendered prompt (" << prompt.size()
+                      << " chars): \"" << escapePromptForLog(prompt) << "\""
+                      << std::endl;
+        }
 
         /// Keep DFlash target capture from leaking into later non-spec calls.
         struct DflashCaptureGuard {
@@ -73,20 +107,6 @@ namespace tinycoder {
         // <|assistant|><think>: the 16-token gate budget must reach the answer,
         // and an open think block would spend it deliberating.
         if (config_.architecture == ARCH_GLM5_NEXT) {
-            auto printPrompt = [](const std::string &s) {
-                std::string escaped;
-                for (char c: s) {
-                    if (c == '\n') escaped += "\\n";
-                    else if (c == '\r')
-                        escaped += "\\r";
-                    else if (c == '\t')
-                        escaped += "\\t";
-                    else
-                        escaped += c;
-                }
-                std::cout << "[TinyCoder] Rendered prompt (" << s.size()
-                          << " chars): \"" << escaped << "\"" << std::endl;
-            };
             std::string result = "[gMASK]<sop><|system|>Reasoning Effort: Max";
             for (const auto &msg: messages) {
                 if (msg.first == "system") {
@@ -100,7 +120,7 @@ namespace tinycoder {
                 }
             }
             if (addGenerationPrompt) result += "<|assistant|>";
-            printPrompt(result);
+            logRenderedPrompt(result);
             return result;
         }
 
@@ -252,15 +272,22 @@ namespace tinycoder {
         // this engine cannot evaluate; rendering it produced 290 characters of
         // raw macros and a nonsense continuation.  The reference CLI with -p
         // sends the prompt as plain text and the model answers it directly
-        // ("The capital of France is Paris."), so do the same here.
+        // ("The capital of France is Paris."), so a single plain user turn is
+        // passed through unchanged.  Dropping role boundaries from a longer
+        // dialog would make different conversations render to the same prompt,
+        // so role-bearing multi-message dialogs are rejected explicitly; the
+        // server surfaces the thrown error instead of silently generating from
+        // a prompt that lost its roles.
         if (config_.architecture == ARCH_DEEPSEEK2) {
-            std::string result;
-            for (const auto &msg: messages) {
-                if (!result.empty()) result += "\n";
-                result += msg.second;
+            if (messages.size() > 1 ||
+                (messages.size() == 1 && messages.front().first != "user")) {
+                throw std::invalid_argument(
+                        "deepseek2 chat formatting does not support role-bearing "
+                        "multi-message dialogs; send one plain user message");
             }
-            if (std::getenv("TINYCODER_PROMPT_DBG") != nullptr)
-                std::fprintf(stderr, "[prompt] >>>%s<<<\n", result.c_str());
+            std::string result = messages.empty() ? std::string()
+                                                  : messages.front().second;
+            logRenderedPrompt(result);
             return result;
         }
 
@@ -311,7 +338,9 @@ namespace tinycoder {
                 if (addGenerationPrompt) {
                     result += "<|im_start|>assistant\n";
                 }
-                return applyRefWrap(result);
+                result = applyRefWrap(result);
+                logRenderedPrompt(result);
+                return result;
             }
         }
 
@@ -331,46 +360,32 @@ namespace tinycoder {
             if (addGenerationPrompt) {
                 result += "<|im_start|>assistant\n";
             }
-            {
-                std::string escaped;
-                for (char c: result) {
-                    if (c == '\n') escaped += "\\n";
-                    else if (c == '\r')
-                        escaped += "\\r";
-                    else if (c == '\t')
-                        escaped += "\\t";
-                    else
-                        escaped += c;
-                }
-                std::cout << "[TinyCoder] Rendered prompt (" << result.size()
-                          << " chars): \"" << escaped << "\"" << std::endl;
-            }
+            logRenderedPrompt(result);
             return result;
         }
 
         // Use the dedicated Jinja template renderer
         std::string rendered = ChatTemplateRenderer::render(config_.chatTemplate, messages, addGenerationPrompt);
         rendered = applyRefWrap(rendered);
-        // Print rendered prompt with escaped newlines for clarity
-        {
-            std::string escaped;
-            for (char c: rendered) {
-                if (c == '\n') escaped += "\\n";
-                else if (c == '\r')
-                    escaped += "\\r";
-                else if (c == '\t')
-                    escaped += "\\t";
-                else
-                    escaped += c;
-            }
-            std::cout << "[TinyCoder] Rendered prompt (" << rendered.size() << " chars): \"" << escaped << "\"" << std::endl;
-        }
+        logRenderedPrompt(rendered);
         return rendered;
+    }
+
+    void Model::setGenerateResult(GenerateStopReason reason, std::string error) {
+        lastGenerateStatus_ = reason;
+        lastGenerateError_ = std::move(error);
     }
 
     void Model::armAbortPredicate(AbortPredicate pred) {
         abortPredicate_ = std::move(pred);
         aborted_ = false;
+        if (glm5_) {
+            if (abortPredicate_) {
+                glm5_->armAbortPredicate([this] { return abortRequested(); });
+            } else {
+                glm5_->armAbortPredicate(nullptr);
+            }
+        }
     }
 
     bool Model::abortRequested() const {
@@ -387,10 +402,13 @@ namespace tinycoder {
     std::vector<int32_t>
     Model::generate(const std::string &prompt, const InferenceParams &params,
                     std::function<bool(int32_t, const std::string &)> callback) {
+        lastGenerateError_.clear();
         if (!loaded_) {
+            setGenerateResult(GenerateStopReason::Error, "model is not loaded");
             return {};
         }
         if (abortRequested()) {
+            setGenerateResult(GenerateStopReason::Cancelled);
             return {};
         }
         if (config_.architecture == ARCH_GLM5_NEXT) {
@@ -407,6 +425,8 @@ namespace tinycoder {
         // Tokenize prompt
         auto tokens = tokenize(prompt);
         if (tokens.empty()) {
+            setGenerateResult(GenerateStopReason::Error,
+                              "prompt tokenized to zero tokens");
             return {};
         }
 
@@ -420,6 +440,7 @@ namespace tinycoder {
         // but the last token (the LM head reads the full vocabSize x hiddenSize
         // embedding matrix per token).
         auto tPrefill0 = std::chrono::high_resolution_clock::now();
+        const bool greedy = !(params.temperature > 0.0f);
         const spec::DraftConfig specCfg = spec::draftConfigFromEnv(&params.speculative);
         const bool dflashWanted =
                 specCfg.enabled && (specCfg.drafter == spec::Drafter::Auto ||
@@ -444,17 +465,31 @@ namespace tinycoder {
         // correctly sized) logits array and leaves kvCache_.pos untouched;
         // bail out before sampling.
         if (abortRequested()) {
+            setGenerateResult(GenerateStopReason::Cancelled);
             return {};
         }
         // forward() refuses a request that does not fit the window (and a GPU
         // fault with no CPU fallback) by handing back an EMPTY array.  The
         // memcpy below would then read vocabSize floats from a null row: a ~1 MB
         // read at address 0, on the most common public entry point, for any
-        // prompt longer than the window.  Name the refusal instead.
+        // prompt longer than the window.  Report the refusal with its reason.
         if (logits.size() < static_cast<size_t>(config_.vocabSize)) {
-            std::cerr << "[TinyCoder] generate: prompt refused (window "
-                      << config_.maxSeqLen << " tokens, prompt " << tokens.size()
-                      << ")" << std::endl;
+            if (contextFull_) {
+                setGenerateResult(GenerateStopReason::ContextFull,
+                                  "context full: " +
+                                          std::to_string(tokens.size()) +
+                                          " prompt tokens exceed the " +
+                                          std::to_string(config_.maxSeqLen) +
+                                          "-token window");
+            } else {
+                setGenerateResult(
+                        GenerateStopReason::Error,
+                        lastForwardError_.empty()
+                                ? "prefill forward returned no logits for " +
+                                          std::to_string(tokens.size()) +
+                                          " prompt tokens"
+                                : lastForwardError_);
+            }
             return {};
         }
         // Native MTP drafter: seed its KV cache from the prompt hidden rows.
@@ -518,13 +553,21 @@ namespace tinycoder {
 
         applyRepeatPenalty(lastLogits);
         int32_t nextToken = sampleToken(lastLogits, params);
+        // The first sampled token is checked for EOG before any decode,
+        // accounting or callback: an EOG first token must produce zero emitted
+        // tokens and no callback call (the later tokens already do this).
+        if (tokenizer_.isEogToken(nextToken)) {
+            setGenerateResult(GenerateStopReason::EndOfText);
+            return {};
+        }
         std::string tokenText = tokenizer_.decodeToken(nextToken);
         penaltyHistory.push_back(nextToken);
 
         std::vector<int32_t> generated;
         generated.push_back(nextToken);
 
-        if (!callback(nextToken, tokenText)) {
+        if (callback && !callback(nextToken, tokenText)) {
+            setGenerateResult(GenerateStopReason::Cancelled);
             return generated;
         }
 
@@ -555,10 +598,17 @@ namespace tinycoder {
         // path and only when topK is finite (>= 1).
         std::vector<int32_t> forceInclude;
         int32_t emitted = 1;// generated tokens so far (the first came from prefill)
+        GenerateStopReason stopReason = GenerateStopReason::MaxTokens;
+        std::string stopError;
+        auto requestStop = [&](GenerateStopReason reason, std::string error = {}) {
+            stopReason = reason;
+            stopError = std::move(error);
+        };
         while (emitted < params.maxTokens) {
             // Cooperative abort between decoded tokens (cheap; complements the
             // per-layer check inside forward()).
             if (abortRequested()) {
+                requestStop(GenerateStopReason::Cancelled);
                 break;
             }
             // A full window ends generation the way n_ctx does in the reference
@@ -566,6 +616,9 @@ namespace tinycoder {
             // the next forward() would be refused and its empty logits would be
             // read as a token id.
             if (kvCache_.pos + 1 > config_.maxSeqLen) {
+                requestStop(GenerateStopReason::ContextFull,
+                            "context full: reached the " +
+                                    std::to_string(config_.maxSeqLen) + "-token window");
                 break;
             }
 
@@ -620,9 +673,23 @@ namespace tinycoder {
                 }
 
                 // A refused forward (window full, GPU fault) returns an empty array;
-                // cache-reading it as a token row would read from address 0.  Stop
-                // generation cleanly with the tokens produced so far.
+                // cache-reading it as a token row would read from address 0.  Classify
+                // the refusal instead of treating it as a clean token-budget stop.
                 if (newLogits.size() < static_cast<size_t>(config_.vocabSize)) {
+                    if (abortRequested()) {
+                        requestStop(GenerateStopReason::Cancelled);
+                    } else if (contextFull_) {
+                        requestStop(GenerateStopReason::ContextFull,
+                                    "context full: reached the " +
+                                            std::to_string(config_.maxSeqLen) +
+                                            "-token window");
+                    } else {
+                        requestStop(
+                                GenerateStopReason::Error,
+                                lastForwardError_.empty()
+                                        ? "decode forward returned no logits for the next token"
+                                        : lastForwardError_);
+                    }
                     break;
                 }
                 // The pending token was fed and committed: keep the native
@@ -643,6 +710,7 @@ namespace tinycoder {
 
                 // Check for end of generation (multiple EOG tokens for Qwen2.5-Coder)
                 if (tokenizer_.isEogToken(nextToken)) {
+                    requestStop(GenerateStopReason::EndOfText);
                     break;
                 }
 
@@ -652,7 +720,8 @@ namespace tinycoder {
                 if (specOn) specHistory.push_back(nextToken);
                 ++emitted;
 
-                if (!callback(nextToken, tokenText)) {
+                if (callback && !callback(nextToken, tokenText)) {
+                    requestStop(GenerateStopReason::Cancelled);
                     break;
                 }
                 continue;
@@ -671,13 +740,26 @@ namespace tinycoder {
             tinycoder::Array<float> allLogits = forward(verifyTokens, true);
             const size_t vocab = config_.vocabSize;
             if (allLogits.size() < verifyTokens.size() * vocab) {
-                // Verification refused (window full / GPU fault).  forward()
-                // leaves the position untouched on refusal; disable speculation
-                // and let the next iteration take the single-token path.
+                // Verification refused (window full / GPU fault / abort).
+                // forward() leaves the position untouched on refusal; report
+                // the failure instead of quietly falling back.
+                if (abortRequested()) {
+                    requestStop(GenerateStopReason::Cancelled);
+                } else if (contextFull_) {
+                    requestStop(GenerateStopReason::ContextFull,
+                                "context full: verification batch does not fit the " +
+                                        std::to_string(config_.maxSeqLen) +
+                                        "-token window");
+                } else {
+                    requestStop(GenerateStopReason::Error,
+                                lastForwardError_.empty()
+                                        ? "verification forward returned incomplete logits"
+                                        : lastForwardError_);
+                }
                 truncateKVCache(posBefore);
                 setDflashCapture(false);
                 specOn = false;
-                continue;
+                break;
             }
 
             // Verification walks the rows in order; workHistory tracks the
@@ -694,6 +776,36 @@ namespace tinycoder {
                 tinycoder::Array<float> rowLogits(tinycoder::Shape{vocab});
                 std::memcpy(rowLogits.data(), row, vocab * sizeof(float));
                 applyRepeatPenaltyTo(rowLogits, workHistory);
+                if (greedy) {
+                    // Exact greedy speculative verification: accept a draft
+                    // token iff it equals this row's argmax, otherwise use the
+                    // argmax as the correction.  No RNG draw is consumed.
+                    const int32_t chosen = sampleToken(rowLogits, params);
+                    const int32_t cand = draft[j];
+                    if (chosen == cand) {
+                        if (tokenizer_.isEogToken(cand)) {
+                            requestStop(GenerateStopReason::EndOfText);
+                            stopped = true;
+                            break;
+                        }
+                        accepted = j + 1;
+                        tokenText = tokenizer_.decodeToken(cand);
+                        generated.push_back(cand);
+                        penaltyHistory.push_back(cand);
+                        workHistory.push_back(cand);
+                        if (specOn) specHistory.push_back(cand);
+                        ++emitted;
+                        if (callback && !callback(cand, tokenText)) {
+                            requestStop(GenerateStopReason::Cancelled);
+                            stopped = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    correction = chosen;
+                    rejected = true;
+                    break;
+                }
                 tinycoder::Array<float> probs =
                         applySamplingParams(rowLogits, params);
                 const int32_t cand = draft[j];
@@ -706,6 +818,7 @@ namespace tinycoder {
                 if (drawUniform() < pc) {
                     if (tokenizer_.isEogToken(cand)) {
                         // Accepted EOG: normal decoding stops before emitting it.
+                        requestStop(GenerateStopReason::EndOfText);
                         stopped = true;
                         break;
                     }
@@ -716,7 +829,8 @@ namespace tinycoder {
                     workHistory.push_back(cand);
                     if (specOn) specHistory.push_back(cand);
                     ++emitted;
-                    if (!callback(cand, tokenText)) {
+                    if (callback && !callback(cand, tokenText)) {
+                        requestStop(GenerateStopReason::Cancelled);
                         stopped = true;
                         break;
                     }
@@ -783,6 +897,7 @@ namespace tinycoder {
                 truncateKVCache(posBefore + 1 + accepted);
                 nextToken = correction;
                 if (tokenizer_.isEogToken(nextToken)) {
+                    requestStop(GenerateStopReason::EndOfText);
                     break;
                 }
                 tokenText = tokenizer_.decodeToken(nextToken);
@@ -790,7 +905,8 @@ namespace tinycoder {
                 penaltyHistory.push_back(nextToken);
                 if (specOn) specHistory.push_back(nextToken);
                 ++emitted;
-                if (!callback(nextToken, tokenText)) {
+                if (callback && !callback(nextToken, tokenText)) {
+                    requestStop(GenerateStopReason::Cancelled);
                     break;
                 }
                 continue;
@@ -808,6 +924,7 @@ namespace tinycoder {
             if (tokenizer_.isEogToken(nextToken)) {
                 // Keep the accepted drafts (they are committed); the bonus token
                 // is not fed and generation ends.
+                requestStop(GenerateStopReason::EndOfText);
                 truncateKVCache(posBefore + 1 + drafts);
                 break;
             }
@@ -819,11 +936,13 @@ namespace tinycoder {
             // All drafts accepted: the cache already holds the committed
             // prefix (pending + drafts); the snapshot is no longer needed.
             clearRecurrentSnapshot();
-            if (!callback(nextToken, tokenText)) {
+            if (callback && !callback(nextToken, tokenText)) {
+                requestStop(GenerateStopReason::Cancelled);
                 truncateKVCache(posBefore + 1 + drafts);
                 break;
             }
         }
+        setGenerateResult(stopReason, stopError);
         auto tGen1 = std::chrono::high_resolution_clock::now();
         auto genMs =
                 std::chrono::duration_cast<std::chrono::milliseconds>(tGen1 - tGen0).count();

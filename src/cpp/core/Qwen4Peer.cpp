@@ -119,18 +119,23 @@ namespace tinycoder {
         return policy;
     }
 
-    bool Qwen4Peer::enabled() {
+    bool Qwen4Peer::enabled(std::string *error) {
         if (state_ != State::Unknown) return state_ == State::Ready;
         state_ = State::Disabled;
         const char *gpuEnv = std::getenv("TINYCODER_GPUS");
         const Qwen4CardRequest request = qwen4ParseCardRequest(gpuEnv);
         if (!request.valid) {
-            std::fprintf(stderr,
-                         "[qwen4] ep: TINYCODER_GPUS=%s is invalid "
-                         "(expected 0 for all cards, 1, or N); "
-                         "refusing to guess\n",
-                         gpuEnv != nullptr ? gpuEnv : "");
-            std::exit(2);
+            const std::string message =
+                    std::string("[qwen4] ep: TINYCODER_GPUS=") +
+                    (gpuEnv != nullptr ? gpuEnv : "") +
+                    " is invalid (expected 0 for all cards, 1, or N); "
+                    "refusing to guess";
+            std::fprintf(stderr, "%s\n", message.c_str());
+            if (error) *error = message;
+            // No worker was started and no state changed, so allow a corrected
+            // environment to retry instead of latching the invalid value.
+            state_ = State::Unknown;
+            return false;
         }
         if (request.cards == 1u) return false;
         int devices = 0;
@@ -168,9 +173,11 @@ namespace tinycoder {
             if (!worker->ok) allOk = false;
         }
         if (!allOk) {
-            std::fprintf(stderr,
-                         "[qwen4] ep: a peer card could not be initialised; "
-                         "staying single-card\n");
+            const std::string message =
+                    "[qwen4] ep: a peer card could not be initialised; "
+                    "staying single-card";
+            std::fprintf(stderr, "%s\n", message.c_str());
+            if (error) *error = message;
             cards_ = 1u;
             p2p_.store(false);
             return false;
@@ -301,7 +308,17 @@ namespace tinycoder {
         }
     }
 
-    bool qwen4PeerEnabled() { return Qwen4Peer::instance().enabled(); }
+    bool Qwen4Peer::enabled() {
+        return enabled(nullptr);
+    }
+
+    bool qwen4PeerEnabled() {
+        return Qwen4Peer::instance().enabled();
+    }
+
+    bool qwen4PeerEnabled(std::string *error) {
+        return Qwen4Peer::instance().enabled(error);
+    }
 
     std::pair<uint32_t, uint32_t> qwen4LayerRange(uint32_t card, uint32_t cards,
                                                   uint32_t nLayer) {

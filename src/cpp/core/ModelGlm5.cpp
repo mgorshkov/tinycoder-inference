@@ -37,7 +37,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <numeric>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -137,51 +139,94 @@ namespace tinycoder {
             std::vector<Layer> layers;
         };
 
+        // Thrown by the tensor lookup helpers and caught at the top of
+        // Glm5Engine::load(), which converts it to a false return plus the
+        // descriptive error.  The previous helpers called std::exit(2), so a
+        // truncated or mismatched checkpoint terminated the host process
+        // instead of failing the model load.
+        struct Glm5LoadError : std::runtime_error {
+            explicit Glm5LoadError(const std::string &message)
+                : std::runtime_error(message) {}
+        };
+
         float *vec(const GGUFLoader &l, const std::string &name, uint32_t n) {
             const TensorInfo *ti = l.getTensorInfo(name);
-            if (!ti || ti->type != GGML_TYPE_F32) {
-                std::fprintf(stderr, "missing/unsupported tensor %s\n", name.c_str());
-                std::exit(2);
+            if (!ti) {
+                throw Glm5LoadError("glm5-next: missing tensor '" + name +
+                                    "' (required F32 vector of length " +
+                                    std::to_string(n) + ")");
+            }
+            if (ti->type != GGML_TYPE_F32) {
+                throw Glm5LoadError("glm5-next: tensor '" + name +
+                                    "' has unsupported type " +
+                                    std::to_string(ti->type) + ", expected F32");
+            }
+            if (ti->shape.empty() || ti->shape[0] != n) {
+                throw Glm5LoadError(
+                        "glm5-next: tensor '" + name + "' shape mismatch: got " +
+                        std::to_string(ti->shape.empty() ? size_t{0} : ti->shape[0]) +
+                        ", expected " + std::to_string(n));
             }
             const float *p = reinterpret_cast<const float *>(l.getTensor(name));
-            if (static_cast<uint32_t>(ti->shape[0]) != n) {
-                std::fprintf(stderr, "shape mismatch %s: %u vs %u\n", name.c_str(),
-                             ti->shape[0], n);
-                std::exit(2);
+            if (p == nullptr) {
+                throw Glm5LoadError("glm5-next: tensor '" + name +
+                                    "' has no readable data");
             }
             return const_cast<float *>(p);
         }
 
         const float *rawF32(const GGUFLoader &l, const std::string &name, size_t n) {
             const TensorInfo *ti = l.getTensorInfo(name);
-            if (!ti || ti->type != GGML_TYPE_F32) {
-                std::fprintf(stderr, "missing/unsupported F32 tensor %s\n", name.c_str());
-                std::exit(2);
+            if (!ti) {
+                throw Glm5LoadError("glm5-next: missing tensor '" + name +
+                                    "' (required F32 tensor of " +
+                                    std::to_string(n) + " elements)");
+            }
+            if (ti->type != GGML_TYPE_F32) {
+                throw Glm5LoadError("glm5-next: tensor '" + name +
+                                    "' has unsupported type " +
+                                    std::to_string(ti->type) + ", expected F32");
             }
             size_t elems = 1;
             for (auto d: ti->shape) elems *= d;
             if (elems != n) {
-                std::fprintf(stderr, "shape mismatch %s: %zu vs %zu\n", name.c_str(), elems, n);
-                std::exit(2);
+                throw Glm5LoadError("glm5-next: tensor '" + name +
+                                    "' shape mismatch: got " +
+                                    std::to_string(elems) + " elements, expected " +
+                                    std::to_string(n));
             }
-            return reinterpret_cast<const float *>(l.getTensor(name));
+            const float *p = reinterpret_cast<const float *>(l.getTensor(name));
+            if (p == nullptr) {
+                throw Glm5LoadError("glm5-next: tensor '" + name +
+                                    "' has no readable data");
+            }
+            return p;
         }
 
         W weight(const GGUFLoader &l, const std::string &name, int rows, int cols) {
             const TensorInfo *ti = l.getTensorInfo(name);
             if (!ti) {
-                std::fprintf(stderr, "missing tensor %s\n", name.c_str());
-                std::exit(2);
+                throw Glm5LoadError("glm5-next: missing tensor '" + name + "'");
+            }
+            if (ti->shape.empty()) {
+                throw Glm5LoadError("glm5-next: tensor '" + name +
+                                    "' has an empty shape");
             }
             W w;
             w.cols = static_cast<int>(ti->shape[0]);
             w.rows = ti->shape.size() > 1 ? static_cast<int>(ti->shape[1]) : 1;
             w.p = reinterpret_cast<const uint8_t *>(l.getTensor(name));
             w.type = ti->type;
+            if (w.p == nullptr) {
+                throw Glm5LoadError("glm5-next: tensor '" + name +
+                                    "' has no readable data");
+            }
             if ((rows && w.rows != rows) || (cols && w.cols != cols)) {
-                std::fprintf(stderr, "shape mismatch %s: [%d,%d] vs [%d,%d]\n",
-                             name.c_str(), w.rows, w.cols, rows, cols);
-                std::exit(2);
+                throw Glm5LoadError(
+                        "glm5-next: tensor '" + name + "' shape mismatch: got [" +
+                        std::to_string(w.rows) + "," + std::to_string(w.cols) +
+                        "], expected [" + std::to_string(rows) + "," +
+                        std::to_string(cols) + "]");
             }
             return w;
         }
@@ -1028,8 +1073,10 @@ namespace tinycoder {
         // dequantised once); the KDA conv/recurrent state, the MLA latent cache and
         // the k-pool indexer advance through the same per-token cores runToken
         // uses, in token order, so decode afterwards starts from identical state.
-        void prefill(Glm5 &g, const std::vector<uint32_t> &tokens,
-                     std::vector<float> &logits) {
+        bool prefill(Glm5 &g, const std::vector<uint32_t> &tokens,
+                     std::vector<float> &logits,
+                     const std::function<bool()> &abort) {
+            if (abort && abort()) return false;
             const int n = g.n_embd, hc = g.hc, nt = static_cast<int>(tokens.size());
             std::vector<std::vector<float>> inpL(nt, std::vector<float>(size_t(n) * hc));
             for (int t = 0; t < nt; ++t) {
@@ -1042,9 +1089,11 @@ namespace tinycoder {
             const bool trace = std::getenv("GLM5_TRACE") != nullptr;
             std::vector<std::vector<float>> next(nt, std::vector<float>(size_t(n) * hc));
             for (uint32_t il = 0; il < g.n_layer; ++il) {
+                if (abort && abort()) return false;
                 if (trace) std::fprintf(stderr, "[probe] prefill layer %u/%u\n", il, g.n_layer);
                 Layer &L = g.layers[il];
                 for (int block = 0; block < 2; ++block) {
+                    if (abort && abort()) return false;
                     const bool attn = block == 0;
                     const W &fn = attn ? L.hc_attn_fn : L.hc_ffn_fn;
                     const float *scale = attn ? L.hc_attn_scale : L.hc_ffn_scale;
@@ -1082,9 +1131,12 @@ namespace tinycoder {
             rmsnorm(mean.data(), g.out_norm, n, g.rms_eps, hn.data());
             logits.assign(g.vocab, 0.0f);
             matvec(g.out, hn.data(), logits.data());
+            return true;
         }
 
-        void runToken(Glm5 &g, uint32_t tok, std::vector<float> &logits) {
+        bool runToken(Glm5 &g, uint32_t tok, std::vector<float> &logits,
+                      const std::function<bool()> &abort) {
+            if (abort && abort()) return false;
             const int n = g.n_embd, hc = g.hc;
             std::vector<float> x(n);
             dequantRow(g.tok_embd, static_cast<int>(tok), x.data());
@@ -1096,6 +1148,7 @@ namespace tinycoder {
             std::vector<float> cur, post, comb, tmp(n * hc);
             if (trace) std::fprintf(stderr, "[probe] token %u\n", tok);
             for (uint32_t il = 0; il < g.n_layer; ++il) {
+                if (abort && abort()) return false;
                 if (trace) std::fprintf(stderr, "[probe] layer %u/%u\n", il, g.n_layer);
                 Layer &L = g.layers[il];
                 std::vector<float> residual = inpL;
@@ -1105,10 +1158,12 @@ namespace tinycoder {
                 std::vector<float> normed(n);
                 rmsnorm(cur.data(), L.attn_norm, n, g.rms_eps, normed.data());
                 std::vector<float> attnOut(n);
+                if (abort && abort()) return false;
                 if (L.kda) kdaLayer(g, L, normed.data(), attnOut.data());
                 else
                     mlaLayer(g, L, normed.data(), attnOut.data());
                 hcPost(g, attnOut.data(), residual.data(), post, comb, inpL.data());
+                if (abort && abort()) return false;
 
                 residual = inpL;
                 hcPre(g, inpL.data(), L.hc_ffn_fn, L.hc_ffn_scale, L.hc_ffn_base,
@@ -1129,6 +1184,7 @@ namespace tinycoder {
             rmsnorm(mean.data(), g.out_norm, n, g.rms_eps, hn.data());
             logits.assign(g.vocab, 0.0f);
             matvec(g.out, hn.data(), logits.data());
+            return true;
         }
 
     }// namespace
@@ -1139,159 +1195,223 @@ namespace tinycoder {
         std::vector<float> logits;
         // CUDA backend (TINYCODER_GLM_CUDA=1).  Null on the default CPU path.
         std::unique_ptr<glm5gpu::Engine> gpu;
+        // Cooperative cancellation predicate supplied by Model (or a probe).
+        std::function<bool()> abort;
     };
 
     Glm5Engine::Glm5Engine() = default;
     Glm5Engine::~Glm5Engine() = default;
 
     bool Glm5Engine::load(GGUFLoader &loader, const ModelConfig &c, std::string *error) {
-        impl_ = std::make_unique<Impl>();
-        Glm5 &g = impl_->g;
-        g.loader = &loader;
-        g.n_embd = c.hiddenSize;
-        g.n_layer = c.numLayers - c.nextnPredictLayers;
-        g.n_head = c.numAttentionHeads;
-        g.head_dim = c.kdaHeadDim;
-        g.d_inner = g.n_head * g.head_dim;
-        g.hc = c.hcCount;
-        g.hc_mix = (2 + g.hc) * g.hc;
-        g.q_lora = c.qLoraRank;
-        g.kv_lora = c.kvLoraRank;
-        g.qk_nope = c.attentionKeyLengthMla;
-        g.v_head = c.attentionValueLengthMla;
-        g.n_ff = c.intermediateSize;
-        g.n_exp = c.expertCount;
-        g.n_exp_used = c.expertUsedCount;
-        g.ff_exp = c.expertFeedForwardLength;
-        g.vocab = c.vocabSize;
-        g.dense_lead = c.leadingDenseBlocks;
-        g.rms_eps = 1e-5f;
-        g.norm_eps = c.layerNormEpsilon;
-        g.idx_heads = c.indexerHeadCount;
-        g.idx_dim = c.indexerKeyLength;
-        g.idx_kpool = c.indexerKpool;
-        g.idx_top_k = c.indexerTopK;
-        g.hc_eps = c.hcEpsilon;
-        g.hc_iters = c.hcSinkhornIters;
-        g.kda_lower = c.kdaGateLowerBound;
-        g.exp_scale = c.expertWeightsScale;
-        g.exp_norm = c.expertWeightsNorm;
-        g.clamp_exp = c.swigluClampExp;
-        g.clamp_shexp = c.swigluClampShexp;
-        g.tok_embd = weight(loader, "token_embd.weight", 0, g.n_embd);
-        g.out_norm = const_cast<float *>(reinterpret_cast<const float *>(loader.getTensor("output_norm.weight")));
-        g.out = weight(loader, "output.weight", 0, g.n_embd);
-        g.layers.resize(g.n_layer);
+        // Build into a local Impl and publish it only on success: a refused
+        // load leaves no half-initialized engine behind, and the local
+        // unique_ptr's destructor releases everything that was built.
+        auto impl = std::make_unique<Impl>();
+        Glm5 &g = impl->g;
+        if (c.numLayers <= c.nextnPredictLayers) {
+            if (error)
+                *error = "glm5-next: invalid parameter numLayers=" +
+                         std::to_string(c.numLayers) +
+                         " nextnPredictLayers=" +
+                         std::to_string(c.nextnPredictLayers);
+            return false;
+        }
+        const uint32_t textLayers = c.numLayers - c.nextnPredictLayers;
+        if (c.glmKvHeads.size() < textLayers) {
+            if (error)
+                *error = "glm5-next: parameter glmKvHeads has " +
+                         std::to_string(c.glmKvHeads.size()) +
+                         " entries, expected at least " +
+                         std::to_string(textLayers);
+            return false;
+        }
+        try {
+            g.loader = &loader;
+            g.n_embd = c.hiddenSize;
+            g.n_layer = textLayers;
+            g.n_head = c.numAttentionHeads;
+            g.head_dim = c.kdaHeadDim;
+            g.d_inner = g.n_head * g.head_dim;
+            g.hc = c.hcCount;
+            g.hc_mix = (2 + g.hc) * g.hc;
+            g.q_lora = c.qLoraRank;
+            g.kv_lora = c.kvLoraRank;
+            g.qk_nope = c.attentionKeyLengthMla;
+            g.v_head = c.attentionValueLengthMla;
+            g.n_ff = c.intermediateSize;
+            g.n_exp = c.expertCount;
+            g.n_exp_used = c.expertUsedCount;
+            g.ff_exp = c.expertFeedForwardLength;
+            g.vocab = c.vocabSize;
+            g.dense_lead = c.leadingDenseBlocks;
+            g.rms_eps = 1e-5f;
+            g.norm_eps = c.layerNormEpsilon;
+            g.idx_heads = c.indexerHeadCount;
+            g.idx_dim = c.indexerKeyLength;
+            g.idx_kpool = c.indexerKpool;
+            g.idx_top_k = c.indexerTopK;
+            g.hc_eps = c.hcEpsilon;
+            g.hc_iters = c.hcSinkhornIters;
+            g.kda_lower = c.kdaGateLowerBound;
+            g.exp_scale = c.expertWeightsScale;
+            g.exp_norm = c.expertWeightsNorm;
+            g.clamp_exp = c.swigluClampExp;
+            g.clamp_shexp = c.swigluClampShexp;
+            g.tok_embd = weight(loader, "token_embd.weight", 0, g.n_embd);
+            g.out_norm = vec(loader, "output_norm.weight", g.n_embd);
+            g.out = weight(loader, "output.weight", 0, g.n_embd);
+            g.layers.resize(g.n_layer);
 
-        for (uint32_t il = 0; il < g.n_layer; ++il) {
-            const std::string p = "blk." + std::to_string(il) + ".";
-            Layer &L = g.layers[il];
-            L.kda = c.glmKvHeads[il] == 0;
-            L.dense = il < g.dense_lead;
-            L.attn_norm = vec(loader, p + "attn_norm.weight", g.n_embd);
-            L.ffn_norm = vec(loader, p + "ffn_norm.weight", g.n_embd);
-            L.hc_attn_fn = weight(loader, p + "hc_attn_fn.weight", g.hc_mix, g.hc * g.n_embd);
-            L.hc_attn_base = vec(loader, p + "hc_attn_base.weight", g.hc_mix);
-            L.hc_attn_scale = vec(loader, p + "hc_attn_scale.weight", 3);
-            L.hc_ffn_fn = weight(loader, p + "hc_ffn_fn.weight", g.hc_mix, g.hc * g.n_embd);
-            L.hc_ffn_base = vec(loader, p + "hc_ffn_base.weight", g.hc_mix);
-            L.hc_ffn_scale = vec(loader, p + "hc_ffn_scale.weight", 3);
+            for (uint32_t il = 0; il < g.n_layer; ++il) {
+                const std::string p = "blk." + std::to_string(il) + ".";
+                Layer &L = g.layers[il];
+                L.kda = c.glmKvHeads[il] == 0;
+                L.dense = il < g.dense_lead;
+                L.attn_norm = vec(loader, p + "attn_norm.weight", g.n_embd);
+                L.ffn_norm = vec(loader, p + "ffn_norm.weight", g.n_embd);
+                L.hc_attn_fn = weight(loader, p + "hc_attn_fn.weight", g.hc_mix, g.hc * g.n_embd);
+                L.hc_attn_base = vec(loader, p + "hc_attn_base.weight", g.hc_mix);
+                L.hc_attn_scale = vec(loader, p + "hc_attn_scale.weight", 3);
+                L.hc_ffn_fn = weight(loader, p + "hc_ffn_fn.weight", g.hc_mix, g.hc * g.n_embd);
+                L.hc_ffn_base = vec(loader, p + "hc_ffn_base.weight", g.hc_mix);
+                L.hc_ffn_scale = vec(loader, p + "hc_ffn_scale.weight", 3);
 
-            if (L.kda) {
-                L.wq = weight(loader, p + "attn_q.weight", g.d_inner, g.n_embd);
-                L.wk = weight(loader, p + "attn_k.weight", g.d_inner, g.n_embd);
-                L.wv = weight(loader, p + "attn_v.weight", g.d_inner, g.n_embd);
-                L.wo = weight(loader, p + "attn_output.weight", g.n_embd, g.d_inner);
-                L.conv_q = rawF32(loader, p + "ssm_conv1d_q.weight", size_t(4) * g.d_inner);
-                L.conv_k = rawF32(loader, p + "ssm_conv1d_k.weight", size_t(4) * g.d_inner);
-                L.conv_v = rawF32(loader, p + "ssm_conv1d_v.weight", size_t(4) * g.d_inner);
-                L.f_a = weight(loader, p + "ssm_f_a.weight", g.head_dim, g.n_embd);
-                L.f_b = weight(loader, p + "ssm_f_b.weight", g.d_inner, g.head_dim);
-                L.g_a = weight(loader, p + "ssm_g_a.weight", g.head_dim, g.n_embd);
-                L.g_b = weight(loader, p + "ssm_g_b.weight", g.d_inner, g.head_dim);
-                L.beta = weight(loader, p + "ssm_beta.weight", g.n_head, g.n_embd);
-                L.ssm_a = vec(loader, p + "ssm_a", g.n_head);
-                L.dt_bias = vec(loader, p + "ssm_dt.bias", g.d_inner);
-                L.o_norm = vec(loader, p + "ssm_norm.weight", g.head_dim);
-                for (int i = 0; i < 3; ++i) L.conv_state[i].assign(3 * g.d_inner, 0.0f);
-                L.rec_state.assign(size_t(g.n_head) * g.head_dim * g.head_dim, 0.0f);
-            } else {
-                L.q_a = weight(loader, p + "attn_q_a.weight", g.q_lora, g.n_embd);
-                L.q_a_norm = vec(loader, p + "attn_q_a_norm.weight", g.q_lora);
-                L.q_b = weight(loader, p + "attn_q_b.weight", g.n_head * g.qk_nope, g.q_lora);
-                L.kv_a = weight(loader, p + "attn_kv_a_mqa.weight", g.kv_lora, g.n_embd);
-                L.kv_a_norm = vec(loader, p + "attn_kv_a_norm.weight", g.kv_lora);
-                L.k_b = weight(loader, p + "attn_k_b.weight", 0, 0);
-                L.v_b = weight(loader, p + "attn_v_b.weight", 0, 0);
-                L.wo = weight(loader, p + "attn_output.weight", g.n_embd, g.n_head * g.v_head);
-                L.idx_q_b = weight(loader, p + "indexer.attn_q_b.weight",
-                                   g.idx_heads * g.idx_dim, g.q_lora);
-                L.idx_k = weight(loader, p + "indexer.attn_k.weight", g.idx_dim, g.n_embd);
-                L.idx_gate = weight(loader, p + "indexer_compressor_gate.weight",
-                                    g.idx_dim, g.n_embd);
-                L.idx_proj = weight(loader, p + "indexer.proj.weight", g.idx_heads, g.n_embd);
-                L.idx_k_norm = vec(loader, p + "indexer.k_norm.weight", g.idx_dim);
-                L.idx_k_norm_b = vec(loader, p + "indexer.k_norm.bias", g.idx_dim);
-                L.idx_ape = const_cast<float *>(rawF32(
-                        loader, p + "indexer_compressor_ape.weight",
-                        size_t(g.idx_dim) * g.idx_kpool));
+                if (L.kda) {
+                    L.wq = weight(loader, p + "attn_q.weight", g.d_inner, g.n_embd);
+                    L.wk = weight(loader, p + "attn_k.weight", g.d_inner, g.n_embd);
+                    L.wv = weight(loader, p + "attn_v.weight", g.d_inner, g.n_embd);
+                    L.wo = weight(loader, p + "attn_output.weight", g.n_embd, g.d_inner);
+                    L.conv_q = rawF32(loader, p + "ssm_conv1d_q.weight", size_t(4) * g.d_inner);
+                    L.conv_k = rawF32(loader, p + "ssm_conv1d_k.weight", size_t(4) * g.d_inner);
+                    L.conv_v = rawF32(loader, p + "ssm_conv1d_v.weight", size_t(4) * g.d_inner);
+                    L.f_a = weight(loader, p + "ssm_f_a.weight", g.head_dim, g.n_embd);
+                    L.f_b = weight(loader, p + "ssm_f_b.weight", g.d_inner, g.head_dim);
+                    L.g_a = weight(loader, p + "ssm_g_a.weight", g.head_dim, g.n_embd);
+                    L.g_b = weight(loader, p + "ssm_g_b.weight", g.d_inner, g.head_dim);
+                    L.beta = weight(loader, p + "ssm_beta.weight", g.n_head, g.n_embd);
+                    L.ssm_a = vec(loader, p + "ssm_a", g.n_head);
+                    L.dt_bias = vec(loader, p + "ssm_dt.bias", g.d_inner);
+                    L.o_norm = vec(loader, p + "ssm_norm.weight", g.head_dim);
+                    for (int i = 0; i < 3; ++i) L.conv_state[i].assign(3 * g.d_inner, 0.0f);
+                    L.rec_state.assign(size_t(g.n_head) * g.head_dim * g.head_dim, 0.0f);
+                } else {
+                    L.q_a = weight(loader, p + "attn_q_a.weight", g.q_lora, g.n_embd);
+                    L.q_a_norm = vec(loader, p + "attn_q_a_norm.weight", g.q_lora);
+                    L.q_b = weight(loader, p + "attn_q_b.weight", g.n_head * g.qk_nope, g.q_lora);
+                    L.kv_a = weight(loader, p + "attn_kv_a_mqa.weight", g.kv_lora, g.n_embd);
+                    L.kv_a_norm = vec(loader, p + "attn_kv_a_norm.weight", g.kv_lora);
+                    L.k_b = weight(loader, p + "attn_k_b.weight", 0, 0);
+                    L.v_b = weight(loader, p + "attn_v_b.weight", 0, 0);
+                    L.wo = weight(loader, p + "attn_output.weight", g.n_embd, g.n_head * g.v_head);
+                    L.idx_q_b = weight(loader, p + "indexer.attn_q_b.weight",
+                                       g.idx_heads * g.idx_dim, g.q_lora);
+                    L.idx_k = weight(loader, p + "indexer.attn_k.weight", g.idx_dim, g.n_embd);
+                    L.idx_gate = weight(loader, p + "indexer_compressor_gate.weight",
+                                        g.idx_dim, g.n_embd);
+                    L.idx_proj = weight(loader, p + "indexer.proj.weight", g.idx_heads, g.n_embd);
+                    L.idx_k_norm = vec(loader, p + "indexer.k_norm.weight", g.idx_dim);
+                    L.idx_k_norm_b = vec(loader, p + "indexer.k_norm.bias", g.idx_dim);
+                    L.idx_ape = const_cast<float *>(rawF32(
+                            loader, p + "indexer_compressor_ape.weight",
+                            size_t(g.idx_dim) * g.idx_kpool));
+                }
+
+                if (L.dense) {
+                    L.ffn_gate = weight(loader, p + "ffn_gate.weight", g.n_ff, g.n_embd);
+                    L.ffn_up = weight(loader, p + "ffn_up.weight", g.n_ff, g.n_embd);
+                    L.ffn_down = weight(loader, p + "ffn_down.weight", g.n_embd, g.n_ff);
+                } else {
+                    L.gate_inp = weight(loader, p + "ffn_gate_inp.weight", g.n_exp, g.n_embd);
+                    L.exp_bias = vec(loader, p + "exp_probs_b.bias", g.n_exp);
+                    L.exps_gate = weight(loader, p + "ffn_gate_exps.weight", 0, 0);
+                    L.exps_up = weight(loader, p + "ffn_up_exps.weight", 0, 0);
+                    L.exps_down = weight(loader, p + "ffn_down_exps.weight", 0, 0);
+                    L.shexp_gate = weight(loader, p + "ffn_gate_shexp.weight", g.ff_exp, g.n_embd);
+                    L.shexp_up = weight(loader, p + "ffn_up_shexp.weight", g.ff_exp, g.n_embd);
+                    L.shexp_down = weight(loader, p + "ffn_down_shexp.weight", g.n_embd, g.ff_exp);
+                }
             }
 
-            if (L.dense) {
-                L.ffn_gate = weight(loader, p + "ffn_gate.weight", g.n_ff, g.n_embd);
-                L.ffn_up = weight(loader, p + "ffn_up.weight", g.n_ff, g.n_embd);
-                L.ffn_down = weight(loader, p + "ffn_down.weight", g.n_embd, g.n_ff);
-            } else {
-                L.gate_inp = weight(loader, p + "ffn_gate_inp.weight", g.n_exp, g.n_embd);
-                L.exp_bias = vec(loader, p + "exp_probs_b.bias", g.n_exp);
-                L.exps_gate = weight(loader, p + "ffn_gate_exps.weight", 0, 0);
-                L.exps_up = weight(loader, p + "ffn_up_exps.weight", 0, 0);
-                L.exps_down = weight(loader, p + "ffn_down_exps.weight", 0, 0);
-                L.shexp_gate = weight(loader, p + "ffn_gate_shexp.weight", g.ff_exp, g.n_embd);
-                L.shexp_up = weight(loader, p + "ffn_up_shexp.weight", g.ff_exp, g.n_embd);
-                L.shexp_down = weight(loader, p + "ffn_down_shexp.weight", g.n_embd, g.ff_exp);
+            // CUDA backend: opt-in with TINYCODER_GLM_CUDA=1.  The CPU map above is
+            // still built -- it is only pointers into the mmap and it is the
+            // reference the GPU parity probe compares against -- but forward()
+            // dispatches to the device path.  A GPU load failure is fatal on
+            // purpose: silently running the CPU path under a GPU flag would make a
+            // measurement a lie.
+            const char *glmCuda = std::getenv("TINYCODER_GLM_CUDA");
+            if (glmCuda && glmCuda[0] != '\0' && glmCuda[0] != '0') {
+                if (!glm5gpu::available()) {
+                    if (error)
+                        *error = "TINYCODER_GLM_CUDA=1 but this build/box has no CUDA device";
+                    return false;
+                }
+                auto gpu = std::make_unique<glm5gpu::Engine>();
+                std::string gpuErr;
+                if (!gpu->load(loader, c, &gpuErr)) {
+                    if (error)
+                        *error = gpuErr.empty() ? "glm5 CUDA backend failed to load"
+                                                : gpuErr;
+                    return false;
+                }
+                std::fprintf(stderr,
+                             "[TinyCoder] glm5-next: CUDA backend resident, %.1f MB "
+                             "weights + %.1f MB state/scratch\n",
+                             static_cast<double>(gpu->weightBytes()) / (1024.0 * 1024.0),
+                             static_cast<double>(gpu->stateBytes()) / (1024.0 * 1024.0));
+                impl->gpu = std::move(gpu);
             }
+        } catch (const Glm5LoadError &e) {
+            if (error) *error = e.what();
+            return false;
+        } catch (const std::exception &e) {
+            if (error)
+                *error = std::string("glm5-next: load failed: ") + e.what();
+            return false;
         }
 
-        // CUDA backend: opt-in with TINYCODER_GLM_CUDA=1.  The CPU map above is
-        // still built -- it is only pointers into the mmap and it is the
-        // reference the GPU parity probe compares against -- but forward()
-        // dispatches to the device path.  A GPU load failure is fatal on
-        // purpose: silently running the CPU path under a GPU flag would make a
-        // measurement a lie.
-        const char *glmCuda = std::getenv("TINYCODER_GLM_CUDA");
-        if (glmCuda && glmCuda[0] != '\0' && glmCuda[0] != '0') {
-            if (!glm5gpu::available()) {
-                if (error)
-                    *error = "TINYCODER_GLM_CUDA=1 but this build/box has no CUDA device";
-                return false;
-            }
-            auto gpu = std::make_unique<glm5gpu::Engine>();
-            std::string gpuErr;
-            if (!gpu->load(loader, c, &gpuErr)) {
-                if (error)
-                    *error = gpuErr.empty() ? "glm5 CUDA backend failed to load"
-                                            : gpuErr;
-                return false;
-            }
-            std::fprintf(stderr,
-                         "[TinyCoder] glm5-next: CUDA backend resident, %.1f MB "
-                         "weights + %.1f MB state/scratch\n",
-                         static_cast<double>(gpu->weightBytes()) / (1024.0 * 1024.0),
-                         static_cast<double>(gpu->stateBytes()) / (1024.0 * 1024.0));
-            impl_->gpu = std::move(gpu);
-        }
-
-        impl_->built = true;
+        impl->built = true;
+        impl->abort = abortPredicate_;
+        if (impl->gpu) impl->gpu->armAbortPredicate(impl->abort);
+        impl_ = std::move(impl);
         (void) error;
         return true;
     }
 
+    void Glm5Engine::armAbortPredicate(std::function<bool()> pred) {
+        abortPredicate_ = std::move(pred);
+        if (!impl_) return;
+        impl_->abort = abortPredicate_;
+        if (impl_->gpu) impl_->gpu->armAbortPredicate(impl_->abort);
+    }
+
     bool Glm5Engine::forward(const std::vector<int32_t> &tokens,
                              std::vector<float> *lastLogits) {
-        if (!impl_ || !impl_->built) return false;
+        return forward(tokens, lastLogits, nullptr);
+    }
+
+    bool Glm5Engine::forward(const std::vector<int32_t> &tokens,
+                             std::vector<float> *lastLogits,
+                             std::string *error) {
+        auto fail = [&](const std::string &message) {
+            if (error) *error = message;
+            return false;
+        };
+        if (!impl_ || !impl_->built) return fail("glm5-next: engine is not loaded");
         for (int32_t tok: tokens) {
-            if (tok < 0 || tok >= static_cast<int32_t>(impl_->g.vocab)) return false;
+            if (tok < 0 || tok >= static_cast<int32_t>(impl_->g.vocab)) {
+                return fail("glm5-next: token id " + std::to_string(tok) +
+                            " is outside the vocabulary [0, " +
+                            std::to_string(impl_->g.vocab) + ")");
+            }
+        }
+        auto aborted = [&] {
+            return static_cast<bool>(impl_->abort) && impl_->abort();
+        };
+        // Check before any state is touched: a cancelled prompt must not reach
+        // the first token (or allocate/advance the recurrent state).
+        if (aborted()) {
+            reset();
+            return fail("cancelled");
         }
         // A prompt is one batched layer-by-layer prefill; a single token (decode)
         // keeps the exact per-token path.  GLM5_NO_BATCH=1 forces the old
@@ -1299,16 +1419,33 @@ namespace tinycoder {
         if (impl_->gpu) {
             // The CUDA backend is per-token decode order internally, so a prompt
             // and a decode token take the same path and share the same state.
-            if (!impl_->gpu->forward(tokens, &impl_->logits)) return false;
+            impl_->gpu->armAbortPredicate(impl_->abort);
+            if (!impl_->gpu->forward(tokens, &impl_->logits, error)) {
+                if (aborted()) {
+                    reset();
+                    if (error) *error = "cancelled";
+                } else if (error && error->empty()) {
+                    *error = "glm5-next: CUDA forward failed";
+                }
+                return false;
+            }
             if (lastLogits) *lastLogits = impl_->logits;
             return true;
         }
         if (tokens.size() > 1 && std::getenv("GLM5_NO_BATCH") == nullptr) {
             std::vector<uint32_t> prompt(tokens.begin(), tokens.end());
-            prefill(impl_->g, prompt, impl_->logits);
+            if (!prefill(impl_->g, prompt, impl_->logits, impl_->abort)) {
+                reset();
+                return fail("cancelled");
+            }
         } else {
-            for (int32_t tok: tokens)
-                runToken(impl_->g, static_cast<uint32_t>(tok), impl_->logits);
+            for (int32_t tok: tokens) {
+                if (!runToken(impl_->g, static_cast<uint32_t>(tok), impl_->logits,
+                              impl_->abort)) {
+                    reset();
+                    return fail("cancelled");
+                }
+            }
         }
         if (lastLogits) *lastLogits = impl_->logits;
         return true;
@@ -1352,17 +1489,30 @@ namespace tinycoder {
         const uint32_t vocab = config_.vocabSize;
         auto out = tinycoder::Array<float>(static_cast<std::size_t>(tokens.size()) * vocab);
         std::vector<float> last;
+        auto failEngine = [&](const std::string &message) {
+            if (abortRequested()) {
+                // The engine already reset its partial prefill state on abort;
+                // drop the host-side position so the next session starts clean.
+                glm5_->reset();
+                kvCache_.pos = 0;
+                return tinycoder::Array<float>{};
+            }
+            setForwardError(message.empty() ? "glm5-next: forward failed" : message);
+            return tinycoder::Array<float>{};
+        };
         if (!computeAllLogits && tokens.size() > 1) {
             // Prefill: one batched layer-by-layer pass over the prompt; only the
             // last token's logits are needed to start generation.
-            if (!glm5_->forward(tokens, &last)) return tinycoder::Array<float>{};
+            std::string err;
+            if (!glm5_->forward(tokens, &last, &err)) return failEngine(err);
             std::memcpy(out.data() + (tokens.size() - 1) * vocab, last.data(),
                         static_cast<std::size_t>(vocab) * sizeof(float));
         } else {
             // Diagnostic path (computeAllLogits) and single-token decode keep the
             // per-token loop, which produces every position's logits.
             for (size_t i = 0; i < tokens.size(); ++i) {
-                if (!glm5_->forward({tokens[i]}, &last)) return tinycoder::Array<float>{};
+                std::string err;
+                if (!glm5_->forward({tokens[i]}, &last, &err)) return failEngine(err);
                 if (computeAllLogits || i + 1 == tokens.size()) {
                     std::memcpy(out.data() + i * vocab, last.data(),
                                 static_cast<std::size_t>(vocab) * sizeof(float));
@@ -1370,6 +1520,7 @@ namespace tinycoder {
             }
         }
         kvCache_.pos += static_cast<uint32_t>(tokens.size());
+        contextFull_ = false;
         return out;
     }
 
@@ -1378,9 +1529,29 @@ namespace tinycoder {
             std::function<bool(int32_t, const std::string &)> callback) {
         clearKVCache();
         auto tokens = tokenize(prompt);
-        if (tokens.empty()) return {};
+        if (tokens.empty()) {
+            setGenerateResult(GenerateStopReason::Error,
+                              "prompt tokenized to zero tokens");
+            return {};
+        }
         auto logits = forward(tokens, false);
-        if (logits.size() < config_.vocabSize) return {};
+        if (logits.size() < config_.vocabSize) {
+            if (abortRequested()) {
+                setGenerateResult(GenerateStopReason::Cancelled);
+            } else if (contextFull_) {
+                setGenerateResult(GenerateStopReason::ContextFull,
+                                  "context full: " + std::to_string(tokens.size()) +
+                                          " prompt tokens exceed the " +
+                                          std::to_string(config_.maxSeqLen) +
+                                          "-token window");
+            } else {
+                setGenerateResult(GenerateStopReason::Error,
+                                  lastForwardError_.empty()
+                                          ? "glm5-next prefill returned no logits"
+                                          : lastForwardError_);
+            }
+            return {};
+        }
 
         const uint32_t vocab = config_.vocabSize;
         tinycoder::Array<float> last(vocab);
@@ -1389,17 +1560,53 @@ namespace tinycoder {
 
         std::vector<int32_t> generated;
         for (int i = 0; i < params.maxTokens; ++i) {
+            if (abortRequested()) {
+                setGenerateResult(GenerateStopReason::Cancelled);
+                return generated;
+            }
             const int32_t next = sampleToken(last, params);
-            if (tokenizer_.isEogToken(next)) break;
+            if (tokenizer_.isEogToken(next)) {
+                setGenerateResult(GenerateStopReason::EndOfText);
+                return generated;
+            }
             const std::string text = tokenizer_.decodeToken(next);
             generated.push_back(next);
-            if (callback && !callback(next, text)) break;
-            if (kvCache_.pos + 1 > config_.maxSeqLen) break;
+            if (callback && !callback(next, text)) {
+                setGenerateResult(GenerateStopReason::Cancelled);
+                return generated;
+            }
+            if (abortRequested()) {
+                setGenerateResult(GenerateStopReason::Cancelled);
+                return generated;
+            }
+            if (kvCache_.pos + 1 > config_.maxSeqLen) {
+                setGenerateResult(GenerateStopReason::ContextFull,
+                                  "context full: reached the " +
+                                          std::to_string(config_.maxSeqLen) +
+                                          "-token window");
+                return generated;
+            }
             auto nl = forward({next}, false);
-            if (nl.size() < vocab) break;
+            if (nl.size() < vocab) {
+                if (abortRequested()) {
+                    setGenerateResult(GenerateStopReason::Cancelled);
+                } else if (contextFull_) {
+                    setGenerateResult(GenerateStopReason::ContextFull,
+                                      "context full: reached the " +
+                                              std::to_string(config_.maxSeqLen) +
+                                              "-token window");
+                } else {
+                    setGenerateResult(GenerateStopReason::Error,
+                                      lastForwardError_.empty()
+                                              ? "glm5-next decode returned no logits"
+                                              : lastForwardError_);
+                }
+                return generated;
+            }
             std::memcpy(last.data(), nl.data(),
                         static_cast<std::size_t>(vocab) * sizeof(float));
         }
+        setGenerateResult(GenerateStopReason::MaxTokens);
         return generated;
     }
 

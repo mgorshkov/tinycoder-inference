@@ -358,6 +358,8 @@ TEST_F(ModelTest, GenerateOverLongPromptReturnsEmpty) {
                              << toks.size() << "-token prompt on a 1024 window";
     EXPECT_TRUE(m.contextFull());
     EXPECT_EQ(m.kvCacheSize(), 0u);
+    EXPECT_EQ(m.lastGenerateStatus(), tinycoder::GenerateStopReason::ContextFull);
+    EXPECT_FALSE(m.lastGenerateError().empty());
 }
 
 // ---------------------------------------------------------------------------

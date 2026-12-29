@@ -141,12 +141,22 @@ include(FetchContent)
 
 # Only fetch when a parent scope (e.g. the TinyCoder extension repo consuming
 # this project via FetchContent) has not already made it available.
+set(TINYCODER_CMAKE_GIT_TAG
+    "445cfa1e52c2c0e4c6eedafa3e569206d7d0bcf8"
+    CACHE STRING "Pinned revision of the shared mgorshkov/cmake configuration")
+set(TINYCODER_CMAKE_SOURCE_DIR ""
+    CACHE PATH "Local mgorshkov/cmake checkout (offline builds)")
+if(TINYCODER_CMAKE_SOURCE_DIR)
+    if(NOT EXISTS "${TINYCODER_CMAKE_SOURCE_DIR}/Config.cmake")
+        message(FATAL_ERROR "TINYCODER_CMAKE_SOURCE_DIR does not contain Config.cmake: ${TINYCODER_CMAKE_SOURCE_DIR}")
+    endif()
+    set(cmake_SOURCE_DIR "${TINYCODER_CMAKE_SOURCE_DIR}")
+endif()
 if(NOT cmake_SOURCE_DIR)
     FetchContent_Declare(
         cmake
         GIT_REPOSITORY https://github.com/mgorshkov/cmake.git
-        GIT_TAG main
-        GIT_SHALLOW TRUE
+        GIT_TAG ${TINYCODER_CMAKE_GIT_TAG}
     )
     FetchContent_MakeAvailable(cmake)
 endif()
@@ -499,6 +509,7 @@ endif()
 set(TINYCODER_HEADERS
     include/AlignedVector.hpp
     include/ChatTemplateRenderer.hpp
+    include/ContextPlan.hpp
     include/CpuFeatures.hpp
     include/EXL3Codec.hpp
     include/EXL3Kernels.hpp
@@ -506,6 +517,7 @@ set(TINYCODER_HEADERS
     include/GGMLDequantize.hpp
     include/GGUFLoader.hpp
     include/GPUCompute.hpp
+    include/Glm5Engine.hpp
     # GPUComputeInternal.hpp is a PRIVATE implementation detail of the CUDA
     # engine (kernels/helpers shared by the split GPUCompute*.cu translation
     # units).  It is intentionally NOT listed here so it is not installed as a
@@ -519,12 +531,18 @@ set(TINYCODER_HEADERS
     include/Model.hpp
     include/ModelConfig.hpp
     include/ModelInternal.hpp
+    include/PrismHadamard.hpp
     include/SafetensorsReader.hpp
     include/SIMDMatMulVec.hpp
     include/SIMDMatMulVecInternal.hpp
+    include/SpeculativeDecode.hpp
     include/ThreadPool.hpp
     include/TinyArray.hpp
     include/Tokenizer.hpp
+    # gpu/Qwen4Head.hpp is reached by <tinycoder/Model.hpp> and must keep its
+    # gpu/ subdirectory under include/tinycoder; it is installed separately
+    # below rather than flattened into include/tinycoder/.
+    include/gpu/Qwen4Head.hpp
 )
 
 # ---- SIMD compile flags for the SIMD mat-vec kernels ----
@@ -895,7 +913,11 @@ endif()
 
 # ---- Install ----
 install(TARGETS tinycoder_core ARCHIVE DESTINATION lib)
-install(FILES ${TINYCODER_HEADERS} DESTINATION include/tinycoder)
+# Everything except the gpu/ header installs flat under include/tinycoder.
+set(TINYCODER_FLAT_HEADERS ${TINYCODER_HEADERS})
+list(FILTER TINYCODER_FLAT_HEADERS EXCLUDE REGEX "/gpu/")
+install(FILES ${TINYCODER_FLAT_HEADERS} DESTINATION include/tinycoder)
+install(FILES include/gpu/Qwen4Head.hpp DESTINATION include/tinycoder/gpu)
 
 # ---- Print configuration summary ----
 message(STATUS "")

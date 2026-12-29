@@ -58,6 +58,17 @@ namespace tinycoder {
 
     class ThreadPool;
 
+    /// @brief Why Model::generate() stopped.  The generated-token vector is
+    /// returned in every case, including a mid-stream Error, so callers can
+    /// keep partial usage while reporting the terminal failure.
+    enum class GenerateStopReason : int32_t {
+        EndOfText = 0,  ///< an end-of-generation token was sampled
+        MaxTokens = 1,  ///< params.maxTokens was reached
+        Cancelled = 2,  ///< the abort predicate or token callback stopped it
+        ContextFull = 3,///< the context window could not hold another token
+        Error = 4       ///< forward/device failure; see lastGenerateError()
+    };
+
     /// @brief Stores a quantized weight matrix and provides quantized matrix-vector
     /// multiplication. Weights are kept in their native GGML quantization format
     /// and dequantized on-the-fly during computation, saving significant memory
@@ -531,6 +542,13 @@ namespace tinycoder {
         /// once the model is loaded, because the cache is already sized.
         bool setContextLength(uint32_t tokens);
 
+        /// @brief Request CPU worker threads before load() (0 = auto).
+        /// Returns false once the model is loaded, because the pool is fixed.
+        bool setThreadCount(uint32_t threads);
+
+        /// @brief Worker threads in this model's pool (0 before load()).
+        size_t threadCount() const;
+
         /// @brief The context window that was granted at load time.
         uint32_t contextLength() const { return config_.maxSeqLen; }
 
@@ -596,10 +614,24 @@ namespace tinycoder {
         /// @param params Generation parameters
         /// @param callback Called for each generated token with (token_id,
         /// token_text)
-        /// @return Generated token IDs
+        /// @return Generated token IDs; inspect lastGenerateStatus() and
+        /// lastGenerateError() for why generation stopped.  Partial tokens are
+        /// returned even when a mid-stream forward/device error occurs.
         std::vector<int32_t>
         generate(const std::string &prompt, const InferenceParams &params,
                  std::function<bool(int32_t, const std::string &)> callback);
+
+        /// @brief Why the most recent generate() call stopped.
+        GenerateStopReason lastGenerateStatus() const { return lastGenerateStatus_; }
+
+        /// @brief Descriptive error for the most recent generate() call
+        /// (empty unless lastGenerateStatus() == GenerateStopReason::Error).
+        const std::string &lastGenerateError() const { return lastGenerateError_; }
+
+        /// @brief Descriptive error for the most recent forward() failure
+        /// (empty when forward() succeeded or returned because of an abort or
+        /// a full context window).
+        const std::string &lastForwardError() const { return lastForwardError_; }
 
         /// @brief Arm (or clear, with nullptr) the cooperative abort predicate
         /// consulted between per-layer / per-token units of work.
@@ -1196,6 +1228,18 @@ namespace tinycoder {
         bool gpuContextFull_ = false;
         /// Caller's window request, kept across the loader overwrites of config_.
         uint32_t requestedSeqLen_ = 0;
+        /// Caller's CPU thread request, kept across the loader overwrites too.
+        uint32_t requestedThreads_ = 0;
+        /// Last generate() outcome, readable through lastGenerateStatus/Error.
+        GenerateStopReason lastGenerateStatus_ = GenerateStopReason::Error;
+        std::string lastGenerateError_;
+        /// Last forward() error, readable through lastForwardError().
+        std::string lastForwardError_;
+        // Test-only seams used by unit tests (ModelReviewTest): 0 means no
+        // fault (1 = empty logits, 2 = truncated logits), and a negative forced
+        // token disables the sampler override.  Both are inactive in normal use.
+        int forwardFaultForTest_ = 0;
+        int32_t forcedSampleTokenForTest_ = -1;
         /// How the granted window was decided; printed once at load.
         detail::ContextPlan contextPlan_{};
         Tokenizer tokenizer_;
@@ -1607,6 +1651,13 @@ namespace tinycoder {
                           const float *qNorm, const float *kNorm,
                           float eps = 1e-6f);
 
+        /// @brief Record the terminal reason of a generate() call.
+        void setGenerateResult(GenerateStopReason reason, std::string error = {});
+
+        /// @brief Record a forward() failure message (also returned by
+        /// lastForwardError()).
+        void setForwardError(std::string message);
+
         /// @brief Load weights from the model file (stores in native quantized
         /// format). Format-neutral: the loader materializes GGUF-named tensors.
         bool loadWeights(IModelLoader &loader);
@@ -1637,6 +1688,7 @@ namespace tinycoder {
         // Make these methods public for unit tests
         friend class ParisQuestionTest;
         friend class DebugForwardTest;
+        friend class ModelReviewTest;
     };
 
 }// namespace tinycoder

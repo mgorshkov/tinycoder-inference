@@ -26,6 +26,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -81,7 +82,17 @@ namespace tinycoder {
             bool load(GGUFLoader &loader, const ModelConfig &config, std::string *error);
 
             /// Feed tokens in order; writes the last token's logits.
-            bool forward(const std::vector<int32_t> &tokens, std::vector<float> *lastLogits);
+            bool forward(const std::vector<int32_t> &tokens,
+                         std::vector<float> *lastLogits);
+            /// Error-returning variant: `*error` names the device/forward
+            /// error or cancellation.
+            bool forward(const std::vector<int32_t> &tokens,
+                         std::vector<float> *lastLogits,
+                         std::string *error);
+
+            /// Arm (or clear, with nullptr) the cooperative abort predicate.
+            /// Polled between tokens, layers and attention/FFN blocks.
+            void armAbortPredicate(std::function<bool()> pred);
 
             /// Clear the device conv/recurrent state, MLA latent cache and k-pool.
             void reset();
