@@ -255,8 +255,12 @@ text-only. Auto context stays 2048; an explicit request above 2048 (up to 1M) or
 `TINYCODER_GPUS=2` splits the target 26/26 across the two cards, pins the 49/52
 fp16 Q+gate twins, keeps the 39 local blocks in their 2048 ring and stores the
 13 global blocks' K/V in f16 up to the granted window (1M granted: 13902 MB K/V;
-`TINYCODER_GPUS=1` forces one card and grants 389632). DFlash-2 works across the
-split and at the 1M context with its 2048-position target-feature ring and
+`TINYCODER_GPUS=1` forces one card and grants 389632). The split prefill has
+an opt-in two-stage chunk pipeline (`TINYCODER_MUSE_SPLIT_PIPELINE=1`); the
+measured default stays sequential because the pipeline measured 646.7 +/- 1.1
+tok/s against 650.6 +/- 2.3 at the 10.8k split. DFlash target taps and
+all-logits verification stay sequential. DFlash-2 works across
+the split and at the 1M context with its 2048-position target-feature ring and
 committed-only ingestion. The vision path is implemented: the mmproj/packed vision tower runs as a hybrid (projection GEMMs on the device through the shared int8/BF16 GEMM, norm/RoPE/GELU on the engine thread pool, tiled online-softmax GPU attention), and `Model::forwardMedia`/`forwardVideo` plus the `muse_vision_probe` CLI accept images and 2 fps video frame sequences; a full 50-layer 896x896 image encodes in about 43 s on one 22 GB card. The features match the
 llama.cpp reference's CPU path to within 0.2% (correlation 0.9997 at the projector output); the
 video frames are sized to the aspect-preserving grid of the reference, and the 1M context with

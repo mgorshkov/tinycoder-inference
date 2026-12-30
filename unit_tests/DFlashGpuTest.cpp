@@ -1847,13 +1847,21 @@ protected:
         museTarget = SharedTestEnv::modelLoaded && SharedTestEnv::model != nullptr &&
                      SharedTestEnv::config.architecture == tinycoder::ARCH_MUSE_GLIMMER;
         if (!museTarget) return;
+        // The one-card row and its DFlash tap live on card 0. Query card 0's
+        // free memory, not whichever device a previous suite left current.
+        cudaSetDevice(0);
         size_t freeBytes = 0, totalBytes = 0;
         if (cudaMemGetInfo(&freeBytes, &totalBytes) == cudaSuccess) {
-            const size_t need = 21ull * 1024 * 1024 * 1024;
+            // The 20,728 MiB one-card residency, the 1 GiB DFlash tap reserve,
+            // the 65 MiB tap stage and the int8 scratch can coexist only when
+            // the card has the full 22 GiB. Earlier long-context suites can
+            // leave the card below this; the one-card gate then needs its own
+            // process.
+            const size_t need = 22ull * 1024 * 1024 * 1024;
             if (freeBytes < need) {
                 std::fprintf(stderr,
-                             "[MuseSplitTest] skip: %.1f GiB free, need 21 GiB for a "
-                             "Muse target\n",
+                             "[MuseSplitTest] skip: %.1f GiB free, need 22 GiB for "
+                             "the one-card target plus its DFlash tap\n",
                              static_cast<double>(freeBytes) / (1024.0 * 1024.0 * 1024.0));
                 museTarget = false;
                 return;

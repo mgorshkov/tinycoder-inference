@@ -171,6 +171,117 @@ namespace {
         m.clearKVCache();
     }
 
+    TEST_F(MuseLongPrefillTest, SplitPipelinePreservesLogits) {
+        ScopedEnv pipe("TINYCODER_MUSE_SPLIT_PIPELINE");
+        pipe.set("1");
+        // The cublas attention GEMM is not bit-reproducible across two runs on
+        // this box (two sequential runs differ by maxAbs ~0.50).  This test
+        // isolates the scheduler with the deterministic FMA attention and
+        // int8 Q+gate paths; the default path is covered by the text gate and
+        // the existing maxAbs 0.8/top-1 gates.
+        ScopedEnv attn("TINYCODER_MUSE_ATTN_GEMM");
+        attn.set("0");
+        ScopedEnv f16("TINYCODER_MUSE_FP16");
+        f16.set("0");
+        // 128-token chunks keep the first chunk below the 256-token materialized
+        // attention threshold, so both arms stay on the deterministic FMA path
+        // and the scheduler can be compared bit-for-bit.
+        ScopedEnv chunk("TINYCODER_MUSE_CHUNK");
+        chunk.set("128");
+        std::string err;
+        tinycoder::Model m;
+        ASSERT_TRUE(loadSplit(m, err)) << err;
+        const std::vector<int32_t> tokens(2600u, 1);
+
+        m.clearKVCache();
+        const auto before = m.debugMuseSplitPipelineChunks();
+        auto logitsPipe = m.forward(tokens, false);
+        const auto after = m.debugMuseSplitPipelineChunks();
+        ASSERT_GE(logitsPipe.size(), m.config().vocabSize);
+        EXPECT_EQ(after.first - before.first, 20u);
+        EXPECT_EQ(after.second - before.second, 0u);
+
+        m.clearKVCache();
+        const auto beforeSeq = m.debugMuseSplitPipelineChunks();
+        pipe.set("0");
+        auto logitsSeq = m.forward(tokens, false);
+        pipe.unset();
+        const auto afterSeq = m.debugMuseSplitPipelineChunks();
+        ASSERT_GE(logitsSeq.size(), m.config().vocabSize);
+        EXPECT_EQ(afterSeq.first - beforeSeq.first, 0u);
+        EXPECT_EQ(afterSeq.second - beforeSeq.second, 20u);
+
+        bool identical = true;
+        bool finite = true;
+        float maxAbs = 0.0f;
+        size_t diffCount = 0;
+        for (size_t i = 0; i < m.config().vocabSize; ++i) {
+            if (!std::isfinite(logitsPipe.get(i)) || !std::isfinite(logitsSeq.get(i)))
+                finite = false;
+            if (logitsPipe.get(i) != logitsSeq.get(i)) {
+                identical = false;
+                ++diffCount;
+            }
+            maxAbs = std::max(maxAbs, std::fabs(logitsPipe.get(i) - logitsSeq.get(i)));
+        }
+        std::printf("[MuseLongPrefillTest] pipeline diff=%zu maxAbs=%.8f\n", diffCount,
+                    static_cast<double>(maxAbs));
+        EXPECT_TRUE(finite);
+        EXPECT_TRUE(identical);
+        m.clearKVCache();
+    }
+
+    TEST_F(MuseLongPrefillTest, SplitPipelineNoTailUsesFinalChunk) {
+        ScopedEnv pipe("TINYCODER_MUSE_SPLIT_PIPELINE");
+        pipe.set("1");
+        // Keep the default attention GEMM and the fp16 Q+gate twins: this arm
+        // covers the production attention path and the final R1 chunk that
+        // owns the logits when the prompt ends exactly on a chunk boundary.
+        ScopedEnv gem("TINYCODER_MUSE_ATTN_GEMM");
+        gem.unset();
+        ScopedEnv f16("TINYCODER_MUSE_FP16");
+        f16.unset();
+        ScopedEnv chunk("TINYCODER_MUSE_CHUNK");
+        chunk.set("128");
+        std::string err;
+        tinycoder::Model m;
+        ASSERT_TRUE(loadSplit(m, err)) << err;
+        const std::vector<int32_t> tokens(2048u, 1);
+
+        m.clearKVCache();
+        const auto before = m.debugMuseSplitPipelineChunks();
+        auto logitsPipe = m.forward(tokens, false);
+        const auto after = m.debugMuseSplitPipelineChunks();
+        ASSERT_GE(logitsPipe.size(), m.config().vocabSize);
+        EXPECT_EQ(after.first - before.first, 16u);
+        EXPECT_EQ(after.second - before.second, 0u);
+
+        m.clearKVCache();
+        const auto beforeSeq = m.debugMuseSplitPipelineChunks();
+        pipe.set("0");
+        auto logitsSeq = m.forward(tokens, false);
+        const auto afterSeq = m.debugMuseSplitPipelineChunks();
+        ASSERT_GE(logitsSeq.size(), m.config().vocabSize);
+        EXPECT_EQ(afterSeq.first - beforeSeq.first, 0u);
+        EXPECT_EQ(afterSeq.second - beforeSeq.second, 16u);
+
+        bool finite = true;
+        float maxAbs = 0.0f;
+        for (size_t i = 0; i < m.config().vocabSize; ++i) {
+            if (!std::isfinite(logitsPipe.get(i)) || !std::isfinite(logitsSeq.get(i)))
+                finite = false;
+            maxAbs = std::max(maxAbs, std::fabs(logitsPipe.get(i) - logitsSeq.get(i)));
+        }
+        std::printf("[MuseLongPrefillTest] no-tail pipeline maxAbs=%.8f\n",
+                    static_cast<double>(maxAbs));
+        EXPECT_TRUE(finite);
+        EXPECT_LE(maxAbs, 8.0e-1f);
+        const auto topA = top5(logitsPipe);
+        const auto topB = top5(logitsSeq);
+        EXPECT_EQ(topA[0], topB[0]);
+        m.clearKVCache();
+    }
+
     TEST_F(MuseLongPrefillGate, AnswersOverChunk) {
         ScopedEnv gem("TINYCODER_MUSE_ATTN_GEMM");
         gem.unset();

@@ -60,8 +60,10 @@ Supported now:
 - **GPU (sm_75) path**: a resident `muse-glimmer` CUDA engine
   (`src/cpp/core/cuda/muse/MuseGpu.cu`). The generic CPU forward remains an
   internal fallback but is not part of the gated/benchmarked path.
-- **Prefill path**: combined Q+gate, K+V and gate+up projections, a
-  materialized fp16 cuBLAS attention, shared Q8_1 activations, fused norm-to-Q8
+- **Prefill path**: combined Q+gate, K+V and gate+up projections, materialized
+  fp16 cuBLAS attention for the first 512-token chunk and block-wise tensor-core
+  attention with online softmax for later prompt chunks, shared Q8_1
+  activations, fused norm-to-Q8
   and SiLU/attention-gate quantizers, register-cached post-norm adds, and
   size-gated fp16 Q+gate twins. The twins are enabled on sm_75 (or with
   `TINYCODER_MUSE_FP16=1`, memory permitting) when at least 1 GiB of VRAM
@@ -69,8 +71,9 @@ Supported now:
   `TINYCODER_MUSE_FP16=0` disables them.
 - **DFlash-2 drafter on two cards.** The official
   `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` is implemented self-contained on
-  card 1 (target card 0) and auto-selected for Muse when discoverable; the base
-  row is reproduced with `TINYCODER_SPEC_DRAFTER=ngram`. It is correctness-gated
+  card 1 (target card 0) and is explicit-only (`TINYCODER_SPEC_DRAFTER=dflash`);
+  the default `auto` path uses the n-gram drafter (the base row). It is
+  correctness-gated
   but measured slower: K=7 11.51 ± 0.23 and K=15 6.51 ± 0.09 tg128 against
   65.5 ± 1.4 for the n-gram base at 512/128, with prefill within the base
   spread; the target verification path and long-context draft acceptance are
@@ -81,7 +84,10 @@ Supported now:
   request above 2048 (up to 1M) or `TINYCODER_GPUS=2` splits the target 26/26
   across both cards, pins the 49/52 fp16 Q+gate twins, keeps the 39 local blocks
   in their 2048 ring and stores the 13 global blocks' K/V in f16 to the granted
-  window. `TINYCODER_GPUS=1` forces one card (1M request falls back to 389632).
+  window. The split prefill has an opt-in two-stage chunk pipeline
+  (`TINYCODER_MUSE_SPLIT_PIPELINE=1`); the measured default stays sequential
+  (10.8k 650.6 vs 646.7 tok/s). DFlash target taps and all-logits verification
+  stay sequential. `TINYCODER_GPUS=1` forces one card (1M request falls back to 389632).
   DFlash-2 works across the split and at the 1M context with its uncompressed
   2048-position target-feature ring and committed-only ingestion. The vision
   encoder is implemented (hybrid device GEMM + tiled GPU attention; a 50-layer

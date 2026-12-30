@@ -140,6 +140,18 @@ namespace tinycoder::musegpu {
             return {0, 0};
         }
 
+        std::pair<uint64_t, uint64_t> splitPipelineChunksFor(const Model &m) {
+            SplitBridge &S = splitBridge();
+            if (S.owner == &m && S.built) {
+                return {S.R0.splitPipelineChunks + S.R1.splitPipelineChunks,
+                        S.R0.splitSequentialChunks + S.R1.splitSequentialChunks};
+            }
+            Resident &R = targetResident();
+            if (targetOwner() == &m && R.built)
+                return {R.splitPipelineChunks, R.splitSequentialChunks};
+            return {0, 0};
+        }
+
         /// Enable both peer directions. The two booleans passed to
         /// placementUsable are the enable results, not just capability probes.
         bool enablePeers() {
@@ -811,6 +823,10 @@ namespace tinycoder {
         return tinycoder::musegpu::attentionChunksFor(*this);
     }
 
+    std::pair<uint64_t, uint64_t> Model::debugMuseSplitPipelineChunks() const {
+        return tinycoder::musegpu::splitPipelineChunksFor(*this);
+    }
+
     bool Model::dflashAvailable() const {
         return tinycoder::musegpu::dflashAvailableFor(*this, modelPath_);
     }
@@ -924,6 +940,10 @@ namespace tinycoder {
     }
 
     std::pair<uint64_t, uint64_t> Model::debugMuseAttentionChunks() const {
+        return {0, 0};
+    }
+
+    std::pair<uint64_t, uint64_t> Model::debugMuseSplitPipelineChunks() const {
         return {0, 0};
     }
 
