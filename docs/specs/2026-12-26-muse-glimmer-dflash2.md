@@ -2,6 +2,12 @@
 
 Status: implemented and measured, 2026-12-26 (the DFlash-2 path is correctness-gated but is a measured decode regression; see "Implementation status and measurements" below)
 
+Current default (2026-12-30): `Drafter::Auto` now uses the zero-cost n-gram
+drafter. DFlash-2 is explicit-only via `TINYCODER_SPEC_DRAFTER=dflash`; the
+scope bullet below that says it was made automatic is historical. The
+measurements in this document are unchanged. See the
+[2026-12-30 long-context design](../superpowers/specs/2026-12-30-muse-long-context-performance-design.md).
+
 This is the first project in the approved 1.1.0 scope for Muse-Glimmer 1.5 30B:
 DFlash-2, then 1M context + multi-card, then the vision encoder, then the
 CMake version bump to 1.1.0. This document covers DFlash-2 only.

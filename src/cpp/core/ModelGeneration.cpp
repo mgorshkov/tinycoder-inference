@@ -443,11 +443,15 @@ namespace tinycoder {
         const bool greedy = !(params.temperature > 0.0f);
         const spec::DraftConfig specCfg = spec::draftConfigFromEnv(&params.speculative);
         const bool dflashWanted =
-                specCfg.enabled && (specCfg.drafter == spec::Drafter::Auto ||
-                                    specCfg.drafter == spec::Drafter::Dflash);
+                specCfg.enabled && specCfg.drafter == spec::Drafter::Dflash;
         bool dflashReady = false;
         if (dflashWanted) {
             dflashReady = setDflashCapture(true);
+            if (!dflashReady) {
+                const char *dbg = std::getenv("TINYCODER_MUSE_DEBUG");
+                if (dbg != nullptr && dbg[0] != '\0')
+                    std::cerr << "[spec] DFlash capture request failed" << std::endl;
+            }
         } else {
             setDflashCapture(false);
         }

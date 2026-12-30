@@ -94,10 +94,11 @@ namespace tinycoder::spec {
                 break;
             case Drafter::Auto:
             default:
-                s.useDflash = dflashAvailable;
+                // DFlash is explicit-only: its measured decode is slower than
+                // the n-gram drafter on Muse at the published protocol. Auto
+                // therefore keeps the zero-cost n-gram path.
                 s.allowNgram = true;
-                s.specOn = dflashAvailable || cfg.explicitlyEnabled ||
-                           speculativeDefaultEnabled;
+                s.specOn = cfg.explicitlyEnabled || speculativeDefaultEnabled;
                 break;
         }
         return s;

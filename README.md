@@ -227,10 +227,11 @@ Q4_K at load; the GGUF is used as published. The GPU path is the resident
 `muse-glimmer` engine; the generic CPU forward remains an internal fallback
 and is not part of the gated or benchmarked path. The GPU-only text gate is
 `./scripts/text_gate.sh muse`; the prefill path combines the Q+gate, K+V and
-gate+up projections, uses a materialized fp16 cuBLAS attention, shared
-quantized activations, fused norm/SiLU/attention-gate quantizers and
-register-cached post-norm adds, and keeps resident fp16 Q+gate twins when the
-card has spare VRAM.
+gate+up projections, uses a materialized fp16 cuBLAS attention for the first
+512-token chunk and block-wise tensor-core attention with online softmax for
+later prompt chunks, shared quantized activations, fused
+norm/SiLU/attention-gate quantizers and register-cached post-norm adds, and
+keeps resident fp16 Q+gate twins when the card has spare VRAM.
 
 The canonical row is in
 [BENCHMARKS-2080TI.md](benchmarks/gpu/BENCHMARKS-2080TI.md): *TinyCoder* 881.8
@@ -238,12 +239,12 @@ pp512 / 66.3 tg128 against llama.cpp 867.4 / 31.75 on one 22 GB RTX 2080 Ti —
 TinyCoder is ~1.7% faster on prefill and ~2.09x faster on decode. The
 checkpoint is 14.6 GiB and does not fit the 11 GB reference card; 49/52 Q+gate
 fp16 twins fit in the 22 GB card's spare VRAM (20,728 MiB residency,
-`TINYCODER_MUSE_FP16=0` disables them). The decode figure is the n-gram drafter;
-with the DFlash file present, reproduce the base row with
-`TINYCODER_SPEC_DRAFTER=ngram` (`TINYCODER_SPEC=0` gives 29.7 tok/s). A
+`TINYCODER_MUSE_FP16=0` disables them). The decode figure is the n-gram drafter
+and is now the default `auto` path (`TINYCODER_SPEC=0` gives 29.7 tok/s). A
 DFlash-2 drafter (`dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`) is implemented
-self-contained on card 1 and is auto-selected for Muse when the file is
-discoverable. It is correctness-gated but measured slower, not a decode lever:
+self-contained on card 1 and is selected only by
+`TINYCODER_SPEC_DRAFTER=dflash`. It is correctness-gated but measured slower,
+not a decode lever:
 K=7 11.51 ± 0.23 tg128 and K=15 6.51 ± 0.09 against 65.5 ± 1.4 for the n-gram
 base at the canonical 512/128 protocol, with pp512 within the base spread. At
 the 512-token prompt the K=7 acceptance is mostly 1/7 and the target

@@ -206,6 +206,8 @@ namespace tinycoder::musegpu {
             freeOne(R.attnQ16);
             freeOne(R.attnScores);
             freeOne(R.attnP16);
+            freeOne(R.attnM);
+            freeOne(R.attnL);
             freeOne(R.bActQ8);
             if (R.cublasHandle != nullptr) {
                 cublasDestroy(static_cast<cublasHandle_t>(R.cublasHandle));
@@ -502,6 +504,15 @@ namespace tinycoder::musegpu {
                 U.why = "scratch allocation failed: prefill attention";
             }
             R.bytes += q16Bytes + scoresBytes + p16Bytes;
+            const size_t mlBytes =
+                    static_cast<size_t>(R.nHeads) * Resident::mMax * sizeof(float);
+            if (cudaMalloc(&R.attnM, mlBytes) != cudaSuccess ||
+                cudaMalloc(&R.attnL, mlBytes) != cudaSuccess) {
+                cudaGetLastError();
+                U.failed = true;
+                U.why = "scratch allocation failed: online attention";
+            }
+            R.bytes += 2u * mlBytes;
             if (!U.failed) {
                 cublasHandle_t h = nullptr;
                 if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) {
@@ -731,6 +742,13 @@ namespace tinycoder::musegpu {
         const size_t reserve = 1024ull * 1024 * 1024;
         if (freeBytes < bytes + reserve) {
             err = "not enough free VRAM for the DFlash tap stage";
+            const char *dbg = std::getenv("TINYCODER_MUSE_DEBUG");
+            if (dbg != nullptr && dbg[0] != '\0')
+                std::fprintf(stderr,
+                             "[musegpu] DFlash tap stage needs %zu MiB + 1024 MiB "
+                             "reserve; free %zu MiB\n",
+                             static_cast<size_t>(bytes >> 20),
+                             static_cast<size_t>(freeBytes >> 20));
             return false;
         }
         float *stage = nullptr;
@@ -1162,6 +1180,10 @@ namespace tinycoder::musegpu {
         const bool tapDeferred = tapCapturing && (allLogits || tap->captureOnly);
         StageProf prof;
         prof.start(st);
+        const bool onlineAttnEnv = [] {
+            const char *e = std::getenv("TINYCODER_MUSE_ATTN_GEMM");
+            return e == nullptr || e[0] != '0';
+        }();
         uint32_t done = 0;
         uint32_t lastChunkRows = 0;
         // Allocated only by the host-embedding fallback; the normal GPU path
@@ -1262,11 +1284,18 @@ namespace tinycoder::musegpu {
                 const bool attnCanQ8 =
                         prequant && w.attnQ.type == 12 && w.attnK.type == 12 &&
                         w.attnV.type == 12 && w.attnGate.type == 12;
-                const bool qGateCombinedEligible =
-                        attnCanQ8 && b.qGateShared && R.bQGate != nullptr &&
-                        p0 == 0u && m32 >= 256u && hd == 128u &&
+                const bool onlineAttnEligible =
+                        !allLogits && onlineAttnEnv && p0 > 0u && m32 >= 2u &&
+                        hd == 128u && R.attnM != nullptr && R.attnL != nullptr &&
+                        R.bAttnOut != nullptr && R.bK != nullptr && R.bV != nullptr &&
                         R.attnQ16 != nullptr && R.attnScores != nullptr &&
                         R.attnP16 != nullptr && R.cublasHandle != nullptr;
+                const bool qGateCombinedEligible =
+                        attnCanQ8 && b.qGateShared && R.bQGate != nullptr &&
+                        hd == 128u && R.attnQ16 != nullptr &&
+                        R.attnScores != nullptr && R.attnP16 != nullptr &&
+                        R.cublasHandle != nullptr &&
+                        ((p0 == 0u && m32 >= 256u) || onlineAttnEligible);
                 const bool useFp16Activation =
                         qGateCombinedEligible && b.fp16QGate != nullptr &&
                         R.bNormF16 != nullptr;
@@ -1414,6 +1443,23 @@ namespace tinycoder::musegpu {
                             R.attnP16, R.cublasHandle, R.nHeads, R.nKVHeads, hd,
                             rowStride, m32, R.attnScale, st, qStrideArg, b.swa,
                             R.localWindow);
+                    if (!allLogits) {
+                        if (attnDone)
+                            ++R.attnGemmChunks;
+                        else
+                            ++R.attnFmaChunks;
+                    }
+                } else if (onlineAttnEligible) {
+                    if (!launchAttentionGemmOnline(
+                                qBuf, kvK, kvV, R.bAttnOut, R.bAttnOut, R.attnM,
+                                R.attnL, R.attnQ16, R.attnScores, R.attnP16, R.bK,
+                                R.bV, R.cublasHandle, R.nHeads, R.nKVHeads, hd,
+                                rowStride, p0, m32, R.attnScale, st, qStrideArg,
+                                b.swa, R.localWindow, ring, Resident::mMax)) {
+                        return err = "online attention", -1;
+                    }
+                    if (!allLogits) ++R.attnGemmChunks;
+                    attnDone = true;
                 }
                 if (!attnDone) {
                     if (qGateCombined) return err = "attention", -1;
@@ -1421,6 +1467,7 @@ namespace tinycoder::musegpu {
                                          R.nKVHeads, hd, rowStride, p0, m32,
                                          R.attnScale, st, b.swa, R.localWindow, ring))
                         return err = "attention", -1;
+                    if (!allLogits) ++R.attnFmaChunks;
                 }
                 prof.mark("attention");
                 const float *gateBuf =
@@ -1912,153 +1959,6 @@ namespace tinycoder::musegpu {
         kMuseStoreKV<<<grid, threads, 0, st>>>(
                 kSrc, vSrc, static_cast<__half *>(kDst), static_cast<__half *>(vDst), nKVHeads,
                 headDim, rowStride, pos, cosT, sinT, posDev, rows, ring);
-        return cudaGetLastError() == cudaSuccess;
-    }
-
-    bool launchAttention(const float *q, const void *kCache, const void *vCache, float *out,
-                         uint32_t nHeads, uint32_t nKVHeads, uint32_t headDim,
-                         uint32_t rowStride, uint32_t pos, uint32_t rows, float scale,
-                         cudaStream_t st, bool swa, uint32_t window, uint32_t ring) {
-        if (q == nullptr || kCache == nullptr || vCache == nullptr || out == nullptr ||
-            rows == 0)
-            return false;
-        const dim3 grid(rows, (nHeads + 3u) / 4u);
-        const dim3 block(32, 4);
-        const __half *k = static_cast<const __half *>(kCache);
-        const __half *v = static_cast<const __half *>(vCache);
-        if (headDim == 128u) {
-            kMuseAttention<128><<<grid, block, 0, st>>>(q, k, v, out, nHeads, nKVHeads,
-                                                        rowStride, pos, rows, scale, swa,
-                                                        window, ring);
-        } else if (headDim == 256u) {
-            kMuseAttention<256><<<grid, block, 0, st>>>(q, k, v, out, nHeads, nKVHeads,
-                                                        rowStride, pos, rows, scale, swa,
-                                                        window, ring);
-        } else if (headDim == 512u) {
-            kMuseAttention<512><<<grid, block, 0, st>>>(q, k, v, out, nHeads, nKVHeads,
-                                                        rowStride, pos, rows, scale, swa,
-                                                        window, ring);
-        } else {
-            return false;
-        }
-        return cudaGetLastError() == cudaSuccess;
-    }
-
-    // Materialised prefill attention: QK^T and PV run on the tensor cores via
-    // cuBLAS fp16, with a causal softmax between them.  The warp-per-token
-    // kernel does the same two GEMMs on the FMA pipe at ~1.9 TFLOPS; this is
-    // the prefill-only replacement for rows >= 64 at pos 0 (the benchmark's
-    // single 512-token chunk).  Shared with the generic GPU path, but K/V are
-    // already fp16 here, so only Q is converted and the cache rows are read
-    // directly.
-    bool launchAttentionGemm(const float *q, const void *kCache, const void *vCache,
-                             float *out, void *q16, void *scores, void *p16,
-                             void *cublasHandle, uint32_t nHeads, uint32_t nKVHeads,
-                             uint32_t headDim, uint32_t rowStride, uint32_t rows,
-                             float scale, cudaStream_t st, uint32_t qStride,
-                             bool swa, uint32_t window) {
-        if (q == nullptr || kCache == nullptr || vCache == nullptr || out == nullptr ||
-            q16 == nullptr || scores == nullptr || p16 == nullptr ||
-            cublasHandle == nullptr || rows < 2u || rows > Resident::mMax ||
-            nHeads == 0u || nKVHeads == 0u || (nHeads % nKVHeads) != 0u ||
-            headDim != 128u || rowStride < nKVHeads * headDim)
-            return false;
-        const uint32_t qLen = nHeads * headDim;
-        const uint32_t gw = nHeads / nKVHeads;
-        const uint32_t s2 = rows * rows;
-        if (qStride == 0) qStride = qLen;
-        if (qStride < qLen) return false;
-        const uint64_t qElems = static_cast<uint64_t>(rows) * qLen;
-        kMuseF32ToF16<<<(qElems + 255u) / 256u, 256, 0, st>>>(
-                q, static_cast<__half *>(q16), rows, qLen, qStride);
-        cublasHandle_t h = static_cast<cublasHandle_t>(cublasHandle);
-        if (cublasSetStream(h, st) != CUBLAS_STATUS_SUCCESS) return false;
-        const float alpha = 1.0f, beta = 0.0f;
-        const __half *k16 = static_cast<const __half *>(kCache);
-        const __half *v16 = static_cast<const __half *>(vCache);
-        __half *q16h = static_cast<__half *>(q16);
-        __half *p16h = static_cast<__half *>(p16);
-        float *sc = static_cast<float *>(scores);
-        // One batched GEMM per KV head: the query heads that share a KV head
-        // are interleaved in Q (stride headDim) and contiguous in the scores.
-        // This replaces 32 single-head launches per GEMM with 2.
-        for (uint32_t g = 0; g < nKVHeads; ++g) {
-            if (cublasGemmStridedBatchedEx(
-                        h, CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(rows),
-                        static_cast<int>(rows), static_cast<int>(headDim), &alpha,
-                        k16 + static_cast<size_t>(g) * headDim, CUDA_R_16F,
-                        static_cast<int>(rowStride), 0LL,
-                        q16h + static_cast<size_t>(g) * gw * headDim, CUDA_R_16F,
-                        static_cast<int>(qLen), static_cast<long long>(headDim),
-                        &beta,
-                        sc + static_cast<size_t>(g) * gw * s2, CUDA_R_32F,
-                        static_cast<int>(rows), static_cast<long long>(s2),
-                        static_cast<int>(gw), CUDA_R_32F,
-                        CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS)
-                return false;
-        }
-        {
-            const uint32_t warpsPerBlock = 4u;
-            const uint32_t total = rows * nHeads;
-            const uint32_t blocks = (total + warpsPerBlock - 1u) / warpsPerBlock;
-            kMuseAttnSoftmaxCausalWarp<<<blocks, 32u * warpsPerBlock, 0, st>>>(
-                    sc, p16h, rows, s2, 0u, scale, nHeads, swa, window);
-        }
-        for (uint32_t g = 0; g < nKVHeads; ++g) {
-            if (cublasGemmStridedBatchedEx(
-                        h, CUBLAS_OP_N, CUBLAS_OP_N, static_cast<int>(headDim),
-                        static_cast<int>(rows), static_cast<int>(rows), &alpha,
-                        v16 + static_cast<size_t>(g) * headDim, CUDA_R_16F,
-                        static_cast<int>(rowStride), 0LL,
-                        p16h + static_cast<size_t>(g) * gw * s2, CUDA_R_16F,
-                        static_cast<int>(rows), static_cast<long long>(s2), &beta,
-                        out + static_cast<size_t>(g) * gw * headDim, CUDA_R_32F,
-                        static_cast<int>(qLen), static_cast<long long>(headDim),
-                        static_cast<int>(gw), CUDA_R_32F,
-                        CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS)
-                return false;
-        }
-        return cudaGetLastError() == cudaSuccess;
-    }
-
-    bool launchAttentionSplit(const float *q, const void *kCache, const void *vCache,
-                              float *out, float *part, uint32_t nHeads, uint32_t nKVHeads,
-                              uint32_t headDim, uint32_t rowStride, uint32_t pos,
-                              uint32_t rows, float scale, cudaStream_t st,
-                              const uint32_t *posDev, uint8_t *q81, bool swa,
-                              uint32_t window, uint32_t ring) {
-        if (q == nullptr || kCache == nullptr || vCache == nullptr || out == nullptr ||
-            part == nullptr || rows == 0 || nHeads == 0)
-            return false;
-        const uint32_t warpsPerBlock = 4u;
-        const uint32_t totalWarps = nHeads * kMuseSplitChunks;
-        const dim3 gridS(rows, (totalWarps + warpsPerBlock - 1u) / warpsPerBlock);
-        const dim3 blockS(32, warpsPerBlock);
-        const dim3 gridC(rows, nHeads);
-        const dim3 blockC(32, 4);
-        const __half *k = static_cast<const __half *>(kCache);
-        const __half *v = static_cast<const __half *>(vCache);
-        if (headDim == 128u) {
-            kMuseAttentionSplit<128><<<gridS, blockS, 0, st>>>(q, k, v, part, nHeads,
-                                                               nKVHeads, rowStride, pos,
-                                                               posDev, rows, scale, swa,
-                                                               window, ring);
-            kMuseAttentionCombine<128><<<gridC, blockC, 0, st>>>(part, out, nHeads, rows, q81);
-        } else if (headDim == 256u) {
-            kMuseAttentionSplit<256><<<gridS, blockS, 0, st>>>(q, k, v, part, nHeads,
-                                                               nKVHeads, rowStride, pos,
-                                                               posDev, rows, scale, swa,
-                                                               window, ring);
-            kMuseAttentionCombine<256><<<gridC, blockC, 0, st>>>(part, out, nHeads, rows, q81);
-        } else if (headDim == 512u) {
-            kMuseAttentionSplit<512><<<gridS, blockS, 0, st>>>(q, k, v, part, nHeads,
-                                                               nKVHeads, rowStride, pos,
-                                                               posDev, rows, scale, swa,
-                                                               window, ring);
-            kMuseAttentionCombine<512><<<gridC, blockC, 0, st>>>(part, out, nHeads, rows, q81);
-        } else {
-            return false;
-        }
         return cudaGetLastError() == cudaSuccess;
     }
 
