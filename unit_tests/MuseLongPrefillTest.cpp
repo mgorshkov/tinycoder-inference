@@ -1,0 +1,217 @@
+/*
+ ⚡ TinyCoder AI
+
+ Copyright (c) 2026 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
+
+ Permission is hereby granted, free of charge, to any person obtaining a copy
+ of this software and associated documentation files (the "Software"), to deal
+ in the Software without restriction, including without limitation the rights
+ to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ copies of the Software, and to permit persons to whom the Software is
+ furnished to do so, subject to the following conditions:
+
+ The above copyright notice and this permission notice shall be included in all
+ copies or substantial portions of the Software.
+
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ SOFTWARE.
+*/
+
+// The production Muse-Glimmer prompt is longer than 2,048 tokens and runs on the
+// 26/26 split.  These tests exercise that split, past the local 2,048 ring, and
+// assert both the numerical parity and the over-512-token factual answer.
+
+#include <cuda_runtime.h>
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "Model.hpp"
+#include "SharedTestEnv.hpp"
+
+namespace {
+
+    class ScopedEnv {
+    public:
+        explicit ScopedEnv(const char *name)
+            : name_(name), had_(std::getenv(name) != nullptr),
+              old_(had_ ? std::getenv(name) : "") {}
+        ~ScopedEnv() {
+            if (had_)
+                ::setenv(name_.c_str(), old_.c_str(), 1);
+            else
+                ::unsetenv(name_.c_str());
+        }
+        void set(const char *value) { ::setenv(name_.c_str(), value, 1); }
+        void unset() { ::unsetenv(name_.c_str()); }
+
+    private:
+        std::string name_;
+        bool had_ = false;
+        std::string old_;
+    };
+
+    class MuseSplitTestBase : public ::testing::Test {
+    protected:
+        void SetUp() override {
+            if (!SharedTestEnv::modelLoaded ||
+                SharedTestEnv::config.architecture != tinycoder::ARCH_MUSE_GLIMMER) {
+                GTEST_SKIP() << "requires a Muse-Glimmer TINYCODER_MODEL_PATH";
+            }
+            int count = 0;
+            if (cudaGetDeviceCount(&count) != cudaSuccess || count < 2) {
+                cudaGetLastError();
+                GTEST_SKIP() << "requires two CUDA devices for the 26/26 split";
+            }
+        }
+
+        static bool loadSplit(tinycoder::Model &m, std::string &err) {
+            if (!m.setContextLength(4096)) {
+                err = "setContextLength(4096) failed";
+                return false;
+            }
+            const char *prev = std::getenv("TINYCODER_GPUS");
+            const bool had = prev != nullptr;
+            const std::string old = had ? prev : std::string();
+            ::setenv("TINYCODER_GPUS", "2", 1);
+            const bool loaded = m.load(SharedTestEnv::modelPath, &err);
+            if (had)
+                ::setenv("TINYCODER_GPUS", old.c_str(), 1);
+            else
+                ::unsetenv("TINYCODER_GPUS");
+            return loaded;
+        }
+
+        static std::vector<uint32_t> top5(const tinycoder::Array<float> &logits) {
+            std::vector<std::pair<float, uint32_t>> ranked;
+            ranked.reserve(logits.size());
+            for (size_t i = 0; i < logits.size(); ++i)
+                ranked.emplace_back(logits.get(i), static_cast<uint32_t>(i));
+            std::sort(ranked.begin(), ranked.end(),
+                      [](const auto &a, const auto &b) {
+                          if (a.first != b.first) return a.first > b.first;
+                          return a.second < b.second;
+                      });
+            std::vector<uint32_t> out;
+            for (size_t i = 0; i < 5u && i < ranked.size(); ++i) out.push_back(ranked[i].second);
+            return out;
+        }
+    };
+
+    class MuseLongPrefillTest : public MuseSplitTestBase {};
+
+    class MuseLongPrefillGate : public MuseSplitTestBase {};
+
+    TEST_F(MuseLongPrefillTest, SplitRingParityUsesTensorCore) {
+        ScopedEnv gem("TINYCODER_MUSE_ATTN_GEMM");
+        gem.unset();
+        std::string err;
+        tinycoder::Model m;
+        ASSERT_TRUE(loadSplit(m, err)) << err;
+        ASSERT_EQ(m.contextPlan().seqLen, 4096u);
+        const std::vector<int32_t> tokens(2600u, 1);
+
+        const auto beforeA = m.debugMuseAttentionChunks();
+        auto logitsA = m.forward(tokens, false);
+        const auto afterA = m.debugMuseAttentionChunks();
+        ASSERT_GE(logitsA.size(), m.config().vocabSize);
+
+        const uint64_t gemmA = afterA.first - beforeA.first;
+        const uint64_t fmaA = afterA.second - beforeA.second;
+        EXPECT_EQ(gemmA, 260u) << "5 prompt chunks x 52 layers";
+        EXPECT_EQ(fmaA, 0u);
+
+        m.clearKVCache();
+        const auto beforeB = m.debugMuseAttentionChunks();
+        gem.set("0");
+        auto logitsB = m.forward(tokens, false);
+        const auto afterB = m.debugMuseAttentionChunks();
+        gem.unset();
+        ASSERT_GE(logitsB.size(), m.config().vocabSize);
+        const uint64_t gemmB = afterB.first - beforeB.first;
+        const uint64_t fmaB = afterB.second - beforeB.second;
+        EXPECT_EQ(gemmB, 52u) << "first chunk x 52 layers still uses the existing path";
+        EXPECT_EQ(fmaB, 208u) << "4 later chunks x 52 layers take the kill switch";
+
+        float maxAbs = 0.0f;
+        bool finite = true;
+        const size_t n = m.config().vocabSize;
+        for (size_t i = 0; i < n; ++i) {
+            if (!std::isfinite(logitsA.get(i)) || !std::isfinite(logitsB.get(i)))
+                finite = false;
+            maxAbs = std::max(maxAbs, std::fabs(logitsA.get(i) - logitsB.get(i)));
+        }
+        EXPECT_TRUE(finite) << "split parity produced a non-finite logit";
+        std::printf("[MuseLongPrefillTest] split/ring maxAbs=%.8f "
+                    "gemm=%llu fma=%llu\n",
+                    static_cast<double>(maxAbs),
+                    static_cast<unsigned long long>(gemmA),
+                    static_cast<unsigned long long>(fmaA));
+        EXPECT_LE(maxAbs, 8.0e-1f);
+        const auto topA = top5(logitsA);
+        const auto topB = top5(logitsB);
+        for (size_t i = 0; i < topA.size() && i < topB.size(); ++i) {
+            std::printf("[MuseLongPrefillTest] top%zu a=%u(%.6f) b=%u(%.6f)\n", i,
+                        topA[i], static_cast<double>(logitsA.get(topA[i])), topB[i],
+                        static_cast<double>(logitsB.get(topB[i])));
+        }
+        EXPECT_EQ(topA[0], topB[0]);
+        m.clearKVCache();
+    }
+
+    TEST_F(MuseLongPrefillGate, AnswersOverChunk) {
+        ScopedEnv gem("TINYCODER_MUSE_ATTN_GEMM");
+        gem.unset();
+        std::string err;
+        tinycoder::Model m;
+        ASSERT_TRUE(loadSplit(m, err)) << err;
+        ASSERT_EQ(m.contextPlan().seqLen, 4096u);
+
+        std::string context;
+        while (m.tokenizer().encode(context).size() < 2600u)
+            context += "France is a country in Western Europe. Its capital city is Paris. ";
+        const std::string prompt = m.formatChat(
+                {{"system", "You are TinyCoder, an AI coding assistant. Be concise."},
+                 {"user", context +
+                                  "\nQuestion: What is the capital of France? Answer in "
+                                  "one short sentence."}},
+                true);
+        ASSERT_GE(m.tokenizer().encode(prompt).size(), 2600u);
+
+        m.clearKVCache();
+        const auto before = m.debugMuseAttentionChunks();
+        tinycoder::InferenceParams params;
+        params.maxTokens = 64;
+        params.temperature = 0.0f;
+        params.seed = 42;
+        std::string output;
+        m.generate(prompt, params,
+                   [&](int32_t, const std::string &text) {
+                       output += text;
+                       return true;
+                   });
+        const auto after = m.debugMuseAttentionChunks();
+        const uint64_t gemm = after.first - before.first;
+        const uint64_t fma = after.second - before.second;
+        std::printf("[MuseLongPrefillGate] gemm=%llu fma=%llu output=%s\n",
+                    static_cast<unsigned long long>(gemm),
+                    static_cast<unsigned long long>(fma), output.c_str());
+        EXPECT_NE(output.find("Paris"), std::string::npos) << output;
+        EXPECT_GT(gemm, 2u);
+        EXPECT_EQ(fma, 0u);
+        m.clearKVCache();
+    }
+
+}// namespace

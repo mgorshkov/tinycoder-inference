@@ -32,6 +32,7 @@
 #include <cstdlib>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "DFlashLoader.hpp"
@@ -125,6 +126,18 @@ namespace tinycoder::musegpu {
             Resident &R = targetResident();
             if (targetOwner() == &m && R.built) return &R;
             return nullptr;
+        }
+
+        std::pair<uint64_t, uint64_t> attentionChunksFor(const Model &m) {
+            SplitBridge &S = splitBridge();
+            if (S.owner == &m && S.built) {
+                return {S.R0.attnGemmChunks + S.R1.attnGemmChunks,
+                        S.R0.attnFmaChunks + S.R1.attnFmaChunks};
+            }
+            Resident &R = targetResident();
+            if (targetOwner() == &m && R.built)
+                return {R.attnGemmChunks, R.attnFmaChunks};
+            return {0, 0};
         }
 
         /// Enable both peer directions. The two booleans passed to
@@ -794,13 +807,25 @@ namespace tinycoder {
         return forwardMuseGpu(tokens, computeAllLogits, &feats, &positions);
     }
 
+    std::pair<uint64_t, uint64_t> Model::debugMuseAttentionChunks() const {
+        return tinycoder::musegpu::attentionChunksFor(*this);
+    }
+
     bool Model::dflashAvailable() const {
         return tinycoder::musegpu::dflashAvailableFor(*this, modelPath_);
     }
 
     bool Model::setDflashCapture(bool on) {
         std::string err;
-        return tinycoder::musegpu::dflashSetCaptureFor(*this, modelPath_, on, err);
+        const bool ok =
+                tinycoder::musegpu::dflashSetCaptureFor(*this, modelPath_, on, err);
+        if (!ok && on) {
+            const char *dbg = std::getenv("TINYCODER_MUSE_DEBUG");
+            if (dbg != nullptr && dbg[0] != '\0')
+                std::fprintf(stderr, "[musegpu] dflash capture failed: %s\n",
+                             err.c_str());
+        }
+        return ok;
     }
 
     bool Model::dflashSyncCommitted(size_t committedRows) {
@@ -896,6 +921,10 @@ namespace tinycoder {
             const std::vector<int32_t> &, const std::vector<std::vector<uint8_t>> &,
             uint32_t, uint32_t, bool) {
         return {};
+    }
+
+    std::pair<uint64_t, uint64_t> Model::debugMuseAttentionChunks() const {
+        return {0, 0};
     }
 
     bool Model::dflashAvailable() const {

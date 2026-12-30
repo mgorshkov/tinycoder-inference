@@ -866,6 +866,12 @@ namespace tinycoder {
         debugMuseLayerInputs(const std::vector<int32_t> &tokens,
                              const std::vector<uint32_t> &layers);
 
+        /// Debug: prompt-prefill attention chunk counts
+        /// {tensor-core chunks, FMA chunks}, cumulative since the Resident
+        /// build and summed across the two split stages. Decode and all-logits
+        /// verification are not counted.
+        std::pair<uint64_t, uint64_t> debugMuseAttentionChunks() const;
+
         /// DFlash-2 drafter bridge on the second card. Available only for the
         /// Muse target; the no-CUDA build returns unavailable/false.
         bool dflashAvailable() const;

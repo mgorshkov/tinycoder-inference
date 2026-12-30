@@ -53,9 +53,8 @@
 namespace tinycoder::spec {
 
     /// Which drafter backend to use.
-    ///   Auto  - DFlash-2 when the official drafter is loaded, otherwise the
-    ///           zero-cost N-gram suffix lookup. DFlash still falls back to
-    ///           N-gram if it returns no draft.
+    ///   Auto  - the zero-cost N-gram suffix lookup. DFlash-2 is selected
+    ///           only by an explicit Drafter::Dflash request.
     ///   Ngram - N-gram suffix lookup (prompt lookup decoding) only.
     ///   Mtp   - native MTP head (nextn.*) only, explicit opt-in. Empty draft
     ///           when unavailable, so the caller takes a single-token step.
@@ -106,9 +105,8 @@ namespace tinycoder::spec {
     };
 
     /// Resolve the backend flags from the config and the capabilities that are
-    /// actually available. Auto prefers DFlash (with N-gram fallback); an
-    /// explicit DFlash request with no DFlash is off rather than silently
-    /// switching drafters.
+    /// actually available. Auto uses the N-gram drafter; an explicit DFlash
+    /// request with no DFlash is off rather than silently switching drafters.
     DraftSelection selectDraftBackend(const DraftConfig &cfg,
                                       bool speculativeSupported,
                                       bool speculativeDefaultEnabled,

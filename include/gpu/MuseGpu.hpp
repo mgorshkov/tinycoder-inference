@@ -35,6 +35,9 @@ namespace tinycoder {
 
 namespace tinycoder::musegpu {
 
+    /// Number of split-KV attention chunks used by the short-batch path.
+    inline constexpr uint32_t kMuseSplitChunks = 48u;
+
     /// True when a CUDA device is present and TINYCODER_MUSE_GPU is not "0".
     bool available();
 
@@ -159,6 +162,14 @@ namespace tinycoder::musegpu {
         float *attnScores = nullptr;
         void *attnP16 = nullptr;
         void *cublasHandle = nullptr;
+        // Block-wise long-prefill attention: per-row max/denominator.  The
+        // running output reuses bAttnOut and the local block staging reuses
+        // bK/bV (float buffers, read as fp16 after their own K/V is stored).
+        float *attnM = nullptr;
+        float *attnL = nullptr;
+        // Prompt-prefill attention chunk counters (tensor-core vs FMA).
+        uint64_t attnGemmChunks = 0;
+        uint64_t attnFmaChunks = 0;
         // Prefill activation batch, Q8_1 DS4 layout, reused by every
         // projection that reads the same normalised hidden state.
         void *bActQ8 = nullptr;

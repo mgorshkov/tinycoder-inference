@@ -178,25 +178,45 @@ for entry in "${MODELS[@]}"; do
     printf '%-14s FAIL (answer lacks "%s") %s\n' "$label" "$want" "$text"
     fail=1
   fi
-  # Muse rows also need the DFlash path proven active.  The normal question
-  # run may silently fall back to N-gram if the second card or drafter file is
-  # missing; this separate test asserts availability, capture, and the official
-  # checkpoint metadata, and it runs in its own process after the question.
+  # Muse rows also need the explicit DFlash path proven available.  The normal
+  # question run uses the default n-gram drafter and may silently skip DFlash
+  # if the second card or drafter file is missing; this separate test asserts
+  # availability, capture, and the official checkpoint metadata, and it runs in
+  # its own process after the question.
   if [[ "$label" == muse-glimmer* ]]; then
     dfout="$(env TINYCODER_MODEL_PATH="$model" "${extraEnvArr[@]}" \
         CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0,1}" \
         timeout "$GATE_TIMEOUT" "$TEST_BIN" \
         --gtest_filter='MuseDflashGate.DrafterIsActive' 2>&1 | tr -d '\000')"
     if grep -qa "\[  SKIPPED \]" <<<"$dfout"; then
-      printf '%-14s FAIL (DFlash gate skipped; requires Muse with both cards)\n' "$label"
+      printf '%-14s FAIL (DFlash explicit gate skipped; requires Muse with both cards)\n' "$label"
       fail=1
     elif grep -qa "\[  FAILED  \]" <<<"$dfout"; then
-      printf '%-14s FAIL (DFlash is not active)\n' "$label"
+      printf '%-14s FAIL (DFlash explicit path is not available)\n' "$label"
       fail=1
     elif grep -qa "\[  PASSED  \] 1 test" <<<"$dfout"; then
-      printf '%-14s PASS (DFlash active)\n' "$label"
+      printf '%-14s PASS (DFlash explicit path available)\n' "$label"
     else
-      printf '%-14s FAIL (DFlash gate produced no pass)\n' "$label"
+      printf '%-14s FAIL (DFlash explicit gate produced no pass)\n' "$label"
+      fail=1
+    fi
+    # The production prompt is longer than one 512-token chunk and runs on the
+    # two-card split past the local ring.  This gate requires an actual answer,
+    # not only finite logits, and asserts the tensor-core path ran.
+    lfout="$(env TINYCODER_MODEL_PATH="$model" "${extraEnvArr[@]}" \
+        CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0,1}" \
+        timeout "$GATE_TIMEOUT" "$TEST_BIN" \
+        --gtest_filter='MuseLongPrefillGate.AnswersOverChunk' 2>&1 | tr -d '\000')"
+    if grep -qa "\[  SKIPPED \]" <<<"$lfout"; then
+      printf '%-14s FAIL (long prefill gate skipped; requires Muse with both cards)\n' "$label"
+      fail=1
+    elif grep -qa "\[  FAILED  \]" <<<"$lfout"; then
+      printf '%-14s FAIL (long prefill gate did not answer)\n' "$label"
+      fail=1
+    elif grep -qa "\[  PASSED  \] 1 test" <<<"$lfout"; then
+      printf '%-14s PASS (long prefill answers)\n' "$label"
+    else
+      printf '%-14s FAIL (long prefill gate produced no pass)\n' "$label"
       fail=1
     fi
   fi

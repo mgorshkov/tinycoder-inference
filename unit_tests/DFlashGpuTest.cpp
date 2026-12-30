@@ -1688,7 +1688,7 @@ protected:
     }
 
     static void TearDownTestSuite() {
-        if (built) tinycoder::musegpu::reset(R);
+        if (built) tinycoder::musegpu::clear(R);
     }
 
     static std::vector<int32_t> prompt(size_t n) {

@@ -243,7 +243,7 @@ TEST(SpeculativeDecodeTest, DflashBackendSelection) {
     cfg.drafter = spec::Drafter::Auto;
     auto s = spec::selectDraftBackend(cfg, true, true, true, false);
     EXPECT_TRUE(s.specOn);
-    EXPECT_TRUE(s.useDflash);
+    EXPECT_FALSE(s.useDflash);
     EXPECT_FALSE(s.useMtp);
     EXPECT_TRUE(s.allowNgram);
 

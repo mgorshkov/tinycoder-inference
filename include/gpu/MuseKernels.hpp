@@ -287,150 +287,6 @@ namespace tinycoder::musegpu {
             dst[i] = src[i] * rms * projNorm[i] * projScale + tok[i] * tokScale;
     }
 
-    /// Split-KV attention for a short batch: each (row, head) is scanned by
-    /// `kMuseSplitChunks` warps over disjoint position ranges, and the partials are
-    /// merged afterwards.  One warp per (row, head) leaves 8 warps working in the
-    /// whole grid for a decode step, so a 512-position scan costs ~20 ms/token; the
-    /// split is what makes the scan parallel.
-    constexpr uint32_t kMuseSplitChunks = 48u;
-
-    template<uint32_t HD>
-    __global__ void kMuseAttentionSplit(const float *__restrict__ q,
-                                        const __half *__restrict__ kCache,
-                                        const __half *__restrict__ vCache,
-                                        float *__restrict__ part,// [rows][nHeads][chunks][HD+2]
-                                        uint32_t nHeads, uint32_t nKVHeads, uint32_t rowStride,
-                                        uint32_t pos0, const uint32_t *posDev,
-                                        uint32_t rows, float scale, bool swa,
-                                        uint32_t window, uint32_t ring) {
-        constexpr uint32_t NV = HD / 32u;
-        const uint32_t s = blockIdx.x;
-        const uint32_t warps = blockDim.y;
-        const uint32_t wid = blockIdx.y * warps + threadIdx.y;
-        const uint32_t chunk = wid % kMuseSplitChunks;
-        const uint32_t head = wid / kMuseSplitChunks;
-        const uint32_t lane = threadIdx.x;
-        if (s >= rows || head >= nHeads) return;
-        const uint32_t pos = (posDev != nullptr ? *posDev : pos0) + s;
-        const uint32_t nPos = pos + 1u;
-        const uint32_t loBase = (swa && nPos > window) ? nPos - window : 0u;
-        const uint32_t per = (nPos - loBase + kMuseSplitChunks - 1u) / kMuseSplitChunks;
-        const uint32_t lo = loBase + chunk * per;
-        const uint32_t hi = min(lo + per, nPos);
-        const uint32_t kvHead = head / (nHeads / nKVHeads);
-        const float *qPtr = q + (static_cast<size_t>(s) * nHeads + head) * HD;
-        float *out = part + ((static_cast<size_t>(s) * nHeads + head) * kMuseSplitChunks +
-                             chunk) *
-                                    (HD + 2u);
-        if (lo >= hi) {
-            if (lane == 0u) {
-                out[HD] = -1e30f;
-                out[HD + 1u] = 0.0f;
-            }
-#pragma unroll
-            for (uint32_t i = 0; i < NV; ++i)
-                if (lane < 32u) out[lane + i * 32u] = 0.0f;
-            return;
-        }
-        float acc[NV];
-#pragma unroll
-        for (uint32_t i = 0; i < NV; ++i) acc[i] = 0.0f;
-        float m = -1e30f, l = 0.0f;
-        for (uint32_t cs = lo; cs < hi; ++cs) {
-            const size_t slot = swa ? static_cast<size_t>(cs % ring) : static_cast<size_t>(cs);
-            const __half *kRow = kCache + slot * rowStride +
-                                 static_cast<size_t>(kvHead) * HD;
-            float sc = 0.0f;
-#pragma unroll
-            for (uint32_t i = 0; i < NV; ++i)
-                sc = fmaf(qPtr[lane + i * 32u], __half2float(kRow[lane + i * 32u]), sc);
-#pragma unroll
-            for (int o = 16; o > 0; o >>= 1) sc += __shfl_xor_sync(0xffffffffu, sc, o);
-            sc *= scale;
-            const __half *vRow = vCache + slot * rowStride +
-                                 static_cast<size_t>(kvHead) * HD;
-            if (sc > m) {
-                const float al = exp2f((m - sc) * 1.4426950408889634f);
-#pragma unroll
-                for (uint32_t i = 0; i < NV; ++i) acc[i] *= al;
-                l = l * al + 1.0f;
-                m = sc;
-#pragma unroll
-                for (uint32_t i = 0; i < NV; ++i)
-                    acc[i] = fmaf(1.0f, __half2float(vRow[lane + i * 32u]), acc[i]);
-            } else {
-                const float p = exp2f((sc - m) * 1.4426950408889634f);
-                l += p;
-#pragma unroll
-                for (uint32_t i = 0; i < NV; ++i)
-                    acc[i] = fmaf(p, __half2float(vRow[lane + i * 32u]), acc[i]);
-            }
-        }
-#pragma unroll
-        for (uint32_t i = 0; i < NV; ++i) out[lane + i * 32u] = acc[i];
-        if (lane == 0u) {
-            out[HD] = m;
-            out[HD + 1u] = l;
-        }
-    }
-
-    /// Merge the split partials: out = sum_j exp(m_j - M) * acc_j / sum_j exp(m_j - M) * l_j.
-    template<uint32_t HD>
-    __global__ void kMuseAttentionCombine(const float *__restrict__ part,
-                                          float *__restrict__ out, uint32_t nHeads,
-                                          uint32_t rows, uint8_t *__restrict__ q81) {
-        constexpr uint32_t NV = HD / 32u;
-        constexpr uint32_t NW = 4u;
-        constexpr uint32_t K = NV / NW;
-        __shared__ float sM[NW];
-        __shared__ float sL;
-        const uint32_t s = blockIdx.x;
-        const uint32_t head = blockIdx.y;
-        const uint32_t warp = threadIdx.y;
-        const uint32_t lane = threadIdx.x;
-        if (s >= rows || head >= nHeads) return;
-        const float *base = part + (static_cast<size_t>(s) * nHeads + head) *
-                                           kMuseSplitChunks * (HD + 2u);
-        // Phase 1: max over the chunk maxima; max is exact and order-free.
-        float M = -1e30f;
-        for (uint32_t c = warp; c < kMuseSplitChunks; c += NW) {
-            const float *p = base + static_cast<size_t>(c) * (HD + 2u);
-            M = fmaxf(M, p[HD]);
-        }
-        if (lane == 0u) sM[warp] = M;
-        __syncthreads();
-        M = sM[0];
-#pragma unroll
-        for (uint32_t w = 1; w < NW; ++w) M = fmaxf(M, sM[w]);
-        // Phase 2: each warp owns a subset of the 32-wide output strips and runs
-        // the chunk accumulation in the original c = 0..47 order, so the result
-        // is bit-identical while four warps share one head's work.
-        float acc[K];
-#pragma unroll
-        for (uint32_t k = 0; k < K; ++k) acc[k] = 0.0f;
-        float lSum = 0.0f;
-        for (uint32_t c = 0; c < kMuseSplitChunks; ++c) {
-            const float *p = base + static_cast<size_t>(c) * (HD + 2u);
-            const float w = exp2f((p[HD] - M) * 1.4426950408889634f);
-            if (warp == 0u) lSum += w * p[HD + 1u];
-#pragma unroll
-            for (uint32_t k = 0; k < K; ++k)
-                acc[k] += w * p[lane + (warp + k * NW) * 32u];
-        }
-        if (warp == 0u && lane == 0u) sL = lSum;
-        __syncthreads();
-        const float inv = 1.0f / sL;
-        float *o = out + (static_cast<size_t>(s) * nHeads + head) * HD;
-#pragma unroll
-        for (uint32_t k = 0; k < K; ++k) {
-            const uint32_t i = warp + k * NW;
-            const float val = acc[k] * inv;
-            o[lane + i * 32u] = val;
-            if (q81 != nullptr)
-                kMuseEmitQ81(val, q81 + static_cast<size_t>(head * NV + i) * 36u, lane);
-        }
-    }
-
     /// Decode-step attention preparation in one launch: per-head RMS norm for Q
     /// (with qNorm) and RoPE on Q, the same norm+RoPE+store for the owning K/V
     /// block (kNorm, weightless V).  One block per head, 128 threads, the exact
@@ -674,60 +530,6 @@ namespace tinycoder::musegpu {
         if (threadIdx.x == 0u) out[row] = sh[0];
     }
 
-    /// One query per head over the block's own causal range, f16 cache, GQA.
-    template<uint32_t HD>
-    __global__ void kMuseAttention(const float *__restrict__ q,
-                                   const __half *__restrict__ kCache,
-                                   const __half *__restrict__ vCache, float *__restrict__ out,
-                                   uint32_t nHeads, uint32_t nKVHeads, uint32_t rowStride,
-                                   uint32_t pos0, uint32_t rows, float scale, bool swa,
-                                   uint32_t window, uint32_t ring) {
-        constexpr uint32_t NV = HD / 32u;
-        const uint32_t s = blockIdx.x;
-        const uint32_t warpId = blockIdx.y * blockDim.y + threadIdx.y;
-        const uint32_t lane = threadIdx.x;
-        if (s >= rows || warpId >= nHeads) return;
-        // Causal bound: row s may attend up to its own absolute position.
-        const uint32_t pos = pos0 + s;
-        const uint32_t kvHead = warpId / (nHeads / nKVHeads);
-        const float *qPtr = q + (static_cast<size_t>(s) * nHeads + warpId) * HD;
-        float acc[NV];
-#pragma unroll
-        for (uint32_t i = 0; i < NV; ++i) acc[i] = 0.0f;
-        float m = -1e30f, l = 0.0f;
-        const uint32_t lo = (swa && pos + 1u > window) ? pos + 1u - window : 0u;
-        for (uint32_t cs = lo; cs <= pos; ++cs) {
-            const size_t slot = swa ? static_cast<size_t>(cs % ring) : static_cast<size_t>(cs);
-            const __half *kRow = kCache + slot * rowStride +
-                                 static_cast<size_t>(kvHead) * HD;
-            float sc = 0.0f;
-#pragma unroll
-            for (uint32_t i = 0; i < NV; ++i)
-                sc = fmaf(qPtr[lane + i * 32u], __half2float(kRow[lane + i * 32u]), sc);
-#pragma unroll
-            for (int o = 16; o > 0; o >>= 1) sc += __shfl_xor_sync(0xffffffffu, sc, o);
-            sc *= scale;
-            const float mn = fmaxf(m, sc);
-            const float al = exp2f((m - mn) * 1.4426950408889634f);
-            if (al != 1.0f) {
-#pragma unroll
-                for (uint32_t i = 0; i < NV; ++i) acc[i] *= al;
-            }
-            l = l * al + exp2f((sc - mn) * 1.4426950408889634f);
-            m = mn;
-            const float p = exp2f((sc - m) * 1.4426950408889634f);
-            const __half *vRow = vCache + slot * rowStride +
-                                 static_cast<size_t>(kvHead) * HD;
-#pragma unroll
-            for (uint32_t i = 0; i < NV; ++i)
-                acc[i] = fmaf(p, __half2float(vRow[lane + i * 32u]), acc[i]);
-        }
-        const float inv = 1.0f / l;
-        float *o = out + (static_cast<size_t>(s) * nHeads + warpId) * HD;
-#pragma unroll
-        for (uint32_t i = 0; i < NV; ++i) o[lane + i * 32u] = acc[i] * inv;
-    }
-
     /// SwiGLU activation (silu(gate) * up), Muse-Glimmer's FFN.
     __global__ void kMuseSiluMul(float *__restrict__ gate, const float *__restrict__ up,
                                  uint32_t n) {
@@ -754,69 +556,6 @@ namespace tinycoder::musegpu {
         } else {
             kMuseEmitQ81(0.0f, q81 + static_cast<size_t>(b) * 36u, lane);
         }
-    }
-
-    // -----------------------------------------------------------------------
-    // Materialised prefill attention helpers (cuBLAS QK^T / PV).
-    // -----------------------------------------------------------------------
-    __global__ void kMuseF32ToF16(const float *__restrict__ x,
-                                  __half *__restrict__ y, uint32_t rows,
-                                  uint32_t cols, uint32_t xStride) {
-        const uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x +
-                             threadIdx.x;
-        const uint64_t total = static_cast<uint64_t>(rows) * cols;
-        if (idx >= total) return;
-        const uint32_t row = static_cast<uint32_t>(idx / cols);
-        const uint32_t col = static_cast<uint32_t>(idx - static_cast<uint64_t>(row) * cols);
-        y[idx] = __float2half(x[static_cast<size_t>(row) * xStride + col]);
-    }
-
-    constexpr float kMuseLog2E = 1.4426950408889634f;
-
-    // Warp-per-row causal softmax: one warp handles one (head, query) row,
-    // four rows per 128-thread block.  This needs no shared-memory reduction
-    // and avoids launching 16,384 blocks per layer at 512 tokens.
-    __global__ void kMuseAttnSoftmaxCausalWarp(const float *__restrict__ scores,
-                                               __half *__restrict__ pOut,
-                                               uint32_t seqLen, uint32_t headStride,
-                                               uint32_t cachePos, float scale,
-                                               uint32_t nHeads, bool swa,
-                                               uint32_t window) {
-        const uint32_t lane = threadIdx.x & 31u;
-        const uint32_t warp = threadIdx.x >> 5u;
-        const uint32_t warpsPerBlock = blockDim.x >> 5u;
-        const uint32_t idx = blockIdx.x * warpsPerBlock + warp;
-        const uint32_t total = seqLen * nHeads;
-        if (idx >= total) return;
-        const uint32_t head = idx / seqLen;
-        const uint32_t row = idx - head * seqLen;
-        const size_t base = static_cast<size_t>(head) * headStride +
-                            static_cast<size_t>(row) * seqLen;
-        const float *s = scores + base;
-        __half *p = pOut + base;
-        uint32_t lim = cachePos + row;
-        if (lim >= seqLen) lim = seqLen - 1u;
-        const uint32_t lo = (swa && cachePos + row + 1u > window)
-                                    ? cachePos + row + 1u - window
-                                    : 0u;
-        float mx = -1e30f;
-        for (uint32_t c = lo + lane; c <= lim; c += 32u) mx = fmaxf(mx, s[c]);
-#pragma unroll
-        for (int o = 16; o; o >>= 1)
-            mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
-        mx *= scale;
-        float sum = 0.0f;
-        for (uint32_t c = lo + lane; c <= lim; c += 32u)
-            sum += exp2f((s[c] * scale - mx) * kMuseLog2E);
-#pragma unroll
-        for (int o = 16; o; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
-        const float inv = 1.0f / sum;
-        for (uint32_t c = lo + lane; c <= lim; c += 32u)
-            p[c] = __float2half(exp2f((s[c] * scale - mx) * kMuseLog2E) * inv);
-        for (uint32_t c = lane; c < lo; c += 32u)
-            p[c] = __float2half(0.0f);
-        for (uint32_t c = lim + 1u + lane; c < seqLen; c += 32u)
-            p[c] = __float2half(0.0f);
     }
 
     /// RMSNorm + Q8_1 DS4 quantization in one pass (prefill projections).
@@ -1060,6 +799,15 @@ namespace tinycoder::musegpu {
                              uint32_t headDim, uint32_t rowStride, uint32_t rows,
                              float scale, cudaStream_t st, uint32_t qStride = 0,
                              bool swa = false, uint32_t window = 0);
+    bool launchAttentionGemmOnline(
+            const float *q, const void *kCache, const void *vCache, float *out,
+            float *oAcc, float *mRow, float *lRow,
+            void *q16, void *scores, void *p16, void *kBlock, void *vBlock,
+            void *cublasHandle,
+            uint32_t nHeads, uint32_t nKVHeads, uint32_t headDim,
+            uint32_t rowStride, uint32_t pos, uint32_t rows, float scale,
+            cudaStream_t st, uint32_t qStride, bool swa, uint32_t window,
+            uint32_t ring, uint32_t keyBlock);
     bool launchAttentionSplit(const float *q, const void *kCache, const void *vCache,
                               float *out, float *part, uint32_t nHeads, uint32_t nKVHeads,
                               uint32_t headDim, uint32_t rowStride, uint32_t pos,
