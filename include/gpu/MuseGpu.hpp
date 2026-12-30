@@ -170,6 +170,10 @@ namespace tinycoder::musegpu {
         // Prompt-prefill attention chunk counters (tensor-core vs FMA).
         uint64_t attnGemmChunks = 0;
         uint64_t attnFmaChunks = 0;
+        // Two-card split prefill scheduling counters: chunks through the
+        // two-stage pipeline vs the old sequential schedule.
+        uint64_t splitPipelineChunks = 0;
+        uint64_t splitSequentialChunks = 0;
         // Prefill activation batch, Q8_1 DS4 layout, reused by every
         // projection that reads the same normalised hidden state.
         void *bActQ8 = nullptr;
@@ -250,11 +254,14 @@ namespace tinycoder::musegpu {
 
     /// Prompt of any length: whole chunks on the device, the remainder through
     /// the per-token path.  Leaves the last token's logits in `logitsLast`.
+    /// `handoffCopied` (a cudaEvent_t*) is recorded after a non-first stage's
+    /// peer hidden copy; it is a void pointer so this header stays CUDA-free.
     int enqueuePrefill(Resident &R, const Model &m, const int32_t *tokens, uint32_t n,
                        uint32_t pos, float *logitsLast, std::string &err,
                        bool allLogits = false, float *logitsAll = nullptr,
                        const TapSink *tap = nullptr, bool firstStage = true,
-                       bool lastStage = true, const float *hiddenIn = nullptr);
+                       bool lastStage = true, const float *hiddenIn = nullptr,
+                       void *handoffCopied = nullptr);
 
     /// Two-card target split: stage 0 runs layers [0, split), stage 1 runs the
     /// rest.  The first stage leaves the hidden in its dHidden/bHidden; the

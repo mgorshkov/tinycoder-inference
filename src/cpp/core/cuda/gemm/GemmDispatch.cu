@@ -345,8 +345,20 @@ namespace tinycoder::gpu {
         // card's kernel reading its own device memory.
         thread_local void *g_yq = nullptr;
         thread_local size_t g_yqBytes = 0;
-        thread_local void *g_fixup = nullptr;
-        thread_local size_t g_fixupBytes = 0;
+        // The fixup scratch must be per DEVICE, not just per thread: the
+        // two-card MUSe pipeline enqueues both stages from one host thread, so
+        // one pointer would make the two cards' stream-k int8 GEMMs share the
+        // first card's fixup buffer and race.
+        thread_local void *g_fixup[16] = {};
+        thread_local size_t g_fixupBytes[16] = {};
+        int currentDevice() {
+            int dev = 0;
+            if (cudaGetDevice(&dev) != cudaSuccess) {
+                cudaGetLastError();
+                return -1;
+            }
+            return (dev >= 0 && dev < 16) ? dev : -1;
+        }
 
         bool ensure(void *&p, size_t &cap, size_t need) {
             if (cap >= need) return true;
@@ -1178,12 +1190,13 @@ namespace tinycoder::gpu {
         if (tpOn && ntiles >= nmax) nblocks = ntiles;
         const size_t fixBytes =
                 static_cast<size_t>(nblocks) * tileX * 128u * sizeof(float);
-        if (!ensure(g_fixup, g_fixupBytes, fixBytes)) return false;
+        const int dev = currentDevice();
+        if (dev < 0 || !ensure(g_fixup[dev], g_fixupBytes[dev], fixBytes)) return false;
 
         if (!launchSk(tileX, type, w, yq, out,
                       static_cast<int>(cols), static_cast<int>(rows),
                       static_cast<int>(seqLen), static_cast<int>(blocksPerRow),
-                      static_cast<float *>(g_fixup), nblocks, ntiles, s)) {
+                      static_cast<float *>(g_fixup[dev]), nblocks, ntiles, s)) {
             return false;
         }
         return true;
