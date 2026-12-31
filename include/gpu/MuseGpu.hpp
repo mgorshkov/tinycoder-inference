@@ -174,6 +174,9 @@ namespace tinycoder::musegpu {
         // two-stage pipeline vs the old sequential schedule.
         uint64_t splitPipelineChunks = 0;
         uint64_t splitSequentialChunks = 0;
+        // LM-head invocations (one per final prompt position, not per chunk or
+        // per tail token); the reporter's 10.8k acceptance counts this.
+        uint64_t headCalls = 0;
         // Prefill activation batch, Q8_1 DS4 layout, reused by every
         // projection that reads the same normalised hidden state.
         void *bActQ8 = nullptr;
@@ -250,7 +253,8 @@ namespace tinycoder::musegpu {
     int enqueueToken(Resident &R, const Model &m, const int32_t *tokens, uint32_t n,
                      uint32_t pos, bool allLogits, float *logits, std::string &err,
                      const TapSink *tap = nullptr, bool firstStage = true,
-                     bool lastStage = true, const float *hiddenIn = nullptr);
+                     bool lastStage = true, const float *hiddenIn = nullptr,
+                     void *handoffCopied = nullptr);
 
     /// Prompt of any length: whole chunks on the device, the remainder through
     /// the per-token path.  Leaves the last token's logits in `logitsLast`.

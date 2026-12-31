@@ -42,6 +42,18 @@ namespace tinycoder::musegpu {
                           const TapSink *tap) {
             int prev = 0;
             cudaGetDevice(&prev);
+            cudaEvent_t copyDone = nullptr;
+            cudaSetDevice(1);
+            if (cudaEventCreateWithFlags(&copyDone, cudaEventDisableTiming) != cudaSuccess) {
+                cudaGetLastError();
+                cudaSetDevice(prev);
+                return err = "split token handoff event", -1;
+            }
+            auto cleanup = [&]() {
+                cudaSetDevice(1);
+                cudaEventDestroy(copyDone);
+                cudaSetDevice(prev);
+            };
             TapSink firstTap;
             const TapSink *tap0 = nullptr;
             if (tap != nullptr) {
@@ -51,24 +63,35 @@ namespace tinycoder::musegpu {
             }
             for (uint32_t t = 0; t < n; ++t) {
                 const uint32_t p = pos + t;
+                // The tail's LM head belongs to the final token only (all rows
+                // for an all-logits verification batch).
+                const bool headNow = allLogits || t + 1u == n;
                 cudaSetDevice(0);
                 int rc = enqueueToken(R0, m, tokens + t, 1u, p, false, nullptr, err,
                                       tap0, true, false, nullptr);
                 if (rc != 1) {
-                    cudaSetDevice(prev);
+                    cleanup();
                     return rc;
                 }
                 cudaSetDevice(1);
                 rc = enqueueToken(R1, m, tokens + t, 1u, p, allLogits,
                                   allLogits ? logits + static_cast<size_t>(t) * R1.vocab
                                             : logits,
-                                  err, tap, false, true, R0.dHidden);
+                                  err, tap, false, headNow, R0.dHidden, &copyDone);
                 if (rc != 1) {
-                    cudaSetDevice(prev);
+                    cleanup();
                     return rc;
                 }
+                // The R0 hidden buffer cannot be reused until this card has
+                // read it.  Wait the copy, not the R1 layers, so they overlap
+                // the next token.
+                if (cudaEventSynchronize(copyDone) != cudaSuccess) {
+                    cudaGetLastError();
+                    cleanup();
+                    return err = "split token handoff wait", -1;
+                }
             }
-            cudaSetDevice(prev);
+            cleanup();
             return 1;
         }
     }// namespace
@@ -222,11 +245,12 @@ namespace tinycoder::musegpu {
         }
         int prev = 0;
         cudaGetDevice(&prev);
+        auto cleanup = [&]() { cudaSetDevice(prev); };
         uint32_t done = 0;
         while (done < n) {
             if (m.abortRequested()) {
-                err = "aborted";
-                return -1;
+                cleanup();
+                return err = "aborted", -1;
             }
             uint32_t m32 = 0;
             if (allLogits)
@@ -237,33 +261,47 @@ namespace tinycoder::musegpu {
             }
             if (m32 == 0) break;
             const uint32_t p0 = pos + done;
+            const bool finalChunk = done + m32 == n;
             cudaSetDevice(0);
             int rc = enqueuePrefill(R0, m, tokens + done, m32, p0, nullptr, err,
                                     allLogits, nullptr, tap0, true, false, nullptr);
             if (rc != 1) {
-                cudaSetDevice(prev);
+                cleanup();
                 return rc;
             }
             // The first stage's layers are still in flight on card 0's stream;
             // the peer copy that hands the hidden to card 1 must see them done.
             if (cudaStreamSynchronize(static_cast<cudaStream_t>(R0.stream)) != cudaSuccess) {
                 cudaGetLastError();
-                cudaSetDevice(prev);
+                cleanup();
                 return err = "split stage 0 sync", -1;
             }
             cudaSetDevice(1);
+            // The LM head and final norm belong to the final position only;
+            // all-logits verification still needs every 8-row batch's head.
             rc = enqueuePrefill(
-                    R1, m, tokens + done, m32, p0, logitsLast, err, allLogits,
+                    R1, m, tokens + done, m32, p0, finalChunk ? logitsLast : nullptr, err,
+                    allLogits,
                     allLogits ? logitsAll + static_cast<size_t>(done) * R1.vocab
                               : nullptr,
-                    tap, false, true, R0.bHidden);
+                    tap, false, finalChunk || allLogits, R0.bHidden, nullptr);
             if (rc != 1) {
-                cudaSetDevice(prev);
+                cleanup();
                 return rc;
+            }
+            // The default sequential path waits for the R1 stream before the
+            // next R0 chunk.  The per-device scratch (g_yq/g_mvq) needed by a
+            // pipelined overlap is a separate change (review item 03.02); until
+            // then do not overlap the two cards here.
+            if (cudaStreamSynchronize(static_cast<cudaStream_t>(R1.stream)) != cudaSuccess) {
+                cudaGetLastError();
+                cleanup();
+                return err = "split handoff wait", -1;
             }
             R0.splitSequentialChunks++;
             done += m32;
         }
+        cleanup();
         cudaSetDevice(prev);
         if (done < n) {
             return allLogits

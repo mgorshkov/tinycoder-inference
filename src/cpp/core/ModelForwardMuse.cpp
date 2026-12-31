@@ -140,6 +140,15 @@ namespace tinycoder::musegpu {
             return {0, 0};
         }
 
+        uint64_t headCallsFor(const Model &m) {
+            SplitBridge &S = splitBridge();
+            if (S.owner == &m && S.built)
+                return S.R0.headCalls + S.R1.headCalls;
+            Resident &R = targetResident();
+            if (targetOwner() == &m && R.built) return R.headCalls;
+            return 0;
+        }
+
         std::pair<uint64_t, uint64_t> splitPipelineChunksFor(const Model &m) {
             SplitBridge &S = splitBridge();
             if (S.owner == &m && S.built) {
@@ -827,6 +836,10 @@ namespace tinycoder {
         return tinycoder::musegpu::splitPipelineChunksFor(*this);
     }
 
+    uint64_t Model::debugMuseHeadCalls() const {
+        return tinycoder::musegpu::headCallsFor(*this);
+    }
+
     bool Model::dflashAvailable() const {
         return tinycoder::musegpu::dflashAvailableFor(*this, modelPath_);
     }
@@ -945,6 +958,10 @@ namespace tinycoder {
 
     std::pair<uint64_t, uint64_t> Model::debugMuseSplitPipelineChunks() const {
         return {0, 0};
+    }
+
+    uint64_t Model::debugMuseHeadCalls() const {
+        return 0;
     }
 
     bool Model::dflashAvailable() const {
