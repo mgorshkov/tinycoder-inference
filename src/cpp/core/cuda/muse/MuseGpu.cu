@@ -1118,8 +1118,11 @@ namespace tinycoder::musegpu {
             // every row of an all-logits verification batch.  A multi-token
             // prefill remainder must not normalize/read the head per token.
             const bool headNow = lastStage && (allLogits || t + 1u == n);
+            // Each card of the two-card split owns one half of the layers:
+            // R0 is firstStage-only and R1 lastStage-only.  Capture a graph
+            // for either half so the split decode gets a graph per card too.
             const bool wantGraph =
-                    (n == 1u) && !allLogits && firstStage && lastStage &&
+                    (n == 1u) && !allLogits && (firstStage || lastStage) &&
                     decodeGraphAllowed() && R.stream != nullptr && tap == nullptr;
             if (wantGraph) {
                 if (!R.decodeGraphTried) {
