@@ -225,6 +225,9 @@ namespace tinycoder::musegpu {
         void *decodeGraph = nullptr;
         void *decodeGraphExec = nullptr;
         bool decodeGraphTried = false;
+        // True while cudaStreamBeginCapture is recording a decode graph; the
+        // debug head counter must count the graph replay, not the capture.
+        bool graphCapturing = false;
         // DFlash target-residual capture. The stage is allocated lazily by
         // allocateDflashTapStage() and is null on the base N-gram path.
         float *dflashTapStage = nullptr;
