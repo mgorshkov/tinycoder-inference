@@ -96,9 +96,8 @@ namespace {
                 .count();
     }
 
-    // Sample standard deviation (n-1 denominator).  One measurement has no
-    // spread estimate, so report 0.0; the summary already prints the same 0.0
-    // for a single-rep decode sample.
+    // Sample standard deviation (n-1 denominator).  Callers must not print a
+    // numeric spread for fewer than two samples; spreadText reports it as n/a.
     double sampleStdev(const std::vector<double> &values) {
         if (values.size() < 2) return 0.0;
         double mean = 0.0;
@@ -971,11 +970,15 @@ int main(int argc, char **argv) {
     for (double v: prefillTokPerSec) meanPp += v;
     meanPp /= static_cast<double>(prefillTokPerSec.size());
     const double stdevPp = sampleStdev(prefillTokPerSec);
+    // One sample has no spread estimate.  Printing 0.0 claims a perfectly
+    // repeatable measurement; n/a is the honest value.
+    const std::string spreadTg = opt.reps < 2 ? "n/a" : std::to_string(stdev);
+    const std::string spreadPp = opt.reps < 2 ? "n/a" : std::to_string(stdevPp);
 
-    std::printf("tg%d | %d threads | %.2f +/- %.2f tok/s | %.1f ms/decode (mean) || "
-                "pp%d | %.1f +/- %.1f tok/s | %.1f ms (mean)\n",
-                opt.nGen, static_cast<int>(threads), mean, stdev, meanMs,
-                opt.nPrompts, meanPp, stdevPp, meanPrefillMs);
+    std::printf("tg%d | %d threads | %.2f +/- %s tok/s | %.1f ms/decode (mean) || "
+                "pp%d | %.1f +/- %s tok/s | %.1f ms (mean)\n",
+                opt.nGen, static_cast<int>(threads), mean, spreadTg.c_str(), meanMs,
+                opt.nPrompts, meanPp, spreadPp.c_str(), meanPrefillMs);
 
     // Physics.  Decode compares resident/checkpoint bytes against the card's
     // memory roof; prefill (when --params-b is given) compares the implied
@@ -1038,10 +1041,11 @@ int main(int argc, char **argv) {
     //   [bench-parity] generation N tok @ X tg tok/s (...warm/cold)
     // so bench-warm should match test-warm within measurement noise.
     std::printf(
-            "[bench-parity] pp %d tok @ %.2f tok/s (cold warmup) || %.2f +/- %.2f "
+            "[bench-parity] pp %d tok @ %.2f tok/s (cold warmup) || %.2f +/- %s "
             "tok/s (warm reps) || tg %d tok @ %.2f tok/s (cold warmup) || "
-            "%.2f +/- %.2f tok/s (warm reps)\n",
-            opt.nPrompts, coldPp, meanPp, stdevPp, opt.nGen, coldTg, mean, stdev);
+            "%.2f +/- %s tok/s (warm reps)\n",
+            opt.nPrompts, coldPp, meanPp, spreadPp.c_str(), opt.nGen, coldTg, mean,
+            spreadTg.c_str());
 
     if (physics >= 2) {
         std::fprintf(stderr,
