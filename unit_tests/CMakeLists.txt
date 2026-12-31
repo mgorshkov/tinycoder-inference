@@ -55,7 +55,7 @@ set(TINYCODER_TEST_SOURCES
 if(ENABLE_CUDA)
     list(APPEND TINYCODER_TEST_SOURCES Deepseek2GpuTest.cpp Gemma4GpuTest.cpp
         Qwen4TokenFrontApiTest.cpp Qwen4GpuHeadTest.cpp DFlashGpuTest.cpp
-        MuseAttentionKernelTest.cpp MuseLongPrefillTest.cpp)
+        MuseAttentionKernelTest.cpp MuseLongPrefillTest.cpp MuseTensorParallelTest.cpp)
 endif()
 
 add_executable(tinycoder_test ${TINYCODER_TEST_SOURCES})
