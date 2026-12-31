@@ -517,6 +517,10 @@ set(TINYCODER_HEADERS
     include/GGMLDequantize.hpp
     include/GGUFLoader.hpp
     include/GPUCompute.hpp
+    # Public GPUCompute.hpp includes GPUComputeQwen4.hpp inside its class body;
+    # it must be installed beside the other headers or a USE_CUDA client build
+    # against the installed package fails.
+    include/GPUComputeQwen4.hpp
     include/Glm5Engine.hpp
     # GPUComputeInternal.hpp is a PRIVATE implementation detail of the CUDA
     # engine (kernels/helpers shared by the split GPUCompute*.cu translation
