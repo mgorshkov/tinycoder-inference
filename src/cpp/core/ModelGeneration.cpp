@@ -419,16 +419,32 @@ namespace tinycoder {
         setDflashCapture(false);
         DflashCaptureGuard dflashGuard(this);
 
-        // Clear KV cache to ensure a clean generation state
-        clearKVCache();
-
-        // Tokenize prompt
+        // Tokenize prompt before touching the KV cache: a repeated prompt can
+        // reuse the resident prefix instead of clearing the whole cache.
         auto tokens = tokenize(prompt);
         if (tokens.empty()) {
             setGenerateResult(GenerateStopReason::Error,
                               "prompt tokenized to zero tokens");
             return {};
         }
+        size_t kvReuse = 0;
+        if (kvCache_.pos > 0 && !lastPromptTokens_.empty()) {
+            const size_t limit = std::min({lastPromptTokens_.size(), tokens.size(),
+                                           kvCache_.pos});
+            while (kvReuse < limit && lastPromptTokens_[kvReuse] == tokens[kvReuse])
+                ++kvReuse;
+            // Only a proper, non-empty prefix is worth reusing; a full match
+            // still needs a prefill forward to produce the last logits.
+            if (kvReuse == 0 || kvReuse >= tokens.size()) {
+                clearKVCache();
+                kvReuse = 0;
+            } else {
+                truncateKVCache(kvReuse);
+            }
+        } else {
+            clearKVCache();
+        }
+        lastPromptTokens_ = tokens;
 
 
         if (tokens.size() > 10)
@@ -464,7 +480,8 @@ namespace tinycoder {
         const bool allowNgram = selection.allowNgram;
         // The prompt prefill must happen after target capture is enabled.
         setMtpCapture(useMtp);
-        auto logits = forward(tokens, false);
+        auto logits = forward(std::vector<int32_t>(tokens.begin() + kvReuse, tokens.end()),
+                              false);
         // A cooperative abort during prefill returns an uninitialized (but
         // correctly sized) logits array and leaves kvCache_.pos untouched;
         // bail out before sampling.

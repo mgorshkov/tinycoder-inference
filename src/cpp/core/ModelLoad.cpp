@@ -2792,6 +2792,7 @@ namespace tinycoder {
 
         // Clear KV cache position and reset RNG state
         kvCache_.pos = 0;
+        lastPromptTokens_.clear();
         hybridHistory_.clear();
         recSnapValid_ = false;
         mtpReset();

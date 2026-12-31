@@ -414,4 +414,46 @@ namespace {
         m.clearKVCache();
     }
 
+
+    // A repeated prompt prefix must reuse the resident KV instead of clearing
+    // it.  The second generation's prefill processes only the suffix and still
+    // answers the question.
+    TEST_F(MuseLongPrefillTest, RepeatedPromptReusesKVPrefix) {
+        std::string err;
+        tinycoder::Model m;
+        ASSERT_TRUE(loadSplit(m, err)) << err;
+        std::string context;
+        while (m.tokenizer().encode(context).size() < 2600u)
+            context += "France is a country in Western Europe. Its capital city is Paris. ";
+        const std::string prompt = m.formatChat(
+                {{"user", context +
+                                  "\nQuestion: What is the capital of France? Answer in one short sentence."}},
+                true);
+        ASSERT_GE(m.tokenizer().encode(prompt).size(), 2600u);
+        tinycoder::InferenceParams params;
+        params.maxTokens = 1;
+        params.temperature = 0.0f;
+        params.seed = 42;
+        std::string first;
+        m.generate(prompt, params, [&](int32_t, const std::string &t) {
+            first += t;
+            return true;
+        });
+        const uint64_t head1 = m.debugMuseHeadCalls();
+        const std::string prompt2 =
+                prompt + "\nQuestion: Which country is Paris in? Answer in one short sentence.";
+        std::string second;
+        m.generate(prompt2, params, [&](int32_t, const std::string &t) {
+            second += t;
+            return true;
+        });
+        const uint64_t head2 = m.debugMuseHeadCalls();
+        ASSERT_FALSE(first.empty());
+        ASSERT_FALSE(second.empty());
+        // The second prefill should not re-read the 2,600-token prefix: only
+        // its suffix goes through the LM head plus the one generated token.
+        EXPECT_LE(head2 - head1, 3u) << "prefix was not reused; heads=" << (head2 - head1);
+        m.clearKVCache();
+    }
+
 }// namespace

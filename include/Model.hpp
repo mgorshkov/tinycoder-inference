@@ -1303,6 +1303,9 @@ namespace tinycoder {
             std::vector<uint64_t> kvStrideV;
         };
         KVCache kvCache_;
+        // Tokens whose KV is resident from the previous generate() prompt.
+        // Used to reuse a common prompt prefix across server requests.
+        std::vector<int32_t> lastPromptTokens_;
 
         // ---- Native MTP drafter state ----
         bool mtpInitialized_ = false;
