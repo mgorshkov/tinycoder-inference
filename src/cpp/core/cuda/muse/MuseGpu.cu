@@ -865,7 +865,10 @@ namespace tinycoder::musegpu {
                                   std::string &err, const TapSink *tap,
                                   uint32_t tapRowBase, bool firstStage, bool lastStage) {
             StageProf prof;
-            if (std::getenv("TINYCODER_MUSE_NOGRAPH") != nullptr) prof.start(st);
+            // TINYCODER_MUSE_PROF disables the decode graph on its own; the
+            // profiler must always bind its marks to the resident stream, not
+            // the default stream.  NOGRAPH is not a prerequisite.
+            prof.start(st);
             if (firstStage && R.tokenEmbd != nullptr) {
                 prof.mark("embed");
                 if (!launchEmbedQ4K(R.tokenEmbd, R.dToken, R.dHidden, 1u, R.hidden,
