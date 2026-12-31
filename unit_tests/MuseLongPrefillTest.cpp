@@ -383,4 +383,35 @@ namespace {
         m.clearKVCache();
     }
 
+
+    // The decode stage profiler must record on the resident stream even when
+    // only TINYCODER_MUSE_PROF is set (it disables the graph by itself).  The
+    // old condition coupled the profiler start to TINYCODER_MUSE_NOGRAPH and
+    // left all decode marks on the default stream, reporting ~0 ms.
+    TEST_F(MuseLongPrefillTest, DecodeProfilerUsesResidentStream) {
+        ScopedEnv prof("TINYCODER_MUSE_PROF");
+        prof.set("1");
+        std::string err;
+        tinycoder::Model m;
+        ASSERT_TRUE(loadSplit(m, err)) << err;
+        const std::vector<int32_t> tokens(2600u, 1);
+        m.clearKVCache();
+        auto prefill = m.forward(tokens, false);
+        ASSERT_GE(prefill.size(), m.config().vocabSize);
+
+        testing::internal::CaptureStderr();
+        auto next = m.forward(std::vector<int32_t>{1}, false);
+        const std::string output = testing::internal::GetCapturedStderr();
+        ASSERT_GE(next.size(), m.config().vocabSize);
+        ASSERT_NE(output.find("[museprof] gpu total"), std::string::npos) << output;
+        double total = 0.0;
+        const size_t pos = output.find("[museprof] gpu total ");
+        ASSERT_NE(pos, std::string::npos);
+        ASSERT_EQ(std::sscanf(output.c_str() + pos, "[museprof] gpu total %lf ms",
+                              &total),
+                  1);
+        EXPECT_GT(total, 0.0) << "decode profiler marks landed on the default stream";
+        m.clearKVCache();
+    }
+
 }// namespace
