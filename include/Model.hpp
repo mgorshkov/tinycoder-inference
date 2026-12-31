@@ -881,6 +881,10 @@ namespace tinycoder {
         /// prefill must contribute one, regardless of its chunk/tail shape.
         uint64_t debugMuseHeadCalls() const;
 
+        /// Number of C2 tensor-parallel prefill/decode entries since the TP
+        /// bridge was built; zero when the mode is off or the ordered path ran.
+        uint64_t debugMuseTpChunks() const;
+
         /// DFlash-2 drafter bridge on the second card. Available only for the
         /// Muse target; the no-CUDA build returns unavailable/false.
         bool dflashAvailable() const;

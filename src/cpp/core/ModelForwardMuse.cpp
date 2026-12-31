@@ -105,9 +105,34 @@ namespace tinycoder::musegpu {
             cudaSetDevice(0);
         }
 
+        struct TpBridge {
+            const Model *owner = nullptr;
+            Resident R0;
+            Resident R1;
+            bool built = false;
+        };
+
+        TpBridge &tpBridge() {
+            static TpBridge T;
+            return T;
+        }
+
+        void clearTp() {
+            TpBridge &T = tpBridge();
+            if (!T.built) return;
+            cudaSetDevice(0);
+            clear(T.R0);
+            cudaSetDevice(1);
+            clear(T.R1);
+            T.built = false;
+            T.owner = nullptr;
+            cudaSetDevice(0);
+        }
+
         Resident &residentFor(const Model &m, bool &ok, std::string &err) {
             Resident &R = targetResident();
             const void *&owner = targetOwner();
+            clearTp();
             if (owner != &m || !R.built) {
                 if (R.built) clear(R);
                 if (!build(R, m, err)) {
@@ -141,11 +166,19 @@ namespace tinycoder::musegpu {
         }
 
         uint64_t headCallsFor(const Model &m) {
+            TpBridge &T = tpBridge();
+            if (T.owner == &m && T.built) return T.R0.headCalls;
             SplitBridge &S = splitBridge();
             if (S.owner == &m && S.built)
                 return S.R0.headCalls + S.R1.headCalls;
             Resident &R = targetResident();
             if (targetOwner() == &m && R.built) return R.headCalls;
+            return 0;
+        }
+
+        uint64_t tpChunksFor(const Model &m) {
+            TpBridge &T = tpBridge();
+            if (T.owner == &m && T.built) return T.R0.tpChunks;
             return 0;
         }
 
@@ -212,10 +245,17 @@ namespace tinycoder::musegpu {
             return gpu2 || m.config().maxSeqLen > 2048u;
         }
 
+        bool tpRequested(const Model &m) {
+            const char *e = std::getenv("TINYCODER_MUSE_TP");
+            if (e == nullptr || e[0] != '1' || e[1] != '\0') return false;
+            return splitRequested(m);
+        }
+
         bool buildSplit(const Model &m, std::string &err) {
             SplitBridge &S = splitBridge();
             if (S.owner == &m && S.built) return true;
             if (S.built) clearSplit();
+            clearTp();
             if (!enablePeers()) {
                 err = "the two cards cannot peer";
                 return false;
@@ -260,6 +300,48 @@ namespace tinycoder::musegpu {
             return true;
         }
 
+        bool buildTpBridge(const Model &m, std::string &err) {
+            TpBridge &T = tpBridge();
+            if (T.owner == &m && T.built) return true;
+            if (T.built) clearTp();
+            clearSplit();
+            if (!enablePeers()) {
+                err = "the two cards cannot peer";
+                return false;
+            }
+            const auto &layers = m.debugGetLayers();
+            if (layers.empty()) {
+                err = "no layers";
+                return false;
+            }
+            Resident &single = targetResident();
+            if (single.built) {
+                cudaSetDevice(0);
+                clear(single);
+                targetOwner() = nullptr;
+            }
+            {
+                DeviceGuard g0(0);
+                if (!buildTp(T.R0, m, err, 0, 0)) {
+                    clear(T.R0);
+                    return false;
+                }
+            }
+            {
+                DeviceGuard g1(1);
+                if (!buildTp(T.R1, m, err, 0, 1)) {
+                    clear(T.R1);
+                    cudaSetDevice(0);
+                    clear(T.R0);
+                    return false;
+                }
+            }
+            T.owner = &m;
+            T.built = true;
+            cudaSetDevice(0);
+            return true;
+        }
+
         bool dflashSinkCallback(void *ctx, const float *taps, uint32_t rows,
                                 uint32_t pos, uint32_t hidden, void *stream) {
             auto *G = static_cast<DFlashBridge *>(ctx);
@@ -285,6 +367,26 @@ namespace tinycoder::musegpu {
             Resident *R = residentIfBuilt(m);
             if (R == nullptr || R->dflashTapStage == nullptr) return nullptr;
             return &G.sink;
+        }
+
+        bool tpEligible(const Model &m, const std::vector<int32_t> &tokens,
+                        bool computeAllLogits, const std::vector<float> *mediaRows,
+                        const std::vector<int32_t> *mediaPositions) {
+            if (!tpRequested(m) || computeAllLogits || tokens.empty()) return false;
+            const char *drafter = std::getenv("TINYCODER_SPEC_DRAFTER");
+            if (drafter != nullptr &&
+                std::string(drafter) == "dflash")
+                return false;
+            // The n-gram/speculative verification batch is an all-logits
+            // request on the ordered path; switching residents would lose the
+            // prompt KV.  Keep the whole generation ordered while it is on
+            // (the default); the TP prefill/decode runs with TINYCODER_SPEC=0.
+            const char *spec = std::getenv("TINYCODER_SPEC");
+            if (spec == nullptr || spec[0] != '0' || spec[1] != '\0') return false;
+            if (dflashTargetTapSink(m) != nullptr) return false;
+            if (mediaRows != nullptr && !mediaRows->empty()) return false;
+            if (mediaPositions != nullptr && !mediaPositions->empty()) return false;
+            return true;
         }
 
         dflash::TargetSource targetSource(const Resident &R) {
@@ -604,6 +706,12 @@ namespace tinycoder::musegpu {
             else
                 S.owner = nullptr;
         }
+        TpBridge &T = tpBridge();
+        if (T.owner == &m) {
+            if (T.built) clearTp();
+            else
+                T.owner = nullptr;
+        }
         if (targetOwner() == &m) {
             if (targetResident().built) {
                 DeviceGuard guard(0);
@@ -625,6 +733,56 @@ namespace tinycoder {
         if (!tinycoder::musegpu::residentEnabled()) return {};
         bool ok = false;
         std::string err;
+        const bool tpWanted = tinycoder::musegpu::tpEligible(
+                *this, tokens, computeAllLogits, mediaRows, mediaPositions);
+        const bool tpHoldsPrefix = tinycoder::musegpu::tpBridge().built &&
+                                   tinycoder::musegpu::tpBridge().owner == this;
+        if (kvCache_.pos > 0 && tpWanted != tpHoldsPrefix) {
+            // Each resident family has its own K/V store, so a request that
+            // switches families cannot continue the old prefix. Reset the
+            // position and recompute from the request's tokens.
+            std::fprintf(stderr,
+                         "[musegpu] resident switch at pos %zu resets the prompt prefix\n",
+                         kvCache_.pos);
+            kvCache_.pos = 0;
+        }
+        if (tpWanted) {
+            if (tinycoder::musegpu::buildTpBridge(*this, err)) {
+                auto &T = tinycoder::musegpu::tpBridge();
+                tinycoder::Array<float> logits(
+                        tinycoder::Shape{size_t{1}, config_.vocabSize});
+                const uint32_t n = static_cast<uint32_t>(tokens.size());
+                const uint32_t pos = static_cast<uint32_t>(kvCache_.pos);
+                const int rc =
+                        n > 1u ? tinycoder::musegpu::enqueuePrefillTp(
+                                         T.R0, T.R1, *this, tokens.data(), n, pos,
+                                         logits.data(), err)
+                               : tinycoder::musegpu::enqueueTokenTp(
+                                         T.R0, T.R1, *this, tokens.data(), n, pos,
+                                         logits.data(), err);
+                if (rc == 1) {
+                    museGpuRan_ = true;
+                    kvCache_.pos += tokens.size();
+                    return logits;
+                }
+                if (abortRequested()) return {};
+                if (std::getenv("TINYCODER_MUSE_DEBUG") != nullptr)
+                    std::fprintf(stderr, "[musegpu] TP failed, ordered fallback: %s\n",
+                                 err.c_str());
+            } else if (std::getenv("TINYCODER_MUSE_DEBUG") != nullptr) {
+                std::fprintf(stderr, "[musegpu] TP build failed, ordered fallback: %s\n",
+                             err.c_str());
+            }
+        }
+        if (kvCache_.pos > 0 && tinycoder::musegpu::tpBridge().built &&
+            tinycoder::musegpu::tpBridge().owner == this) {
+            // The TP attempt failed (build or forward); the ordered fallback
+            // starts with an empty K/V store and cannot continue the prefix.
+            std::fprintf(stderr,
+                         "[musegpu] TP fallback at pos %zu starts a fresh prefix\n",
+                         kvCache_.pos);
+            kvCache_.pos = 0;
+        }
         if (tinycoder::musegpu::splitRequested(*this)) {
             if (tinycoder::musegpu::buildSplit(*this, err)) {
                 auto &S = tinycoder::musegpu::splitBridge();
@@ -840,6 +998,10 @@ namespace tinycoder {
         return tinycoder::musegpu::headCallsFor(*this);
     }
 
+    uint64_t Model::debugMuseTpChunks() const {
+        return tinycoder::musegpu::tpChunksFor(*this);
+    }
+
     bool Model::dflashAvailable() const {
         return tinycoder::musegpu::dflashAvailableFor(*this, modelPath_);
     }
@@ -961,6 +1123,10 @@ namespace tinycoder {
     }
 
     uint64_t Model::debugMuseHeadCalls() const {
+        return 0;
+    }
+
+    uint64_t Model::debugMuseTpChunks() const {
         return 0;
     }
 

@@ -177,6 +177,13 @@ namespace tinycoder::musegpu {
         // LM-head invocations (one per final prompt position, not per chunk or
         // per tail token); the reporter's 10.8k acceptance counts this.
         uint64_t headCalls = 0;
+        // C2 tensor-parallel mode: rank -1 is the one-card/C1 resident; ranks
+        // 0/1 hold the half weights and share a peer barrier while the two
+        // host threads run the layer loops in lockstep.
+        int tpRank = -1;
+        void *tpPeer = nullptr;
+        float *bTpScratch = nullptr;
+        uint64_t tpChunks = 0;
         // Prefill activation batch, Q8_1 DS4 layout, reused by every
         // projection that reads the same normalised hidden state.
         void *bActQ8 = nullptr;
@@ -241,9 +248,18 @@ namespace tinycoder::musegpu {
     /// Upload every weight once and allocate the K/V cache.  Idempotent.
     /// layerBegin/layerEnd select a layer range for the two-card split; the
     /// default is the whole model.  twinBudget caps the pinned fp16 Q+gate
-    /// twins (0 = fit as many as the card allows).
+    /// twins (0 = fit as many as the card allows).  tpRank >= 0 builds one
+    /// rank's half-weight tensor-parallel resident instead of a layer range.
     bool build(Resident &R, const Model &m, std::string &err, uint32_t maxSeqLen = 0,
-               uint32_t layerBegin = 0, uint32_t layerEnd = 0, uint32_t twinBudget = 0);
+               uint32_t layerBegin = 0, uint32_t layerEnd = 0, uint32_t twinBudget = 0,
+               int tpRank = -1);
+
+    /// Build one rank's half-weight resident for the two-card tensor-parallel
+    /// mode (rank 0 or 1).  Both cards run every layer and all-reduce the
+    /// partial attention/FFN branches; the embedding is replicated and the LM
+    /// head is vocabulary-row split.
+    bool buildTp(Resident &R, const Model &m, std::string &err, uint32_t maxSeqLen,
+                 uint32_t rank);
 
     /// Zero the K/V cache so a new conversation starts at position 0.
     void reset(Resident &R);
@@ -284,6 +300,23 @@ namespace tinycoder::musegpu {
                             float *logitsLast, std::string &err, bool allLogits = false,
                             float *logitsAll = nullptr, const TapSink *tap = nullptr);
 
+    /// C2 tensor-parallel prefill: both ranks run every layer, all-reducing
+    /// the partial attention/FFN branches before each post-norm add.
+    /// `logitsLast` is the full host vocabulary; rank r writes its vocabulary
+    /// half.  All-logits, DFlash taps and media are refused; the engine mode
+    /// guard keeps those on the ordered path.
+    int enqueuePrefillTp(Resident &R0, Resident &R1, const Model &m,
+                         const int32_t *tokens, uint32_t n, uint32_t pos,
+                         float *logitsLast, std::string &err);
+
+    /// C2 tensor-parallel decode: both ranks run the split weights for `n`
+    /// tokens, all-reducing each rank's decode branch through the same
+    /// two-thread lockstep as the prefill.  `logits` is the full host
+    /// vocabulary; rank r writes its half.
+    int enqueueTokenTp(Resident &R0, Resident &R1, const Model &m,
+                       const int32_t *tokens, uint32_t n, uint32_t pos,
+                       float *logits, std::string &err);
+
     /// Allocate the lazy target tap stage and configure the ascending target
     /// layer-input indices. Fails without changing the target's fp16 twins if
     /// the stage would infringe the safety reserve.
@@ -293,6 +326,22 @@ namespace tinycoder::musegpu {
 
     bool hasBlockWeights(const Resident &R, uint32_t layer);
     uint32_t blockAttnRows(const Resident &R, uint32_t layer);
+
+    /// Two-card tensor-parallel all-reduce: each branch becomes own + peer.
+    /// waitBranch0/waitBranch1 are optional CUDA events (passed as void * to
+    /// keep this header CUDA-free) that must already be recorded: s0 waits
+    /// waitBranch1 before its copy and s1 waits waitBranch0, because copy0 reads
+    /// branch1 and copy1 reads branch0.  The copies are ordered against each
+    /// other with cross-stream event waits, and the sums are enqueued on the
+    /// branches' own streams.  The function returns after enqueueing and does
+    /// not host-synchronize; the caller must not read a branch until those
+    /// sums, and must keep the wait events alive until the waits complete.
+    /// Without wait events the caller is responsible for both branches being
+    /// ready.  Peer access must be enabled.  Returns 1 on success, 0 on bad
+    /// arguments, -1 on a CUDA error.
+    int allReduceTwoCards(float *branch0, float *scratch0, float *branch1, float *scratch1,
+                          size_t count, void *stream0, void *stream1, std::string &err,
+                          void *waitBranch0 = nullptr, void *waitBranch1 = nullptr);
 
     /// Release everything.
     void clear(Resident &R);

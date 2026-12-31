@@ -37,6 +37,8 @@
 
 #include "Int8Gemm.hpp"
 #include "Model.hpp"
+#include "MuseGpuTp.hpp"
+#include "MuseGpuLaunchers.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -114,6 +116,89 @@ namespace tinycoder::musegpu {
                     cudaGetLastError();
                     cudaFree(base);
                     R->bytes -= ab + bb;
+                    failed = true;
+                    why = std::string("copy of ") + what + " failed";
+                    return false;
+                }
+                pa = base;
+                pb = base + ab;
+                return true;
+            }
+
+            // Copy a row and/or column slice of a quantized matrix into a new
+            // device buffer.  The tensor-parallel splits sit on whole quant
+            // blocks, so a column slice is an exact whole number of bytes per
+            // row and can be copied with the source row pitch.
+            const void *qmRange(const QuantizedMatrix &q, uint32_t rowBegin, uint32_t rowCount,
+                                uint32_t colBegin, uint32_t colCount, const char *what) {
+                if (q.empty() || q.rows == 0 || q.cols == 0 || rowCount == 0 || colCount == 0 ||
+                    rowBegin + rowCount > q.rows || colBegin + colCount > q.cols) {
+                    failed = true;
+                    why = std::string("missing or out-of-range slice: ") + what;
+                    return nullptr;
+                }
+                const size_t rowBytes = q.data.size() / q.rows;
+                if (rowBytes * q.rows != q.data.size()) {
+                    failed = true;
+                    why = std::string("inconsistent quantized row pitch: ") + what;
+                    return nullptr;
+                }
+                if ((rowBytes * colBegin) % q.cols != 0 ||
+                    (rowBytes * colCount) % q.cols != 0) {
+                    failed = true;
+                    why = std::string("tensor-parallel weight slice is not block-aligned: ") +
+                          what;
+                    return nullptr;
+                }
+                const size_t sliceBytes = (rowBytes * colCount) / q.cols;
+                const size_t bytes = static_cast<size_t>(rowCount) * sliceBytes;
+                uint8_t *d = static_cast<uint8_t *>(up(nullptr, bytes, what));
+                if (d == nullptr) return nullptr;
+                const uint8_t *src = q.data.data() + static_cast<size_t>(rowBegin) * rowBytes +
+                                     (rowBytes * colBegin) / q.cols;
+                bool copied = false;
+                if (colCount == q.cols) {
+                    copied = cudaMemcpy(d, src, bytes, cudaMemcpyHostToDevice) == cudaSuccess;
+                } else {
+                    copied = cudaMemcpy2D(d, sliceBytes, src, rowBytes, sliceBytes, rowCount,
+                                          cudaMemcpyHostToDevice) == cudaSuccess;
+                }
+                if (!copied) {
+                    cudaGetLastError();
+                    cudaFree(d);
+                    R->bytes -= bytes;
+                    failed = true;
+                    why = std::string("copy of ") + what + " failed";
+                    return nullptr;
+                }
+                return d;
+            }
+
+            bool qmPairRange(const QuantizedMatrix &a, uint32_t aRow, const QuantizedMatrix &b,
+                             uint32_t bRow, uint32_t rowCount, const char *what,
+                             const void *&pa, const void *&pb) {
+                if (a.empty() || b.empty() || a.type != b.type || a.rows != b.rows ||
+                    a.cols != b.cols || aRow + rowCount > a.rows || bRow + rowCount > b.rows) {
+                    failed = true;
+                    why = std::string("missing or mismatched tensor pair: ") + what;
+                    return false;
+                }
+                const size_t rowBytes = a.data.size() / a.rows;
+                if (rowBytes * a.rows != a.data.size() || rowBytes * b.rows != b.data.size()) {
+                    failed = true;
+                    why = std::string("inconsistent quantized row pitch: ") + what;
+                    return false;
+                }
+                const size_t ab = static_cast<size_t>(rowCount) * rowBytes;
+                uint8_t *base = static_cast<uint8_t *>(up(nullptr, ab + ab, what));
+                if (base == nullptr) return false;
+                if (cudaMemcpy(base, a.data.data() + static_cast<size_t>(aRow) * rowBytes, ab,
+                               cudaMemcpyHostToDevice) != cudaSuccess ||
+                    cudaMemcpy(base + ab, b.data.data() + static_cast<size_t>(bRow) * rowBytes,
+                               ab, cudaMemcpyHostToDevice) != cudaSuccess) {
+                    cudaGetLastError();
+                    cudaFree(base);
+                    R->bytes -= ab + ab;
                     failed = true;
                     why = std::string("copy of ") + what + " failed";
                     return false;
@@ -209,6 +294,7 @@ namespace tinycoder::musegpu {
             freeOne(R.attnM);
             freeOne(R.attnL);
             freeOne(R.bActQ8);
+            freeOne(R.bTpScratch);
             if (R.cublasHandle != nullptr) {
                 cublasDestroy(static_cast<cublasHandle_t>(R.cublasHandle));
                 R.cublasHandle = nullptr;
@@ -285,7 +371,7 @@ namespace tinycoder::musegpu {
     }
 
     bool build(Resident &R, const Model &m, std::string &err, uint32_t maxSeqLen,
-               uint32_t layerBegin, uint32_t layerEnd, uint32_t twinBudget) {
+               uint32_t layerBegin, uint32_t layerEnd, uint32_t twinBudget, int tpRank) {
         if (R.built) return true;
         if (!available()) {
             err = "no CUDA device";
@@ -298,6 +384,21 @@ namespace tinycoder::musegpu {
             return false;
         }
         const uint32_t modelLayers = static_cast<uint32_t>(layers.size());
+        if (tpRank < -1 || tpRank > 1) {
+            err = "tensor-parallel rank out of range";
+            return false;
+        }
+        if (tpRank >= 0) {
+            if (cfg.numKVHeads != 2 || cfg.numAttentionHeads == 0 ||
+                (cfg.numAttentionHeads & 1u) != 0 || (cfg.vocabSize & 1u) != 0 ||
+                (layers[0].ffnGate.rows & 1u) != 0 || layers[0].ffnGate.rows == 0) {
+                err = "unsupported tensor-parallel Muse shape";
+                return false;
+            }
+            // Both ranks run every layer; the split is inside each layer.
+            layerBegin = 0;
+            layerEnd = modelLayers;
+        }
         if (layerBegin >= modelLayers) {
             err = "layer range starts beyond the model";
             return false;
@@ -319,6 +420,12 @@ namespace tinycoder::musegpu {
         R.nHeads = cfg.numAttentionHeads;
         R.nKVHeads = cfg.numKVHeads;
         R.vocab = cfg.vocabSize;
+        R.tpRank = tpRank;
+        if (tpRank >= 0) {
+            R.nHeads /= 2u;
+            R.nKVHeads /= 2u;
+            R.vocab /= 2u;
+        }
         R.rmsEps = cfg.layerNormEpsilon > 0.0f ? cfg.layerNormEpsilon : kDefaultRmsEps;
         R.postEps = cfg.postNormEpsilon > 0.0f ? cfg.postNormEpsilon : kDefaultPostEps;
         R.softcap = cfg.finalLogitSoftcapping;
@@ -376,6 +483,7 @@ namespace tinycoder::musegpu {
         Uploader U;
         U.R = &R;
         R.ffn = layers[0].ffnGate.rows;
+        if (tpRank >= 0) R.ffn /= 2u;
 
         // ---- RoPE tables: local blocks use theta 500k; global blocks are NoPE
         // (identity cos=1 / sin=0). ----
@@ -444,6 +552,7 @@ namespace tinycoder::musegpu {
             allocF(R.bHidden, M * R.hidden, "chunk hidden");
             allocF(R.bNorm, M * R.hidden, "chunk norm");
             allocF(R.bBranch, M * R.hidden, "chunk branch");
+            if (tpRank >= 0) allocF(R.bTpScratch, M * R.hidden, "TP all-reduce scratch");
             allocF(R.bAttnOut, M * attnRow, "chunk attn out");
             allocF(R.bAttnGate, M * attnRow, "chunk attn gate");
             allocF(R.bQ, M * R.nHeads * R.headDimMax, "chunk q");
@@ -546,40 +655,87 @@ namespace tinycoder::musegpu {
             auto &b = R.blocks[l];
             b.headDim = cfg.headDim;
             b.swa = layer < cfg.swaPattern.size() && cfg.swaPattern[layer];
-            b.attnRows = w.attnQ.rows;
-            b.kvRows = w.attnK.rows;
             const std::string p = "blk." + std::to_string(layer) + ".";
-            if (!U.qmPair(w.attnQ, w.attnGate, (p + "attn_q+gate").c_str(),
-                          b.attnQ, b.attnGate)) {
-                U.failed = false;
-                U.why.clear();
-                b.attnQ = U.qm(w.attnQ, (p + "attn_q").c_str());
-                b.attnGate = U.qm(w.attnGate, (p + "attn_gate").c_str());
+            if (tpRank >= 0) {
+                const uint32_t rank = static_cast<uint32_t>(tpRank);
+                const uint32_t qRows = w.attnQ.rows / 2u;
+                const uint32_t kvRows = w.attnK.rows / 2u;
+                const uint32_t fRows = w.ffnGate.rows / 2u;
+                b.attnRows = qRows;
+                b.kvRows = kvRows;
+                if (!U.qmPairRange(w.attnQ, rank * qRows, w.attnGate, rank * qRows, qRows,
+                                   (p + "attn_q+gate").c_str(), b.attnQ, b.attnGate)) {
+                    U.failed = false;
+                    U.why.clear();
+                    b.attnQ = U.qmRange(w.attnQ, rank * qRows, qRows, 0, w.attnQ.cols,
+                                        (p + "attn_q").c_str());
+                    b.attnGate = U.qmRange(w.attnGate, rank * qRows, qRows, 0, w.attnGate.cols,
+                                           (p + "attn_gate").c_str());
+                } else {
+                    b.qGateShared = true;
+                }
+                if (!U.qmPairRange(w.attnK, rank * kvRows, w.attnV, rank * kvRows, kvRows,
+                                   (p + "attn_k+v").c_str(), b.attnK, b.attnV)) {
+                    U.failed = false;
+                    U.why.clear();
+                    b.attnK = U.qmRange(w.attnK, rank * kvRows, kvRows, 0, w.attnK.cols,
+                                        (p + "attn_k").c_str());
+                    b.attnV = U.qmRange(w.attnV, rank * kvRows, kvRows, 0, w.attnV.cols,
+                                        (p + "attn_v").c_str());
+                } else {
+                    b.kvShared = true;
+                }
+                b.attnO = U.qmRange(w.attnO, 0, w.attnO.rows, rank * (w.attnO.cols / 2u),
+                                    w.attnO.cols / 2u, (p + "attn_output").c_str());
+                if (!U.qmPairRange(w.ffnGate, rank * fRows, w.ffnUp, rank * fRows, fRows,
+                                   (p + "ffn_gate+up").c_str(), b.ffnGate, b.ffnUp)) {
+                    U.failed = false;
+                    U.why.clear();
+                    b.ffnGate = U.qmRange(w.ffnGate, rank * fRows, fRows, 0, w.ffnGate.cols,
+                                          (p + "ffn_gate").c_str());
+                    b.ffnUp = U.qmRange(w.ffnUp, rank * fRows, fRows, 0, w.ffnUp.cols,
+                                        (p + "ffn_up").c_str());
+                } else {
+                    b.ffnGateUpShared = true;
+                }
+                b.ffnDown = U.qmRange(w.ffnDown, 0, w.ffnDown.rows,
+                                      rank * (w.ffnDown.cols / 2u), w.ffnDown.cols / 2u,
+                                      (p + "ffn_down").c_str());
             } else {
-                b.qGateShared = true;
+                b.attnRows = w.attnQ.rows;
+                b.kvRows = w.attnK.rows;
+                if (!U.qmPair(w.attnQ, w.attnGate, (p + "attn_q+gate").c_str(),
+                              b.attnQ, b.attnGate)) {
+                    U.failed = false;
+                    U.why.clear();
+                    b.attnQ = U.qm(w.attnQ, (p + "attn_q").c_str());
+                    b.attnGate = U.qm(w.attnGate, (p + "attn_gate").c_str());
+                } else {
+                    b.qGateShared = true;
+                }
+                if (!U.qmPair(w.attnK, w.attnV, (p + "attn_k+v").c_str(),
+                              b.attnK, b.attnV)) {
+                    U.failed = false;
+                    U.why.clear();
+                    b.attnK = U.qm(w.attnK, (p + "attn_k").c_str());
+                    b.attnV = U.qm(w.attnV, (p + "attn_v").c_str());
+                } else {
+                    b.kvShared = true;
+                }
+                b.attnO = U.qm(w.attnO, (p + "attn_output").c_str());
+                if (!U.qmPair(w.ffnGate, w.ffnUp, (p + "ffn_gate+up").c_str(),
+                              b.ffnGate, b.ffnUp)) {
+                    // fall back to separate uploads; the combined prefill path will
+                    // be skipped because ffnGateUpShared stays false.
+                    U.failed = false;
+                    U.why.clear();
+                    b.ffnGate = U.qm(w.ffnGate, (p + "ffn_gate").c_str());
+                    b.ffnUp = U.qm(w.ffnUp, (p + "ffn_up").c_str());
+                } else {
+                    b.ffnGateUpShared = true;
+                }
+                b.ffnDown = U.qm(w.ffnDown, (p + "ffn_down").c_str());
             }
-            if (!U.qmPair(w.attnK, w.attnV, (p + "attn_k+v").c_str(),
-                          b.attnK, b.attnV)) {
-                U.failed = false;
-                U.why.clear();
-                b.attnK = U.qm(w.attnK, (p + "attn_k").c_str());
-                b.attnV = U.qm(w.attnV, (p + "attn_v").c_str());
-            } else {
-                b.kvShared = true;
-            }
-            b.attnO = U.qm(w.attnO, (p + "attn_output").c_str());
-            if (!U.qmPair(w.ffnGate, w.ffnUp, (p + "ffn_gate+up").c_str(),
-                          b.ffnGate, b.ffnUp)) {
-                // fall back to separate uploads; the combined prefill path will
-                // be skipped because ffnGateUpShared stays false.
-                U.failed = false;
-                U.why.clear();
-                b.ffnGate = U.qm(w.ffnGate, (p + "ffn_gate").c_str());
-                b.ffnUp = U.qm(w.ffnUp, (p + "ffn_up").c_str());
-            } else {
-                b.ffnGateUpShared = true;
-            }
-            b.ffnDown = U.qm(w.ffnDown, (p + "ffn_down").c_str());
             b.normAttn = U.f32(w.rmsNormAttn, (p + "attn_norm").c_str());
             b.normPostAttn = U.f32(w.postAttnNorm, (p + "post_attention_norm").c_str());
             b.normFfn = U.f32(w.rmsNormFFN, (p + "ffn_norm").c_str());
@@ -602,18 +758,36 @@ namespace tinycoder::musegpu {
         if (!U.failed && R.isLastStage) {
             const QuantizedMatrix &lm = m.debugGetLMHead();
             if (!lm.empty()) {
-                R.lmHead = U.qm(lm, "output.weight");
+                if (tpRank >= 0) {
+                    const uint32_t half = lm.rows / 2u;
+                    R.lmHead = U.qmRange(lm, static_cast<uint32_t>(tpRank) * half, half, 0,
+                                         lm.cols, "output.weight");
+                    R.lmHeadRows = half;
+                } else {
+                    R.lmHead = U.qm(lm, "output.weight");
+                    R.lmHeadRows = lm.rows;
+                }
                 R.lmHeadType = lm.type;
-                R.lmHeadRows = lm.rows;
             } else {
                 const auto &emb = m.debugGetEmbeddings();
                 if (emb.empty()) {
                     U.failed = true;
                     U.why = "no LM head and no embedding table";
                 } else {
-                    R.lmHead = U.up(emb.data.data(), emb.data.size(), "token_embd (LM head)");
+                    if (tpRank >= 0) {
+                        const uint32_t half = emb.vocabSize / 2u;
+                        const size_t rowBytes = emb.data.size() / emb.vocabSize;
+                        R.lmHead = U.up(emb.data.data() +
+                                                static_cast<size_t>(tpRank) * half * rowBytes,
+                                        static_cast<size_t>(half) * rowBytes,
+                                        "token_embd (LM head)");
+                        R.lmHeadRows = half;
+                    } else {
+                        R.lmHead = U.up(emb.data.data(), emb.data.size(),
+                                        "token_embd (LM head)");
+                        R.lmHeadRows = emb.vocabSize;
+                    }
                     R.lmHeadType = emb.type;
-                    R.lmHeadRows = emb.vocabSize;
                 }
             }
         }
@@ -977,6 +1151,7 @@ namespace tinycoder::musegpu {
                     return -1;
                 }
                 prof.mark("attnO gemv");
+                if (R.tpPeer != nullptr && !tpAllReduceBranch(R, 1u, err, true)) return -1;
                 if (!launchPostNormAdd(R.dHidden, R.dBranch, b.normPostAttn, R.hidden, 1,
                                        R.postEps, st)) {
                     err = "post-attention add failed";
@@ -1011,6 +1186,7 @@ namespace tinycoder::musegpu {
                     return -1;
                 }
                 prof.mark("ffn down");
+                if (R.tpPeer != nullptr && !tpAllReduceBranch(R, 1u, err, true)) return -1;
                 if (!launchPostNormAdd(R.dHidden, R.dBranch, b.normPostFfn, R.hidden, 1,
                                        R.postEps, st)) {
                     err = "post-ffn add failed";
@@ -1123,7 +1299,8 @@ namespace tinycoder::musegpu {
             // for either half so the split decode gets a graph per card too.
             const bool wantGraph =
                     (n == 1u) && !allLogits && (firstStage || lastStage) &&
-                    decodeGraphAllowed() && R.stream != nullptr && tap == nullptr;
+                    decodeGraphAllowed() && R.stream != nullptr && tap == nullptr &&
+                    R.tpPeer == nullptr;
             if (wantGraph) {
                 if (!R.decodeGraphTried) {
                     R.decodeGraphTried = true;
@@ -1230,7 +1407,10 @@ namespace tinycoder::musegpu {
                 err = "aborted";
                 return -1;
             }
-            static const uint32_t chunkCap = [] {
+            // Re-read the chunk env for every prefill: a function-local
+            // static cached the first test's value and silently ignored later
+            // TINYCODER_MUSE_CHUNK changes.
+            const uint32_t chunkCap = [] {
                 const char *e = std::getenv("TINYCODER_MUSE_CHUNK");
                 const uint32_t v = e != nullptr ? static_cast<uint32_t>(std::atoi(e)) : 0u;
                 return (v >= 128u && v <= Resident::mMax) ? v : Resident::mMax;
@@ -1548,6 +1728,7 @@ namespace tinycoder::musegpu {
                         return err = "attn_o GEMM", -1;
                 }
                 prof.mark("attnO gemm");
+                if (R.tpPeer != nullptr && !tpAllReduceBranch(R, m32, err)) return -1;
                 if (!launchPostNormAdd(R.bHidden, R.bBranch, b.normPostAttn, R.hidden, m32,
                                        R.postEps, st))
                     return err = "post-attention add", -1;
@@ -1631,6 +1812,7 @@ namespace tinycoder::musegpu {
                         return err = "ffn down GEMM", -1;
                 }
                 prof.mark("ffn down");
+                if (R.tpPeer != nullptr && !tpAllReduceBranch(R, m32, err)) return -1;
                 if (!launchPostNormAdd(R.bHidden, R.bBranch, b.normPostFfn, R.hidden, m32,
                                        R.postEps, st))
                     return err = "post-ffn add", -1;
@@ -1720,166 +1902,6 @@ namespace tinycoder::musegpu {
             }
         }
         return 1;
-    }
-
-    // ---- host launchers ----
-    bool launchNormQ81(const float *x, const float *w, float *y, uint8_t *q81,
-                       uint32_t n, uint32_t rows, float eps, cudaStream_t st) {
-        if (x == nullptr || w == nullptr || y == nullptr || n == 0 || n % 32u != 0 ||
-            rows == 0)
-            return false;
-        constexpr uint32_t kThreads = 256;
-        const size_t shBytes = static_cast<size_t>(n) * sizeof(float);
-        if (rows == 1) {
-            kMuseNormQ81<<<1, kThreads, shBytes, st>>>(x, w, y, q81, n, 1, nullptr, eps);
-        } else {
-            kMuseNormQ81<<<rows, kThreads, shBytes, st>>>(x, w, y, nullptr, n, rows, q81, eps);
-        }
-        return cudaGetLastError() == cudaSuccess;
-    }
-
-    bool launchPostNormAdd(float *residual, const float *branch, const float *w,
-                           uint32_t n, uint32_t rows, float eps, cudaStream_t st, float scale,
-                           uint8_t *q81) {
-        if (residual == nullptr || branch == nullptr || w == nullptr || n == 0 || rows == 0)
-            return false;
-        constexpr uint32_t kThreads = 256;
-        const size_t shBytes = static_cast<size_t>(kThreads) * sizeof(float);
-        kMusePostNormAdd<<<rows, kThreads, shBytes, st>>>(residual, branch, w, n, rows, eps,
-                                                          scale, q81);
-        return cudaGetLastError() == cudaSuccess;
-    }
-
-    bool launchSiluMul(float *gate, const float *up, uint32_t n, cudaStream_t st) {
-        if (gate == nullptr || up == nullptr || n == 0) return false;
-        const uint32_t threads = 256;
-        kMuseSiluMul<<<(n + threads - 1u) / threads, threads, 0, st>>>(gate, up, n);
-        return cudaGetLastError() == cudaSuccess;
-    }
-
-    bool launchSiluMulQ81(float *gate, const float *up, uint8_t *q81, uint32_t n,
-                          uint32_t nPadded, cudaStream_t st) {
-        if (gate == nullptr || up == nullptr || q81 == nullptr || n == 0 || nPadded < n)
-            return false;
-        const uint32_t warpsPerBlock = 4u;
-        const uint32_t blocks = nPadded / 32u;
-        const uint32_t grid = (blocks + warpsPerBlock - 1u) / warpsPerBlock;
-        kMuseSiluMulQ81<<<grid, 32u * warpsPerBlock, 0, st>>>(gate, up, q81, n, nPadded);
-        return cudaGetLastError() == cudaSuccess;
-    }
-
-    bool launchSigmoidMul(float *out, const float *gate, uint32_t n, cudaStream_t st) {
-        if (out == nullptr || gate == nullptr || n == 0) return false;
-        const uint32_t threads = 256;
-        kMuseSigmoidMul<<<(n + threads - 1u) / threads, threads, 0, st>>>(out, gate, n);
-        return cudaGetLastError() == cudaSuccess;
-    }
-
-    bool launchSigmoidMulQ81(float *out, const float *gate, uint8_t *q81, uint32_t n,
-                             uint32_t nPadded, cudaStream_t st) {
-        if (out == nullptr || gate == nullptr || q81 == nullptr || n == 0 || nPadded < n)
-            return false;
-        const uint32_t warpsPerBlock = 4u;
-        const uint32_t blocks = nPadded / 32u;
-        const uint32_t grid = (blocks + warpsPerBlock - 1u) / warpsPerBlock;
-        kMuseSigmoidMulQ81<<<grid, 32u * warpsPerBlock, 0, st>>>(out, gate, q81, n, nPadded);
-        return cudaGetLastError() == cudaSuccess;
-    }
-
-    bool launchHeadNorm(float *x, const float *w, uint32_t heads, uint32_t headDim,
-                        uint32_t rows, float eps, cudaStream_t st,
-                        uint32_t rowStride) {
-        if (x == nullptr || heads == 0 || headDim == 0 || rows == 0) return false;
-        if (rowStride == 0) rowStride = heads * headDim;
-        if (rowStride < heads * headDim) return false;
-        constexpr uint32_t kThreads = 128;
-        const size_t shBytes = static_cast<size_t>(kThreads) * sizeof(float);
-        kMuseHeadNorm<<<heads * rows, kThreads, shBytes, st>>>(x, w, heads, headDim, rows,
-                                                               eps, rowStride);
-        return cudaGetLastError() == cudaSuccess;
-    }
-
-    bool launchNormQ8Ds4(const float *x, const float *w, void *yq, uint32_t rows,
-                         uint32_t cols, float eps, cudaStream_t st, void *f16Out) {
-        if (x == nullptr || w == nullptr || yq == nullptr || rows == 0 || cols == 0 ||
-            (cols % 512u) != 0u)
-            return false;
-        kMuseNormQ8Ds4<<<rows, 128, 0, st>>>(
-                x, w, static_cast<uint8_t *>(yq), rows, cols, eps,
-                static_cast<__half *>(f16Out));
-        return cudaGetLastError() == cudaSuccess;
-    }
-
-    bool launchDequantQ4KF16(const void *wq, void *out, uint32_t rows, uint32_t cols,
-                             cudaStream_t st) {
-        if (wq == nullptr || out == nullptr || rows == 0 || cols == 0 ||
-            (cols % 256u) != 0u)
-            return false;
-        const dim3 grid(cols / 256u, rows);
-        kMuseDequantQ4KF16<<<grid, 256, 0, st>>>(
-                static_cast<const uint8_t *>(wq), static_cast<__half *>(out), rows, cols);
-        return cudaGetLastError() == cudaSuccess;
-    }
-
-    bool launchEmbedQ4K(const void *embed, const int32_t *tokens, float *out,
-                        uint32_t rows, uint32_t hidden, uint32_t vocabSize,
-                        float eps, cudaStream_t st) {
-        if (embed == nullptr || tokens == nullptr || out == nullptr || rows == 0 ||
-            hidden == 0 || (hidden % 256u) != 0 || vocabSize == 0)
-            return false;
-        const uint32_t threads = 256;
-        const size_t shBytes = (static_cast<size_t>(hidden) + threads) * sizeof(float);
-        const uint32_t blocksPerRow = hidden / 256u;
-        const uint32_t rowBytes = blocksPerRow * 144u;
-        kMuseEmbedQ4K<<<rows, threads, shBytes, st>>>(
-                static_cast<const uint8_t *>(embed), tokens, out, rows, hidden,
-                blocksPerRow, rowBytes, vocabSize, eps);
-        return cudaGetLastError() == cudaSuccess;
-    }
-
-    bool launchSoftcap(float *logits, uint32_t n, float cap, cudaStream_t st) {
-        if (logits == nullptr || n == 0 || cap <= 0.0f) return false;
-        const uint32_t threads = 256;
-        kMuseSoftcap<<<(n + threads - 1u) / threads, threads, 0, st>>>(logits, n, cap);
-        return cudaGetLastError() == cudaSuccess;
-    }
-
-    bool launchScale(float *x, uint32_t n, float s, cudaStream_t st) {
-        if (x == nullptr || n == 0) return false;
-        const uint32_t threads = 256;
-        kMuseScale<<<(n + threads - 1u) / threads, threads, 0, st>>>(x, n, s);
-        return cudaGetLastError() == cudaSuccess;
-    }
-
-    bool launchRoPEQ(float *q, const float *cosT, const float *sinT, uint32_t heads,
-                     uint32_t headDim, uint32_t pos, uint32_t rows, cudaStream_t st,
-                     const uint32_t *posDev, uint32_t rowStride) {
-        if (q == nullptr || cosT == nullptr || sinT == nullptr || heads == 0 || rows == 0)
-            return false;
-        if (rowStride == 0) rowStride = heads * headDim;
-        if (rowStride < heads * headDim) return false;
-        const uint32_t total = heads * (headDim / 2u);
-        const uint32_t threads = 128;
-        const dim3 grid((total + threads - 1u) / threads, rows);
-        kMuseRoPEQ<<<grid, threads, 0, st>>>(q, cosT, sinT, heads, headDim, pos, posDev,
-                                             rows, rowStride);
-        return cudaGetLastError() == cudaSuccess;
-    }
-
-    bool launchStoreKV(const float *kSrc, const float *vSrc, void *kDst, void *vDst,
-                       uint32_t nKVHeads, uint32_t headDim, uint32_t rowStride, uint32_t pos,
-                       uint32_t rows, const float *cosT, const float *sinT,
-                       cudaStream_t st, const uint32_t *posDev, uint32_t ring) {
-        if (kSrc == nullptr || vSrc == nullptr || kDst == nullptr || vDst == nullptr ||
-            rows == 0)
-            return false;
-        const uint32_t total = nKVHeads * headDim;
-        const uint32_t threads = 256;
-        const dim3 grid((total + threads - 1u) / threads, rows);
-        kMuseStoreKV<<<grid, threads, 0, st>>>(
-                kSrc, vSrc, static_cast<__half *>(kDst), static_cast<__half *>(vDst), nKVHeads,
-                headDim, rowStride, pos, cosT, sinT, posDev, rows, ring);
-        return cudaGetLastError() == cudaSuccess;
     }
 
 }// namespace tinycoder::musegpu
