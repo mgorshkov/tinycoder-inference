@@ -202,7 +202,7 @@ namespace {
                     q_, kCache_, vCache_, outFma_, kHeads, kKvHeads, kHeadDim, kRowStride,
                     pos, kRows, scale, nullptr, swa, window, ring));
             ASSERT_TRUE(tinycoder::musegpu::launchAttentionGemmOnline(
-                    q_, kCache_, vCache_, outOnline_, oAcc_, mRow_, lRow_, q16_, scores_,
+                    q_, kCache_, vCache_, outOnline_, outOnline_, mRow_, lRow_, q16_, scores_,
                     p16_, kBlock_, vBlock_, handle_, kHeads, kKvHeads, kHeadDim,
                     kRowStride, pos, kRows, scale, nullptr, 0u, swa, window, ring,
                     kKeyBlock));
@@ -251,11 +251,11 @@ namespace {
         uploadQ2();
         uploadKV(1024u, false, 0u);
         ASSERT_TRUE(tinycoder::musegpu::launchAttentionGemmOnline(
-                q_, kCache_, vCache_, outOnline_, oAcc_, mRow_, lRow_, q16_, scores_,
+                q_, kCache_, vCache_, outOnline_, outOnline_, mRow_, lRow_, q16_, scores_,
                 p16_, kBlock_, vBlock_, handle_, kHeads, kKvHeads, kHeadDim, kRowStride,
                 1024u, kRows, scale, nullptr, 0u, false, 0u, 0u, kKeyBlock));
         ASSERT_TRUE(tinycoder::musegpu::launchAttentionGemmOnline(
-                q2_, kCache_, vCache_, outStrided_, oAcc_, mRow_, lRow_, q16_, scores_,
+                q2_, kCache_, vCache_, outStrided_, outStrided_, mRow_, lRow_, q16_, scores_,
                 p16_, kBlock_, vBlock_, handle_, kHeads, kKvHeads, kHeadDim, kRowStride,
                 1024u, kRows, scale, nullptr, 2u * kQLen, false, 0u, 0u, kKeyBlock));
         ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);

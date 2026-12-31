@@ -267,9 +267,11 @@ namespace {
         DflashCaptureGuard dflashGuard(&model);
         const tinycoder::spec::DraftConfig specCfg =
                 tinycoder::spec::draftConfigFromEnv();
+        // Match ModelGeneration: DFlash is explicit-only.  Auto resolves to the
+        // n-gram drafter and must not build the DFlash engine or reserve its
+        // memory before the timed region.
         const bool dflashWanted =
-                specCfg.enabled && (specCfg.drafter == tinycoder::spec::Drafter::Auto ||
-                                    specCfg.drafter == tinycoder::spec::Drafter::Dflash);
+                specCfg.enabled && specCfg.drafter == tinycoder::spec::Drafter::Dflash;
         bool dflashReady = false;
         if (dflashWanted) {
             dflashReady = model.setDflashCapture(true);
@@ -285,6 +287,35 @@ namespace {
         const bool useDflash = selection.useDflash;
         bool useMtp = selection.useMtp;
         const bool allowNgram = selection.allowNgram;
+        const char *requested = "auto";
+        switch (specCfg.drafter) {
+            case tinycoder::spec::Drafter::Ngram:
+                requested = "ngram";
+                break;
+            case tinycoder::spec::Drafter::Mtp:
+                requested = "mtp";
+                break;
+            case tinycoder::spec::Drafter::Dflash:
+                requested = "dflash";
+                break;
+            case tinycoder::spec::Drafter::Auto:
+            default:
+                break;
+        }
+        const char *actual = "off";
+        if (!specCfg.enabled) actual = "off";
+        else if (!specOn)
+            actual = "off";
+        else if (useDflash)
+            actual = "dflash";
+        else if (useMtp)
+            actual = "mtp";
+        else if (allowNgram)
+            actual = "ngram";
+        else
+            actual = "none";
+        std::fprintf(stderr, "[bench] drafter requested=%s actual=%s\n", requested,
+                     actual);
         model.setMtpCapture(useMtp);
         // Prefill on a cleared cache, timed separately as a diagnostic
         // (EXCLUDED from the decode rate).
