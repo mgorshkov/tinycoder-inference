@@ -343,8 +343,11 @@ namespace tinycoder::gpu {
         // thread, and a process-global scratch buffer belongs to whichever
         // device first allocated it (card 0).  One buffer per thread keeps each
         // card's kernel reading its own device memory.
-        thread_local void *g_yq = nullptr;
-        thread_local size_t g_yqBytes = 0;
+        // Per DEVICE, not just per thread: the two-card Muse split can enqueue
+        // both cards from one host thread, so one thread-local buffer would make
+        // card 1's int8 GEMM read/write card 0's activation scratch.
+        thread_local void *g_yq[16] = {};
+        thread_local size_t g_yqBytes[16] = {};
         // The fixup scratch must be per DEVICE, not just per thread: the
         // two-card MUSe pipeline enqueues both stages from one host thread, so
         // one pointer would make the two cards' stream-k int8 GEMMs share the
@@ -1271,10 +1274,18 @@ namespace tinycoder::gpu {
         }
 
         const Int8Ctx &c = ctx();
+        const int dev = currentDevice();
+        if (dev < 0) {
+            noteInt8Fallback("no CUDA device for the int8 activation scratch", type, rows,
+                             cols, seqLen);
+            return false;
+        }
+        void *&yq = g_yq[dev];
+        size_t &yqBytes = g_yqBytes[dev];
         const uint32_t yRowBytes = (cols / 128u) * 144u;
         const uint32_t paddedSeq = (seqLen + 127u) & ~127u;
         const size_t yBytes = static_cast<size_t>(paddedSeq) * yRowBytes;
-        if (!ensure(g_yq, g_yqBytes, yBytes)) {
+        if (!ensure(yq, yqBytes, yBytes)) {
             noteInt8Fallback("cannot allocate the Q8_1 activation scratch", type,
                              rows, cols, seqLen);
             return false;
@@ -1286,12 +1297,12 @@ namespace tinycoder::gpu {
             type == kTypeIQ3S_ || type == kTypeIQ4XS_ || type == kTypePQ2_0_ ||
             type == kTypePTQ1_0_) {
             int8QuantizeQ8D4(
-                    x, nullptr, g_yq, type, static_cast<int64_t>(cols),
+                    x, nullptr, yq, type, static_cast<int64_t>(cols),
                     static_cast<int64_t>(cols), 0, 0, static_cast<int64_t>(cols),
                     static_cast<int64_t>(seqLen), 1, 1, static_cast<void *>(s));
         } else {
             int8QuantizeQ8Ds4(
-                    x, nullptr, g_yq, type, static_cast<int64_t>(cols),
+                    x, nullptr, yq, type, static_cast<int64_t>(cols),
                     static_cast<int64_t>(cols), 0, 0, static_cast<int64_t>(cols),
                     static_cast<int64_t>(seqLen), 1, 1, static_cast<void *>(s));
         }
@@ -1311,7 +1322,7 @@ namespace tinycoder::gpu {
             // whole last tile.  Zeroing the tail keeps those reads
             // deterministic (their outputs are dropped by the write-back).
             const cudaError_t merr = cudaMemsetAsync(
-                    static_cast<char *>(g_yq) +
+                    static_cast<char *>(yq) +
                             static_cast<size_t>(seqLen) * yRowBytes,
                     0, static_cast<size_t>(paddedSeq - seqLen) * yRowBytes, s);
             if (merr != cudaSuccess) {
@@ -1321,7 +1332,7 @@ namespace tinycoder::gpu {
             }
         }
 
-        return int8GemmLaunch(type, w, static_cast<const int *>(g_yq), out,
+        return int8GemmLaunch(type, w, static_cast<const int *>(yq), out,
                               seqLen, rows, cols, blocksPerRow, stream);
     }
 
@@ -1410,16 +1421,23 @@ namespace tinycoder::gpu {
     }
 
     namespace {
-        // thread_local for the same reason as g_yq above.
-        thread_local void *g_mvq = nullptr;
-        thread_local size_t g_mvqBytes = 0;
+        // Per device for the same reason as g_yq: the two-card split can have
+        // both cards' GEMV scratch live from one host thread.
+        thread_local void *g_mvq[16] = {};
+        thread_local size_t g_mvqBytes[16] = {};
+
+        void *mvqGet(size_t need) {
+            const int dev = currentDevice();
+            if (dev < 0 || !ensure(g_mvq[dev], g_mvqBytes[dev], need)) return nullptr;
+            return g_mvq[dev];
+        }
     }// namespace
 
     void int8GemvReserve(uint32_t cols, uint32_t seqLen) {
         const uint32_t colsPadded = (cols + 511u) & ~511u;
         const size_t need =
                 static_cast<size_t>(seqLen) * (colsPadded / 32u) * 36u;
-        (void) ensure(g_mvq, g_mvqBytes, need);
+        (void) mvqGet(need);
     }
 
     extern "C" __global__ void gemvIQ3XXSF32Row4(
@@ -1449,13 +1467,14 @@ namespace tinycoder::gpu {
             return false;
         const uint32_t colsPadded = (cols + 511u) & ~511u;
         const size_t need = static_cast<size_t>(colsPadded / 32u) * 36u;
-        if (!ensure(g_mvq, g_mvqBytes, need)) return false;
+        void *const mvq = mvqGet(need);
+        if (mvq == nullptr) return false;
         cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
-        gemvLaunchQuantizeQ8F32(x, g_mvq, static_cast<int>(cols),
+        gemvLaunchQuantizeQ8F32(x, mvq, static_cast<int>(cols),
                                 static_cast<int>(colsPadded), 1,
                                 static_cast<void *>(s));
         gemvQ4KFusedGUF32PlainCuda1<<<dim3((rows + 3) / 4), dim3(32, 4), 0, s>>>(
-                wg, wu, g_mvq, gout, uout, static_cast<int>(cols),
+                wg, wu, mvq, gout, uout, static_cast<int>(cols),
                 static_cast<int>(rows), 0);
         return checkCudaLaunch("int8 gemm/gemv launch") == cudaSuccess;
     }
@@ -1468,13 +1487,14 @@ namespace tinycoder::gpu {
             return false;
         const uint32_t colsPadded = (cols + 511u) & ~511u;
         const size_t need = static_cast<size_t>(colsPadded / 32u) * 36u;
-        if (!ensure(g_mvq, g_mvqBytes, need)) return false;
+        void *const mvq = mvqGet(need);
+        if (mvq == nullptr) return false;
         cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
-        gemvLaunchQuantizeQ8F32(x, g_mvq, static_cast<int>(cols),
+        gemvLaunchQuantizeQ8F32(x, mvq, static_cast<int>(cols),
                                 static_cast<int>(colsPadded), 1,
                                 static_cast<void *>(s));
         gemvIQ2XSFusedGUF32PlainCuda1<<<dim3((rows + 3) / 4), dim3(32, 4), 0, s>>>(
-                wg, wu, g_mvq, gout, uout, static_cast<int>(cols),
+                wg, wu, mvq, gout, uout, static_cast<int>(cols),
                 static_cast<int>(rows), 0);
         return checkCudaLaunch("int8 gemm/gemv launch") == cudaSuccess;
     }
@@ -1487,13 +1507,14 @@ namespace tinycoder::gpu {
             return false;
         const uint32_t colsPadded = (cols + 511u) & ~511u;
         const size_t need = static_cast<size_t>(colsPadded / 32u) * 36u;
-        if (!ensure(g_mvq, g_mvqBytes, need)) return false;
+        void *const mvq = mvqGet(need);
+        if (mvq == nullptr) return false;
         cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
-        gemvLaunchQuantizeQ8F32(x, g_mvq, static_cast<int>(cols),
+        gemvLaunchQuantizeQ8F32(x, mvq, static_cast<int>(cols),
                                 static_cast<int>(colsPadded), 1,
                                 static_cast<void *>(s));
         gemvIQ3XXSFusedGUF32PlainCuda1<<<dim3((rows + 3) / 4), dim3(32, 4), 0, s>>>(
-                wg, wu, g_mvq, gout, uout, static_cast<int>(cols),
+                wg, wu, mvq, gout, uout, static_cast<int>(cols),
                 static_cast<int>(rows), 0);
         return checkCudaLaunch("int8 gemm/gemv launch") == cudaSuccess;
     }
@@ -1515,10 +1536,11 @@ namespace tinycoder::gpu {
         const uint32_t quantRows = (xStride == 0) ? 1u : nUsed;
         const size_t need = static_cast<size_t>(quantRows) *
                             (colsPadded / 32u) * 36u;
-        if (!ensure(g_mvq, g_mvqBytes, need)) return false;
+        void *const mvq = mvqGet(need);
+        if (mvq == nullptr) return false;
 
         cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
-        gemvLaunchQuantizeQ8F32(x, g_mvq, static_cast<int>(cols),
+        gemvLaunchQuantizeQ8F32(x, mvq, static_cast<int>(cols),
                                 static_cast<int>(colsPadded),
                                 static_cast<int>(quantRows),
                                 static_cast<void *>(s));
@@ -1527,47 +1549,47 @@ namespace tinycoder::gpu {
                 (xStride == 0) ? 0 : static_cast<int>(colsPadded / 32u);
         switch (type) {
             case kTypeQ4K_:
-                gemvLaunchExpertQ4K(w, g_mvq, out, static_cast<int>(cols),
+                gemvLaunchExpertQ4K(w, mvq, out, static_cast<int>(cols),
                                     static_cast<int>(rows), strideY, idx,
                                     static_cast<int>(rowsPer), s);
                 break;
             case kTypeQ5K_:
-                gemvLaunchExpertQ5K(w, g_mvq, out, static_cast<int>(cols),
+                gemvLaunchExpertQ5K(w, mvq, out, static_cast<int>(cols),
                                     static_cast<int>(rows), strideY, idx,
                                     static_cast<int>(rowsPer), s);
                 break;
             case kTypeQ6K_:
-                gemvLaunchExpertQ6K(w, g_mvq, out, static_cast<int>(cols),
+                gemvLaunchExpertQ6K(w, mvq, out, static_cast<int>(cols),
                                     static_cast<int>(rows), strideY, idx,
                                     static_cast<int>(rowsPer), s);
                 break;
             case kTypeQ8_0_:
-                gemvLaunchExpertQ80(w, g_mvq, out, static_cast<int>(cols),
+                gemvLaunchExpertQ80(w, mvq, out, static_cast<int>(cols),
                                     static_cast<int>(rows), strideY, idx,
                                     static_cast<int>(rowsPer), s);
                 break;
             case kTypeIQ2XS_:
-                gemvLaunchExpertIQ2XS(w, g_mvq, out, static_cast<int>(cols),
+                gemvLaunchExpertIQ2XS(w, mvq, out, static_cast<int>(cols),
                                       static_cast<int>(rows), strideY, idx,
                                       static_cast<int>(rowsPer), s);
                 break;
             case kTypeIQ2S_:
-                gemvLaunchExpertIQ2S(w, g_mvq, out, static_cast<int>(cols),
+                gemvLaunchExpertIQ2S(w, mvq, out, static_cast<int>(cols),
                                      static_cast<int>(rows), strideY, idx,
                                      static_cast<int>(rowsPer), s);
                 break;
             case kTypeIQ3S_:
-                gemvLaunchExpertIQ3S(w, g_mvq, out, static_cast<int>(cols),
+                gemvLaunchExpertIQ3S(w, mvq, out, static_cast<int>(cols),
                                      static_cast<int>(rows), strideY, idx,
                                      static_cast<int>(rowsPer), s);
                 break;
             case kTypeIQ3XXS_:
-                gemvLaunchExpertIQ3XXS(w, g_mvq, out, static_cast<int>(cols),
+                gemvLaunchExpertIQ3XXS(w, mvq, out, static_cast<int>(cols),
                                        static_cast<int>(rows), strideY, idx,
                                        static_cast<int>(rowsPer), s);
                 break;
             case 42:// Q2_0, the expert-down type on the IQ2_XXS checkpoint
-                gemvLaunchExpertQ20(w, g_mvq, out, static_cast<int>(cols),
+                gemvLaunchExpertQ20(w, mvq, out, static_cast<int>(cols),
                                     static_cast<int>(rows), strideY, idx,
                                     static_cast<int>(rowsPer), s);
                 break;
@@ -1576,12 +1598,12 @@ namespace tinycoder::gpu {
             // buffer and same launch shape as the types above; only the
             // dot-product body differs (gemv/GemvExpertIq.cu).
             case kTypeIQ2XXS_:
-                gemvLaunchExpertIQ2XXS(w, g_mvq, out, static_cast<int>(cols),
+                gemvLaunchExpertIQ2XXS(w, mvq, out, static_cast<int>(cols),
                                        static_cast<int>(rows), strideY, idx,
                                        static_cast<int>(rowsPer), s);
                 break;
             case kTypeIQ1S_:
-                gemvLaunchExpertIQ1S(w, g_mvq, out, static_cast<int>(cols),
+                gemvLaunchExpertIQ1S(w, mvq, out, static_cast<int>(cols),
                                      static_cast<int>(rows), strideY, idx,
                                      static_cast<int>(rowsPer), s);
                 break;
@@ -1613,9 +1635,10 @@ namespace tinycoder::gpu {
         if ((cols & 255u) != 0u) return false;
         const uint32_t colsPadded = (cols + 511u) & ~511u;
         const size_t need = static_cast<size_t>(colsPadded / 32u) * 36u;
-        if (!ensure(g_mvq, g_mvqBytes, need)) return false;
+        void *const mvq = mvqGet(need);
+        if (mvq == nullptr) return false;
         cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
-        gemvLaunchQuantizeQ8F32(x, g_mvq, static_cast<int>(cols),
+        gemvLaunchQuantizeQ8F32(x, mvq, static_cast<int>(cols),
                                 static_cast<int>(colsPadded), 1,
                                 static_cast<void *>(s));
         if (checkCudaLaunch("int8 gemv launch") != cudaSuccess) return false;
@@ -1624,16 +1647,16 @@ namespace tinycoder::gpu {
         const int rp = static_cast<int>(rowsPer);
         switch (type) {
             case kTypeIQ2XXS_:
-                gemvLaunchExpert4IQ2XXS(w, g_mvq, out, c, rows, idx, rp, s);
+                gemvLaunchExpert4IQ2XXS(w, mvq, out, c, rows, idx, rp, s);
                 break;
             case kTypeIQ2XS_:
-                gemvLaunchExpert4IQ2XS(w, g_mvq, out, c, rows, idx, rp, s);
+                gemvLaunchExpert4IQ2XS(w, mvq, out, c, rows, idx, rp, s);
                 break;
             case kTypeIQ2S_:
-                gemvLaunchExpert4IQ2S(w, g_mvq, out, c, rows, idx, rp, s);
+                gemvLaunchExpert4IQ2S(w, mvq, out, c, rows, idx, rp, s);
                 break;
             case kTypeIQ1S_:
-                gemvLaunchExpert4IQ1S(w, g_mvq, out, c, rows, idx, rp, s);
+                gemvLaunchExpert4IQ1S(w, mvq, out, c, rows, idx, rp, s);
                 break;
             default:
                 return false;
@@ -1787,10 +1810,11 @@ namespace tinycoder::gpu {
         // block_q8_1 is 36 B per 32 values; rows are padded to 512 values.
         const uint32_t colsPadded = (cols + 511u) & ~511u;
         const size_t need = static_cast<size_t>(seqLen) * (colsPadded / 32u) * 36u;
-        if (!ensure(g_mvq, g_mvqBytes, need)) return false;
+        void *const mvq = mvqGet(need);
+        if (mvq == nullptr) return false;
 
         cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
-        gemvLaunchQuantizeQ8F32(x, g_mvq, static_cast<int>(cols),
+        gemvLaunchQuantizeQ8F32(x, mvq, static_cast<int>(cols),
                                 static_cast<int>(colsPadded),
                                 static_cast<int>(seqLen),
                                 static_cast<void *>(s));
@@ -1798,70 +1822,70 @@ namespace tinycoder::gpu {
         switch (type) {
             case kTypeQ4K_:
                 gemvLaunchQ4KF32Plain(
-                        w, g_mvq, out, static_cast<int>(cols),
+                        w, mvq, out, static_cast<int>(cols),
                         static_cast<int>(rows), static_cast<int>(colsPadded / 32u),
                         static_cast<int>(rows), static_cast<int>(seqLen),
                         static_cast<void *>(s));
                 break;
             case kTypeQ5K_:
                 gemvLaunchQ5KF32Plain(
-                        w, g_mvq, out, static_cast<int>(cols),
+                        w, mvq, out, static_cast<int>(cols),
                         static_cast<int>(rows), static_cast<int>(colsPadded / 32u),
                         static_cast<int>(rows), static_cast<int>(seqLen),
                         static_cast<void *>(s));
                 break;
             case kTypeQ6K_:
                 gemvLaunchQ6KF32Plain(
-                        w, g_mvq, out, static_cast<int>(cols),
+                        w, mvq, out, static_cast<int>(cols),
                         static_cast<int>(rows), static_cast<int>(colsPadded / 32u),
                         static_cast<int>(rows), static_cast<int>(seqLen),
                         static_cast<void *>(s));
                 break;
             case kTypeIQ2XS_:
                 gemvLaunchIQ2XSF32Plain(
-                        w, g_mvq, out, static_cast<int>(cols),
+                        w, mvq, out, static_cast<int>(cols),
                         static_cast<int>(rows), static_cast<int>(colsPadded / 32u),
                         static_cast<int>(rows), static_cast<int>(seqLen),
                         static_cast<void *>(s));
                 break;
             case kTypeIQ3S_:
                 gemvLaunchIQ3SF32Plain(
-                        w, g_mvq, out, static_cast<int>(cols),
+                        w, mvq, out, static_cast<int>(cols),
                         static_cast<int>(rows), static_cast<int>(colsPadded / 32u),
                         static_cast<int>(rows), static_cast<int>(seqLen),
                         static_cast<void *>(s));
                 break;
             case kTypeIQ2S_:
                 gemvLaunchIQ2SF32Plain(
-                        w, g_mvq, out, static_cast<int>(cols),
+                        w, mvq, out, static_cast<int>(cols),
                         static_cast<int>(rows), static_cast<int>(colsPadded / 32u),
                         static_cast<int>(rows), static_cast<int>(seqLen),
                         static_cast<void *>(s));
                 break;
             case kTypeIQ3XXS_:
                 gemvLaunchIQ3XXSF32Plain(
-                        w, g_mvq, out, static_cast<int>(cols),
+                        w, mvq, out, static_cast<int>(cols),
                         static_cast<int>(rows), static_cast<int>(colsPadded / 32u),
                         static_cast<int>(rows), static_cast<int>(seqLen),
                         static_cast<void *>(s));
                 break;
             case kTypeQ2K_:
                 gemvLaunchQ2KF32Plain(
-                        w, g_mvq, out, static_cast<int>(cols),
+                        w, mvq, out, static_cast<int>(cols),
                         static_cast<int>(rows), static_cast<int>(colsPadded / 32u),
                         static_cast<int>(rows), static_cast<int>(seqLen),
                         static_cast<void *>(s));
                 break;
             case kTypeQ3K_:
                 gemvLaunchQ3KF32Plain(
-                        w, g_mvq, out, static_cast<int>(cols),
+                        w, mvq, out, static_cast<int>(cols),
                         static_cast<int>(rows), static_cast<int>(colsPadded / 32u),
                         static_cast<int>(rows), static_cast<int>(seqLen),
                         static_cast<void *>(s));
                 break;
             default:
                 gemvLaunchQ80F32Plain(
-                        w, g_mvq, out, static_cast<int>(cols),
+                        w, mvq, out, static_cast<int>(cols),
                         static_cast<int>(rows), static_cast<int>(colsPadded / 32u),
                         static_cast<int>(rows), static_cast<int>(seqLen),
                         static_cast<void *>(s));
@@ -1938,17 +1962,21 @@ namespace tinycoder::gpu {
         // Extra rows cover the MoE token-tile overread at the last expert.
         const size_t yBytes = static_cast<size_t>(mTotal) * yRowBytes +
                               static_cast<size_t>(128) * 144u;
-        if (!ensure(g_yq, g_yqBytes, yBytes)) return false;
+        const int dev = currentDevice();
+        if (dev < 0) return false;
+        void *&yq = g_yq[dev];
+        size_t &yqBytes = g_yqBytes[dev];
+        if (!ensure(yq, yqBytes, yBytes)) return false;
         cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
         if (type == kTypeQ4K_) {
-            int8QuantizeQ8Ds4(x, xRowIds, g_yq, type,
+            int8QuantizeQ8Ds4(x, xRowIds, yq, type,
                               static_cast<int64_t>(cols),
                               static_cast<int64_t>(cols), 0, 0,
                               static_cast<int64_t>(cols),
                               static_cast<int64_t>(mTotal), 1, 1,
                               static_cast<void *>(s));
         } else {
-            int8QuantizeQ8D4(x, xRowIds, g_yq, type,
+            int8QuantizeQ8D4(x, xRowIds, yq, type,
                              static_cast<int64_t>(cols),
                              static_cast<int64_t>(cols), 0, 0,
                              static_cast<int64_t>(cols),
@@ -1972,7 +2000,7 @@ namespace tinycoder::gpu {
                             static_cast<int>(smem)) != cudaSuccess)
                     return false;
                 tcInt8MoeCompact_Q4K_x64<<<grid, block, smem, s>>>(
-                        wc, reinterpret_cast<const int *>(g_yq), idsDst,
+                        wc, reinterpret_cast<const int *>(yq), idsDst,
                         expertBounds, out, static_cast<int>(cols),
                         static_cast<int>(rowsPerExpert), blocksPerRow,
                         static_cast<int>(mTotal),
@@ -1985,7 +2013,7 @@ namespace tinycoder::gpu {
                             static_cast<int>(smem)) != cudaSuccess)
                     return false;
                 tcInt8MoeCompact_IQ4XS_x32<<<grid, block, smem, s>>>(
-                        wc, reinterpret_cast<const int *>(g_yq), idsDst,
+                        wc, reinterpret_cast<const int *>(yq), idsDst,
                         expertBounds, out, static_cast<int>(cols),
                         static_cast<int>(rowsPerExpert), blocksPerRow,
                         static_cast<int>(mTotal),
@@ -2012,7 +2040,7 @@ namespace tinycoder::gpu {
                 return false;
             tcInt8Moe_Q4K_x64<<<grid, block, smem, s>>>(
                     reinterpret_cast<unsigned long long>(w),
-                    reinterpret_cast<const int *>(g_yq), idsDst, expertBounds,
+                    reinterpret_cast<const int *>(yq), idsDst, expertBounds,
                     out, static_cast<int>(cols),
                     static_cast<int>(rowsPerExpert),
                     static_cast<int>(mTotal), blocksPerRow,
@@ -2028,7 +2056,7 @@ namespace tinycoder::gpu {
                 return false;
             tcInt8Moe_IQ4XS_x32<<<grid, block, smem, s>>>(
                     reinterpret_cast<unsigned long long>(w),
-                    reinterpret_cast<const int *>(g_yq), idsDst, expertBounds,
+                    reinterpret_cast<const int *>(yq), idsDst, expertBounds,
                     out, static_cast<int>(cols),
                     static_cast<int>(rowsPerExpert),
                     static_cast<int>(mTotal), blocksPerRow,
@@ -2044,7 +2072,7 @@ namespace tinycoder::gpu {
                 return false;
             tcInt8Moe_Q80_x32<<<grid, block, smem, s>>>(
                     reinterpret_cast<unsigned long long>(w),
-                    reinterpret_cast<const int *>(g_yq), idsDst, expertBounds,
+                    reinterpret_cast<const int *>(yq), idsDst, expertBounds,
                     out, static_cast<int>(cols),
                     static_cast<int>(rowsPerExpert),
                     static_cast<int>(mTotal), blocksPerRow,

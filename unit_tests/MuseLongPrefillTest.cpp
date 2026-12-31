@@ -77,9 +77,9 @@ namespace {
             }
         }
 
-        static bool loadSplit(tinycoder::Model &m, std::string &err) {
-            if (!m.setContextLength(4096)) {
-                err = "setContextLength(4096) failed";
+        static bool loadSplitContext(tinycoder::Model &m, uint32_t context, std::string &err) {
+            if (!m.setContextLength(context)) {
+                err = "setContextLength failed";
                 return false;
             }
             const char *prev = std::getenv("TINYCODER_GPUS");
@@ -92,6 +92,10 @@ namespace {
             else
                 ::unsetenv("TINYCODER_GPUS");
             return loaded;
+        }
+
+        static bool loadSplit(tinycoder::Model &m, std::string &err) {
+            return loadSplitContext(m, 4096u, err);
         }
 
         static std::vector<uint32_t> top5(const tinycoder::Array<float> &logits) {
@@ -195,21 +199,27 @@ namespace {
 
         m.clearKVCache();
         const auto before = m.debugMuseSplitPipelineChunks();
+        const uint64_t headBefore = m.debugMuseHeadCalls();
         auto logitsPipe = m.forward(tokens, false);
         const auto after = m.debugMuseSplitPipelineChunks();
+        const uint64_t headAfter = m.debugMuseHeadCalls();
         ASSERT_GE(logitsPipe.size(), m.config().vocabSize);
         EXPECT_EQ(after.first - before.first, 20u);
         EXPECT_EQ(after.second - before.second, 0u);
+        EXPECT_EQ(headAfter - headBefore, 1u) << "one LM head for the prompt tail";
 
         m.clearKVCache();
         const auto beforeSeq = m.debugMuseSplitPipelineChunks();
+        const uint64_t headBeforeSeq = m.debugMuseHeadCalls();
         pipe.set("0");
         auto logitsSeq = m.forward(tokens, false);
         pipe.unset();
         const auto afterSeq = m.debugMuseSplitPipelineChunks();
+        const uint64_t headAfterSeq = m.debugMuseHeadCalls();
         ASSERT_GE(logitsSeq.size(), m.config().vocabSize);
         EXPECT_EQ(afterSeq.first - beforeSeq.first, 0u);
         EXPECT_EQ(afterSeq.second - beforeSeq.second, 20u);
+        EXPECT_EQ(headAfterSeq - headBeforeSeq, 1u) << "one LM head for the prompt tail";
 
         bool identical = true;
         bool finite = true;
@@ -250,20 +260,26 @@ namespace {
 
         m.clearKVCache();
         const auto before = m.debugMuseSplitPipelineChunks();
+        const uint64_t headBefore = m.debugMuseHeadCalls();
         auto logitsPipe = m.forward(tokens, false);
         const auto after = m.debugMuseSplitPipelineChunks();
+        const uint64_t headAfter = m.debugMuseHeadCalls();
         ASSERT_GE(logitsPipe.size(), m.config().vocabSize);
         EXPECT_EQ(after.first - before.first, 16u);
         EXPECT_EQ(after.second - before.second, 0u);
+        EXPECT_EQ(headAfter - headBefore, 1u) << "no-tail prompt head once";
 
         m.clearKVCache();
         const auto beforeSeq = m.debugMuseSplitPipelineChunks();
+        const uint64_t headBeforeSeq = m.debugMuseHeadCalls();
         pipe.set("0");
         auto logitsSeq = m.forward(tokens, false);
         const auto afterSeq = m.debugMuseSplitPipelineChunks();
+        const uint64_t headAfterSeq = m.debugMuseHeadCalls();
         ASSERT_GE(logitsSeq.size(), m.config().vocabSize);
         EXPECT_EQ(afterSeq.first - beforeSeq.first, 0u);
         EXPECT_EQ(afterSeq.second - beforeSeq.second, 16u);
+        EXPECT_EQ(headAfterSeq - headBeforeSeq, 1u) << "no-tail prompt head once";
 
         bool finite = true;
         float maxAbs = 0.0f;
@@ -322,6 +338,48 @@ namespace {
         EXPECT_NE(output.find("Paris"), std::string::npos) << output;
         EXPECT_GT(gemm, 2u);
         EXPECT_EQ(fma, 0u);
+        m.clearKVCache();
+    }
+
+
+    // The reporter's acceptance case: the production 10,800-token prompt (21
+    // chunks + a 48-token tail) must invoke the LM head once, not 69 times.
+    // The 4,096-context split tests are a separate shape; this uses the
+    // production 262,144 context that the 10.8k benchmark measures.
+    TEST_F(MuseLongPrefillTest, HeadCallsOnlyAtFinalPosition10k) {
+        ScopedEnv pipe("TINYCODER_MUSE_SPLIT_PIPELINE");
+        pipe.set("0");
+        std::string err;
+        tinycoder::Model m;
+        ASSERT_TRUE(loadSplitContext(m, 262144u, err)) << err;
+        // Use a production-like chat/text prompt.  The all-token-id-1 fixture
+        // used by the shorter tests hangs independently on this split (a
+        // separate pre-existing issue), so it cannot be the acceptance shape.
+        std::string context;
+        while (m.tokenizer().encode(context).size() < 10800u)
+            context += "France is a country in Western Europe. Its capital city is Paris. ";
+        const std::string prompt = m.formatChat(
+                {{"system", "You are TinyCoder, an AI coding assistant. Be concise."},
+                 {"user", context + "\nQuestion: What is the capital of France?"}},
+                true);
+        std::vector<int32_t> tokens = m.tokenizer().encode(prompt);
+        ASSERT_GE(tokens.size(), 10800u);
+        tokens.resize(10800u);
+
+        m.clearKVCache();
+        const uint64_t before = m.debugMuseHeadCalls();
+        auto logits = m.forward(tokens, false);
+        const uint64_t after = m.debugMuseHeadCalls();
+        ASSERT_GE(logits.size(), m.config().vocabSize);
+        EXPECT_EQ(after - before, 1u) << "10,800 prompt must run the LM head once, not per chunk/tail token";
+
+        // The next token must continue at the right KV position and invoke the
+        // head once per decode step.
+        const uint64_t nextBefore = m.debugMuseHeadCalls();
+        auto next = m.forward(std::vector<int32_t>{1}, false);
+        const uint64_t nextAfter = m.debugMuseHeadCalls();
+        ASSERT_GE(next.size(), m.config().vocabSize);
+        EXPECT_EQ(nextAfter - nextBefore, 1u);
         m.clearKVCache();
     }
 

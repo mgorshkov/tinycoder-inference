@@ -877,6 +877,10 @@ namespace tinycoder {
         /// not counted.
         std::pair<uint64_t, uint64_t> debugMuseSplitPipelineChunks() const;
 
+        /// Number of Muse LM-head invocations since process start.  A prompt
+        /// prefill must contribute one, regardless of its chunk/tail shape.
+        uint64_t debugMuseHeadCalls() const;
+
         /// DFlash-2 drafter bridge on the second card. Available only for the
         /// Muse target; the no-CUDA build returns unavailable/false.
         bool dflashAvailable() const;

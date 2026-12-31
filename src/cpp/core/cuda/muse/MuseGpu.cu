@@ -1004,6 +1004,7 @@ namespace tinycoder::musegpu {
                 prof.mark("post-ffn add");
             }
             if (!lastStage) return 1;
+            ++R.headCalls;
             if (!launchNormQ81(R.dHidden, R.finalNorm, R.dNorm, R.dQ81, R.hidden, 1,
                                R.rmsEps, st)) {
                 err = "final norm launch failed";
@@ -1034,7 +1035,7 @@ namespace tinycoder::musegpu {
     int enqueueToken(Resident &R, const Model &m, const int32_t *tokens, uint32_t n,
                      uint32_t pos, bool allLogits, float *logits, std::string &err,
                      const TapSink *tap, bool firstStage, bool lastStage,
-                     const float *hiddenIn) {
+                     const float *hiddenIn, void *handoffCopied) {
         if (!R.built) {
             err = "resident state not built";
             return 0;
@@ -1083,6 +1084,13 @@ namespace tinycoder::musegpu {
                     err = "hidden handoff upload failed";
                     return -1;
                 }
+                if (handoffCopied != nullptr &&
+                    cudaEventRecord(*static_cast<cudaEvent_t *>(handoffCopied), st) !=
+                            cudaSuccess) {
+                    cudaGetLastError();
+                    err = "hidden handoff event";
+                    return -1;
+                }
             }
             if (cudaMemcpyAsync(R.dPos, &p, sizeof(uint32_t), cudaMemcpyHostToDevice, st) !=
                 cudaSuccess) {
@@ -1091,6 +1099,10 @@ namespace tinycoder::musegpu {
                 return -1;
             }
 
+            // The LM head runs only for the final token of this call, or for
+            // every row of an all-logits verification batch.  A multi-token
+            // prefill remainder must not normalize/read the head per token.
+            const bool headNow = lastStage && (allLogits || t + 1u == n);
             const bool wantGraph =
                     (n == 1u) && !allLogits && firstStage && lastStage &&
                     decodeGraphAllowed() && R.stream != nullptr && tap == nullptr;
@@ -1109,7 +1121,7 @@ namespace tinycoder::musegpu {
                         std::string berr;
                         const int brc =
                                 runDecodeTokenKernels(R, m, 0u, R.dPos, st, berr,
-                                                      nullptr, 0u, firstStage, lastStage);
+                                                      nullptr, 0u, firstStage, headNow);
                         const cudaError_t endErr = cudaStreamEndCapture(st, &g);
                         if (brc == 1 && endErr == cudaSuccess && g != nullptr &&
                             cudaGraphInstantiate(&ge, g, 0) == cudaSuccess &&
@@ -1133,19 +1145,19 @@ namespace tinycoder::musegpu {
                         cudaGetLastError();
                         cudaStreamSynchronize(st);
                         if (runDecodeTokenKernels(R, m, p, nullptr, st, err, tap,
-                                                  tapRowBase, firstStage, lastStage) != 1)
+                                                  tapRowBase, firstStage, headNow) != 1)
                             return -1;
                     }
                 } else if (runDecodeTokenKernels(R, m, p, nullptr, st, err, tap,
-                                                 tapRowBase, firstStage, lastStage) != 1) {
+                                                 tapRowBase, firstStage, headNow) != 1) {
                     return -1;
                 }
             } else if (runDecodeTokenKernels(R, m, p, nullptr, st, err, tap,
-                                             tapRowBase, firstStage, lastStage) != 1) {
+                                             tapRowBase, firstStage, headNow) != 1) {
                 return -1;
             }
 
-            if (lastStage && (allLogits || t + 1u == n))
+            if (headNow)
                 cudaMemcpyAsync(logits + (allLogits ? static_cast<size_t>(t) * R.vocab : 0u),
                                 R.dLogits, static_cast<size_t>(R.vocab) * sizeof(float),
                                 cudaMemcpyDeviceToHost, st);
@@ -1591,6 +1603,7 @@ namespace tinycoder::musegpu {
                 prof.mark("post-ffn add");
             }
             if (lastStage && allLogits && logitsAll != nullptr) {
+                ++R.headCalls;
                 // Verification batch: normalize all rows and read the
                 // (202048 x 6656) LM head ONCE for the whole batch.  The
                 // per-row loop this replaces read the head m times and made
@@ -1641,11 +1654,12 @@ namespace tinycoder::musegpu {
         if (done < n) {
             const int rc = enqueueToken(R, m, tokens + done, n - done, pos + done,
                                         /*allLogits=*/false, logitsLast, err, tap,
-                                        firstStage, lastStage, hiddenIn);
+                                        firstStage, lastStage, hiddenIn, handoffCopied);
             if (rc != 1) return rc;
             return 1;
         }
         if (!lastStage) return 1;
+        ++R.headCalls;
         {
             const uint32_t lastIdx = lastChunkRows - 1u;
             const float *row = R.bHidden + static_cast<size_t>(lastIdx) * R.hidden;
