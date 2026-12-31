@@ -252,7 +252,13 @@ namespace tinycoder::musegpu {
                 default:
                     return false;
             }
-            if (m < 8u) {
+            // Experiment: the reporter's K=7 (8-row) verification can go
+            // through int8Gemv (supports up to 8 rows) instead of int8Gemm
+            // (which pads to 128).  The knob is opt-in; the shipped default
+            // keeps the K=6 (7-row) vs K=7 (8-row) dispatch distinction.
+            const bool forceGemv8 =
+                    m == 8u && std::getenv("TINYCODER_MUSE_GEMM_FORCE_GEMV") != nullptr;
+            if (m < 8u || forceGemv8) {
                 return ::tinycoder::gpu::int8Gemv(static_cast<int>(w.type), devW, x, out,
                                                   m, rows, cols, static_cast<void *>(st));
             }
