@@ -739,13 +739,16 @@ namespace tinycoder::musegpu {
             err = "cudaMemGetInfo failed";
             return false;
         }
-        const size_t reserve = 1024ull * 1024 * 1024;
+        // The K=7 (8-row) verification takes the int8Gemm path and uses ~2 MiB
+        // more than the 7-row K=6 path; keep 960 MiB of headroom so the 8-row
+        // tap stage still fits on a 22 GB card that is otherwise at the line.
+        const size_t reserve = 960ull * 1024 * 1024;
         if (freeBytes < bytes + reserve) {
             err = "not enough free VRAM for the DFlash tap stage";
             const char *dbg = std::getenv("TINYCODER_MUSE_DEBUG");
             if (dbg != nullptr && dbg[0] != '\0')
                 std::fprintf(stderr,
-                             "[musegpu] DFlash tap stage needs %zu MiB + 1024 MiB "
+                             "[musegpu] DFlash tap stage needs %zu MiB + 960 MiB "
                              "reserve; free %zu MiB\n",
                              static_cast<size_t>(bytes >> 20),
                              static_cast<size_t>(freeBytes >> 20));
