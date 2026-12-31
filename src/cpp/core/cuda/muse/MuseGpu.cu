@@ -434,8 +434,11 @@ namespace tinycoder::musegpu {
             allocF(R.dLogitsBatch, 8u * static_cast<size_t>(R.vocab), "logits batch");
             allocF(R.dAttnOut, attnRow, "attn out");
             allocF(R.dAttnGate, attnRow, "attn gate");
+            // Eight rows: the reporter's 8-row DFlash verification batch
+            // needs their partials (8 x nHeads x 48 x (hd+2) floats).
             allocF(R.dAttnPart,
-                   static_cast<size_t>(R.nHeads) * kMuseSplitChunks * (R.headDimMax + 2u),
+                   static_cast<size_t>(8u) * R.nHeads * kMuseSplitChunks *
+                           (R.headDimMax + 2u),
                    "attn partials");
             const size_t M = Resident::mMax;
             allocF(R.bHidden, M * R.hidden, "chunk hidden");
@@ -1490,6 +1493,19 @@ namespace tinycoder::musegpu {
                         return err = "online attention", -1;
                     }
                     if (!allLogits) ++R.attnGemmChunks;
+                    attnDone = true;
+                } else if (allLogits && !b.swa && hd == 128u && m32 == 8u &&
+                           R.dAttnPart != nullptr && R.bQ != nullptr &&
+                           R.bAttnOut != nullptr) {
+                    // Only the 8-row DFlash verification uses the batch path;
+                    // the n-gram drafter's 7-row verification keeps the FMA
+                    // path (the batch path broke its second generate).
+                    if (!launchAttentionSplit(R.bQ, kvK, kvV, R.bAttnOut,
+                                              R.dAttnPart, R.nHeads, R.nKVHeads, hd,
+                                              rowStride, p0, m32, R.attnScale, st,
+                                              nullptr, nullptr, false, 0u, ring)) {
+                        return err = "split batch attention", -1;
+                    }
                     attnDone = true;
                 }
                 if (!attnDone) {
