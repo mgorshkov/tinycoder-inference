@@ -1019,7 +1019,7 @@ namespace tinycoder::musegpu {
                 prof.mark("post-ffn add");
             }
             if (!lastStage) return 1;
-            ++R.headCalls;
+            if (!R.graphCapturing) ++R.headCalls;
             if (!launchNormQ81(R.dHidden, R.finalNorm, R.dNorm, R.dQ81, R.hidden, 1,
                                R.rmsEps, st)) {
                 err = "final norm launch failed";
@@ -1136,11 +1136,13 @@ namespace tinycoder::musegpu {
                     cudaGraphExec_t ge = nullptr;
                     if (cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal) ==
                         cudaSuccess) {
+                        R.graphCapturing = true;
                         std::string berr;
                         const int brc =
                                 runDecodeTokenKernels(R, m, 0u, R.dPos, st, berr,
                                                       nullptr, 0u, firstStage, headNow);
                         const cudaError_t endErr = cudaStreamEndCapture(st, &g);
+                        R.graphCapturing = false;
                         if (brc == 1 && endErr == cudaSuccess && g != nullptr &&
                             cudaGraphInstantiate(&ge, g, 0) == cudaSuccess &&
                             ge != nullptr) {
@@ -1158,6 +1160,7 @@ namespace tinycoder::musegpu {
                     }
                 }
                 if (R.decodeGraphExec != nullptr) {
+                    if (headNow) ++R.headCalls;
                     if (cudaGraphLaunch(static_cast<cudaGraphExec_t>(R.decodeGraphExec), st) !=
                         cudaSuccess) {
                         cudaGetLastError();
