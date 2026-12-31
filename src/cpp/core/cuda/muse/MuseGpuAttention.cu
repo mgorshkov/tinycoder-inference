@@ -420,17 +420,24 @@ namespace tinycoder::musegpu {
 #pragma unroll
             for (int off = 16; off; off >>= 1)
                 sum += __shfl_xor_sync(0xffffffffu, sum, off);
-            mRow[mIdx] = newM;
-            lRow[mIdx] = alpha * oldL + sum;
+            // All 32 lanes have the same reduced values; only lane 0 owns the
+            // row state so there is one writer per mRow/lRow element.
+            if (lane == 0u) {
+                mRow[mIdx] = newM;
+                lRow[mIdx] = alpha * oldL + sum;
+            }
         }
         if (alpha != 1.0f) {
             for (uint32_t d = lane; d < headDim; d += 32u) o[d] *= alpha;
         }
     }
 
-    __global__ void kMuseAttnOnlineFinalize(const float *__restrict__ oAcc,
+    // oAcc and out may be the same buffer (the Muse prefill passes R.bAttnOut
+    // for both), so neither pointer may be __restrict__.  Each thread reads
+    // and writes its own element, making the in-place finalisation safe.
+    __global__ void kMuseAttnOnlineFinalize(const float *oAcc,
                                             const float *__restrict__ lRow,
-                                            float *__restrict__ out, uint32_t rows,
+                                            float *out, uint32_t rows,
                                             uint32_t nHeads, uint32_t headDim) {
         const uint32_t qLen = nHeads * headDim;
         const size_t total = static_cast<size_t>(rows) * qLen;
