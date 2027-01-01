@@ -268,6 +268,22 @@ namespace tinycoder {
             return result;
         }
 
+        // Dory2.0's template is the same Qwen3-style framing with a different
+        // empty-think spelling: its `enable_thinking=false` prompt ends in
+        // "<think></think>" (no newline) instead of an empty think block.
+        // The Jinja template also includes a medium-effort marker the
+        // lightweight renderer cannot evaluate, so emit the framing directly.
+        if (config_.architecture == ARCH_DORY2) {
+            std::string result;
+            for (const auto &msg: messages) {
+                result += "<|im_start|>" + msg.first + "\n" + msg.second + "<|im_end|>\n";
+            }
+            if (addGenerationPrompt) {
+                result += "<|im_start|>assistant\n<think></think>";
+            }
+            return result;
+        }
+
         // GigaChat3.1 (deepseek2) carries a Jinja tool-rendering protocol that
         // this engine cannot evaluate; rendering it produced 290 characters of
         // raw macros and a nonsense continuation.  The reference CLI with -p
@@ -428,7 +444,12 @@ namespace tinycoder {
             return {};
         }
         size_t kvReuse = 0;
-        if (kvCache_.pos > 0 && !lastPromptTokens_.empty()) {
+        // Dory2's per-loop GDP/conv state is not part of the truncatable K/V
+        // cache (the snapshot/replay path is speculative-only and Dory has no
+        // speculation), so a shared prompt prefix cannot be truncated safely:
+        // clear and re-prefill instead of continuing from stale recurrent state.
+        if (config_.architecture != ARCH_DORY2 &&
+            kvCache_.pos > 0 && !lastPromptTokens_.empty()) {
             const size_t limit = std::min({lastPromptTokens_.size(), tokens.size(),
                                            kvCache_.pos});
             while (kvReuse < limit && lastPromptTokens_[kvReuse] == tokens[kvReuse])

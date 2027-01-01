@@ -25,6 +25,7 @@ metric.
 | [GigaChat3.1-10B-A1.8B `q6_K`](https://huggingface.co/ai-sage/GigaChat3.1-10B-A1.8B-GGUF) | 8.18 GiB | **58.2** | **16.27** | 45.85 | 15.58 |
 | [GigaChat3.1-10B-A1.8B `q4_K_M`](https://huggingface.co/ai-sage/GigaChat3.1-10B-A1.8B-GGUF) | 6.03 GiB | **65.1** | **20.49** | 59.19 | 20.04 |
 | [NVIDIA-Nemotron-3.5-Bolt-E4B `Q4_K_M`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-GGUF) | 5.76 GiB | **35.3** | **6.93** | 31.31 | 6.60 |
+| [NVIDIA-Nemotron-Labs Dory2.0-4B `Q4_K_M`](https://huggingface.co/Xylolabs/Nemotron-Labs-Dory2.0-4B-GGUF/resolve/main/Dory2.0-4B-Q4_K_M.gguf) | 2.73 GB | — | — | — | — |
 
 ## pp512 / tg128 (long prompt)
 
@@ -33,6 +34,7 @@ metric.
 | [GigaChat3.1-10B-A1.8B `q6_K`](https://huggingface.co/ai-sage/GigaChat3.1-10B-A1.8B-GGUF) | 8.18 GiB | **49.1** | **14.63** | 34.80 | 13.95 |
 | [GigaChat3.1-10B-A1.8B `q4_K_M`](https://huggingface.co/ai-sage/GigaChat3.1-10B-A1.8B-GGUF) | 6.03 GiB | **54.0** | **18.28** | 43.88 | 17.12 |
 | [NVIDIA-Nemotron-3.5-Bolt-E4B `Q4_K_M`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-GGUF) | 5.76 GiB | **26.9** | **11.07** (6.13 with `TINYCODER_SPEC=0`) | 25.15 | 6.40 |
+| [NVIDIA-Nemotron-Labs Dory2.0-4B `Q4_K_M`](https://huggingface.co/Xylolabs/Nemotron-Labs-Dory2.0-4B-GGUF/resolve/main/Dory2.0-4B-Q4_K_M.gguf) | 2.73 GB | — | — | — | — |
 
 The long-prompt rows are re-measured with the long-prompt optimization pass
 described in

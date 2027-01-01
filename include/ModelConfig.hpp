@@ -74,6 +74,13 @@ namespace tinycoder {
     // tanh softcap.  The first milestone is text-only, single card, 2048
     // context (the local window, so full attention is exact there).
     static constexpr const char *ARCH_MUSE_GLIMMER = "muse-glimmer";
+    // NVIDIA-Nemotron-Labs Dory2.0-4B (`general.architecture = "dory2"`):
+    // 52 physical blocks in a per-block pattern of gated-delta-product mixer
+    // ('M'), MLP ('-') and full-attention ('*') blocks.  Blocks [0, nInput)
+    // run once, the next nRecurrent blocks are re-run loopCount times with
+    // shared weights, and the trailing blocks run once; the loop carries
+    // conditioning vectors and an nGPT-style state blend.
+    static constexpr const char *ARCH_DORY2 = "dory2";
 
     /// @brief Check if an architecture string is supported.
     inline bool isSupportedArchitecture(const std::string &arch) {
@@ -91,7 +98,8 @@ namespace tinycoder {
                // Loader first: binds and validates the checkpoint; the forward
                // pass is the next milestone (see the design doc).
                arch == ARCH_QWEN4EXP ||
-               arch == ARCH_MUSE_GLIMMER;
+               arch == ARCH_MUSE_GLIMMER ||
+               arch == ARCH_DORY2;
     }
 
     /// @brief Check if a model name is in the supported list.
@@ -134,6 +142,10 @@ namespace tinycoder {
         if (name == "Muse-Glimmer-1.5-30B" ||
             name == "Muse-Glimmer-1.5-30B-INT4" ||
             name.find("Muse-Glimmer") != std::string::npos)
+            return true;
+        // NVIDIA-Nemotron-Labs Dory2.0-4B (looped GDP hybrid)
+        if (name == "Dory2.0-4B" ||
+            name.find("Dory") != std::string::npos)
             return true;
         return false;
     }
@@ -239,7 +251,7 @@ namespace tinycoder {
         uint32_t numKvSlots = 0;       // 0 = same as numLayers
         uint32_t loopStart = 0;
         uint32_t loopEnd = 0;
-        uint32_t loopCount = 0;
+        uint32_t loopCount = 0;///< Inkling `<arch>.loop.count` / Dory `<arch>.num_loops`
         uint32_t loopGateRank = 0;
         uint32_t attnResBlockSize = 0;            // depth-attention block size (6)
         uint32_t relativeLength = 0;              // learned relative-bias features (16)
@@ -256,6 +268,133 @@ namespace tinycoder {
         float situLinearBeta = 0.0f;              // SITU up beta (25.0)
         float expertWeightsScale = 0.0f;          // router weight scale after norm (8.0)
         bool inklingExpandedLayout = false;       // Unsloth 48-slot layout
+
+        // ---- NVIDIA-Nemotron-Labs Dory2.0-4B (dory2) ----
+        // numLayers stays the number of PHYSICAL blocks (52).  The graph runs
+        // nInputLayers blocks, loopCount passes over nRecurrentLayers shared
+        // blocks, then nOutputLayers blocks; layerPattern has one character per
+        // physical block ('M' gated delta product, '*' full attention, '-' MLP).
+        uint32_t nInputLayers = 0;
+        uint32_t nRecurrentLayers = 0;
+        uint32_t nOutputLayers = 0;
+        std::string layerPattern;
+        uint32_t loopCondHiddenSize = 0; // loop_conditioning.hidden_size (256)
+        uint32_t loopCondMaxLoops = 0;   // loop_conditioning.max_loops (4)
+        uint32_t loopAdapterRank = 0;    // per-block adapter rank (256, 0 = none)
+        bool loopInputMixing = false;    // loop_input_mixing
+        uint32_t ssmHouseholderCount = 0;// gated delta product householders (3)
+        bool doryLastLoopKv = false;     // recurrent_kv_cache_mode == last_loop
+        bool doryKvModeValid = true;     // false when the mode string is unknown
+        // loopCount itself is declared with the Inkling fields above; both
+        // architectures read `<arch>.num_loops` into it.
+
+        /// @brief Whether the physical block is inside the repeated band.
+        bool doryIsRecurrentBlock(uint32_t p) const {
+            return p >= nInputLayers && p < nInputLayers + nRecurrentLayers;
+        }
+        /// @brief Number of virtual (executed) layers: input + loops*recurrent
+        /// + output.  124 for the shipped checkpoint at four loops.
+        uint32_t doryVirtualLayerCount() const {
+            return nInputLayers + nRecurrentLayers * loopCount + nOutputLayers;
+        }
+        /// @brief Physical block behind a virtual layer index.
+        uint32_t doryPhysicalLayer(uint32_t il) const {
+            if (il < nInputLayers) return il;
+            const uint32_t recEnd = nInputLayers + nRecurrentLayers * loopCount;
+            if (il < recEnd) {
+                return nInputLayers + (il - nInputLayers) % nRecurrentLayers;
+            }
+            return nInputLayers + nRecurrentLayers +
+                   (il - recEnd);
+        }
+        /// @brief Loop-conditioning index a virtual layer reads, or -1 for the
+        /// input band (which carries no conditioning).  The output band uses the
+        /// final loop's condition.
+        int32_t doryLoopCondition(uint32_t il) const {
+            if (il < nInputLayers) return -1;
+            const uint32_t recEnd = nInputLayers + nRecurrentLayers * loopCount;
+            if (il < recEnd) {
+                return static_cast<int32_t>((il - nInputLayers) / nRecurrentLayers);
+            }
+            return static_cast<int32_t>(loopCount ? loopCount - 1 : 0);
+        }
+        /// @brief Mixer kind of a virtual layer ('M', '*' or '-').
+        char doryLayerKind(uint32_t il) const {
+            const uint32_t p = doryPhysicalLayer(il);
+            return p < layerPattern.size() ? layerPattern[p] : '-';
+        }
+        /// @brief K/V slot of a virtual attention layer.  With per_loop every
+        /// virtual attention occurrence has its own slot; with last_loop the
+        /// recurrent band's occurrences share the physical block's slot.
+        uint32_t doryAttentionSlot(uint32_t il) const {
+            uint32_t slot = 0;
+            const uint32_t n = doryVirtualLayerCount();
+            const uint32_t last = il < n ? il : n;
+            for (uint32_t i = 0; i <= last && i < n; ++i) {
+                const uint32_t p = doryPhysicalLayer(i);
+                if (p >= layerPattern.size() || layerPattern[p] != '*') continue;
+                if (doryLastLoopKv && doryIsRecurrentBlock(p)) {
+                    bool first = true;
+                    for (uint32_t j = 0; j < i; ++j) {
+                        if (doryPhysicalLayer(j) == p) {
+                            first = false;
+                            break;
+                        }
+                    }
+                    if (first) ++slot;
+                } else {
+                    ++slot;
+                }
+                if (i == il) return slot ? slot - 1 : 0;
+            }
+            return slot ? slot - 1 : 0;
+        }
+        uint32_t doryAttentionSlotCount() const {
+            const uint32_t n = doryVirtualLayerCount();
+            uint32_t slot = 0;
+            for (uint32_t i = 0; i < n; ++i) {
+                const uint32_t p = doryPhysicalLayer(i);
+                if (p >= layerPattern.size() || layerPattern[p] != '*') continue;
+                if (doryLastLoopKv && doryIsRecurrentBlock(p)) {
+                    bool first = true;
+                    for (uint32_t j = 0; j < i; ++j) {
+                        if (doryPhysicalLayer(j) == p) {
+                            first = false;
+                            break;
+                        }
+                    }
+                    if (first) ++slot;
+                } else {
+                    ++slot;
+                }
+            }
+            return slot;
+        }
+        /// @brief Recurrent-state slot of a virtual gated-delta-product layer.
+        /// Every virtual occurrence keeps its own state, regardless of the K/V
+        /// cache mode.
+        uint32_t doryGdpSlot(uint32_t il) const {
+            uint32_t slot = 0;
+            const uint32_t n = doryVirtualLayerCount();
+            const uint32_t last = il < n ? il : n;
+            for (uint32_t i = 0; i <= last && i < n; ++i) {
+                const uint32_t p = doryPhysicalLayer(i);
+                if (p < layerPattern.size() && layerPattern[p] == 'M') {
+                    if (i == il) return slot;
+                    ++slot;
+                }
+            }
+            return slot;
+        }
+        uint32_t doryGdpSlotCount() const {
+            const uint32_t n = doryVirtualLayerCount();
+            uint32_t slot = 0;
+            for (uint32_t i = 0; i < n; ++i) {
+                const uint32_t p = doryPhysicalLayer(i);
+                if (p < layerPattern.size() && layerPattern[p] == 'M') ++slot;
+            }
+            return slot;
+        }
 
         // ---- GLM-5.3-Flash (glm5-next) ----
         // The GGUF head_count_kv is a per-block array: 0 marks a KDA linear-

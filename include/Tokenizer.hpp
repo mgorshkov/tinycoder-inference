@@ -184,6 +184,10 @@ namespace tinycoder {
         /// Selects the pre-tokenization pattern; empty when the file does not
         /// state one, in which case the architecture default stands.
         std::string tokenizerPre_;
+        /// Dory2's template uses <think>/<tool_call> etc. as single tokens;
+        /// keep those out of every other family's tokenizer so their prompts
+        /// tokenize exactly as before.
+        bool dory2Specials_ = false;
         int32_t imStartId_ = 151644;// Default: Qwen2 <|im_start|>
         int32_t imEndId_ = 151645;  // Default: Qwen2 <|im_end|>
 

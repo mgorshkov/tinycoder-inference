@@ -39,6 +39,7 @@
 #include "gpu/InklingGPU.hpp"
 #ifdef USE_CUDA
 #include <cuda_runtime.h>
+#include "gpu/DoryGpu.hpp"
 #include "Qwen4Peer.hpp"
 #include "gpu/Qwen4Runtime.hpp"
 #include "gpu/Qwen4GdnState.hpp"
@@ -784,7 +785,8 @@ namespace tinycoder {
         if (!isSupportedArchitecture(config_.architecture)) {
             setError("Unsupported model architecture: \"" + config_.architecture +
                      "\". Supported architectures: " + ARCH_QWEN2 + ", " +
-                     ARCH_GEMMA4 + ", " + ARCH_QWEN35MOE + ", " + ARCH_QWEN35);
+                     ARCH_GEMMA4 + ", " + ARCH_QWEN35MOE + ", " + ARCH_QWEN35 +
+                     ", " + ARCH_DORY2);
             return false;
         }
 
@@ -1478,6 +1480,47 @@ namespace tinycoder {
             }
         }
 
+        if (config_.architecture == ARCH_DORY2) {
+            // The loop seam and state blender are global: block 0 of the model
+            // file, not a per-block tensor.
+            doryCondUp = loadQuantized("loop_cond_up.weight");
+            doryCondDown = loadQuantized("loop_cond_down.weight");
+            doryEntryGamma = loadQuantized("loop_entry_gamma.weight");
+            doryEntryBeta = loadQuantized("loop_entry_beta.weight");
+            doryExitGate = loadQuantized("loop_exit_gate.weight");
+            doryStateUpdate = loadQuantized("state_update.weight");
+            doryCondUpBias = loadF32_1D("loop_cond_up.bias");
+            doryCondDownBias = loadF32_1D("loop_cond_down.bias");
+            doryEntryGammaBias = loadF32_1D("loop_entry_gamma.bias");
+            doryEntryBetaBias = loadF32_1D("loop_entry_beta.bias");
+            doryExitGateBias = loadF32_1D("loop_exit_gate.bias");
+            doryStateUpdateBias = loadF32_1D("state_update.bias");
+            doryEntryNorm = loadF32_1D("loop_entry_norm.weight");
+            doryStateAlpha = loadF32_1D("state_alpha.weight");
+            if (config_.loopInputMixing) {
+                doryInputMix = loadQuantized("loop_input_mix.weight");
+                doryInputMixBias = loadF32_1D("loop_input_mix.bias");
+            }
+            if (doryCondUp.empty() || doryCondDown.empty() ||
+                doryEntryGamma.empty() || doryEntryBeta.empty() ||
+                doryExitGate.empty() || doryStateUpdate.empty() ||
+                doryEntryNorm.empty() || doryStateAlpha.empty() ||
+                doryCondUpBias.empty() || doryCondDownBias.empty() ||
+                doryEntryGammaBias.empty() || doryEntryBetaBias.empty() ||
+                doryExitGateBias.empty() || doryStateUpdateBias.empty() ||
+                (config_.loopInputMixing &&
+                 (doryInputMix.empty() || doryInputMixBias.empty()))) {
+                std::cerr << "[TinyCoder] dory2: missing loop-seam weights"
+                          << std::endl;
+                return false;
+            }
+            std::cout << "[TinyCoder] dory2 loop seam: cond "
+                      << doryCondUp.rows << "x" << doryCondUp.cols
+                      << " -> " << doryCondDown.rows << "x"
+                      << doryCondDown.cols << ", adapter rank "
+                      << config_.loopAdapterRank << std::endl;
+        }
+
         // Host F16 twin tables (attnQ/attnO/ffnDown) are ~2x the quantized
         // bytes per matrix and are read only by the CPU forward and the debug
         // paths.  On a unified-memory device that cannot afford them they are
@@ -2044,6 +2087,162 @@ namespace tinycoder {
                         return false;
                     }
                 }
+            } else if (config_.architecture == ARCH_DORY2) {
+                // ---- NVIDIA-Nemotron-Labs Dory2.0-4B ----
+                // One mixer per physical block, selected by the layer pattern:
+                // 'M' gated delta product, '*' full attention, '-' relu2 MLP.
+                const char kind = config_.layerPattern.size() > i
+                                          ? config_.layerPattern[i]
+                                          : '-';
+                layers_[i].rmsNormAttn = loadF32_1D(prefix + "attn_norm.weight");
+                if (layers_[i].rmsNormAttn.empty()) {
+                    std::cerr << "[TinyCoder] dory2: missing attn_norm for block "
+                              << i << std::endl;
+                    return false;
+                }
+                if (i >= config_.nInputLayers) {
+                    // Input blocks carry no conditioning; every looped and
+                    // output block has the gamma/beta/gate trio and, when the
+                    // adapter rank is non-zero, the low-rank adapter.
+                    layers_[i].doryLoopGamma =
+                            loadQuantized(prefix + "loop_gamma.weight");
+                    layers_[i].doryLoopBeta =
+                            loadQuantized(prefix + "loop_beta.weight");
+                    layers_[i].doryLoopGate =
+                            loadQuantized(prefix + "loop_gate.weight");
+                    layers_[i].doryLoopGammaBias =
+                            loadF32_1D(prefix + "loop_gamma.bias");
+                    layers_[i].doryLoopBetaBias =
+                            loadF32_1D(prefix + "loop_beta.bias");
+                    layers_[i].doryLoopGateBias =
+                            loadF32_1D(prefix + "loop_gate.bias");
+                    if (config_.loopAdapterRank > 0) {
+                        layers_[i].doryAdapterGate =
+                                loadQuantized(prefix + "loop_adapter_gate.weight");
+                        layers_[i].doryAdapterUp =
+                                loadQuantized(prefix + "loop_adapter_up.weight");
+                        layers_[i].doryAdapterDown =
+                                loadQuantized(prefix + "loop_adapter_down.weight");
+                        layers_[i].doryAdapterGateBias =
+                                loadF32_1D(prefix + "loop_adapter_gate.bias");
+                    }
+                    if (layers_[i].doryLoopGamma.empty() ||
+                        layers_[i].doryLoopBeta.empty() ||
+                        layers_[i].doryLoopGate.empty() ||
+                        layers_[i].doryLoopGammaBias.empty() ||
+                        layers_[i].doryLoopBetaBias.empty() ||
+                        layers_[i].doryLoopGateBias.empty() ||
+                        (config_.loopAdapterRank > 0 &&
+                         (layers_[i].doryAdapterGate.empty() ||
+                          layers_[i].doryAdapterUp.empty() ||
+                          layers_[i].doryAdapterDown.empty() ||
+                          layers_[i].doryAdapterGateBias.empty()))) {
+                        std::cerr << "[TinyCoder] dory2: missing loop "
+                                     "conditioning weights for block "
+                                  << i << std::endl;
+                        return false;
+                    }
+                }
+                if (kind == 'M') {
+                    layers_[i].attnQ =
+                            loadQuantized(prefix + "attn_q.weight");
+                    layers_[i].attnK =
+                            loadQuantized(prefix + "attn_k.weight");
+                    layers_[i].attnV =
+                            loadQuantized(prefix + "attn_v.weight");
+                    layers_[i].attnGate =
+                            loadQuantized(prefix + "attn_gate.weight");
+                    layers_[i].ssmA =
+                            loadF32_1D(prefix + "ssm_a");
+                    layers_[i].ssmAlphaQ =
+                            loadQuantized(prefix + "ssm_alpha.weight");
+                    layers_[i].ssmBetaQ =
+                            loadQuantized(prefix + "ssm_beta.weight");
+                    layers_[i].ssmConv1d =
+                            loadQuantized(prefix + "ssm_conv1d.weight");
+                    layers_[i].ssmDtBiasFull =
+                            loadF32_1D(prefix + "ssm_dt.bias");
+                    layers_[i].ssmNorm =
+                            loadF32_1D(prefix + "ssm_norm.weight");
+                    layers_[i].ssmOut =
+                            loadQuantized(prefix + "ssm_out.weight");
+                    if (layers_[i].attnQ.empty() || layers_[i].attnK.empty() ||
+                        layers_[i].attnV.empty() ||
+                        layers_[i].attnGate.empty() ||
+                        layers_[i].ssmA.empty() ||
+                        layers_[i].ssmAlphaQ.empty() ||
+                        layers_[i].ssmBetaQ.empty() ||
+                        layers_[i].ssmConv1d.empty() ||
+                        layers_[i].ssmDtBiasFull.empty() ||
+                        layers_[i].ssmNorm.empty() ||
+                        layers_[i].ssmOut.empty()) {
+                        std::cerr << "[TinyCoder] dory2: missing GDP tensors for "
+                                     "block "
+                                  << i << std::endl;
+                        return false;
+                    }
+                } else if (kind == '*') {
+                    layers_[i].attnQ =
+                            loadQuantized(prefix + "attn_q.weight");
+                    layers_[i].attnK =
+                            loadQuantized(prefix + "attn_k.weight");
+                    layers_[i].attnV =
+                            loadQuantized(prefix + "attn_v.weight");
+                    layers_[i].attnO =
+                            loadQuantized(prefix + "attn_output.weight");
+                    if (layers_[i].attnQ.empty() || layers_[i].attnK.empty() ||
+                        layers_[i].attnV.empty() || layers_[i].attnO.empty()) {
+                        std::cerr << "[TinyCoder] dory2: missing attention "
+                                     "tensors for block "
+                                  << i << std::endl;
+                        return false;
+                    }
+                } else if (kind == '-') {
+                    layers_[i].ffnUp =
+                            loadQuantized(prefix + "ffn_up.weight");
+                    layers_[i].ffnDown =
+                            loadQuantized(prefix + "ffn_down.weight");
+                    if (layers_[i].ffnUp.empty() ||
+                        layers_[i].ffnDown.empty()) {
+                        std::cerr << "[TinyCoder] dory2: missing FFN tensors for "
+                                     "block "
+                                  << i << std::endl;
+                        return false;
+                    }
+                } else {
+                    std::cerr << "[TinyCoder] dory2: bad layer pattern char '"
+                              << kind << "' at block " << i << std::endl;
+                    return false;
+                }
+                // Prefill repack: the Dory checkpoint's Q4_K matrices (attention
+                // K/output and the loop adapters) otherwise run the generic
+                // batch kernel.  The x8 layout is only selected for seqLen >= 16
+                // and a multiple of 16; the text gate's shorter prompts keep the
+                // standard layout, so both paths stay covered.
+                {
+                    QuantizedMatrix *q4s[] = {
+                            &layers_[i].attnQ, &layers_[i].attnK,
+                            &layers_[i].attnV, &layers_[i].attnO,
+                            &layers_[i].attnGate, &layers_[i].ssmAlphaQ,
+                            &layers_[i].ssmBetaQ, &layers_[i].ssmOut,
+                            &layers_[i].ffnUp, &layers_[i].ffnDown,
+                            &layers_[i].doryAdapterDown,
+                            &layers_[i].doryAdapterUp};
+                    for (QuantizedMatrix *qm: q4s) {
+                        if (qm->type != GGML_TYPE_Q4_K || qm->empty() ||
+                            qm->rows % 8 != 0 || qm->cols % 256 != 0) {
+                            continue;
+                        }
+                        auto x8v = repackQ4Kx8(qm->data.data(), qm->rows, qm->cols);
+                        const size_t need = x8v.size();
+                        const size_t kHuge = 2u << 20;
+                        const size_t cap = ((need + kHuge - 1) / kHuge) * kHuge;
+                        qm->dataX8.resize(cap);
+                        (void) madvise(qm->dataX8.data(), cap, MADV_HUGEPAGE);
+                        std::memcpy(qm->dataX8.data(), x8v.data(), need);
+                        registerQ4KX8(qm->data.data(), qm->dataX8.data());
+                    }
+                }
             } else if (config_.architecture == ARCH_QWEN4EXP) {
                 // ---- Qwen4-35B-A3B (qwen4exp) ----
                 // Every block owns a 256-expert MoE (top-8) with a shared
@@ -2428,6 +2627,22 @@ namespace tinycoder {
     }
 
     uint32_t Model::hostKvSlot(uint32_t layer) const {
+        if (config_.architecture == ARCH_DORY2) {
+            // Dory2's virtual attention layers map onto the slot map that
+            // ModelConfig::doryAttentionSlot() builds from the block pattern
+            // and the K/V cache mode; the virtual index is not the slot index.
+            const uint32_t slot = config_.doryAttentionSlot(layer);
+            if (!hostKvReady_ || slot < hostKvBaseSlot_ ||
+                slot - hostKvBaseSlot_ >= hostKvCount_) {
+                std::fprintf(stderr,
+                             "[TinyCoder] hostKvSlot(%u): slot %u outside the "
+                             "host cache [%u, %u)\n",
+                             layer, slot, hostKvBaseSlot_,
+                             hostKvBaseSlot_ + hostKvCount_);
+                return 0;
+            }
+            return slot - hostKvBaseSlot_;
+        }
         const uint32_t interval = config_.fullAttentionInterval;
         const uint32_t slot = interval > 1u ? layer / interval : layer;
         if (!hostKvReady_ || slot < hostKvBaseSlot_) {
@@ -2513,9 +2728,43 @@ namespace tinycoder {
                       << (memBytes / (1024 * 1024)) << " MB" << std::endl;
         }
 
+        // ---- Dory2 gated-delta-product recurrent state ----
+        // Every virtual GDP occurrence (input band once, the repeated band per
+        // loop, output band once) owns its convolution history and transposed
+        // delta state, even when the K/V cache is shared in last_loop mode.
+        if (config_.architecture == ARCH_DORY2 && config_.ssmHouseholderCount > 0 &&
+            config_.ssmConvKernel > 1) {
+            const uint32_t m = config_.ssmHouseholderCount;
+            const uint32_t keyDim = config_.ssmStateSize * config_.ssmGroupCount;
+            const uint32_t valueDim = config_.ssmInnerSize;
+            const uint32_t convChannels = m * valueDim + (m + 1) * keyDim;
+            const uint32_t hv = config_.ssmTimeStepRank;
+            const uint32_t sk = config_.ssmStateSize;
+            const uint32_t sv = config_.ssmInnerSize / std::max(hv, 1u);
+            const uint32_t slots = config_.doryGdpSlotCount();
+            doryConvState_.assign(
+                    slots, std::vector<float>(
+                                   static_cast<size_t>(config_.ssmConvKernel - 1) *
+                                           convChannels,
+                                   0.0f));
+            doryGdnState_.assign(
+                    slots, std::vector<float>(
+                                   static_cast<size_t>(hv) * sv * sk, 0.0f));
+            const uint64_t bytesPerSlot =
+                    static_cast<uint64_t>(config_.ssmConvKernel - 1) * convChannels +
+                    static_cast<uint64_t>(hv) * sv * sk;
+            std::cout << "[TinyCoder] Dory2 recurrent state: " << slots
+                      << " slots (conv " << (config_.ssmConvKernel - 1) << "x"
+                      << convChannels << " + gdn " << hv << "x" << sv << "x" << sk
+                      << ") = "
+                      << ((slots * bytesPerSlot * sizeof(float)) / (1024 * 1024))
+                      << " MB" << std::endl;
+        }
+
         if (config_.architecture == ARCH_INKLING2 ||
             config_.architecture == ARCH_INKLING2_LOOP) {
             const uint32_t kvDim = config_.numKVHeads * config_.headDim;
+
             const uint32_t channels = 2 * kvDim + 2 * config_.hiddenSize;
             const uint32_t nSlots = config_.numKvSlots > 0 ? config_.numKvSlots
                                                            : config_.numLayers;
@@ -2827,8 +3076,19 @@ namespace tinycoder {
         for (auto &state: kvCache_.q35GdnState) {
             std::fill(state.begin(), state.end(), 0.0f);
         }
+        // Dory2's per-loop GDP/conv states live outside KVCache; a cleared
+        // session must forget them or the next generation starts from the
+        // previous conversation's recurrent state.
+        for (auto &buf: doryConvState_) {
+            std::fill(buf.begin(), buf.end(), 0.0f);
+        }
+        for (auto &state: doryGdnState_) {
+            std::fill(state.begin(), state.end(), 0.0f);
+        }
 #ifdef USE_CUDA
         if (inklingGpu_) inklingGpu_->clearKVCache();
+        // Dory2's resident device engine owns its own K/V and GDP state.
+        dorygpu::reset();
 #endif
         // Inkling short-convolution history is recurrent state: without this,
         // a second generate() would see the previous conversation's last three

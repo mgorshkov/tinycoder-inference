@@ -16,6 +16,7 @@ default (almost always the optimized path).
 | `TINYCODER_INKLING_GPU_PROF` | `1` prints per-section device timers for the Inkling GPU graph |
 | `TINYCODER_GPUS` | Cards for the large-model split. qwen4: `0`/unset auto-selects every detected card, `1` keeps one card, `N` uses N cards; a malformed value fails a qwen4exp model load with a named error instead of terminating the process. Muse-Glimmer: `2` activates the 26/26 target split (the published base stays one card); `1` forces one card; an explicit request above 2048 also activates the split; auto 2048 stays one card. The 1M grant budgets both cards with a 3 GB DFlash reserve |
 | `TINYCODER_MUSE_GPU` | `0`/empty disables the resident Muse-Glimmer-1.5-30B GPU engine; `TINYCODER_GPU=0` also disables it |
+| `TINYCODER_DORY_GPU` | `0`/empty disables the resident Dory2.0-4B GPU engine and runs the CPU reference; unset uses the device path when CUDA is available. `TINYCODER_GPU=0` also disables it; `TINYCODER_DORY_DEBUG=1` prints why the device resident was refused |
 | `TINYCODER_MUSE_PROF` | `1` prints per-stage GPU timings for the Muse-Glimmer prefill/decode path (`[museprof]`); pair with `TINYCODER_MUSE_NOGRAPH=1` to time the eager decode kernels |
 | `TINYCODER_MUSE_NOGRAPH` | `0`/unset captures the Muse-Glimmer decode step in a CUDA graph (default on); set to `1` for eager decode or eager stage profiling |
 | `TINYCODER_MUSE_CHUNK` | Prefill chunk cap for Muse-Glimmer in tokens (128..512, default 512) |
