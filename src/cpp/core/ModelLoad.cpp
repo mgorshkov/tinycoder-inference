@@ -1,7 +1,7 @@
 /*
  ⚡ TinyCoder AI
 
- Copyright (c) 2026 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
+ Copyright (c) 2026-2027 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
 
  Permission is hereby granted, free of charge, to any person obtaining a copy
  of this software and associated documentation files (the "Software"), to deal
@@ -785,8 +785,8 @@ namespace tinycoder {
         if (!isSupportedArchitecture(config_.architecture)) {
             setError("Unsupported model architecture: \"" + config_.architecture +
                      "\". Supported architectures: " + ARCH_QWEN2 + ", " +
-                     ARCH_GEMMA4 + ", " + ARCH_QWEN35MOE + ", " + ARCH_QWEN35 +
-                     ", " + ARCH_DORY2);
+                     ARCH_QWEN3 + ", " + ARCH_GEMMA4 + ", " + ARCH_QWEN35MOE +
+                     ", " + ARCH_QWEN35 + ", " + ARCH_DORY2);
             return false;
         }
 
@@ -1561,8 +1561,9 @@ namespace tinycoder {
         for (uint32_t i = 0; i < config_.numLayers; ++i) {
             std::string prefix = "blk." + std::to_string(i) + ".";
 
-            if (config_.architecture == ARCH_QWEN2) {
-                // ---- Qwen2 architecture ----
+            if (config_.architecture == ARCH_QWEN2 ||
+                config_.architecture == ARCH_QWEN3) {
+                // ---- Qwen2 / Qwen3 dense architecture ----
                 // Quantized attention weights
                 layers_[i].attnQ = loadQuantized(prefix + "attn_q.weight");
                 layers_[i].attnK = loadQuantized(prefix + "attn_k.weight");
@@ -1640,11 +1641,23 @@ namespace tinycoder {
                 layers_[i].attnKBias = loadF32_1D(prefix + "attn_k.bias");
                 layers_[i].attnVBias = loadF32_1D(prefix + "attn_v.bias");
 
+                // Qwen3 applies a per-head RMSNorm to Q and K before RoPE.
+                if (config_.architecture == ARCH_QWEN3) {
+                    layers_[i].attnQNorm = loadF32_1D(prefix + "attn_q_norm.weight");
+                    layers_[i].attnKNorm = loadF32_1D(prefix + "attn_k_norm.weight");
+                }
+
                 // Validate all tensors loaded
                 if (layers_[i].attnQ.empty() || layers_[i].attnK.empty() ||
                     layers_[i].attnV.empty() || layers_[i].attnO.empty()) {
                     std::cerr << "[TinyCoder] Missing attention weights for layer " << i
                               << std::endl;
+                    return false;
+                }
+                if (config_.architecture == ARCH_QWEN3 &&
+                    (layers_[i].attnQNorm.empty() || layers_[i].attnKNorm.empty())) {
+                    std::cerr << "[TinyCoder] qwen3: missing Q/K norm weights for layer "
+                              << i << std::endl;
                     return false;
                 }
             } else if (config_.architecture == ARCH_MUSE_GLIMMER) {
@@ -3342,6 +3355,7 @@ namespace tinycoder {
 
     bool Model::speculativeDefaultEnabled() const {
         return config_.architecture == ARCH_QWEN2 ||
+               config_.architecture == ARCH_QWEN3 ||
                config_.architecture == ARCH_GEMMA4 ||
                config_.architecture == ARCH_MUSE_GLIMMER;
     }
@@ -3356,6 +3370,7 @@ namespace tinycoder {
         // default, legacy and single-card paths: the explicit speculative path
         // fails the greedy parity test even with the token CUDA graph disabled.
         if (config_.architecture != ARCH_QWEN2 &&
+            config_.architecture != ARCH_QWEN3 &&
             config_.architecture != ARCH_GEMMA4 &&
             config_.architecture != ARCH_MUSE_GLIMMER &&
             config_.architecture != ARCH_DEEPSEEK2 &&

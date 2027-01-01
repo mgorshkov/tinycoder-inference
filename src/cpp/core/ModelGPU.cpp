@@ -1,7 +1,7 @@
 /*
  ⚡ TinyCoder AI
 
- Copyright (c) 2026 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
+ Copyright (c) 2026-2027 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
 
  Permission is hereby granted, free of charge, to any person obtaining a copy
  of this software and associated documentation files (the "Software"), to deal
@@ -571,6 +571,12 @@ namespace tinycoder {
                             w.postAttnNorm.empty() ? nullptr
                                                    : w.postAttnNorm.data());
                 }
+                if (cfg.architecture == ARCH_QWEN3) {
+                    dl.attnQNorm = const_cast<float *>(
+                            w.attnQNorm.empty() ? nullptr : w.attnQNorm.data());
+                    dl.attnKNorm = const_cast<float *>(
+                            w.attnKNorm.empty() ? nullptr : w.attnKNorm.data());
+                }
                 // Qwen35MoE FFN extras.  The router (ffnGateInpMoe) and the
                 // shared-expert router (ffnGateInpShexp) are F32 raw blobs;
                 // the per-expert + shared matrices are quantized.  The GPU
@@ -618,7 +624,10 @@ namespace tinycoder {
             geom.kvMirror = (m.contextPlan().kvMirror && geom.kvStoreI8 == 0) ? 1u : 0u;
             geom.vocabSize = cfg.vocabSize;
             geom.ropeTheta = cfg.ropeTheta;
+            geom.rmsEps = (cfg.layerNormEpsilon > 0.0f) ? cfg.layerNormEpsilon
+                                                        : 1e-6f;
             geom.qwen2Bias = (cfg.architecture == ARCH_QWEN2) ? 1u : 0u;
+            geom.qwen3FfnFp16 = (cfg.architecture == ARCH_QWEN3) ? 1u : 0u;
             geom.finalNorm = m.finalNorm_.empty() ? nullptr : m.finalNorm_.data();
             if (cfg.architecture == ARCH_QWEN35 ||
                 cfg.architecture == ARCH_QWEN35MOE) {

@@ -1,7 +1,7 @@
 /*
  ⚡ TinyCoder AI
 
- Copyright (c) 2026 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
+ Copyright (c) 2026-2027 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
 
  Permission is hereby granted, free of charge, to any person obtaining a copy
  of this software and associated documentation files (the "Software"), to deal
@@ -1100,7 +1100,8 @@ namespace tinycoder::gpu {
     static bool int8GemmLaunch(int type, const void *w, const int *yq,
                                float *out, uint32_t seqLen, uint32_t rows,
                                uint32_t cols, uint32_t blocksPerRow,
-                               void *stream, int forcedTileX = 0) {
+                               void *stream, int forcedTileX = 0,
+                               int forcedBlocks = 0) {
         const Int8Ctx &c = ctx();
         cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
         int tileX = 128;
@@ -1156,6 +1157,11 @@ namespace tinycoder::gpu {
             // disappears (each block owns whole tiles).
             if (v >= 1 && v <= 64) blocksPerSm = v;
         }
+        // Per-call hint (qwen3 FFN gate/up): the 17408x5120 Q4_K shapes
+        // measured 3.5-5% faster at blocksPerSm=8 on sm_75, while the
+        // 5120x17408 down projection loses at that count, so only the gate/up
+        // calls pass it.  Explicit hint wins like the tile hint above.
+        if (forcedBlocks >= 1 && forcedBlocks <= 64) blocksPerSm = forcedBlocks;
         const int nmax = c.nsm * blocksPerSm;
         // Stream-k may legitimately ask for MORE blocks than there are tiles:
         // the continuous k-block partition then splits a tile's k range across
@@ -1207,7 +1213,7 @@ namespace tinycoder::gpu {
 
     bool int8Gemm(int type, const void *w, const float *x, float *out,
                   uint32_t seqLen, uint32_t rows, uint32_t cols,
-                  uint32_t blocksPerRow, void *stream) {
+                  uint32_t blocksPerRow, void *stream, int blocksPerSm) {
         if (!int8GemmAvailable()) return false;
         if (std::getenv("TINYCODER_INT8_DBG") != nullptr)
             std::fprintf(stderr, "[int8] call type=%u k=%u n=%u m=%u\n", type,
@@ -1333,7 +1339,8 @@ namespace tinycoder::gpu {
         }
 
         return int8GemmLaunch(type, w, static_cast<const int *>(yq), out,
-                              seqLen, rows, cols, blocksPerRow, stream);
+                              seqLen, rows, cols, blocksPerRow, stream, 0,
+                              blocksPerSm);
     }
 
     bool int8GemmQ8(int type, const void *w, const void *yq, float *out,

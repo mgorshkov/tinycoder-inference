@@ -1,7 +1,7 @@
 /*
  ⚡ TinyCoder AI
 
- Copyright (c) 2026 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
+ Copyright (c) 2026-2027 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
 
  Permission is hereby granted, free of charge, to any person obtaining a copy
  of this software and associated documentation files (the "Software"), to deal
@@ -244,6 +244,9 @@ namespace tinycoder {
                 } else if (config_.architecture == ARCH_QWEN35MOE && !w.attnQNormMoe.empty() && !w.attnKNormMoe.empty()) {
                     applyQKNorms(qData, kData, seqLen, nHeads, nKVHeads,
                                  w.attnQNormMoe.data(), w.attnKNormMoe.data());
+                } else if (config_.architecture == ARCH_QWEN3 && !w.attnQNorm.empty() && !w.attnKNorm.empty()) {
+                    applyQKNorms(qData, kData, seqLen, nHeads, nKVHeads,
+                                 w.attnQNorm.data(), w.attnKNorm.data());
                 }
 
                 // Apply RoPE (P3: K rotation fused into the store below).
@@ -685,6 +688,9 @@ namespace tinycoder {
                 } else if (config_.architecture == ARCH_QWEN35MOE && !w.attnQNormMoe.empty() && !w.attnKNormMoe.empty()) {
                     applyQKNorms(qData, kData, seqLen, nHeads, nKVHeads,
                                  w.attnQNormMoe.data(), w.attnKNormMoe.data());
+                } else if (config_.architecture == ARCH_QWEN3 && !w.attnQNorm.empty() && !w.attnKNorm.empty()) {
+                    applyQKNorms(qData, kData, seqLen, nHeads, nKVHeads,
+                                 w.attnQNorm.data(), w.attnKNorm.data());
                 }
 
                 // Apply RoPE (P3: K rotation fused into the store below).
@@ -1064,6 +1070,9 @@ namespace tinycoder {
                 } else if (config_.architecture == ARCH_QWEN35MOE && !w.attnQNormMoe.empty() && !w.attnKNormMoe.empty()) {
                     applyQKNorms(qData, kData, seqLen, nHeads, nKVHeads,
                                  w.attnQNormMoe.data(), w.attnKNormMoe.data());
+                } else if (config_.architecture == ARCH_QWEN3 && !w.attnQNorm.empty() && !w.attnKNorm.empty()) {
+                    applyQKNorms(qData, kData, seqLen, nHeads, nKVHeads,
+                                 w.attnQNorm.data(), w.attnKNorm.data());
                 }
 
                 // Apply RoPE (P3: K rotation fused into the store below).
@@ -1564,6 +1573,9 @@ namespace tinycoder {
                     } else if (config_.architecture == ARCH_QWEN35MOE && !w.attnQNormMoe.empty() && !w.attnKNormMoe.empty()) {
                         applyQKNorms(q.data(), k.data(), 1, nHeads, nKVHeads,
                                      w.attnQNormMoe.data(), w.attnKNormMoe.data());
+                    } else if (config_.architecture == ARCH_QWEN3 && !w.attnQNorm.empty() && !w.attnKNorm.empty()) {
+                        applyQKNorms(q.data(), k.data(), 1, nHeads, nKVHeads,
+                                     w.attnQNorm.data(), w.attnKNorm.data());
                     }
 
                     // Apply RoPE at position pos (single token, so qSeqLen=kSeqLen=1)

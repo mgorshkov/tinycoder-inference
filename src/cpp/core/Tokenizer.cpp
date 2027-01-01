@@ -1,7 +1,7 @@
 /*
  ⚡ TinyCoder AI
 
- Copyright (c) 2026 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
+ Copyright (c) 2026-2027 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
 
  Permission is hereby granted, free of charge, to any person obtaining a copy
  of this software and associated documentation files (the "Software"), to deal
@@ -62,6 +62,7 @@ namespace tinycoder {
 
     void Tokenizer::configureForArchitecture(const std::string &architecture) {
         dory2Specials_ = (architecture == "dory2");
+        qwen3ThinkSpecials_ = (architecture == "qwen3");
         if (architecture == "gemma4") {
             // Gemma4 uses SentencePiece tokenizer
             // BOS=2 (<bos>), EOS=1 (<eos>), PAD=0 (<pad>)
@@ -93,6 +94,7 @@ namespace tinycoder {
             specialTokenTexts_.clear();
         } else if (architecture == "qwen35moe" ||
                    architecture == "qwen35" ||
+                   architecture == "qwen3" ||
                    architecture == "dory2") {
             // Qwen35MoE / Qwen35 (Qwen3.8 dense) use tiktoken-style BPE.
             // WARNING: Qwen3.8-family GGUFs store the special tokens at the END
@@ -523,6 +525,15 @@ namespace tinycoder {
                 for (const char *sp: {"<think>", "</think>", "<tool_call>",
                                       "</tool_call>", "<tool_response>",
                                       "</tool_response>"}) {
+                    int32_t id = findTokenId(sp);
+                    if (id >= 0) specialTokenTexts_.emplace_back(sp, id);
+                }
+            }
+            // Qwen3 (Nemotron-Cascade) reasoning markers are USER_DEFINED
+            // tokens in its vocabulary; the engine otherwise BPE-splits
+            // them and the prompt differs from llama.cpp's.
+            if (qwen3ThinkSpecials_) {
+                for (const char *sp: {"<think>", "</think>"}) {
                     int32_t id = findTokenId(sp);
                     if (id >= 0) specialTokenTexts_.emplace_back(sp, id);
                 }

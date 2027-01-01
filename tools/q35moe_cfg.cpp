@@ -1,7 +1,7 @@
 /*
  ⚡ TinyCoder AI
 
- Copyright (c) 2026 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
+ Copyright (c) 2026-2027 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
 
  Permission is hereby granted, free of charge, to any person obtaining a copy
  of this software and associated documentation files (the "Software"), to deal
@@ -30,7 +30,10 @@
 int main(int argc, char **argv) {
     if (argc < 2) return 2;
     tinycoder::GGUFLoader loader;
-    if (!loader.loadMetadata(argv[1])) { std::fprintf(stderr, "load failed\n"); return 1; }
+    if (!loader.loadMetadata(argv[1])) {
+        std::fprintf(stderr, "load failed\n");
+        return 1;
+    }
     const tinycoder::ModelConfig &c = loader.config();
     std::printf("arch=%s name=%s layers=%u hidden=%u\n", c.architecture.c_str(),
                 c.modelName.c_str(), c.numLayers, c.hiddenSize);

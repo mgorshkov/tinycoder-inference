@@ -1,7 +1,7 @@
 /*
  ⚡ TinyCoder AI
 
- Copyright (c) 2026 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
+ Copyright (c) 2026-2027 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
 
  Permission is hereby granted, free of charge, to any person obtaining a copy
  of this software and associated documentation files (the "Software"), to deal
@@ -37,6 +37,10 @@ namespace tinycoder {
     /// @brief Supported model architecture identifiers (from GGUF
     /// `general.architecture`).
     static constexpr const char *ARCH_QWEN2 = "qwen2";
+    // Dense Qwen3 (NVIDIA Nemotron-Cascade-14B-Thinking): the qwen2 graph plus
+    // a per-head RMSNorm on Q and K before RoPE (`attn_q_norm`/`attn_k_norm`)
+    // and no Q/K/V biases.  `general.architecture = qwen3`.
+    static constexpr const char *ARCH_QWEN3 = "qwen3";
     static constexpr const char *ARCH_GEMMA4 = "gemma4";
     static constexpr const char *ARCH_QWEN35MOE = "qwen35moe";
     static constexpr const char *ARCH_QWEN35 = "qwen35";
@@ -85,6 +89,7 @@ namespace tinycoder {
     /// @brief Check if an architecture string is supported.
     inline bool isSupportedArchitecture(const std::string &arch) {
         return arch == ARCH_QWEN2 ||
+               arch == ARCH_QWEN3 ||
                arch == ARCH_GEMMA4 ||
                arch == ARCH_QWEN35MOE ||
                arch == ARCH_QWEN35 ||
@@ -146,6 +151,11 @@ namespace tinycoder {
         // NVIDIA-Nemotron-Labs Dory2.0-4B (looped GDP hybrid)
         if (name == "Dory2.0-4B" ||
             name.find("Dory") != std::string::npos)
+            return true;
+        // NVIDIA Nemotron-Cascade-14B-Thinking (dense Qwen3); the GGUF
+        // general.name is "Nemotron Cascade 14B Thinking".
+        if (name.find("Nemotron-Cascade") != std::string::npos ||
+            name.find("Nemotron Cascade") != std::string::npos)
             return true;
         return false;
     }

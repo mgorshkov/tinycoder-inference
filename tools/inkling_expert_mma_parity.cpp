@@ -1,7 +1,7 @@
 /*
  ⚡ TinyCoder AI
 
- Copyright (c) 2026 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
+ Copyright (c) 2026-2027 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
 
  Permission is hereby granted, free of charge, to any person obtaining a copy
  of this software and associated documentation files (the "Software"), to deal
@@ -105,13 +105,20 @@ namespace {
     }
     uint32_t blockBytes(uint32_t type) {
         switch (type) {
-            case 16: return 66;
-            case 17: return 74;
-            case 19: return 50;
-            case 22: return 82;
-            case 40: return 36;
-            case 42: return 18;
-            default: return 0;
+            case 16:
+                return 66;
+            case 17:
+                return 74;
+            case 19:
+                return 50;
+            case 22:
+                return 82;
+            case 40:
+                return 36;
+            case 42:
+                return 18;
+            default:
+                return 0;
         }
     }
 
@@ -212,7 +219,8 @@ int main(int argc, char **argv) {
     Tensor t;
     if (!findTensor(loader, opt.type, t)) {
         std::fprintf(stderr, "[expert-mma] no 3D ffn_gate_up_exps tensor of "
-                             "type %u in %s\n", opt.type, opt.model.c_str());
+                             "type %u in %s\n",
+                     opt.type, opt.model.c_str());
         return 2;
     }
     const uint32_t rowBytes = (t.cols / blockElems(t.type)) * blockBytes(t.type);
@@ -421,7 +429,8 @@ int main(int argc, char **argv) {
             }
         }
         std::printf("[expert-mma] one-hot maxAbsDiff=%.3e (must be 0 for an "
-                    "exact decode)\n", worst);
+                    "exact decode)\n",
+                    worst);
         // First rows of expert 0, to separate a k permutation from a scale or
         // column mix-up.
         if (opt.verbose) {
@@ -503,16 +512,16 @@ int main(int argc, char **argv) {
         // MMA: one launch per layer (quantize + gemm).
         const double tMma = time("mma", [&] {
             tinycoder::gpu::inklingExpertMmaGrouped(wDev, gx, gout, t.rows,
-                                                   t.cols, cap, countsDev,
-                                                   t.nExperts, t.type, nullptr);
+                                                    t.cols, cap, countsDev,
+                                                    t.nExperts, t.type, nullptr);
         });
         // Same kernel with the activation quantization already done, so the
         // GEMM alone is visible.
         const double tMmaQ = time("mma-q0", [&] {
             tinycoder::gpu::inklingExpertMmaGrouped(wDev, gx, gout, t.rows,
-                                                   t.cols, cap, countsDev,
-                                                   t.nExperts, t.type, nullptr,
-                                                   false);
+                                                    t.cols, cap, countsDev,
+                                                    t.nExperts, t.type, nullptr,
+                                                    false);
         });
         (void) tMmaQ;
 

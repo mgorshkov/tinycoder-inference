@@ -1,7 +1,7 @@
 /*
  ⚡ TinyCoder AI
 
- Copyright (c) 2026 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
+ Copyright (c) 2026-2027 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
 
  Permission is hereby granted, free of charge, to any person obtaining a copy
  of this software and associated documentation files (the "Software"), to deal
@@ -260,7 +260,42 @@ TEST(ModelEngineReview, RequestedThreadsSurviveLoaderConfig) {
     ASSERT_TRUE(model.setThreadCount(3));
     ASSERT_TRUE(model.setContextLength(1024));
     std::string error;
-    ASSERT_TRUE(model.load(SharedTestEnv::modelPath, &error)) << error;
+    if (!model.load(SharedTestEnv::modelPath, &error)) {
+        // A second resident copy of a large checkpoint (e.g. the 9 GB qwen3)
+        // cannot fit next to the shared model on a 22 GB card; only that
+        // capacity failure takes the CPU fallback, so any other load defect
+        // still fails the test.  The thread configuration is a loader/host
+        // property, so check it on a CPU load; the GPU-resident question tests
+        // cover the device path.
+        const bool capacity =
+                error.find("cannot grant a context window") != std::string::npos;
+        ASSERT_TRUE(capacity) << "unexpected load failure: " << error;
+        struct GpuOff {
+            bool had = false;
+            std::string old;
+            GpuOff() {
+                const char *e = std::getenv("TINYCODER_GPU");
+                had = e != nullptr;
+                old = e ? e : "";
+                setenv("TINYCODER_GPU", "0", 1);
+            }
+            ~GpuOff() {
+                if (had)
+                    setenv("TINYCODER_GPU", old.c_str(), 1);
+                else
+                    unsetenv("TINYCODER_GPU");
+            }
+        } gpuOff;
+        Model cpuModel;
+        ASSERT_TRUE(cpuModel.setThreadCount(3));
+        ASSERT_TRUE(cpuModel.setContextLength(1024));
+        std::string cpuError;
+        ASSERT_TRUE(cpuModel.load(SharedTestEnv::modelPath, &cpuError)) << cpuError;
+        EXPECT_EQ(cpuModel.threadCount(), 3u);
+        EXPECT_EQ(cpuModel.config().nThreads, 3u);
+        EXPECT_FALSE(cpuModel.setThreadCount(5));
+        return;
+    }
     EXPECT_EQ(model.threadCount(), 3u);
     EXPECT_EQ(model.config().nThreads, 3u);
     EXPECT_FALSE(model.setThreadCount(5));

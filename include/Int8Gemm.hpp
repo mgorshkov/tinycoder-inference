@@ -1,7 +1,7 @@
 /*
  ⚡ TinyCoder AI
 
- Copyright (c) 2026 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
+ Copyright (c) 2026-2027 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
 
  Permission is hereby granted, free of charge, to any person obtaining a copy
  of this software and associated documentation files (the "Software"), to deal
@@ -62,7 +62,7 @@ namespace tinycoder::gpu {
     ///       are refused (false) rather than computed.  SeqLen must be >= 8.
     bool int8Gemm(int type, const void *w, const float *x, float *out,
                   uint32_t seqLen, uint32_t rows, uint32_t cols,
-                  uint32_t blocksPerRow, void *stream);
+                  uint32_t blocksPerRow, void *stream, int blocksPerSm = 0);
 
     /// @brief int8Gemm with the Q8_1 D4 activation already quantized into
     ///        `yq` (paddedSeq rows, `(cols/128)*144` bytes each, tail zeroed).

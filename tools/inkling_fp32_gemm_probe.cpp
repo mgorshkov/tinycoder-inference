@@ -1,7 +1,7 @@
 /*
  ⚡ TinyCoder AI
 
- Copyright (c) 2026 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
+ Copyright (c) 2026-2027 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
 
  Permission is hereby granted, free of charge, to any person obtaining a copy
  of this software and associated documentation files (the "Software"), to deal
@@ -234,10 +234,14 @@ int main(int argc, char **argv) {
         const char *a = argv[i];
         auto next = [&]() -> const char * { return i + 1 < argc ? argv[++i] : ""; };
         if (std::strcmp(a, "--dump") == 0) opt.dump = next();
-        else if (std::strcmp(a, "--m") == 0) opt.m = std::atoi(next());
-        else if (std::strcmp(a, "--reps") == 0) opt.reps = std::atoi(next());
-        else if (std::strcmp(a, "--reuse-dump") == 0) opt.reuseDump = true;
-        else if (std::strcmp(a, "--keep-dump") == 0) opt.keepDump = true;
+        else if (std::strcmp(a, "--m") == 0)
+            opt.m = std::atoi(next());
+        else if (std::strcmp(a, "--reps") == 0)
+            opt.reps = std::atoi(next());
+        else if (std::strcmp(a, "--reuse-dump") == 0)
+            opt.reuseDump = true;
+        else if (std::strcmp(a, "--keep-dump") == 0)
+            opt.keepDump = true;
         else if (std::strcmp(a, "--slots") == 0) {
             opt.slots.clear();
             const char *p = next();
@@ -439,8 +443,8 @@ int main(int argc, char **argv) {
         {
             const uint8_t *dnHost = dn.data.data();
             if (!gpu::inklingFp32Dequant(42u, dnDev, dWd,
-                                          static_cast<uint64_t>(rowsDn) * colsDn,
-                                          nullptr))
+                                         static_cast<uint64_t>(rowsDn) * colsDn,
+                                         nullptr))
                 die("dequant down launch");
             std::vector<float> got(static_cast<size_t>(rowsDn) * colsDn);
             down(got.data(), dWd, got.size() * 4, "read dequant down");
@@ -629,8 +633,8 @@ int main(int argc, char **argv) {
                 Timer t;
                 t.start(nullptr);
                 if (!gpu::inklingGemvBatchedGroupedAsync(type, w, x, out, rows,
-                                                        cols, m, counts8, nExps,
-                                                        nullptr))
+                                                         cols, m, counts8, nExps,
+                                                         nullptr))
                     die("grouped gemv launch");
                 ms.push_back(t.stop(nullptr));
             }
@@ -677,7 +681,8 @@ int main(int argc, char **argv) {
     // 5. One real MoE block, exact grouped path vs FP32 dequant+SGEMM.
     // ---------------------------------------------------------------------
     std::printf("\n[fp32-probe] === one real MoE block (m=%d tokens, real "
-                "routing) ===\n", opt.m);
+                "routing) ===\n",
+                opt.m);
     const uint32_t cap = static_cast<uint32_t>(opt.m);
     const uint32_t m = static_cast<uint32_t>(opt.m);
     float *xDev = static_cast<float *>(devAlloc(static_cast<size_t>(m) * H * 4, "x"));
@@ -719,8 +724,9 @@ int main(int argc, char **argv) {
             std::snprintf(path, sizeof(path), "%s/nrm-t%u-s%u.f32",
                           opt.dump.c_str(), t, slot);
             if (!readF32(path, row, H)) haveSlot = false;
-            else std::memcpy(xHost.data() + static_cast<size_t>(t) * H, row.data(),
-                             H * sizeof(float));
+            else
+                std::memcpy(xHost.data() + static_cast<size_t>(t) * H, row.data(),
+                            H * sizeof(float));
             std::snprintf(path, sizeof(path), "%s/rou-t%u-s%u.f32",
                           opt.dump.c_str(), t, slot);
             if (haveSlot && !readF32(path, row, nExp)) haveSlot = false;
@@ -1006,7 +1012,8 @@ int main(int argc, char **argv) {
         else
             std::printf("[fp32-probe]   slot %u: engine ids replayed for the "
                         "routing, blk.0 weights/bias used (timing + fp32-vs-exact "
-                        "only)\n", slot);
+                        "only)\n",
+                        slot);
         std::printf("[fp32-probe]   slot %u: fp32 vs exact  gate/up relRMS %.2e "
                     "(max %.2e)  down relRMS %.2e (max %.2e)  moeOut relRMS %.2e "
                     "(max %.2e, min cos %.8f)\n",
@@ -1237,7 +1244,8 @@ int main(int argc, char **argv) {
             const double gflop =
                     2.0 * sum512 * (rowsGu * H + rowsDn * colsDn) / 1e9;
             std::printf("[fp32-probe] m=512 slot 0: %u routed pairs over %u "
-                        "experts, %.2f GFLOP\n", sum512, nExp, gflop);
+                        "experts, %.2f GFLOP\n",
+                        sum512, nExp, gflop);
             std::printf("[fp32-probe] m=512 slot 0: current grouped %.2f ms; "
                         "fp32 dequant(%.0f MB)+sgemm %.2f ms  => %.2fx\n",
                         exactSlot512Ms, deqMb, fp32Slot512Ms,

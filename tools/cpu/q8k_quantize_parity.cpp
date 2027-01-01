@@ -1,7 +1,7 @@
 /*
  ⚡ TinyCoder AI
 
- Copyright (c) 2026 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
+ Copyright (c) 2026-2027 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
 
  Permission is hereby granted, free of charge, to any person obtaining a copy
  of this software and associated documentation files (the "Software"), to deal
@@ -66,7 +66,7 @@ static void scalarRef(const float *x, uint32_t n, Q8KBlock *out) {
 }
 int main() {
     // Fixed seed: this parity probe must be reproducible, not random.
-            std::mt19937 rng(12345);//-V1057
+    std::mt19937 rng(12345);//-V1057
     std::vector<float> cases;
     // 1: random gaussian, 2: exact .5 ties, 3: negatives-dominant, 4: zeros,
     // 5: duplicate maxima, 6: denormal-scale magnitudes

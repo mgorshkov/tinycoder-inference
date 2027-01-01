@@ -26,6 +26,7 @@ metric.
 | [GigaChat3.1-10B-A1.8B `q4_K_M`](https://huggingface.co/ai-sage/GigaChat3.1-10B-A1.8B-GGUF) | 6.03 GiB | **65.1** | **20.49** | 59.19 | 20.04 |
 | [NVIDIA-Nemotron-3.5-Bolt-E4B `Q4_K_M`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-GGUF) | 5.76 GiB | **35.3** | **6.93** | 31.31 | 6.60 |
 | [NVIDIA-Nemotron-Labs Dory2.0-4B `Q4_K_M`](https://huggingface.co/Xylolabs/Nemotron-Labs-Dory2.0-4B-GGUF/resolve/main/Dory2.0-4B-Q4_K_M.gguf) | 2.73 GB | — | — | — | — |
+| [NVIDIA Nemotron-Cascade-14B-Thinking `Q4_K_M`](https://huggingface.co/nvidia/Nemotron-Cascade-14B-Thinking) | 9.00 GB | — | — | — | — |
 
 ## pp512 / tg128 (long prompt)
 
@@ -65,3 +66,5 @@ llama.cpp identifies the Nemotron checkpoint as `gemma4 E4B Q4_K - Medium`,
 ---
 
 Back to the [README](../../README.md).
+
+Nemotron-Cascade-14B-Thinking `Q4_K_M` is listed in the table but was not measured on this CPU; the measured CPU row is in [BENCHMARKS-2X-XEON-E5-2686-V4.md](BENCHMARKS-2X-XEON-E5-2686-V4.md).

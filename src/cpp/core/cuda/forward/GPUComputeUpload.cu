@@ -1,7 +1,7 @@
 /*
  ⚡ TinyCoder AI
 
- Copyright (c) 2026 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
+ Copyright (c) 2026-2027 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
 
  Permission is hereby granted, free of charge, to any person obtaining a copy
  of this software and associated documentation files (the "Software"), to deal
@@ -886,6 +886,15 @@ namespace tinycoder::gpu {
                     return false;
                 }
             }
+            // Dense qwen3: per-head Q/K RMSNorm weights (qwen2 has none).
+            if (geom_.architecture == 0) {
+                if (!uploadF32(dl.attnQNorm, hl.attnQNorm, geom_.headDim,
+                               "attnQNorm") ||
+                    !uploadF32(dl.attnKNorm, hl.attnKNorm, geom_.headDim,
+                               "attnKNorm")) {
+                    return false;
+                }
+            }
             // ---- Qwen35MoE (qwen35moe) MoE FFN extras ----
             // Full offload (`!moeCpuFn_`): upload the softmax router
             // (ffnGateInpMoe), the 256 per-expert matrices
@@ -1379,8 +1388,13 @@ namespace tinycoder::gpu {
             // buffer (logitsCapOneRow_); only a full [maxSeqLen][vocab] buffer
             // needs the cap*vocab reservation.  The rest is a small multiple of
             // cap*hidden plus a fragmentation allowance.
+            // qwen3 reserves for the one-row logits its generation path
+            // actually uses; the full-sequence buffer is the existing
+            // allocate-if-it-fits debug path.  The freed margin goes to FFN
+            // fp16 twins (the measured prefill lever).
+            const bool oneRowLogits = logitsCapOneRow_ || geom_.qwen3FfnFp16;
             const uint64_t logitsEst =
-                    logitsCapOneRow_
+                    oneRowLogits
                             ? static_cast<uint64_t>(geom_.vocabSize) * sizeof(float)
                             : static_cast<uint64_t>(geom_.maxSeqLen) *
                                       geom_.vocabSize * sizeof(float);
@@ -1549,6 +1563,25 @@ namespace tinycoder::gpu {
                                       static_cast<uint32_t>(m.cols))) {
                     ++twinSkippedInt8_;
                     return;
+                }
+                // Qwen3: the attention matrices (Q/O 5120x5120, K/V
+                // 1024x5120) are int8-preferred, so their twins are dead.
+                // The FFN shapes are the ones the qwen3 override reads from
+                // its twin; skipping the attention twins gives the budget to
+                // more FFN matrices (2.1 GB = ~11 more on the 22 GB card).
+                if (!twinsAll && geom_.qwen3FfnFp16) {
+                    const bool ffnShape =
+                            (m.rows == geom_.intermediateSize &&
+                             m.cols == geom_.hiddenSize) ||
+                            (m.rows == geom_.hiddenSize &&
+                             m.cols == geom_.intermediateSize);
+                    if (!ffnShape && int8GemmTypeUsable(m.type) &&
+                        int8GemmPreferred(static_cast<uint32_t>(m.type),
+                                          static_cast<uint32_t>(m.rows),
+                                          static_cast<uint32_t>(m.cols))) {
+                        ++twinSkippedInt8_;
+                        return;
+                    }
                 }
                 const uint64_t need =
                         static_cast<uint64_t>(m.rows) * m.cols * sizeof(__half);

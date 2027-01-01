@@ -1,7 +1,7 @@
 /*
  ⚡ TinyCoder AI
 
- Copyright (c) 2026 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
+ Copyright (c) 2026-2027 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
 
  Permission is hereby granted, free of charge, to any person obtaining a copy
  of this software and associated documentation files (the "Software"), to deal
@@ -246,8 +246,12 @@ int main(int /*argc*/, char ** /*argv*/) {
             const char *label;
         };
         const B books[] = {
-                {1, 0, "3INST"}, {2, 0, "3INST"}, {3, 0, "3INST"},
-                {2, 1, "mcg"},   {2, 2, "mul1"}, {3, 2, "mul1"},
+                {1, 0, "3INST"},
+                {2, 0, "3INST"},
+                {3, 0, "3INST"},
+                {2, 1, "mcg"},
+                {2, 2, "mul1"},
+                {3, 2, "mul1"},
         };
         for (const B &b: books) {
             double reconMs = 0.0;
@@ -296,7 +300,7 @@ int main(int /*argc*/, char ** /*argv*/) {
     std::printf("  (excludes GDN recurrence, attention, conv1d, norms and the LM\n");
     std::printf("   head -- the F32 GEMV of the layer projections dominates decode)\n");
 
-    const double f32Gb = totalMacs * 4.0 / 1e9;   // F32 weight bytes (1 MAC = 1 weight)
+    const double f32Gb = totalMacs * 4.0 / 1e9;         // F32 weight bytes (1 MAC = 1 weight)
     const double packedGb = totalMacs * 1.6 / 8.0 / 1e9;// 1.6 bpw packed trellis
     std::printf("\n  note: the GEMV re-reads %.1f GB of F32 weights per token;\n", f32Gb);
     std::printf("        the native (lazy reconstruct) path instead keeps the\n");
