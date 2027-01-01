@@ -1094,7 +1094,7 @@ TINYCODER_MODEL_PATH=/data/models/gigachat/GigaChat3.1-10B-A1.8B-q6_K.gguf \
   TINYCODER_GPU=0 TINYCODER_DEEPSEEK2_RESIDENT=0 \
   ./build-cpu/unit_tests/tinycoder_test \
   --gtest_filter='FullQuestions/SampleQuestionTest.AnswersQuestion/1'
-TINYCODER_MODEL_PATH=/data/models/nemotron/NVIDIA-Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf \
+TINYCODER_MODEL_PATH=/data/models/nvidia/nemotron/NVIDIA-Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf \
   TINYCODER_GPU=0 TINYCODER_GEMMA4_GPU=0 \
   ./build-cpu/unit_tests/tinycoder_test \
   --gtest_filter='FullQuestions/SampleQuestionTest.AnswersQuestion/1'

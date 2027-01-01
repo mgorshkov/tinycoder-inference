@@ -25,7 +25,7 @@ MODELS=(
   "bonsai-pq2_0|/data/models/bonsai/Ternary-Bonsai-2-27B-PQ2_0.gguf||"
   "bonsai-ptq1_0|/data/models/bonsai/Ternary-Bonsai-2-27B-PTQ1_0.gguf||"
   "qwen3.8-27b-exl3|/data/models/qwen/qwen3.8-27b/qwen3.8-27B-exl3-1.60bpw||"
-  "nemotron-gemma4|/data/models/nemotron/NVIDIA-Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf||"
+  "nemotron-gemma4|/data/models/nvidia/nemotron/NVIDIA-Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf||"
   "gigachat-q6_K|/data/models/gigachat/GigaChat3.1-10B-A1.8B-q6_K.gguf|--active-gb 0.67|TINYCODER_DEEPSEEK2_RESIDENT=1 TINYCODER_DS2_NOGRAPH=1"
   "gigachat-q4_K_M|/data/models/gigachat/GigaChat3.1-10B-A1.8B-q4_K_M.gguf|--active-gb 0.67|TINYCODER_DEEPSEEK2_RESIDENT=1 TINYCODER_DS2_NOGRAPH=1 TINYCODER_DS2_CHUNK=128"
   "qwen4-35b-a3b|/data/models/qwen/qwen4/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf||"

@@ -76,7 +76,7 @@ ROWS=(
   "qwen38-exl3|/data/models/qwen/qwen3.8-27b/qwen3.8-27B-exl3-1.60bpw|qwen3.8-27b exl3|||exl3||"
   "gigachat-q6k|/data/models/gigachat/GigaChat3.1-10B-A1.8B-q6_K.gguf|gigachat q6_K|TINYCODER_DEEPSEEK2_RESIDENT=1 TINYCODER_DS2_NOGRAPH=1|--active-gb 0.67|llama||"
   "gigachat-q4km|/data/models/gigachat/GigaChat3.1-10B-A1.8B-q4_K_M.gguf|gigachat q4_K_M|TINYCODER_DEEPSEEK2_RESIDENT=1 TINYCODER_DS2_NOGRAPH=1 TINYCODER_DS2_CHUNK=128|--active-gb 0.67|llama||"
-  "nemotron-e4b|/data/models/nemotron/NVIDIA-Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf|nemotron bolt e4b|TINYCODER_GEMMA4_GPU=1||llama||"
+  "nemotron-e4b|/data/models/nvidia/nemotron/NVIDIA-Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf|nemotron bolt e4b|TINYCODER_GEMMA4_GPU=1||llama||"
   "qwen4-35b|/data/models/qwen/qwen4/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf|qwen4|||llama||-ngl 99"
   # The legacy two-card expert split is no longer the default; keep its row so
   # the default layer split can be compared with the published mode.

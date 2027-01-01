@@ -64,7 +64,7 @@
 
 **Files:** none (measurement); results appended to the spec doc.
 
-- [ ] **Step 1:** Run the six arms alternating `A B C C B A` (A tile, B x8, C dummy), 3 runs each, command `TINYCODER_GPU=0 TINYCODER_NUMA=off [env] ./build-cpu/benchmarks/tinycoder_bench --model /data/models/nemotron/NVIDIA-Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf --n-prompts 16 --n-gen 0 --reps 1 --threads 36` with `TINYCODER_PROFILE=1`.
+- [ ] **Step 1:** Run the six arms alternating `A B C C B A` (A tile, B x8, C dummy), 3 runs each, command `TINYCODER_GPU=0 TINYCODER_NUMA=off [env] ./build-cpu/benchmarks/tinycoder_bench --model /data/models/nvidia/nemotron/NVIDIA-Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf --n-prompts 16 --n-gen 0 --reps 1 --threads 36` with `TINYCODER_PROFILE=1`.
 - [ ] **Step 2:** Collect the diag per-call medians and the stage tag per arm; compute medians and spreads.
 - [ ] **Step 3:** Decide: if B > A and C > A by a similar amount -> memory pressure explains it; if B > A and C ~= A -> kernel/dispatch explains it; if A ~= B -> no inversion, close B.
 - [ ] **Step 4:** Append the table and decision to the spec doc; commit (amend).
