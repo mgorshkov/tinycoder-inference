@@ -105,6 +105,10 @@ MODELS=(
   # Runs on the resident GPU path; TINYCODER_GEMMA4_GPU=0 keeps the CPU fallback,
   # so the gate that passes here is the device path (check the log for path=gpu).
   "/data/models/nemotron/NVIDIA-Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf|Paris|nemotron bolt e4b|TINYCODER_GEMMA4_GPU=1"
+  # NVIDIA-Nemotron-Labs Dory2.0-4B (dory2: looped gated-delta-product /
+  # full-attention / relu2-MLP hybrid, 52 physical blocks, four shared-block
+  # loops).  The gate runs the resident CUDA engine.
+  "/data/models/nemotron/Dory2.0-4B-Q4_K_M.gguf|Paris|dory2 q4_k_m|"
   # Muse-Glimmer-1.5-30B-INT4 (official Q4_K GGUF and the packed INT4 folder;
   # 52 dense blocks, 3 local + 1 global attention, gated attention, NoPE
   # globals, logit softcap).  GPU path only: the resident Muse engine for the

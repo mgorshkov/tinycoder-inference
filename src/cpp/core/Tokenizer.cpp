@@ -51,7 +51,17 @@ namespace tinycoder {
     static const std::string GEMMA4_PATTERN =
             R"('s|'t|'re|'ve|'m|'ll|'d| ?[[:alpha:]]+| ?[[:digit:]]+| ?[^\s[:alpha:][:digit:]]+|\s+(?!\S)|\s+)";
 
+    // Mistral/Pixtral pre-tokenization (tokenizer.ggml.pre = "pixtral", the Dory2
+    // checkpoint's BPE): digits group in threes and a single leading non-word
+    // character joins the following word, unlike the Gemma4 pattern.  On
+    // ordinary prose the two agree, but a digit run tokenizes differently --
+    // "2048" is one token under Pixtral and three under Gemma4 -- which changes
+    // the prompt the model sees.
+    static const std::string PIXTRAL_PATTERN =
+            R"([^\r\n[:alpha:][:digit:]]?[[:alpha:]]+|[[:digit:]]{1,3}| ?[^\s[:alpha:][:digit:]]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
+
     void Tokenizer::configureForArchitecture(const std::string &architecture) {
+        dory2Specials_ = (architecture == "dory2");
         if (architecture == "gemma4") {
             // Gemma4 uses SentencePiece tokenizer
             // BOS=2 (<bos>), EOS=1 (<eos>), PAD=0 (<pad>)
@@ -82,7 +92,8 @@ namespace tinycoder {
             pretokenizeRegex_ = GEMMA4_PATTERN;
             specialTokenTexts_.clear();
         } else if (architecture == "qwen35moe" ||
-                   architecture == "qwen35") {
+                   architecture == "qwen35" ||
+                   architecture == "dory2") {
             // Qwen35MoE / Qwen35 (Qwen3.8 dense) use tiktoken-style BPE.
             // WARNING: Qwen3.8-family GGUFs store the special tokens at the END
             // of the vocabulary (e.g. Qwen3.8-27B-UD: <|endoftext|>=248044,
@@ -436,7 +447,11 @@ namespace tinycoder {
         // pattern ("gigachat", "gpt-2", "jina*", ...) does not.
         if (!tokenizerPre_.empty()) {
             const bool qwenFamily = tokenizerPre_.rfind("qwen", 0) == 0;
-            pretokenizeRegex_ = qwenFamily ? QWEN2_PATTERN : GEMMA4_PATTERN;
+            if (tokenizerPre_ == "pixtral") {
+                pretokenizeRegex_ = PIXTRAL_PATTERN;
+            } else {
+                pretokenizeRegex_ = qwenFamily ? QWEN2_PATTERN : GEMMA4_PATTERN;
+            }
         }
 
         // Special-token TEXT->ID mappings used by encode().  REBUILT from the
@@ -499,6 +514,17 @@ namespace tinycoder {
                 int32_t id = findTokenId(sp);
                 if (id >= 0) {
                     specialTokenTexts_.emplace_back(sp, id);
+                }
+            }
+            // Dory2's reasoning template spells these markers literally and the
+            // vocabulary holds each as one token; every other family keeps the
+            // pre-existing BPE behaviour, which the gates were measured with.
+            if (dory2Specials_) {
+                for (const char *sp: {"<think>", "</think>", "<tool_call>",
+                                      "</tool_call>", "<tool_response>",
+                                      "</tool_response>"}) {
+                    int32_t id = findTokenId(sp);
+                    if (id >= 0) specialTokenTexts_.emplace_back(sp, id);
                 }
             }
             // Update imStart/imEnd from the real IDs; -1 when this vocabulary

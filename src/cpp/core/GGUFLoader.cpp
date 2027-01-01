@@ -969,6 +969,34 @@ namespace tinycoder {
                     config_.ssmGroupCount = std::stoul(metadata_[key]);
                 } else if (key == prefix + ".ssm.time_step_rank") {
                     config_.ssmTimeStepRank = std::stoul(metadata_[key]);
+                } else if (key == prefix + ".ssm.householder_count") {
+                    config_.ssmHouseholderCount = std::stoul(metadata_[key]);
+                } else if (key == prefix + ".input_layer_count") {
+                    config_.nInputLayers = std::stoul(metadata_[key]);
+                } else if (key == prefix + ".recurrent_layer_count") {
+                    config_.nRecurrentLayers = std::stoul(metadata_[key]);
+                } else if (key == prefix + ".output_layer_count") {
+                    config_.nOutputLayers = std::stoul(metadata_[key]);
+                } else if (key == prefix + ".layer_pattern") {
+                    config_.layerPattern = metadata_[key];
+                } else if (key == prefix + ".recurrent_kv_cache_mode") {
+                    const std::string &mode = metadata_[key];
+                    if (mode == "per_loop") {
+                        config_.doryLastLoopKv = false;
+                    } else if (mode == "last_loop") {
+                        config_.doryLastLoopKv = true;
+                    } else {
+                        config_.doryKvModeValid = false;
+                    }
+                } else if (key == prefix + ".loop_conditioning.hidden_size") {
+                    config_.loopCondHiddenSize = std::stoul(metadata_[key]);
+                } else if (key == prefix + ".loop_conditioning.max_loops") {
+                    config_.loopCondMaxLoops = std::stoul(metadata_[key]);
+                } else if (key == prefix + ".loop_adapter_rank") {
+                    config_.loopAdapterRank = std::stoul(metadata_[key]);
+                } else if (key == prefix + ".loop_input_mixing") {
+                    config_.loopInputMixing =
+                            metadata_[key] != "0" && metadata_[key] != "false";
                 } else if (key == prefix + ".nextn_predict_layers") {
                     config_.nextnPredictLayers = std::stoul(metadata_[key]);
                 } else if (key == prefix + ".loop.start" ||
@@ -1139,6 +1167,7 @@ namespace tinycoder {
             parseArchKey("glm5-next");
             parseArchKey("qwen4exp");
             parseArchKey("muse-glimmer");
+            parseArchKey("dory2");
         }
 
         // ---- Inkling-2-Mini looped layout -------------------------------
@@ -1193,6 +1222,66 @@ namespace tinycoder {
                       << " layout)" << std::endl;
         }
 
+        // ---- NVIDIA-Nemotron-Labs Dory2.0-4B looped GDP layout -----------
+        // numLayers stays the physical block count; the virtual layer count
+        // and the K/V slot map come from the pattern plus the loop count.  The
+        // adapter rank may legitimately be 0 (no per-layer adapter), so it is
+        // not part of the required geometry.
+        if (config_.architecture == ARCH_DORY2) {
+            const uint32_t phys = config_.numLayers;
+            const uint64_t virt = uint64_t(config_.nInputLayers) +
+                                  uint64_t(config_.nRecurrentLayers) * config_.loopCount +
+                                  config_.nOutputLayers;
+            if (phys == 0 || config_.nInputLayers == 0 ||
+                config_.nRecurrentLayers == 0 || config_.nOutputLayers == 0 ||
+                config_.loopCount == 0 ||
+                config_.nInputLayers + config_.nRecurrentLayers +
+                                config_.nOutputLayers !=
+                        phys ||
+                config_.layerPattern.size() != phys ||
+                config_.layerPattern.find_first_not_of("M*-") != std::string::npos ||
+                config_.loopCondHiddenSize == 0 ||
+                (config_.loopCondHiddenSize % 2u) != 0 ||
+                config_.loopCondMaxLoops == 0 ||
+                config_.loopCount > config_.loopCondMaxLoops ||
+                config_.ssmHouseholderCount == 0 ||
+                config_.ssmHouseholderCount > 16 || !config_.doryKvModeValid ||
+                config_.loopAdapterRank > config_.hiddenSize ||
+                config_.loopCondHiddenSize > config_.hiddenSize ||
+                !config_.ssmConvKernel ||
+                config_.numAttentionHeads == 0 || config_.numKVHeads == 0 ||
+                config_.numAttentionHeads % config_.numKVHeads != 0) {
+                std::cerr << "[TinyCoder] dory2: invalid recurrence metadata "
+                             "(phys="
+                          << phys << " in/rec/out=" << config_.nInputLayers << "/"
+                          << config_.nRecurrentLayers << "/"
+                          << config_.nOutputLayers << " loops=" << config_.loopCount
+                          << " max_loops=" << config_.loopCondMaxLoops
+                          << " pattern=" << config_.layerPattern.size()
+                          << " cond=" << config_.loopCondHiddenSize
+                          << " householder=" << config_.ssmHouseholderCount
+                          << ")" << std::endl;
+                return false;
+            }
+            config_.numKvSlots = config_.doryAttentionSlotCount();
+            if (config_.numKvSlots == 0) {
+                std::cerr << "[TinyCoder] dory2: layer pattern has no attention "
+                             "block; nothing could own a K/V cache"
+                          << std::endl;
+                return false;
+            }
+            std::cout << "[TinyCoder] dory2: " << phys
+                      << " physical blocks, " << virt
+                      << " virtual layers (" << config_.nInputLayers << " + "
+                      << config_.nRecurrentLayers << " x " << config_.loopCount
+                      << " + " << config_.nOutputLayers << "), "
+                      << config_.numKvSlots << " K/V slots ("
+                      << (config_.doryLastLoopKv ? "last_loop" : "per_loop")
+                      << "), " << config_.doryGdpSlotCount()
+                      << " GDP state slots, pattern " << config_.layerPattern
+                      << std::endl;
+        }
+
         // Qwen35 (dense/gated-delta-net) and Qwen35MoE models declare the
         // attention head dimensions explicitly (attention.key_length /
         // attention.value_length = 256 for Qwen3.6-27B / Qwen3.6-35B-A3B).
@@ -1221,7 +1310,8 @@ namespace tinycoder {
                     config_.architecture == ARCH_INKLING2 ||
                     config_.architecture == ARCH_INKLING2_LOOP ||
                     config_.architecture == ARCH_GEMMA4 ||
-                    config_.architecture == ARCH_QWEN4EXP) &&
+                    config_.architecture == ARCH_QWEN4EXP ||
+                    config_.architecture == ARCH_DORY2) &&
                    config_.attentionKeyLength > 0) {
             config_.headDim = config_.attentionKeyLength;
         } else {

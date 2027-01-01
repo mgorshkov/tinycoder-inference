@@ -350,6 +350,19 @@ namespace tinycoder {
         }
 #endif
 
+        // Dory2.0 (dory2): looped hybrid GDP/attention/MLP.  The shared-block
+        // loop and per-loop recurrent state do not fit the layer-major loop
+        // below (nor its physical-block indexing), so it owns its forward.
+        if (config_.architecture == ARCH_DORY2) {
+#ifdef USE_CUDA
+            if (!forceCpuForward_) {
+                auto gpuLogits = forwardDory2Gpu(tokens, computeAllLogits);
+                if (!gpuLogits.empty()) return gpuLogits;
+            }
+#endif
+            return forwardDory2(tokens, computeAllLogits);
+        }
+
         uint32_t seqLen = static_cast<uint32_t>(tokens.size());
         uint32_t hiddenSize = config_.hiddenSize;
         uint32_t nHeads = config_.numAttentionHeads;

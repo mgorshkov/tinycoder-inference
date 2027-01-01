@@ -576,6 +576,7 @@ if(SIMD_MATMUL_AVX2_FLAGS)
         ${CMAKE_CURRENT_SOURCE_DIR}/src/cpp/core/simd/avx2/SIMDMatMulVecAVX2.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/cpp/core/simd/avx2/SIMDMatMulVecAVX2Batch.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/cpp/core/simd/avx2/SIMDMatMulVecAVX2BatchK.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/cpp/core/simd/avx2/SIMDMatMulVecAVX2BatchKQ5K.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/cpp/core/simd/avx2/SIMDMatMulVecAVX2Ffn.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/cpp/core/simd/avx2/SIMDMatMulVecAVX2Grouped.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/cpp/core/simd/avx2/SIMDMatMulVecAVX2X8.cpp

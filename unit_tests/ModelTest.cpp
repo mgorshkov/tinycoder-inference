@@ -827,12 +827,13 @@ namespace {
         bool glm5Next = false;
         bool qwen4 = false;
         bool museGlimmer = false;
+        bool dory2 = false;
 
         bool any() const {
             return gptQwen025B || qwen25Coder7B || qwen25Coder15B ||
                    qwen3527B || qwen354B || bonsai || qwen35Moe ||
                    ornith9B || inkling || gigaChat || nemotronBolt ||
-                   glm5Next || qwen4 || museGlimmer;
+                   glm5Next || qwen4 || museGlimmer || dory2;
         }
     };
 
@@ -885,6 +886,10 @@ namespace {
         // Muse-Glimmer-1.5-30B: 52 dense blocks, hidden 6656.
         s.museGlimmer = (cfg.architecture == ARCH_MUSE_GLIMMER &&
                          cfg.hiddenSize == 6656 && cfg.numLayers == 52);
+        // NVIDIA-Nemotron-Labs Dory2.0-4B (dory2): 52 physical blocks (124
+        // virtual at four loops), hidden 3072.
+        s.dory2 = (cfg.architecture == ARCH_DORY2 &&
+                   cfg.hiddenSize == 3072 && cfg.numLayers == 52);
         return s;
     }
 
@@ -1014,8 +1019,13 @@ TEST_P(SampleQuestionTest, AnswersQuestion) {
     // pre-answer run ends the generation before the 5-token floor), the same
     // concise behaviour as the two cases above.  The keyword assertion below
     // remains the substantive check on both Bonsai checkpoints.
+    // Dory2.0-4B answers "<|im_start|>system...<user...<|im_start|>assistant
+    // <think></think>" with " Paris." and immediately emits <|im_end|>, so the
+    // two-token reply is complete; the keyword assertion is the gate.
     const int minTokensEffective =
-            (shape.qwen25Coder7B || conciseExl3 || shape.bonsai) ? 1 : qa.minTokens;
+            (shape.qwen25Coder7B || conciseExl3 || shape.bonsai || shape.dory2)
+                    ? 1
+                    : qa.minTokens;
     EXPECT_GE(tokenCount, minTokensEffective);
 
     // Check keyword presence (case-insensitive).

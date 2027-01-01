@@ -32,6 +32,7 @@ Every row in [BENCHMARKS-2080TI.md](benchmarks/gpu/BENCHMARKS-2080TI.md) and [BE
 | GigaChat3.1-10B-A1.8B (deepseek2 MLA + MoE) | `q6_K` | [GigaChat3.1-10B-A1.8B-q6_K.gguf](https://huggingface.co/ai-sage/GigaChat3.1-10B-A1.8B-GGUF) |
 | GigaChat3.1-10B-A1.8B (deepseek2 MLA + MoE; no GPU path, CPU loop only) | `q4_K_M` | [GigaChat3.1-10B-A1.8B-q4_K_M.gguf](https://huggingface.co/ai-sage/GigaChat3.1-10B-A1.8B-GGUF) |
 | NVIDIA-Nemotron-3.5-Bolt-E4B (gemma4: per-layer inputs, SWA/full blocks, shared KV) | `Q4_K_M` | [NVIDIA-Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-GGUF) |
+| NVIDIA-Nemotron-Labs Dory2.0-4B (dory2: looped gated-delta-product / full-attention / relu2-MLP hybrid, 52 physical blocks, 4 loops) | `Q4_K_M` | [Dory2.0-4B-Q4_K_M.gguf](https://huggingface.co/Xylolabs/Nemotron-Labs-Dory2.0-4B-GGUF/resolve/main/Dory2.0-4B-Q4_K_M.gguf) |
 | Muse-Glimmer-1.5-30B (muse-glimmer: 3 local + 1 global, gated attention, NoPE globals) | `INT4-Q4_K` | [Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/resolve/main/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf) |
 | Muse-Glimmer-1.5-30B (packed INT4 folder, converted to Q4_K at load) | `fractional_q4` | [meta-models/Muse-Glimmer-1.5-30B-INT4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4) |
 
@@ -242,6 +243,68 @@ window, where all 512 pools are selected), the MTP block is bound but not
 executed, and there are no benchmark rows until the text gate and an interleaved
 llama.cpp baseline exist. The milestone plan is in
 [docs/specs/2026-12-11-qwen4-35b-a3b.md](docs/specs/2026-12-11-qwen4-35b-a3b.md).
+
+## NVIDIA-Nemotron-Labs Dory2.0-4B
+
+A looped hybrid decoder, GGUF architecture `dory2`. The checkpoint has 52
+**physical** blocks in the pattern
+`M-M-M*-M-M-M*-M-M-M*-M-M-M*-M-M-M*-M-M-M-M*-M-M-M-M-`: `M` is a gated delta
+product (GDP) mixer, `*` full attention, `-` a relu2 MLP. Blocks 0-13 are the
+input band, blocks 14-37 are shared and run `num_loops` (4) times, and blocks
+38-51 are the output band, so one token executes 124 virtual layers while the
+file carries 52 blocks' weights. A 256-wide loop-conditioning vector (built
+from the loop index and the loop budget through `loop_cond_up`/`loop_cond_down`)
+drives a per-block gamma/beta/gate and a 256-rank adapter, and the loop seam
+blends a carried state with the input band's output through `state_update` and
+`exit_gate`; layers 14 onward carry those tensors, the input band does not.
+
+GDP blocks use `hk=8` key heads of 64, `hv=96` value heads of 32 and three
+householders: q/k/v are convolved (kernel 4) over `concat(v, k, q)`, q and k are
+L2-normalised per key head, key heads repeat to value heads in contiguous
+groups, and the delta rule runs three sub-steps per token (decay only on the
+first), taking the final householder's output through `silu(z)`, a group RMSNorm
+over 384 values with `ssm_norm`, and `ssm_out`. Full-attention blocks are
+24 query / 8 KV heads at head_dim 128 and are **NoPE**; the MLP has only
+`ffn_up`/`ffn_down` with `relu(up)^2`.
+
+Supported now:
+
+- **CPU reference forward** (`src/cpp/core/ModelDory2.cpp`) and a **resident
+  CUDA engine** (`src/cpp/core/cuda/dory/DoryGpu.cu`) with 128-token prefill
+  chunks, int8 GEMM/GEMV projections, one kernel per GDP layer keeping the
+  per-head state in registers, and a warp-per-(token, query-head) causal
+  attention. `TINYCODER_DORY_GPU=0` forces the CPU path, which is also the
+  fallback when the device path refuses the checkpoint.
+- K/V cache mode is read from the checkpoint: `per_loop` (the shipped file)
+  gives every virtual attention layer its own slot; `last_loop` shares the
+  recurrent band's slots per physical block. GDP and convolution state always
+  belong to the virtual layer, so every loop has its own recurrent state.
+- The loop count is the checkpoint's `num_loops` (4); there is no runtime loop
+  override yet. A tied LM head, a head width other than 128, and a
+  `linear_key_head_dim`/`linear_value_head_dim` other than 64/32 are refused by
+  the GPU engine (they fall back to the CPU path).
+- `/data/models/nemotron` on the reference box does not hold the file by
+  default; download it from the link above. The gate entry is
+  `dory2 q4_k_m` (the resident CUDA engine); `TINYCODER_DORY_GPU=0` runs the
+  CPU reference by hand.
+
+The device path was checked against the llama.cpp Dory branch
+(`shan18/llama.cpp` @ `c7a2009584dce855eb7dece379010e89f1ceb521`,
+`nemotron-academia`): on token ids 1784 8961 1307 5498 1395 the top-5 ids are
+identical and the logits correlate at 0.999; the CPU path differs in the third
+and fourth ids, whose logits are within 0.1 of each other and of the reference
+ordering. Both paths answer the gate question (" Paris.") and the
+`<think></think>` chat prefill.
+
+Measured rows (2027-01-01, canonical protocol; the reproducible script is
+`scripts/dory_ab.sh`): one 22 GB RTX 2080 Ti pp512 **1,541.5** / tg128 **57.96**
+against llama.cpp CUDA 1,286.5 / 43.59; 2x Xeon E5-2686 v4 (36 threads,
+`TINYCODER_NUMA=off`) pp16 **34.3** / tg1 **10.62** against llama.cpp CPU
+25.3 / 3.17. Decode uses a split-key attention kernel and reuses one Q8
+activation quantization across the mixer projections; CPU prefill repacks the
+Q4_K attention-K and adapter matrices into the x8 layout. The full method and
+limits are in
+[docs/specs/2027-01-01-dory2-support.md](docs/specs/2027-01-01-dory2-support.md).
 
 ---
 

@@ -444,13 +444,28 @@ namespace tinycoder {
             QuantizedMatrix ssmAlphaQ;// hiddenSize x nVHeads
 
             // ---- Qwen35MoE: SSM (Mamba-style) ----
-            QuantizedMatrix ssmConv1d;        // ssmInnerSize x ssmConvKernel
-            QuantizedMatrix ssmOut;           // ssmInnerSize x hiddenSize
-            tinycoder::Array<float> ssmA;     // ssmInnerSize x ssmStateSize (log)
-            tinycoder::Array<float> ssmDtBias;// ssmInnerSize
-            tinycoder::Array<float> ssmAlpha; // ssmInnerSize
-            tinycoder::Array<float> ssmBeta;  // ssmInnerSize
-            tinycoder::Array<float> ssmNorm;  // ssmInnerSize
+            QuantizedMatrix ssmConv1d;// ssmInnerSize x ssmConvKernel
+            QuantizedMatrix ssmOut;   // ssmInnerSize x hiddenSize
+
+            // ---- Dory2 loop conditioning (physical blocks p >= nInput) ----
+            // Applied inside the block after its RMSNorm: h = h*(1+gamma(c)) +
+            // beta(c), an optional low-rank adapter h += up((down(h))*gate(c)),
+            // and the branch output is scaled by 1+gate(c) before the residual.
+            QuantizedMatrix doryLoopGamma;// nCond -> hidden
+            QuantizedMatrix doryLoopBeta;
+            QuantizedMatrix doryLoopGate;
+            QuantizedMatrix doryAdapterGate;          // nCond -> rank
+            QuantizedMatrix doryAdapterUp;            // rank -> hidden
+            QuantizedMatrix doryAdapterDown;          // hidden -> rank
+            tinycoder::Array<float> doryLoopGammaBias;// hidden
+            tinycoder::Array<float> doryLoopBetaBias;
+            tinycoder::Array<float> doryLoopGateBias;
+            tinycoder::Array<float> doryAdapterGateBias;// rank
+            tinycoder::Array<float> ssmA;               // ssmInnerSize x ssmStateSize (log)
+            tinycoder::Array<float> ssmDtBias;          // ssmInnerSize
+            tinycoder::Array<float> ssmAlpha;           // ssmInnerSize
+            tinycoder::Array<float> ssmBeta;            // ssmInnerSize
+            tinycoder::Array<float> ssmNorm;            // ssmInnerSize
 
             // ---- Qwen35MoE: MoE FFN ----
             QuantizedMatrix ffnGateInpMoe;// hiddenSize x expertCount (router)
@@ -788,6 +803,49 @@ namespace tinycoder {
 
         /// @brief Debug: get the quantized separate LM head matrix (empty if tied).
         const QuantizedMatrix &debugGetLMHead() const { return lmHead_; }
+
+        /// @brief Dory2's model-level loop-seam weights, for the resident GPU
+        /// engine's build step (the per-block weights come from debugGetLayers).
+        struct DoryGlobals {
+            const QuantizedMatrix *condUp = nullptr;
+            const QuantizedMatrix *condDown = nullptr;
+            const QuantizedMatrix *entryGamma = nullptr;
+            const QuantizedMatrix *entryBeta = nullptr;
+            const QuantizedMatrix *exitGate = nullptr;
+            const QuantizedMatrix *inputMix = nullptr;
+            const QuantizedMatrix *stateUpdate = nullptr;
+            const tinycoder::Array<float> *condUpBias = nullptr;
+            const tinycoder::Array<float> *condDownBias = nullptr;
+            const tinycoder::Array<float> *entryGammaBias = nullptr;
+            const tinycoder::Array<float> *entryBetaBias = nullptr;
+            const tinycoder::Array<float> *exitGateBias = nullptr;
+            const tinycoder::Array<float> *inputMixBias = nullptr;
+            const tinycoder::Array<float> *stateUpdateBias = nullptr;
+            const tinycoder::Array<float> *entryNorm = nullptr;
+            const tinycoder::Array<float> *stateAlpha = nullptr;
+            bool lmHeadTied = false;
+        };
+        DoryGlobals doryGlobals() const {
+            DoryGlobals g;
+            g.condUp = &doryCondUp;
+            g.condDown = &doryCondDown;
+            g.entryGamma = &doryEntryGamma;
+            g.entryBeta = &doryEntryBeta;
+            g.exitGate = &doryExitGate;
+            g.inputMix = &doryInputMix;
+            g.stateUpdate = &doryStateUpdate;
+            g.condUpBias = &doryCondUpBias;
+            g.condDownBias = &doryCondDownBias;
+            g.entryGammaBias = &doryEntryGammaBias;
+            g.entryBetaBias = &doryEntryBetaBias;
+            g.exitGateBias = &doryExitGateBias;
+            g.inputMixBias = &doryInputMixBias;
+            g.stateUpdateBias = &doryStateUpdateBias;
+            g.entryNorm = &doryEntryNorm;
+            g.stateAlpha = &doryStateAlpha;
+            g.lmHeadTied = lmHeadTied_;
+            return g;
+        }
 
         /// @brief Shared qwen4 Q6_K LM head on the device.  The target token and
         /// verification-batch heads and the native MTP draft head use this.
@@ -1138,6 +1196,50 @@ namespace tinycoder {
         // Short-convolution history per KV slot: active channels x (n_conv-1).
         std::vector<std::vector<float>> inklingConvState_;
 
+        // ---- NVIDIA-Nemotron-Labs Dory2.0-4B loop-level weights ----
+        // The loop seam and the per-loop conditioning share one 256-wide
+        // conditioning vector: loopCondUp/Down build it, entry/exit mix the
+        // state between passes, and each block's loop_gamma/beta/gate and
+        // low-rank adapter apply it inside the block.
+        QuantizedMatrix doryCondUp;    // 2*nCond -> nCond
+        QuantizedMatrix doryCondDown;  // nCond -> nCond
+        QuantizedMatrix doryEntryGamma;// nCond -> hidden
+        QuantizedMatrix doryEntryBeta;
+        QuantizedMatrix doryExitGate;
+        QuantizedMatrix doryInputMix;
+        QuantizedMatrix doryStateUpdate;// hidden -> hidden
+        tinycoder::Array<float> doryCondUpBias;
+        tinycoder::Array<float> doryCondDownBias;
+        tinycoder::Array<float> doryEntryGammaBias;
+        tinycoder::Array<float> doryEntryBetaBias;
+        tinycoder::Array<float> doryExitGateBias;
+        tinycoder::Array<float> doryInputMixBias;
+        tinycoder::Array<float> doryStateUpdateBias;
+        tinycoder::Array<float> doryEntryNorm; // hidden
+        tinycoder::Array<float> doryStateAlpha;// hidden
+        // Per virtual GDP occurrence: conv history [(kernel-1)*convChannels]
+        // and the transposed delta state [nVHeads][sv][sk] (row j = S[:,j]).
+        std::vector<std::vector<float>> doryConvState_;
+        std::vector<std::vector<float>> doryGdnState_;
+        // Loop conditioning is constant for a given loop count, so the
+        // per-block gamma/beta/gate/adapter-gate vectors (and the seam vectors)
+        // are computed once and reused for every token.  Without this cache the
+        // 52 blocks' Q2_K conditioning matvecs ran on the scalar path once per
+        // token per layer -- the dominant CPU decode cost.
+        std::vector<float> doryCacheEntryGamma_;
+        std::vector<float> doryCacheEntryBeta_;
+        std::vector<float> doryCacheEntryMix_;
+        std::vector<float> doryCacheExitGate_;
+        std::vector<float> doryCacheLayerGamma_;
+        std::vector<float> doryCacheLayerBeta_;
+        std::vector<float> doryCacheLayerGate_;
+        std::vector<float> doryCacheAdapterGate_;
+        std::vector<float> doryCacheAlpha_;
+        uint32_t doryCacheLoops_ = 0;
+        bool doryCacheReady_ = false;
+        /// Fill the condition caches for this model's loop count.
+        bool buildDoryConditionCache();
+
         // LM head (quantized, or tied with embeddings)
         QuantizedMatrix lmHead_;
         bool lmHeadTied_ = true;
@@ -1398,6 +1500,7 @@ namespace tinycoder {
         // control flow stays on the host.  Without this flag the bench labelled
         // such a run "compute path: CPU" and refused to publish it.
         bool qwen4GpuRan_ = false;
+        bool doryGpuRan_ = false;
 #ifdef USE_CUDA
         // Hybrid Inkling path: device-cached weights for the projections while
         // the CPU keeps the loop/conv/attention glue.  Null unless
@@ -1692,6 +1795,12 @@ namespace tinycoder {
         /// token-at-a-time state (one KV slot per logical layer, plus a short
         /// convolution history per slot).  Returns [seqLen, vocab] logits, or
         /// [1, vocab] when computeAllLogits is false.
+        tinycoder::Array<float> forwardDory2(const std::vector<int32_t> &tokens,
+                                             bool computeAllLogits);
+        /// @brief Resident Dory2 GPU forward (empty when unavailable; the CPU
+        /// path above then runs).
+        tinycoder::Array<float> forwardDory2Gpu(const std::vector<int32_t> &tokens,
+                                                bool computeAllLogits);
         tinycoder::Array<float> forwardInkling(const std::vector<int32_t> &tokens,
                                                bool computeAllLogits);
 
