@@ -283,8 +283,9 @@ Supported now:
   override yet. A tied LM head, a head width other than 128, and a
   `linear_key_head_dim`/`linear_value_head_dim` other than 64/32 are refused by
   the GPU engine (they fall back to the CPU path).
-- `/data/models/nemotron` on the reference box does not hold the file by
-  default; download it from the link above. The gate entry is
+- The reference box keeps it at
+  `/data/models/nvidia/nemotron/Dory2.0-4B-Q4_K_M.gguf`; download it from the
+  link above if it is missing. The gate entry is
   `dory2 q4_k_m` (the resident CUDA engine); `TINYCODER_DORY_GPU=0` runs the
   CPU reference by hand.
 

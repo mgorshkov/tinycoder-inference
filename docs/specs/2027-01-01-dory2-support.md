@@ -199,14 +199,14 @@ about 5.5 GB of weights per token (input + 4x shared + output + LM head); at
 
 ```bash
 # CPU and GPU rows, text gate first (three alternating pairs)
-./scripts/dory_ab.sh /data/models/nemotron/Dory2.0-4B-Q4_K_M.gguf 3
+./scripts/dory_ab.sh /data/models/nvidia/nemotron/Dory2.0-4B-Q4_K_M.gguf 3
 
 # Direct checks
 ./scripts/text_gate.sh dory2 q4_k_m
 ./build-release/unit_tests/cpu_batch_parity \
-  /data/models/nemotron/Dory2.0-4B-Q4_K_M.gguf --seqlen 1,8,16 --threads 36
+  /data/models/nvidia/nemotron/Dory2.0-4B-Q4_K_M.gguf --seqlen 1,8,16 --threads 36
 ./build-release/unit_tests/tiny_logits_probe \
-  /data/models/nemotron/Dory2.0-4B-Q4_K_M.gguf --ids-file <ids> \
+  /data/models/nvidia/nemotron/Dory2.0-4B-Q4_K_M.gguf --ids-file <ids> \
   --logits-out /tmp/dory.logits
 ```
 
