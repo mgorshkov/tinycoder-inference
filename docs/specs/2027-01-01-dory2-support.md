@@ -130,11 +130,12 @@ gates still pass.
   correlate at 0.999; the CPU ordering swaps ids 1032/10874, whose logits are
   within 0.1, and both agree on "Paris". A 16-token CPU run through the new x8
   path and a GPU run agree on the top-5 ids (`1048, 1049, 1053, 1050, 1056`).
-- The 1.5B-iq3 (folded Q5_K token embedding) and 7B-iq2_s (Q5_K output.weight)
-  gates were checked on a clean `git stash` of this change: they fail there in
-  the same way (the GPU path reports a CUDA-graph LM-head capture error; the
-  CPU 7B path emits the same pre-existing output). They are not introduced by
-  this work.
+- The previously failing 1.5B-iq3, 7B-iq2_s and 7B-iq3_xxs gates were traced
+  to lazy `cudaMalloc` of the `q8k_` and `int8Gemv` scratch during the first
+  CUDA-graph decode capture. `GPUModel::forward` now reserves both buffers for
+  the widest activation before capture starts; all three gates pass on the
+  graph path. Their CPU single-token path still differs numerically from the
+  GPU path (the published gate runs the GPU path) and was not changed here.
 
 ## Benchmarks (2027-01-01 session)
 

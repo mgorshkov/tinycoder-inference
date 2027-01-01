@@ -202,6 +202,42 @@ namespace tinycoder::gpu {
                                  fullOffload && (geom_.architecture == 0) &&
                                  !graphCaptureFailed_;
         if (graphWanted && !graphBuilt_ && !graphCaptureActive_) {
+            // The capture body may not call cudaMalloc: a lazy q8k_ growth in
+            // launchQGemv (or the int8Gemv Q8_1 scratch) invalidates the
+            // capture, which then surfaces much later as "GPU lmhead launch:
+            // ... previous error during capture".  Reserve the largest
+            // activation both paths can need (the FFN-down input is the widest
+            // matrix in a Qwen2-style model) before capture starts.  K-quant
+            // models already had the buffers sized; the IQ checkpoints reached
+            // their first decode with the scratch still null.
+            {
+                const uint32_t maxCols = std::max(geom_.hiddenSize,
+                                                  geom_.intermediateSize);
+                const uint64_t needQ8K =
+                        static_cast<uint64_t>((maxCols + 255u) / 256u) *
+                        static_cast<uint64_t>(kQ8K_STRIDE);
+                const uint64_t needQ81 =
+                        static_cast<uint64_t>((geom_.hiddenSize + 31u) / 32u) *
+                        static_cast<uint64_t>(kQ8_1_STRIDE);
+                const uint64_t need = std::max(needQ8K, needQ81);
+                // int8Gemv allocates its own Q8_1 scratch on first use; the
+                // IQ path can reach the first decode with it still null, and
+                // the capture would invalidate on that cudaMalloc exactly as
+                // it did on q8k_.  Reserve it for the widest activation before
+                // capture begins.
+                ::tinycoder::gpu::int8GemvReserve(maxCols, 1u);
+                if (q8k_ == nullptr || q8kBytes_ < need) {
+                    if (q8k_ != nullptr) cudaFree(q8k_);
+                    q8k_ = nullptr;
+                    q8kBytes_ = 0;
+                    if (cudaMalloc(&q8k_, need) == cudaSuccess) {
+                        q8kBytes_ = need;
+                    } else {
+                        cudaGetLastError();
+                        q8k_ = nullptr;
+                    }
+                }
+            }
             // Build: begin the capture.  The body below runs with
             // graphCaptureActive_=true and records into graph_.
             const char *ge = std::getenv("TINYCODER_GPU_GRAPH");
