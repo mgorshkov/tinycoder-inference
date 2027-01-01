@@ -211,10 +211,12 @@ auto moeFfn = [&](const LayerWeights &lw, const float *x, float *out,
         }
         ms.push_back({&lw.ffnGateShexp, moeShexpGate.data()});
         ms.push_back({&lw.ffnUpShexp, moeShexpUp.data()});
-        // Default to the CPU fallback: the CUDA block below flips this
-        // to true only when the batched device GEMV succeeded.
-        bool allOk = false;
+        // Default to the CPU fallback; with CUDA the device attempt flips
+        // allOk to true only when the batched device GEMV succeeded. A
+        // CPU-only build has no device attempt and takes the fallback
+        // unconditionally.
 #ifdef USE_CUDA
+        bool allOk = false;
         if (!useGpu) allOk = false;
         if (useGpu) {
             std::vector<gpu::GPUModel::GemvMultiDesc> descs;
@@ -264,8 +266,9 @@ auto moeFfn = [&](const LayerWeights &lw, const float *x, float *out,
                 }
             }
         }
+        if (!allOk)
 #endif
-        if (!allOk) {
+        {
             mm(lw.ffnGateInpMoe, x, moeLogits.data());
             if (!lw.ffnGateInpShexp.empty()) {
                 mm(lw.ffnGateInpShexp, x, &shexpGateInp);

@@ -1196,8 +1196,9 @@ namespace tinycoder {
                                  pleEmb[0]);
             }
 
-            bool pleDevOk = false;
+            tokenPleDev = false;
 #ifdef USE_CUDA
+            bool pleDevOk = false;
             if (tokenDevFront) {
                 std::string perr;
                 float *embDev = nullptr;
@@ -1238,9 +1239,12 @@ namespace tinycoder {
                     pleDevOk = true;
                 }
             }
-#endif
             tokenPleDev = pleDevOk;
-            if (!pleDevOk && !graphMode) {
+            if (!pleDevOk && !graphMode)
+#else
+            if (!graphMode)
+#endif
+            {
                 mmMulti(pleEmb.data(),
                         {{&w.qwen4PleKey, pleKey.data()},
                          {&w.qwen4PleValue, pleValue.data()}});
@@ -1645,8 +1649,8 @@ namespace tinycoder {
 #endif
                 }
             } else {
-                bool attnDone = false;
 #ifdef USE_CUDA
+                bool attnDone = false;
                 if (tokenDevFront && headDim == 256u && tokenAttnSlots > 0u) {
                     const uint32_t maxSeq = c.maxSeqLen;
                     const uint32_t slot = hostKvSlot(layer);
@@ -1695,8 +1699,9 @@ namespace tinycoder {
                     attnDone = true;
                     blockOnDevice = true;
                 }
+                if (!attnDone)
 #endif
-                if (!attnDone) {
+                {
                     // ---- full attention with the Q+gated projection ----
                     mmMulti(tc.mix,
                             {{&w.attnQ, qg.data()},

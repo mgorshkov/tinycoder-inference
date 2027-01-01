@@ -566,7 +566,7 @@ namespace tinycoder {
                                 yAll.data() + static_cast<size_t>(member) * H,
                                 H * sizeof(float));
                 }
-                const uint32_t* activePtr = active.data();
+                const uint32_t *activePtr = active.data();
                 bool groupedOk =
                         matMulVecExpertGrouped_SIMD(
                                 w.ffnGateExps.type, w.ffnGateExps.data.data(), eFF,
@@ -602,7 +602,7 @@ namespace tinycoder {
                             std::memcpy(gX.data() + static_cast<size_t>(j) * H,
                                         yAll.data() +
                                                 static_cast<size_t>(
-                                                        compactOrigSlots[b + j] /
+                                                        compactOrigSlots[static_cast<size_t>(b) + j] /
                                                         moeTopK) *
                                                         H,
                                         H * sizeof(float));
@@ -644,22 +644,24 @@ namespace tinycoder {
                         }
                         if (!quantizedMatMulVecBatchSIMD(
                                     w.ffnDownExps.type, downP, gAct.data(), m, H,
-                                    eFF, gDown.data() + b * H)) {
+                                    eFF, gDown.data() + static_cast<size_t>(b) * H)) {
                             for (uint32_t j = 0; j < m; ++j)
                                 quantizedMatMulVecRaw(
                                         w.ffnDownExps.type, downP,
                                         gAct.data() + static_cast<size_t>(j) * eFF, H,
                                         eFF,
-                                        gDown.data() + static_cast<size_t>(b + j) * H);
+                                        gDown.data() +
+                                                (static_cast<size_t>(b) + j) * H);
                         }
                         for (uint32_t j = 0; j < m; ++j) {
-                            const uint32_t slot = compactOrigSlots[b + j];
+                            const uint32_t slot =
+                                    compactOrigSlots[static_cast<size_t>(b) + j];
                             const uint32_t member = slot / moeTopK;
                             const float wj = selW[slot];
                             float *dst =
                                     ffnAcc.data() + static_cast<size_t>(member) * H;
                             const float *src =
-                                    gDown.data() + static_cast<size_t>(b + j) * H;
+                                    gDown.data() + (static_cast<size_t>(b) + j) * H;
                             for (uint32_t i = 0; i < H; ++i)
                                 dst[i] += wj * src[i];
                         }
@@ -746,9 +748,9 @@ namespace tinycoder {
                 float *h = hidden.data() + static_cast<size_t>(s) * H;
                 float *vOutP = vOutAll.data() + static_cast<size_t>(s) * NH * vdim;
                 float *vLatDst = batchVb
-                                          ? vLatBatch.data() +
-                                                    static_cast<size_t>(s) * NH * lora
-                                          : vLatAll.data();
+                                         ? vLatBatch.data() +
+                                                   static_cast<size_t>(s) * NH * lora
+                                         : vLatAll.data();
                 const uint32_t p = pos + s;
 
                 if (layer == 0 && s < 3)
@@ -1359,13 +1361,13 @@ namespace tinycoder {
                             std::memcpy(gX.data() + static_cast<size_t>(k) * H,
                                         y.data(), H * sizeof(float));
                         bool ok = matMulVecExpertGrouped_SIMD(
-                                w.ffnGateExps.type, w.ffnGateExps.data.data(), eFF,
-                                H, exIds, topK, exSlot, topK, gX.data(),
-                                gGate.data()) &&
+                                          w.ffnGateExps.type, w.ffnGateExps.data.data(), eFF,
+                                          H, exIds, topK, exSlot, topK, gX.data(),
+                                          gGate.data()) &&
                                   matMulVecExpertGrouped_SIMD(
-                                w.ffnUpExps.type, w.ffnUpExps.data.data(), eFF, H,
-                                exIds, topK, exSlot, topK, gX.data(),
-                                gUp.data());
+                                          w.ffnUpExps.type, w.ffnUpExps.data.data(), eFF, H,
+                                          exIds, topK, exSlot, topK, gX.data(),
+                                          gUp.data());
                         if (ok) {
                             for (uint32_t k = 0; k < topK; ++k) {
                                 float *a =
@@ -1428,45 +1430,45 @@ namespace tinycoder {
                         }
                     }
                     if (!routedDoneFlag)
-                    for (uint32_t k = 0; k < (noRouted ? 0u : topK); ++k) {
-                        const uint32_t e = idx[k];
-                        const float we = uniW ? 1.0f / static_cast<float>(topK)
-                                              : (rawSig && sigmoidGate
-                                                         ? logits[e]
-                                                         : logits[e] / (noNorm ? fullSum : sum));
-                        if (batchMoe) {
-                            selIdx[static_cast<size_t>(s) * moeTopK + k] = e;
-                            selW[static_cast<size_t>(s) * moeTopK + k] = we;
-                            continue;
-                        }
-                        if (layer == 1 && s == 0)
-                            if (mlaVerbose()) std::fprintf(stderr, "[mlav] expert %u w=%.4f down0=%.6f\n", e, we,
-                                                           (double) 0.0);
-                        expertQmv(w.ffnGateExps, e, y.data(), eFF, H, eg.data());
-                        expertQmv(w.ffnUpExps, e, y.data(), eFF, H, eu.data());
-                        std::memcpy(ea.data(), swapEx ? eu.data() : eg.data(),
-                                    eFF * sizeof(float));
-                        swiGLUSIMD(ea.data(), swapEx ? eg.data() : eu.data(), eFF);
-                        if (mlaVerbose()) {
-                            for (uint32_t i = 0; i < eFF; ++i) {
-                                accEg += eg[i];
-                                accEu += eu[i];
-                                accEa += ea[i];
+                        for (uint32_t k = 0; k < (noRouted ? 0u : topK); ++k) {
+                            const uint32_t e = idx[k];
+                            const float we = uniW ? 1.0f / static_cast<float>(topK)
+                                                  : (rawSig && sigmoidGate
+                                                             ? logits[e]
+                                                             : logits[e] / (noNorm ? fullSum : sum));
+                            if (batchMoe) {
+                                selIdx[static_cast<size_t>(s) * moeTopK + k] = e;
+                                selW[static_cast<size_t>(s) * moeTopK + k] = we;
+                                continue;
                             }
-                        }
-                        expertQmv(w.ffnDownExps, e, ea.data(), H, eFF, ed.data());
-                        if (mlaVerbose()) {
-                            if ((layer == 1 || layer == 3) && s == 0)
-                                std::fprintf(stderr, "[mlav] L%u expert %u w=%.4f down[1]=%.6f "
-                                                     "gate[0]=%.6f up[0]=%.6f\n",
-                                             layer, e, we, ed[1], eg[0], eu[0]);
-                            for (uint32_t i = 0; i < H; ++i) {
-                                accEd += ed[i];
-                                accEdw += we * ed[i];
+                            if (layer == 1 && s == 0)
+                                if (mlaVerbose()) std::fprintf(stderr, "[mlav] expert %u w=%.4f down0=%.6f\n", e, we,
+                                                               (double) 0.0);
+                            expertQmv(w.ffnGateExps, e, y.data(), eFF, H, eg.data());
+                            expertQmv(w.ffnUpExps, e, y.data(), eFF, H, eu.data());
+                            std::memcpy(ea.data(), swapEx ? eu.data() : eg.data(),
+                                        eFF * sizeof(float));
+                            swiGLUSIMD(ea.data(), swapEx ? eg.data() : eu.data(), eFF);
+                            if (mlaVerbose()) {
+                                for (uint32_t i = 0; i < eFF; ++i) {
+                                    accEg += eg[i];
+                                    accEu += eu[i];
+                                    accEa += ea[i];
+                                }
                             }
+                            expertQmv(w.ffnDownExps, e, ea.data(), H, eFF, ed.data());
+                            if (mlaVerbose()) {
+                                if ((layer == 1 || layer == 3) && s == 0)
+                                    std::fprintf(stderr, "[mlav] L%u expert %u w=%.4f down[1]=%.6f "
+                                                         "gate[0]=%.6f up[0]=%.6f\n",
+                                                 layer, e, we, ed[1], eg[0], eu[0]);
+                                for (uint32_t i = 0; i < H; ++i) {
+                                    accEd += ed[i];
+                                    accEdw += we * ed[i];
+                                }
+                            }
+                            for (uint32_t i = 0; i < H; ++i) ffnOut[i] += we * ed[i];
                         }
-                        for (uint32_t i = 0; i < H; ++i) ffnOut[i] += we * ed[i];
-                    }
                     // shared expert
                     if (!w.ffnGateShexp.empty() && !noShared && !batchMoe) {
                         ds2MatVec(w.ffnGateShexp, y.data(), eg.data(), "sg");

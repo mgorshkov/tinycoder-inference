@@ -125,7 +125,7 @@ namespace tinycoder::simd {
             const __m256 v = _mm256_loadu_ps(src + i);
             const __m128i h = _mm256_cvtps_ph(
                     v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
-            _mm_storeu_si128(reinterpret_cast<__m128i *>(dst + i), h);
+            storeu128(dst + i, h);
         }
         if (i < n) {
             alignas(32) float tmp[8] = {0.0f, 0.0f, 0.0f, 0.0f,
@@ -155,9 +155,8 @@ namespace tinycoder::simd {
             for (; d + 8 <= kRow; d += 8) {
                 const __m256 qv = _mm256_loadu_ps(q + d);
                 for (int t = 0; t < 8; ++t) {
-                    const __m256 kv = _mm256_cvtph_ps(_mm_loadu_si128(
-                            reinterpret_cast<const __m128i *>(
-                                    k0 + static_cast<size_t>(t) * kRow + d)));
+                    const __m256 kv = _mm256_cvtph_ps(loadu128(
+                            k0 + static_cast<size_t>(t) * kRow + d));
                     a[t] = _mm256_fmadd_ps(kv, qv, a[t]);
                 }
             }
@@ -179,8 +178,7 @@ namespace tinycoder::simd {
             __m256 acc = _mm256_setzero_ps();
             uint32_t d = 0;
             for (; d + 8 <= kRow; d += 8) {
-                const __m256 kv = _mm256_cvtph_ps(
-                        _mm_loadu_si128(reinterpret_cast<const __m128i *>(kr + d)));
+                const __m256 kv = _mm256_cvtph_ps(loadu128(kr + d));
                 acc = _mm256_fmadd_ps(_mm256_loadu_ps(q + d), kv, acc);
             }
             __m128 lo = _mm256_castps256_ps128(acc);
@@ -219,10 +217,8 @@ namespace tinycoder::simd {
             __m256 a30 = _mm256_setzero_ps(), a31 = _mm256_setzero_ps();
             uint32_t d = 0;
             for (; d + 8 <= kRow; d += 8) {
-                const __m256 c0 = _mm256_cvtph_ps(_mm_loadu_si128(
-                        reinterpret_cast<const __m128i *>(r0 + d)));
-                const __m256 c1 = _mm256_cvtph_ps(_mm_loadu_si128(
-                        reinterpret_cast<const __m128i *>(r1 + d)));
+                const __m256 c0 = _mm256_cvtph_ps(loadu128(r0 + d));
+                const __m256 c1 = _mm256_cvtph_ps(loadu128(r1 + d));
                 const __m256 v0 = _mm256_loadu_ps(q0 + d);
                 a00 = _mm256_fmadd_ps(v0, c0, a00);
                 a01 = _mm256_fmadd_ps(v0, c1, a01);
@@ -265,8 +261,7 @@ namespace tinycoder::simd {
             __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
             uint32_t d = 0;
             for (; d + 8 <= kRow; d += 8) {
-                const __m256 c = _mm256_cvtph_ps(_mm_loadu_si128(
-                        reinterpret_cast<const __m128i *>(r + d)));
+                const __m256 c = _mm256_cvtph_ps(loadu128(r + d));
                 a0 = _mm256_fmadd_ps(_mm256_loadu_ps(q0 + d), c, a0);
                 a1 = _mm256_fmadd_ps(_mm256_loadu_ps(q1 + d), c, a1);
                 a2 = _mm256_fmadd_ps(_mm256_loadu_ps(q2 + d), c, a2);
@@ -295,9 +290,8 @@ namespace tinycoder::simd {
         for (; d0 + 8 <= lora; d0 += 8) {
             __m256 a0 = _mm256_setzero_ps();
             for (uint32_t j = 0; j < nPos; ++j) {
-                const __m256 c = _mm256_cvtph_ps(_mm_loadu_si128(
-                        reinterpret_cast<const __m128i *>(
-                                cache + static_cast<size_t>(j) * kRow + d0)));
+                const __m256 c = _mm256_cvtph_ps(loadu128(
+                        cache + static_cast<size_t>(j) * kRow + d0));
                 a0 = _mm256_fmadd_ps(_mm256_set1_ps(w[j]), c, a0);
             }
             _mm256_storeu_ps(v + d0, a0);
@@ -306,7 +300,7 @@ namespace tinycoder::simd {
             float a0 = 0.0f;
             for (uint32_t j = 0; j < nPos; ++j) {
                 a0 += w[j] * tinycoder::GGMLDequantize::halfToFloat(
-                                      cache[static_cast<size_t>(j) * kRow + d0]);
+                                     cache[static_cast<size_t>(j) * kRow + d0]);
             }
             v[d0] = a0;
         }
@@ -337,10 +331,8 @@ namespace tinycoder::simd {
                                     cache + static_cast<size_t>(j + 2) * kRow +
                                     d0),
                             _MM_HINT_T0);
-                const __m256 c0 = _mm256_cvtph_ps(_mm_loadu_si128(
-                        reinterpret_cast<const __m128i *>(cr)));
-                const __m256 c1 = _mm256_cvtph_ps(_mm_loadu_si128(
-                        reinterpret_cast<const __m128i *>(cr + 8)));
+                const __m256 c0 = _mm256_cvtph_ps(loadu128(cr));
+                const __m256 c1 = _mm256_cvtph_ps(loadu128(cr + 8));
                 const __m256 w0 = _mm256_set1_ps(w0p[j]);
                 a00 = _mm256_fmadd_ps(w0, c0, a00);
                 a01 = _mm256_fmadd_ps(w0, c1, a01);
@@ -369,8 +361,7 @@ namespace tinycoder::simd {
             for (uint32_t j = 0; j < nPos; ++j) {
                 const uint16_t *cr =
                         cache + static_cast<size_t>(j) * kRow + d0;
-                const __m256 c0 = _mm256_cvtph_ps(_mm_loadu_si128(
-                        reinterpret_cast<const __m128i *>(cr)));
+                const __m256 c0 = _mm256_cvtph_ps(loadu128(cr));
                 a0 = _mm256_fmadd_ps(_mm256_set1_ps(w0p[j]), c0, a0);
                 a1 = _mm256_fmadd_ps(_mm256_set1_ps(w1p[j]), c0, a1);
                 a2 = _mm256_fmadd_ps(_mm256_set1_ps(w2p[j]), c0, a2);
@@ -757,11 +748,9 @@ namespace tinycoder::simd {
                 const uint8_t *blk = rp + static_cast<uint64_t>(b) * 34;
                 const float d = _cvtsh_ss(
                         *reinterpret_cast<const uint16_t *>(blk));
-                const __m256i wq = _mm256_loadu_si256(
-                        reinterpret_cast<const __m256i *>(blk + 2));
-                const __m256i xqb = _mm256_loadu_si256(
-                        reinterpret_cast<const __m256i *>(
-                                xq.data() + static_cast<size_t>(b) * 32));
+                const __m256i wq = loadu256(blk + 2);
+                const __m256i xqb =
+                        loadu256(xq.data() + static_cast<size_t>(b) * 32);
                 const __m256i xabs = _mm256_sign_epi8(xqb, xqb);
                 const __m256i wsign = _mm256_sign_epi8(wq, xqb);
                 const __m256i prod = _mm256_maddubs_epi16(xabs, wsign);

@@ -88,7 +88,9 @@ namespace tinycoder::gpu {
             // Datacenter and 24 GB cards: as much as is free, minus headroom.
             const uint64_t headroom = 2560ull * mib;
             const uint64_t avail = freeBytes > headroom ? freeBytes - headroom : 0;
-            const uint64_t cap = totalBytes > 4ull * gib ? totalBytes - 4ull * gib : 0;
+            // Reached only for totalBytes >= 24 GiB, so the 4 GiB reserve
+            // always fits.
+            const uint64_t cap = totalBytes - 4ull * gib;
             return std::min(avail, cap);
         }
         if (totalBytes >= 20ull * gib && totalBytes < 22ull * gib + gib / 2) {
@@ -98,7 +100,8 @@ namespace tinycoder::gpu {
             // reporting slightly under 24 GiB keeps its 7 GiB.
             const uint64_t headroom = 4608ull * mib;
             const uint64_t avail = freeBytes > headroom ? freeBytes - headroom : 0;
-            const uint64_t cap = totalBytes > 6ull * gib ? totalBytes - 6ull * gib : 0;
+            // This band starts at 20 GiB, so the 6 GiB reserve always fits.
+            const uint64_t cap = totalBytes - 6ull * gib;
             return std::min(avail, cap);
         }
         // 10 GiB up to 22.5 GiB: the 11 GB reference cards and the 22.5-24 GiB

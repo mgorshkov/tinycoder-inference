@@ -135,7 +135,6 @@ namespace tinycoder::simd {
     }
 
 
-
     // Expand 8 qh bits into 8 bytes of 0x00 / 0x10.  A 256-entry table
     // turns one byte of qh into its 8 high-bit bytes without a scalar loop.
     static inline const uint64_t *q5BitExpandTable() {
@@ -586,7 +585,7 @@ namespace tinycoder::simd {
                 if (b + 2 < blocks) {
                     _mm_prefetch(
                             reinterpret_cast<const char *>(
-                                    rows[r] + static_cast<uint64_t>(b + 2) * 144),
+                                    rows[r] + (static_cast<uint64_t>(b) + 2) * 144),
                             _MM_HINT_T0);
                 }
                 st[r].d = tinycoder::GGMLDequantize::halfToFloatBranchFree(
@@ -726,7 +725,7 @@ namespace tinycoder::simd {
                 if (b + 2 < blocks) {
                     _mm_prefetch(
                             reinterpret_cast<const char *>(
-                                    rows[r] + static_cast<uint64_t>(b + 2) * 210),
+                                    rows[r] + (static_cast<uint64_t>(b) + 2) * 210),
                             _MM_HINT_T0);
                 }
                 st[r].d = tinycoder::GGMLDequantize::halfToFloatBranchFree(
@@ -843,7 +842,7 @@ namespace tinycoder::simd {
             };
             const uint32_t tilesPer = rowsPer / 4;
             const size_t slotStride = static_cast<size_t>(nGroups) * blocks;
-            const bool blocked = (rowsPer % 4) == 0 && nTokens >= 1;
+            const bool blocked = (rowsPer % 4) == 0;
             if (blocked) {
                 // Four rows of one group per task, activation block shared across
                 // them: the per-row loop re-read the head's activation from L2/L3
@@ -854,13 +853,13 @@ namespace tinycoder::simd {
                             const uint32_t r0 = (task % tilesPer) * 4;
                             const uint8_t *rows[4] = {
                                     W + static_cast<uint64_t>(g) * groupBytes +
-                                            static_cast<uint64_t>(r0 + 0) * rowBytes,
+                                            static_cast<uint64_t>(r0) * rowBytes,
                                     W + static_cast<uint64_t>(g) * groupBytes +
-                                            static_cast<uint64_t>(r0 + 1) * rowBytes,
+                                            (static_cast<uint64_t>(r0) + 1) * rowBytes,
                                     W + static_cast<uint64_t>(g) * groupBytes +
-                                            static_cast<uint64_t>(r0 + 2) * rowBytes,
+                                            (static_cast<uint64_t>(r0) + 2) * rowBytes,
                                     W + static_cast<uint64_t>(g) * groupBytes +
-                                            static_cast<uint64_t>(r0 + 3) * rowBytes};
+                                            (static_cast<uint64_t>(r0) + 3) * rowBytes};
                             const size_t outBase =
                                     static_cast<size_t>(g) * rowsPer + r0;
                             auto blockPair = [&](uint32_t b, __m256i x0,
@@ -904,7 +903,7 @@ namespace tinycoder::simd {
                                         (static_cast<size_t>(t) * nGroups + g) *
                                         blocks;
                                 const size_t base1 =
-                                        (static_cast<size_t>(t + 1) * nGroups + g) *
+                                        ((static_cast<size_t>(t) + 1) * nGroups + g) *
                                         blocks;
                                 for (uint32_t b = 0; b < blocks; ++b) {
                                     const __m256i x0 = _mm256_loadu_si256(
@@ -918,7 +917,7 @@ namespace tinycoder::simd {
                                               xd[base1 + b], acc0, acc1);
                                 }
                                 const size_t o0 = static_cast<size_t>(t) * groupRows + outBase;
-                                const size_t o1 = static_cast<size_t>(t + 1) * groupRows + outBase;
+                                const size_t o1 = (static_cast<size_t>(t) + 1) * groupRows + outBase;
                                 for (int r = 0; r < 4; ++r) {
                                     out[o0 + r] = hsum(acc0[r]);
                                     out[o1 + r] = hsum(acc1[r]);
@@ -994,7 +993,7 @@ namespace tinycoder::simd {
                             for (uint32_t k = 0; k < 4; ++k) {
                                 const uint8_t *row =
                                         W + static_cast<uint64_t>(g) * groupBytes +
-                                        static_cast<uint64_t>(r0 + k) * rowBytes;
+                                        (static_cast<uint64_t>(r0) + k) * rowBytes;
                                 q5_0RowToFloats(row, cols, wrows.data() + k * cols);
                             }
                             const float *wr0 = wrows.data();
@@ -1006,7 +1005,7 @@ namespace tinycoder::simd {
                                 const float *x0 =
                                         X + (static_cast<size_t>(t) * nGroups + g) * cols;
                                 const float *x1 =
-                                        X + (static_cast<size_t>(t + 1) * nGroups + g) * cols;
+                                        X + ((static_cast<size_t>(t) + 1) * nGroups + g) * cols;
                                 __m256 a00 = _mm256_setzero_ps(),
                                        a01 = _mm256_setzero_ps(),
                                        a02 = _mm256_setzero_ps(),
@@ -1035,7 +1034,7 @@ namespace tinycoder::simd {
                                         static_cast<size_t>(t) * groupRows +
                                         static_cast<size_t>(g) * rowsPer + r0;
                                 const size_t base1 =
-                                        static_cast<size_t>(t + 1) * groupRows +
+                                        (static_cast<size_t>(t) + 1) * groupRows +
                                         static_cast<size_t>(g) * rowsPer + r0;
                                 out[base0 + 0] = hsum(a00);
                                 out[base0 + 1] = hsum(a01);
@@ -1093,13 +1092,13 @@ namespace tinycoder::simd {
                 uint32_t t = 0;
                 for (; t + 4 <= nTokens; t += 4) {
                     const float *x0 =
-                            X + (static_cast<size_t>(t + 0) * nGroups + g) * cols;
+                            X + (static_cast<size_t>(t) * nGroups + g) * cols;
                     const float *x1 =
-                            X + (static_cast<size_t>(t + 1) * nGroups + g) * cols;
+                            X + ((static_cast<size_t>(t) + 1) * nGroups + g) * cols;
                     const float *x2 =
-                            X + (static_cast<size_t>(t + 2) * nGroups + g) * cols;
+                            X + ((static_cast<size_t>(t) + 2) * nGroups + g) * cols;
                     const float *x3 =
-                            X + (static_cast<size_t>(t + 3) * nGroups + g) * cols;
+                            X + ((static_cast<size_t>(t) + 3) * nGroups + g) * cols;
                     __m256 a0 = _mm256_setzero_ps();
                     __m256 a1 = _mm256_setzero_ps();
                     __m256 a2 = _mm256_setzero_ps();
@@ -1121,10 +1120,10 @@ namespace tinycoder::simd {
                         r2 += wv * x2[j];
                         r3 += wv * x3[j];
                     }
-                    out[static_cast<size_t>(t + 0) * groupRows + gr] = r0;
-                    out[static_cast<size_t>(t + 1) * groupRows + gr] = r1;
-                    out[static_cast<size_t>(t + 2) * groupRows + gr] = r2;
-                    out[static_cast<size_t>(t + 3) * groupRows + gr] = r3;
+                    out[static_cast<size_t>(t) * groupRows + gr] = r0;
+                    out[(static_cast<size_t>(t) + 1) * groupRows + gr] = r1;
+                    out[(static_cast<size_t>(t) + 2) * groupRows + gr] = r2;
+                    out[(static_cast<size_t>(t) + 3) * groupRows + gr] = r3;
                 }
                 for (; t < nTokens; ++t) {
                     const size_t slot = static_cast<size_t>(t) * nGroups + g;
@@ -1162,7 +1161,7 @@ namespace tinycoder::simd {
                             for (uint32_t k = 0; k < 4; ++k)
                                 rows[k] =
                                         W + static_cast<uint64_t>(g) * groupBytes +
-                                        static_cast<uint64_t>(r0 + k) * rowBytes;
+                                        (static_cast<uint64_t>(r0) + k) * rowBytes;
                             const tinycoder::Q8KBlock *q8Base =
                                     q8.data() + static_cast<size_t>(g) * blocks;
                             if (isQ4) {
@@ -1245,10 +1244,10 @@ namespace tinycoder::simd {
                         const uint8_t *gbase =
                                 W + static_cast<uint64_t>(ge) * groupBytes;
                         const uint8_t *rows[4] = {
-                                gbase + static_cast<uint64_t>(r0 + 0) * rowBytes,
-                                gbase + static_cast<uint64_t>(r0 + 1) * rowBytes,
-                                gbase + static_cast<uint64_t>(r0 + 2) * rowBytes,
-                                gbase + static_cast<uint64_t>(r0 + 3) * rowBytes};
+                                gbase + static_cast<uint64_t>(r0) * rowBytes,
+                                gbase + (static_cast<uint64_t>(r0) + 1) * rowBytes,
+                                gbase + (static_cast<uint64_t>(r0) + 2) * rowBytes,
+                                gbase + (static_cast<uint64_t>(r0) + 3) * rowBytes};
                         __m256 acc[4] = {_mm256_setzero_ps(),
                                          _mm256_setzero_ps(),
                                          _mm256_setzero_ps(),
@@ -1336,9 +1335,7 @@ namespace tinycoder::simd {
                                         _mm256_maddubs_epi16(w, x), one16);
                                 pi = _mm256_sub_epi32(
                                         pi,
-                                        _mm256_loadu_si256(
-                                                reinterpret_cast<const __m256i *>(
-                                                        bias.data() + sb * 8)));
+                                        loadu256(bias.data() + sb * 8));
                                 acc = _mm256_fmadd_ps(
                                         _mm256_set1_ps(d * xd[sb]),
                                         _mm256_cvtepi32_ps(pi), acc);
@@ -1391,7 +1388,7 @@ namespace tinycoder::simd {
                             for (uint32_t k = 0; k < 4; ++k)
                                 rows[k] =
                                         W + static_cast<uint64_t>(ge) * groupBytes +
-                                        static_cast<uint64_t>(r0 + k) * rowBytes;
+                                        (static_cast<uint64_t>(r0) + k) * rowBytes;
                             q4kRowDotMulti4_AVX2(
                                     rows,
                                     q8.data() + static_cast<size_t>(g) * blocks,
@@ -1439,7 +1436,7 @@ namespace tinycoder::simd {
                             for (uint32_t k = 0; k < 4; ++k)
                                 rows[k] =
                                         W + static_cast<uint64_t>(ge) * groupBytes +
-                                        static_cast<uint64_t>(r0 + k) * rowBytes;
+                                        (static_cast<uint64_t>(r0) + k) * rowBytes;
                             q6kRowDotMulti4_AVX2(
                                     rows,
                                     q8.data() + static_cast<size_t>(g) * blocks,
@@ -1518,7 +1515,7 @@ namespace tinycoder {
                 const uint8_t *rows[4];
                 for (uint32_t k = 0; k < 4; ++k)
                     rows[k] = expertBase +
-                              static_cast<uint64_t>(r + k) * rowBytes;
+                              (static_cast<uint64_t>(r) + k) * rowBytes;
                 float *o = out + static_cast<size_t>(cs) * rowsPerExpert + r;
                 if (isQ4) {
                     simd::q4kRowDotMulti4_AVX2(rows, qb, blocks, m, blocks, o,
