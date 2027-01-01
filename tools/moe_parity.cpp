@@ -1,7 +1,7 @@
 /*
  ⚡ TinyCoder AI
 
- Copyright (c) 2026 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
+ Copyright (c) 2026-2027 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
 
  Permission is hereby granted, free of charge, to any person obtaining a copy
  of this software and associated documentation files (the "Software"), to deal
@@ -229,7 +229,7 @@ int main(int argc, char **argv) {
         // ---- routed experts: 3-D stacks, one contiguous expert per row block ----
         struct Stack {
             std::string suffix;
-            uint32_t perExpertRows; // rows in one expert
+            uint32_t perExpertRows;// rows in one expert
             uint32_t cols;
         };
         const Stack stacks[] = {

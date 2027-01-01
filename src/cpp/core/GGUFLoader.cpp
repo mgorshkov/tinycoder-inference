@@ -1,7 +1,7 @@
 /*
  ⚡ TinyCoder AI
 
- Copyright (c) 2026 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
+ Copyright (c) 2026-2027 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
 
  Permission is hereby granted, free of charge, to any person obtaining a copy
  of this software and associated documentation files (the "Software"), to deal
@@ -1158,6 +1158,7 @@ namespace tinycoder {
 
             // Try all known architecture prefixes
             parseArchKey("qwen2");
+            parseArchKey("qwen3");
             parseArchKey("gemma4");
             parseArchKey("qwen35moe");
             parseArchKey("qwen35");
@@ -1306,6 +1307,7 @@ namespace tinycoder {
                 config_.headDim = config_.hiddenSize / config_.numAttentionHeads;
             }
         } else if ((config_.architecture == ARCH_QWEN35 ||
+                    config_.architecture == ARCH_QWEN3 ||
                     config_.architecture == ARCH_QWEN35MOE ||
                     config_.architecture == ARCH_INKLING2 ||
                     config_.architecture == ARCH_INKLING2_LOOP ||

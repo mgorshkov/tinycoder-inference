@@ -1,7 +1,7 @@
 /*
  ⚡ TinyCoder AI
 
- Copyright (c) 2026 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
+ Copyright (c) 2026-2027 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
 
  Permission is hereby granted, free of charge, to any person obtaining a copy
  of this software and associated documentation files (the "Software"), to deal
@@ -557,70 +557,98 @@ namespace tinycoder::gpu {
                     return false;
                 }
             } else {
-                // cuBLAS fp16 GEMM (batch): cublasGemmEx tensor-op requires BOTH
-                // A and B in fp16 (fp32 x fp16 returns CUBLAS_STATUS_NOT_SUPPORTED),
-                // so keep an fp16 twin of the RMSNorm'd hidden here.
-                kF32ToF16<<<(seqLen * H + 511) / 512, 256, 0, g_stream>>>(
-                        s.norm, reinterpret_cast<__half2 *>(s.hiddenF16),
-                        (seqLen * H) / 2);
-                // out[seqLen][rows] = x[seqLen][cols] @ W[rows][cols]^T
-                // CUBLAS is column-major: put W in the A slot (op=T gives
-                // W^T) and x in the B slot (op=N), with C sized [rows][seqLen]
-                // in column-major order == the row-major [seqLen][rows] output
-                // buffer.  (The old transposed parameterization -- m=seqLen,
-                // n=rows, ldc=seqLen -- wrote element (i,j) at flat[i+j*seqLen]
-                // instead of flat[i*rows+j], scrambling every matrix output
-                // whenever seqLen > 1.  Decode (seqLen==1) was unaffected,
-                // which is why single-token generation looked sane while the
-                // 40-token prefill produced NaN.)
-                auto gemmXWt = [&](float *out, const void *x, const void *wF16,
-                                   uint32_t rows, uint32_t cols) -> bool {
-                    // computeType CUDA_R_32F requires alpha/beta as float*.
-                    // (Passing __half* made cuBLAS read the half 1.0/0.0 bits
-                    // plus the adjacent half as one float -- effectively a
-                    // tiny alpha that underflowed the prefill GEMM results.)
-                    float alpha = 1.0f, beta = 0.0f;
-                    cublasStatus_t st = cublasGemmEx(
-                            g_cublas, CUBLAS_OP_T, CUBLAS_OP_N,
-                            static_cast<int>(rows), static_cast<int>(seqLen),
-                            static_cast<int>(cols), &alpha, wF16, CUDA_R_16F,
-                            static_cast<int>(cols), x, CUDA_R_16F,
-                            static_cast<int>(cols), &beta, out, CUDA_R_32F,
-                            static_cast<int>(rows), CUDA_R_32F,
-                            CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-                    return st == CUBLAS_STATUS_SUCCESS;
-                };
-                // Stream each weight matrix's fp16 form on-device (no persistent
-                // twins).  Q/K/V share the hiddenF16 X buffer; the three GEMMs
-                // each re-dequant its own matrix into wF16_.
-                void *wF = nullptr;
-                // Q/K/V take THIS branch at prefill (cuBLAS fp16, batched); they
-                // never reach int8Gemm, which is why a log that only covers the
-                // int8 sites showed no attn_q/k/v lines at all.  Log them here so
-                // a remote report covers every projection of the layer.
+                // int8 tensor-core Q/K/V: use it for the shapes the per-shape
+                // preference table says int8 wins.  Qwen3's 5120x5120 and
+                // 1024x5120 Q4_K projections are unlisted and prefer int8;
+                // the fp16-faster table (Qwen2.5 7B/1.5B, Ornith) and the
+                // types with no int8 kernel still take the cuBLAS branch below.
+                static const bool iqGemmQkv = [] {
+                    const char *e = std::getenv("TINYCODER_IQ_GEMM");
+                    return e == nullptr || e[0] != '0';
+                }();
+                bool qkv8 = false;
+                if (iqGemmQkv && seqLen >= 8 &&
+                    int8GemmTypeUsable(w.attnQ.type) &&
+                    int8GemmTypeUsable(w.attnK.type) &&
+                    int8GemmTypeUsable(w.attnV.type) &&
+                    int8GemmPreferred(w.attnQ.type, w.attnQ.rows, w.attnQ.cols) &&
+                    int8GemmPreferred(w.attnK.type, w.attnK.rows, w.attnK.cols) &&
+                    int8GemmPreferred(w.attnV.type, w.attnV.rows, w.attnV.cols)) {
+                    qkv8 = int8Gemm(static_cast<int>(w.attnQ.type), w.attnQ.q,
+                                    s.norm, s.q, seqLen, w.attnQ.rows,
+                                    w.attnQ.cols, w.attnQ.blocksPerRow,
+                                    reinterpret_cast<void *>(g_stream)) &&
+                           int8Gemm(static_cast<int>(w.attnK.type), w.attnK.q,
+                                    s.norm, s.k, seqLen, w.attnK.rows,
+                                    w.attnK.cols, w.attnK.blocksPerRow,
+                                    reinterpret_cast<void *>(g_stream)) &&
+                           int8Gemm(static_cast<int>(w.attnV.type), w.attnV.q,
+                                    s.norm, s.v, seqLen, w.attnV.rows,
+                                    w.attnV.cols, w.attnV.blocksPerRow,
+                                    reinterpret_cast<void *>(g_stream));
+                }
                 logGemmPathSel("attnQ", w.attnQ.type, w.attnQ.rows,
-                               w.attnQ.cols, false,
+                               w.attnQ.cols, qkv8,
                                w.attnQ.f16Twin != nullptr, seqLen);
                 logGemmPathSel("attnK", w.attnK.type, w.attnK.rows,
-                               w.attnK.cols, false,
+                               w.attnK.cols, qkv8,
                                w.attnK.f16Twin != nullptr, seqLen);
                 logGemmPathSel("attnV", w.attnV.type, w.attnV.rows,
-                               w.attnV.cols, false,
+                               w.attnV.cols, qkv8,
                                w.attnV.f16Twin != nullptr, seqLen);
-                if (!dequantMatrixF16(w.attnQ, &wF, errMsg) ||
-                    !gemmXWt(s.q, s.hiddenF16, wF, w.attnQ.rows, w.attnQ.cols) ||
-                    !dequantMatrixF16(w.attnK, &wF, errMsg) ||
-                    !gemmXWt(s.k, s.hiddenF16, wF, w.attnK.rows, w.attnK.cols) ||
-                    !dequantMatrixF16(w.attnV, &wF, errMsg) ||
-                    !gemmXWt(s.v, s.hiddenF16, wF, w.attnV.rows, w.attnV.cols)) {
-                    errMsg = errMsg.empty() ? "cublasGemmEx Q/K/V failed" : errMsg;
-                    return false;
-                }
-                if (g_verbose && !graphCaptureActive_) {
-                    cudaError_t e = cudaStreamSynchronize(g_stream);
-                    std::fprintf(stderr, "[gpu loop] L=%u QKV: %s\n", L,
-                                 e == cudaSuccess ? "ok"
-                                                  : cudaGetErrorString(e));
+                if (!qkv8) {
+                    // cuBLAS fp16 GEMM (batch): cublasGemmEx tensor-op requires BOTH
+                    // A and B in fp16 (fp32 x fp16 returns CUBLAS_STATUS_NOT_SUPPORTED),
+                    // so keep an fp16 twin of the RMSNorm'd hidden here.
+                    kF32ToF16<<<(seqLen * H + 511) / 512, 256, 0, g_stream>>>(
+                            s.norm, reinterpret_cast<__half2 *>(s.hiddenF16),
+                            (seqLen * H) / 2);
+                    // out[seqLen][rows] = x[seqLen][cols] @ W[rows][cols]^T
+                    // CUBLAS is column-major: put W in the A slot (op=T gives
+                    // W^T) and x in the B slot (op=N), with C sized [rows][seqLen]
+                    // in column-major order == the row-major [seqLen][rows] output
+                    // buffer.  (The old transposed parameterization -- m=seqLen,
+                    // n=rows, ldc=seqLen -- wrote element (i,j) at flat[i+j*seqLen]
+                    // instead of flat[i*rows+j], scrambling every matrix output
+                    // whenever seqLen > 1.  Decode (seqLen==1) was unaffected,
+                    // which is why single-token generation looked sane while the
+                    // 40-token prefill produced NaN.)
+                    auto gemmXWt = [&](float *out, const void *x, const void *wF16,
+                                       uint32_t rows, uint32_t cols) -> bool {
+                        // computeType CUDA_R_32F requires alpha/beta as float*.
+                        // (Passing __half* made cuBLAS read the half 1.0/0.0 bits
+                        // plus the adjacent half as one float -- effectively a
+                        // tiny alpha that underflowed the prefill GEMM results.)
+                        float alpha = 1.0f, beta = 0.0f;
+                        cublasStatus_t st = cublasGemmEx(
+                                g_cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                                static_cast<int>(rows), static_cast<int>(seqLen),
+                                static_cast<int>(cols), &alpha, wF16, CUDA_R_16F,
+                                static_cast<int>(cols), x, CUDA_R_16F,
+                                static_cast<int>(cols), &beta, out, CUDA_R_32F,
+                                static_cast<int>(rows), CUDA_R_32F,
+                                CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                        return st == CUBLAS_STATUS_SUCCESS;
+                    };
+                    // Stream each weight matrix's fp16 form on-device (no persistent
+                    // twins).  Q/K/V share the hiddenF16 X buffer; the three GEMMs
+                    // each re-dequant its own matrix into wF16_.
+                    void *wF = nullptr;
+                    if (!dequantMatrixF16(w.attnQ, &wF, errMsg) ||
+                        !gemmXWt(s.q, s.hiddenF16, wF, w.attnQ.rows, w.attnQ.cols) ||
+                        !dequantMatrixF16(w.attnK, &wF, errMsg) ||
+                        !gemmXWt(s.k, s.hiddenF16, wF, w.attnK.rows, w.attnK.cols) ||
+                        !dequantMatrixF16(w.attnV, &wF, errMsg) ||
+                        !gemmXWt(s.v, s.hiddenF16, wF, w.attnV.rows, w.attnV.cols)) {
+                        errMsg = errMsg.empty() ? "cublasGemmEx Q/K/V failed" : errMsg;
+                        return false;
+                    }
+                    if (g_verbose && !graphCaptureActive_) {
+                        cudaError_t e = cudaStreamSynchronize(g_stream);
+                        std::fprintf(stderr, "[gpu loop] L=%u QKV: %s\n", L,
+                                     e == cudaSuccess ? "ok"
+                                                      : cudaGetErrorString(e));
+                    }
                 }
             }
 
@@ -632,6 +660,21 @@ namespace tinycoder::gpu {
                 kAddBias3<<<seqLen, 256, 0, g_stream>>>(
                         s.q, w.attnQBias, s.k, w.attnKBias, s.v, w.attnVBias,
                         seqLen, qLen, kvLen);
+            }
+            // Qwen3 dense: per-head RMSNorm on Q and K before RoPE.  The
+            // existing kRMSNormRow already implements exactly this (n =
+            // headDim, rows = seqLen*heads, the shared head weight); qwen2 has
+            // null pointers and skips it.
+            if (w.attnQNorm != nullptr && w.attnKNorm != nullptr) {
+                // One warp per head row: headDim=128 is 32 float4 loads, one
+                // per lane.  A 32-thread block keeps all lanes busy; the
+                // kernel's block-wide reduction handles nw=1.
+                kRMSNormRow<<<seqLen * nHeads, 32, 32 * sizeof(float),
+                              g_stream>>>(s.q, s.q, w.attnQNorm, hd,
+                                          seqLen * nHeads, geom_.rmsEps);
+                kRMSNormRow<<<seqLen * nKV, 32, 32 * sizeof(float),
+                              g_stream>>>(s.k, s.k, w.attnKNorm, hd,
+                                          seqLen * nKV, geom_.rmsEps);
             }
             if (traceStages && !graphCaptureActive_) {
                 cudaEventRecord(evQKV[L], g_stream);
@@ -845,20 +888,29 @@ namespace tinycoder::gpu {
                 __half *v16 = k16 + static_cast<uint64_t>(scratch_.attnGemmCap) * kvLen;
                 cublasSetStream(g_cublas, g_stream);
                 const float geAlpha = 1.0f, geBeta = 0.0f;
-                for (uint32_t h0 = 0; h0 < nHeads; ++h0) {
-                    const uint32_t g = h0 / gw;
+                // One batched GEMM per KV-head group (batch = gw Q heads,
+                // A = the shared K_g with stride 0) instead of one GEMM per
+                // Q head: 8 launches for 40 heads on qwen3.  The per-head
+                // GEMMs are small (512x512x128), so the per-call cuBLAS
+                // launch path was a large part of the 30 ms prefill attention
+                // stage.  The math and the C layout (head-major scores) are
+                // unchanged.  A pointer-batched single call for all 40 heads
+                // was tried and fell back to a non-tensor-core algorithm
+                // (pp512 1553 -> 22 tok/s); keep the strided groups.
+                for (uint32_t g = 0; g < nKV; ++g) {
                     cublasStatus_t st = cublasGemmStridedBatchedEx(
                             g_cublas, CUBLAS_OP_T, CUBLAS_OP_N,
                             static_cast<int>(seqLen), static_cast<int>(seqLen),
                             static_cast<int>(hd), &geAlpha,
                             k16 + static_cast<uint64_t>(g) * hd, CUDA_R_16F,
                             static_cast<int>(kvLen), 0LL,
-                            q16 + static_cast<uint64_t>(h0) * hd, CUDA_R_16F,
+                            q16 + static_cast<uint64_t>(g * gw) * hd, CUDA_R_16F,
                             static_cast<int>(qLen), static_cast<long long>(hd),
                             &geBeta,
-                            scratch_.attnScores + static_cast<uint64_t>(h0) * s2,
+                            scratch_.attnScores +
+                                    static_cast<uint64_t>(g * gw) * s2,
                             CUDA_R_32F, static_cast<int>(seqLen),
-                            static_cast<long long>(s2), 1,
+                            static_cast<long long>(s2), static_cast<int>(gw),
                             CUDA_R_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
                     if (st != CUBLAS_STATUS_SUCCESS) {
                         errMsg = "attn prefill QK^T gemm failed";
@@ -871,8 +923,7 @@ namespace tinycoder::gpu {
                         s2, pos, invSqrt);
                 // out[h][t][d] = sum_k P[h][t][k] V_h[k][d]: A = V_h
                 // (stride 0 again), B = P_h, C = attnOut with the head stride.
-                for (uint32_t h0 = 0; h0 < nHeads; ++h0) {
-                    const uint32_t g = h0 / gw;
+                for (uint32_t g = 0; g < nKV; ++g) {
                     cublasStatus_t st = cublasGemmStridedBatchedEx(
                             g_cublas, CUBLAS_OP_N, CUBLAS_OP_N,
                             static_cast<int>(hd), static_cast<int>(seqLen),
@@ -880,12 +931,12 @@ namespace tinycoder::gpu {
                             v16 + static_cast<uint64_t>(g) * hd, CUDA_R_16F,
                             static_cast<int>(kvLen), 0LL,
                             reinterpret_cast<__half *>(scratch_.attnP16) +
-                                    static_cast<uint64_t>(h0) * s2,
+                                    static_cast<uint64_t>(g * gw) * s2,
                             CUDA_R_16F, static_cast<int>(seqLen),
                             static_cast<long long>(s2), &geBeta,
-                            s.attnOut + static_cast<uint64_t>(h0) * hd,
+                            s.attnOut + static_cast<uint64_t>(g * gw) * hd,
                             CUDA_R_32F, static_cast<int>(qLen),
-                            static_cast<long long>(hd), 1,
+                            static_cast<long long>(hd), static_cast<int>(gw),
                             CUDA_R_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
                     if (st != CUBLAS_STATUS_SUCCESS) {
                         errMsg = "attn prefill PV gemm failed";
@@ -1218,8 +1269,9 @@ namespace tinycoder::gpu {
                     // exception.  Other arches and shapes keep the old threshold.
                     const bool guFp16Faster =
                             w.ffnGate.f16Twin != nullptr &&
-                            !int8GemmPreferred(static_cast<uint32_t>(w.ffnGate.type),
-                                               w.ffnGate.rows, w.ffnGate.cols);
+                            (geom_.qwen3FfnFp16 ||
+                             !int8GemmPreferred(static_cast<uint32_t>(w.ffnGate.type),
+                                                w.ffnGate.rows, w.ffnGate.cols));
                     const bool iqFfnSm86 =
                             int8GemmIsSm86() && w.ffnGate.rows == 8960 &&
                             w.ffnGate.cols == 1536;
@@ -1227,16 +1279,19 @@ namespace tinycoder::gpu {
                     if (iqGemmF && (H & 511) == 0 &&
                         (w.ffnGate.rows >= 16384 || iqFfnSm86) &&
                         !guFp16Faster) {
+                        const int guBlocks = geom_.qwen3FfnFp16 ? 8 : 0;
                         gu8 = int8Gemm(static_cast<int>(w.ffnGate.type),
                                        w.ffnGate.q, s.norm, s.gate, seqLen,
                                        w.ffnGate.rows, w.ffnGate.cols,
                                        w.ffnGate.blocksPerRow,
-                                       reinterpret_cast<void *>(g_stream)) &&
+                                       reinterpret_cast<void *>(g_stream),
+                                       guBlocks) &&
                               int8Gemm(static_cast<int>(w.ffnUp.type),
                                        w.ffnUp.q, s.norm, s.up, seqLen,
                                        w.ffnUp.rows, w.ffnUp.cols,
                                        w.ffnUp.blocksPerRow,
-                                       reinterpret_cast<void *>(g_stream));
+                                       reinterpret_cast<void *>(g_stream),
+                                       guBlocks);
                     }
                     logGemmPathSel("ffnGate", w.ffnGate.type, w.ffnGate.rows,
                                    w.ffnGate.cols, gu8,
@@ -1371,8 +1426,9 @@ namespace tinycoder::gpu {
                     }();
                     const bool dFp16Faster =
                             w.ffnDown.f16Twin != nullptr &&
-                            !int8GemmPreferred(static_cast<uint32_t>(w.ffnDown.type),
-                                               w.ffnDown.rows, w.ffnDown.cols);
+                            (geom_.qwen3FfnFp16 ||
+                             !int8GemmPreferred(static_cast<uint32_t>(w.ffnDown.type),
+                                                w.ffnDown.rows, w.ffnDown.cols));
                     const bool dInt8 =
                             iqGemmD && (I & 511) == 0 &&
                             w.ffnDown.cols >= 16384 && !dFp16Faster &&

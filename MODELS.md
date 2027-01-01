@@ -33,6 +33,7 @@ Every row in [BENCHMARKS-2080TI.md](benchmarks/gpu/BENCHMARKS-2080TI.md) and [BE
 | GigaChat3.1-10B-A1.8B (deepseek2 MLA + MoE; no GPU path, CPU loop only) | `q4_K_M` | [GigaChat3.1-10B-A1.8B-q4_K_M.gguf](https://huggingface.co/ai-sage/GigaChat3.1-10B-A1.8B-GGUF) |
 | NVIDIA-Nemotron-3.5-Bolt-E4B (gemma4: per-layer inputs, SWA/full blocks, shared KV) | `Q4_K_M` | [NVIDIA-Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-GGUF) |
 | NVIDIA-Nemotron-Labs Dory2.0-4B (dory2: looped gated-delta-product / full-attention / relu2-MLP hybrid, 52 physical blocks, 4 loops) | `Q4_K_M` | [Dory2.0-4B-Q4_K_M.gguf](https://huggingface.co/Xylolabs/Nemotron-Labs-Dory2.0-4B-GGUF/resolve/main/Dory2.0-4B-Q4_K_M.gguf) |
+| NVIDIA Nemotron-Cascade-14B-Thinking (qwen3: dense, per-head Q/K RMSNorm, thinking-only) | `Q4_K_M` | [official bf16 snapshot](https://huggingface.co/nvidia/Nemotron-Cascade-14B-Thinking); build the GGUF with `scripts/convert_nemotron_cascade_gguf.sh` |
 | Muse-Glimmer-1.5-30B (muse-glimmer: 3 local + 1 global, gated attention, NoPE globals) | `INT4-Q4_K` | [Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/resolve/main/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf) |
 | Muse-Glimmer-1.5-30B (packed INT4 folder, converted to Q4_K at load) | `fractional_q4` | [meta-models/Muse-Glimmer-1.5-30B-INT4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4) |
 
@@ -306,6 +307,50 @@ activation quantization across the mixer projections; CPU prefill repacks the
 Q4_K attention-K and adapter matrices into the x8 layout. The full method and
 limits are in
 [docs/specs/2027-01-01-dory2-support.md](docs/specs/2027-01-01-dory2-support.md).
+
+## NVIDIA Nemotron-Cascade-14B-Thinking
+
+A dense Qwen3-14B-Base checkpoint post-trained with Cascade RL and
+thinking-only. GGUF architecture `qwen3`: 40 layers, hidden 5120, FFN 17408,
+40 query / 8 KV heads at head_dim 128, rope theta 1e6, rms epsilon 1e-6, untied
+LM head, and a per-head RMSNorm on Q and K before RoPE
+(`attn_q_norm`/`attn_k_norm`). The official bf16 snapshot is converted to
+Q4_K_M by `scripts/convert_nemotron_cascade_gguf.sh`; the resulting file is
+9,001,762,400 bytes, SHA-256
+`88f39d8644f8d971beb223bc7a2abfa4d85a8dbc3f7967d5afaca09d52b33754`.
+
+Supported now:
+
+- The `qwen3` architecture is a dense path on the CPU reference and the
+  resident CUDA dense engine, with the Q/K RMSNorm applied before RoPE on both.
+  `TINYCODER_GPU=0` selects the CPU reference; the CUDA-graph decode path is
+  included.
+- The chat prompt follows the model card's ChatML framing: `/think` on the
+  last user turn, `/no_think` on history, the default system turn, and the
+  empty-think prefill controlled by `TINYCODER_THINK_PREFILL` (empty by
+  default, `=0` restores thinking-first). `<think>`/`</think>` are single
+  vocabulary tokens for qwen3.
+- The gate entries are `nemotron cascade 14b q4_k_m` (resident CUDA) and
+  `nemotron cascade 14b q4_k_m cpu` (`TINYCODER_GPU=0 TINYCODER_NUMA=off`);
+  both answer "Paris".
+- Measured rows (2027-01-02, canonical protocol; the reproducible scripts are
+  `scripts/nemotron_cascade_ab.sh` and `scripts/twocard_bench_all.sh`): the
+  single-card (card 0) 22 GB RTX 2080 Ti and 2x2080Ti rows are pp512 1,570.0 /
+  tg128 128.67 against llama.cpp CUDA 1,567.0 / 54.53 (decode includes the
+  default n-gram speculation; `TINYCODER_SPEC=0` gives 52.76); 2x Xeon
+  E5-2686 v4 (36 threads, `TINYCODER_NUMA=off`) pp16 37.2 / tg1 4.43 against
+  llama.cpp CPU 36.2 / 4.29. The qwen3 prefill optimization and the falsified
+  attempts are in the design doc; the decode path is unchanged. The dense CPU
+  decode path also restores the FFN residual that commit 7678e82 had dropped
+  for non-fused models; a Qwen2.5-7B IQ2_S CPU check answers "The capital of
+  France is Paris." after the fix.
+
+The reference box's `/data` was read-only during this build, so the Q4_K_M
+GGUF is at `/home/mike/models/nvidia/Nemotron-Cascade-14B-Thinking-Q4_K_M.gguf`;
+the conversion script's default output is
+`/data/models/nvidia/nemotron/Nemotron-Cascade-14B-Thinking-Q4_K_M.gguf`.
+The full design is in
+[docs/superpowers/specs/2027-01-01-nemotron-cascade-14b-thinking-design.md](docs/superpowers/specs/2027-01-01-nemotron-cascade-14b-thinking-design.md).
 
 ---
 

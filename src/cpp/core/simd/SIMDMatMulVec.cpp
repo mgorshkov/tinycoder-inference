@@ -1,7 +1,7 @@
 /*
  ⚡ TinyCoder AI
 
- Copyright (c) 2026 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
+ Copyright (c) 2026-2027 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
 
  Permission is hereby granted, free of charge, to any person obtaining a copy
  of this software and associated documentation files (the "Software"), to deal
@@ -590,7 +590,7 @@ namespace tinycoder {
         for (uint32_t j = 0; j < nPos; ++j)
             for (uint32_t d = 0; d < lora; ++d)
                 v[d] += w[j] * GGMLDequantize::halfToFloat(
-                                         cache[static_cast<size_t>(j) * kRow + d]);
+                                       cache[static_cast<size_t>(j) * kRow + d]);
     }
 
     void mlaWeightedSum4SIMD(const float *const w[4], const uint16_t *cache,

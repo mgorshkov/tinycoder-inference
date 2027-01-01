@@ -1,7 +1,7 @@
 /*
  ⚡ TinyCoder AI
 
- Copyright (c) 2026 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
+ Copyright (c) 2026-2027 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
 
  Permission is hereby granted, free of charge, to any person obtaining a copy
  of this software and associated documentation files (the "Software"), to deal
@@ -51,43 +51,80 @@ using namespace tinycoder;
 // to wrong type names in model censuses.
 static const char *typeName(uint32_t t) {
     switch (t) {
-    case GGML_TYPE_F32: return "F32";
-    case GGML_TYPE_F16: return "F16";
-    case GGML_TYPE_Q4_0: return "Q4_0";
-    case GGML_TYPE_Q4_1: return "Q4_1";
-    case GGML_TYPE_Q5_0: return "Q5_0";
-    case GGML_TYPE_Q5_1: return "Q5_1";
-    case GGML_TYPE_Q8_0: return "Q8_0";
-    case GGML_TYPE_Q8_1: return "Q8_1";
-    case GGML_TYPE_Q2_K: return "Q2_K";
-    case GGML_TYPE_Q3_K: return "Q3_K";
-    case GGML_TYPE_Q4_K: return "Q4_K";
-    case GGML_TYPE_Q5_K: return "Q5_K";
-    case GGML_TYPE_Q6_K: return "Q6_K";
-    case GGML_TYPE_Q8_K: return "Q8_K";
-    case GGML_TYPE_IQ2_XXS: return "IQ2_XXS";
-    case GGML_TYPE_IQ2_XS: return "IQ2_XS";
-    case GGML_TYPE_IQ3_XXS: return "IQ3_XXS";
-    case GGML_TYPE_IQ1_S: return "IQ1_S";
-    case GGML_TYPE_IQ4_NL: return "IQ4_NL";
-    case GGML_TYPE_IQ3_S: return "IQ3_S";
-    case GGML_TYPE_IQ2_S: return "IQ2_S";
-    case GGML_TYPE_IQ4_XS: return "IQ4_XS";
-    case GGML_TYPE_I8: return "I8";
-    case 27: return "I64";
-    case 28: return "F64";
-    case 29: return "IQ1_M";
-    case 30: return "BF16";
-    case 34: return "TQ1_0";
-    case 35: return "TQ2_0";
-    case 36: return "Q4_K_M (fork)";
-    case 37: return "Q4_K_L (fork)";
-    case 38: return "Q4_K_XL (fork)";
-    case 39: return "MXFP4";
-    case 40: return "NVFP4";
-    case 41: return "Q1_0";
-    case 42: return "Q2_0";
-    default: return "?";
+        case GGML_TYPE_F32:
+            return "F32";
+        case GGML_TYPE_F16:
+            return "F16";
+        case GGML_TYPE_Q4_0:
+            return "Q4_0";
+        case GGML_TYPE_Q4_1:
+            return "Q4_1";
+        case GGML_TYPE_Q5_0:
+            return "Q5_0";
+        case GGML_TYPE_Q5_1:
+            return "Q5_1";
+        case GGML_TYPE_Q8_0:
+            return "Q8_0";
+        case GGML_TYPE_Q8_1:
+            return "Q8_1";
+        case GGML_TYPE_Q2_K:
+            return "Q2_K";
+        case GGML_TYPE_Q3_K:
+            return "Q3_K";
+        case GGML_TYPE_Q4_K:
+            return "Q4_K";
+        case GGML_TYPE_Q5_K:
+            return "Q5_K";
+        case GGML_TYPE_Q6_K:
+            return "Q6_K";
+        case GGML_TYPE_Q8_K:
+            return "Q8_K";
+        case GGML_TYPE_IQ2_XXS:
+            return "IQ2_XXS";
+        case GGML_TYPE_IQ2_XS:
+            return "IQ2_XS";
+        case GGML_TYPE_IQ3_XXS:
+            return "IQ3_XXS";
+        case GGML_TYPE_IQ1_S:
+            return "IQ1_S";
+        case GGML_TYPE_IQ4_NL:
+            return "IQ4_NL";
+        case GGML_TYPE_IQ3_S:
+            return "IQ3_S";
+        case GGML_TYPE_IQ2_S:
+            return "IQ2_S";
+        case GGML_TYPE_IQ4_XS:
+            return "IQ4_XS";
+        case GGML_TYPE_I8:
+            return "I8";
+        case 27:
+            return "I64";
+        case 28:
+            return "F64";
+        case 29:
+            return "IQ1_M";
+        case 30:
+            return "BF16";
+        case 34:
+            return "TQ1_0";
+        case 35:
+            return "TQ2_0";
+        case 36:
+            return "Q4_K_M (fork)";
+        case 37:
+            return "Q4_K_L (fork)";
+        case 38:
+            return "Q4_K_XL (fork)";
+        case 39:
+            return "MXFP4";
+        case 40:
+            return "NVFP4";
+        case 41:
+            return "Q1_0";
+        case 42:
+            return "Q2_0";
+        default:
+            return "?";
     }
 }
 
@@ -130,7 +167,10 @@ int main(int argc, char **argv) {
             }
             std::printf("  %-40s %2u %s\n", r.name.c_str(), r.type,
                         typeName(r.type));
-            if (++shown > 200) { std::printf("  ...\n"); break; }
+            if (++shown > 200) {
+                std::printf("  ...\n");
+                break;
+            }
         }
     }
     return 0;

@@ -1,7 +1,7 @@
 /*
  ⚡ TinyCoder AI
 
- Copyright (c) 2026 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
+ Copyright (c) 2026-2027 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
 
  Permission is hereby granted, free of charge, to any person obtaining a copy
  of this software and associated documentation files (the "Software"), to deal
@@ -220,6 +220,7 @@ namespace tinycoder {
         // Q6_K tensor). Other architectures keep the CPU path.
         if (!forceCpuForward_ && gpu::gpuEnabled() &&
             (config_.architecture == ARCH_QWEN2 ||
+             config_.architecture == ARCH_QWEN3 ||
              config_.architecture == ARCH_QWEN35 ||
              config_.architecture == ARCH_QWEN35MOE) &&
             !tokens.empty() && (kvCache_.pos == 0 || gpuSessionActive_)) {
@@ -938,6 +939,12 @@ namespace tinycoder {
                                      w.attnQNorm.data(), w.attnKNorm.data(),
                                      preNormEps);
                     }
+                } else if (config_.architecture == ARCH_QWEN3) {
+                    if (!w.attnQNorm.empty() && !w.attnKNorm.empty()) {
+                        applyQKNorms(qData, kData, seqLen, nHeads, nKVHeads,
+                                     w.attnQNorm.data(), w.attnKNorm.data(),
+                                     preNormEps);
+                    }
                 }
 
                 {
@@ -1467,8 +1474,16 @@ namespace tinycoder {
                                         w.ffnDown.matMulVec(ffnActPtr, downBuf);
                                     }
                                 }
-                                (void) hPtr;// residual is applied by the shared
-                                            // post-FFN block below
+                                // The shared post-FFN block adds the FFN output
+                                // only for gemma4 and muse (their sandwich
+                                // norms).  The dense qwen2/qwen3 path has no
+                                // post-FFN norm, so the residual is added here;
+                                // the fused Q2_K path above adds it inside its
+                                // kernel.  Commit 7678e82 dropped this add for
+                                // the non-fused decode path, which skipped the
+                                // whole FFN for every decode token on those
+                                // models.
+                                if (!museArch) addSIMD(hPtr, downBuf, hiddenSize);
                             });
                         }
                     }

@@ -1,7 +1,7 @@
 /*
  ⚡ TinyCoder AI
 
- Copyright (c) 2026 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
+ Copyright (c) 2026-2027 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
 
  Permission is hereby granted, free of charge, to any person obtaining a copy
  of this software and associated documentation files (the "Software"), to deal
@@ -188,6 +188,10 @@ namespace tinycoder {
         /// keep those out of every other family's tokenizer so their prompts
         /// tokenize exactly as before.
         bool dory2Specials_ = false;
+        /// Qwen3's vocabulary has <think>/</think> as USER_DEFINED tokens;
+        /// encode them as single ids for qwen3 only (as dory2 does for its
+        /// template markers), never as EOG.
+        bool qwen3ThinkSpecials_ = false;
         int32_t imStartId_ = 151644;// Default: Qwen2 <|im_start|>
         int32_t imEndId_ = 151645;  // Default: Qwen2 <|im_end|>
 

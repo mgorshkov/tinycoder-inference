@@ -1,7 +1,7 @@
 /*
  ⚡ TinyCoder AI
 
- Copyright (c) 2026 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
+ Copyright (c) 2026-2027 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
 
  Permission is hereby granted, free of charge, to any person obtaining a copy
  of this software and associated documentation files (the "Software"), to deal
@@ -145,6 +145,13 @@ namespace tinycoder::gpu {
         uint32_t maxSeqLen = 2048;
         uint32_t vocabSize = 151936;
         float ropeTheta = 1000000.0f;
+        // Attention RMSNorm epsilon for the dense path's Q/K norms (qwen3).
+        float rmsEps = 1e-6f;
+        // Qwen3's Q4_K FFN shapes (17408x5120, 5120x17408) measured slower on
+        // the int8 GEMM than cuBLAS fp16 on sm_75 (int8_gemm_probe, 2026-12-02):
+        // prefer an allocated fp16 twin for the FFN.  Scoped to qwen3 so the
+        // Qwen3.8/Qwen3.5 27B rows keep their measured dispatch.
+        uint32_t qwen3FfnFp16 = 0;
         uint32_t qwen2Bias = 1;          // Qwen2 has Q/K/V biases; Gemma4/Qwen35MoE don't
         const float *finalNorm = nullptr;// hiddenSize floats (host)
         uint32_t lmHeadTied = 1;         // 1: LM head == token embeddings (embedQ). 0: the

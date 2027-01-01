@@ -1,7 +1,7 @@
 /*
  ⚡ TinyCoder AI
 
- Copyright (c) 2026 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
+ Copyright (c) 2026-2027 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
 
  Permission is hereby granted, free of charge, to any person obtaining a copy
  of this software and associated documentation files (the "Software"), to deal
@@ -53,15 +53,17 @@ using namespace tinycoder;
 static std::string buildWrapped(const std::string &question) {
     std::string prompt =
             "<|im_start|>system\nYou are TinyCoder, an AI coding assistant. Be concise.<|im_end|>\n"
-            "<|im_start|>user\n" + question + "<|im_end|>\n"
-            "<|im_start|>assistant\n";
+            "<|im_start|>user\n" +
+            question + "<|im_end|>\n"
+                       "<|im_start|>assistant\n";
     return "<|im_start|>user\n$" + prompt + "<|im_end|>\n<|im_start|>assistant\n";
 }
 
 static std::string buildUnwrapped(const std::string &question) {
     return "<|im_start|>system\nYou are TinyCoder, an AI coding assistant. Be concise.<|im_end|>\n"
-           "<|im_start|>user\n" + question + "<|im_end|>\n"
-           "<|im_start|>assistant\n";
+           "<|im_start|>user\n" +
+           question + "<|im_end|>\n"
+                      "<|im_start|>assistant\n";
 }
 
 int main(int argc, char **argv) {
@@ -123,7 +125,7 @@ int main(int argc, char **argv) {
                          std::istreambuf_iterator<char>());
         std::vector<int32_t> t = tok.encode(data);
         printf("  [encode-file] %s (%zu bytes) -> n=%zu:\n", argv[3], data.size(), t.size());
-        for (int32_t id : t) {
+        for (int32_t id: t) {
             std::string piece = tok.decodeToken(id);
             printf("    %d(%s%s)\n", id, piece.c_str(),
                    tok.isSpecialToken(id) ? "!" : "");
@@ -139,8 +141,9 @@ int main(int argc, char **argv) {
             argc >= 3 ? argv[2] : "What is the capital of France?";
     std::string prompt =
             "<|im_start|>system\nYou are TinyCoder, an AI coding assistant. Be concise.<|im_end|>\n"
-            "<|im_start|>user\n" + question + "<|im_end|>\n"
-            "<|im_start|>assistant\n";
+            "<|im_start|>user\n" +
+            question + "<|im_end|>\n"
+                       "<|im_start|>assistant\n";
     std::string wrapped = buildWrapped(question);
 
     // For qwen35moe/qwen35 the chat template is non-empty, so formatChat SHIPS
@@ -154,10 +157,10 @@ int main(int argc, char **argv) {
             "assistant", "user", "system",
             "<|im_start|>assistant\n", "<|im_end|>\n<|im_start|>assistant\n"};
     printf("  [single] sample encodings:\n");
-    for (const char *s : samples) {
+    for (const char *s: samples) {
         std::vector<int32_t> t = tok.encode(s);
         printf("    \"%s\" (len=%zu) ->", s, strlen(s));
-        for (int32_t id : t) {
+        for (int32_t id: t) {
             std::string piece = tok.decodeToken(id);
             printf(" %d(%s%s)", id, piece.c_str(),
                    tok.isSpecialToken(id) ? "!" : "");
@@ -170,7 +173,7 @@ int main(int argc, char **argv) {
     {
         std::vector<int32_t> t = tok.encode(prompt);
         printf("    encode n=%zu:", t.size());
-        for (int32_t id : t) {
+        for (int32_t id: t) {
             std::string piece = tok.decodeToken(id);
             printf(" %d(%s%s)", id, piece.c_str(), tok.isSpecialToken(id) ? "!" : "");
         }
@@ -181,7 +184,7 @@ int main(int argc, char **argv) {
     {
         std::vector<int32_t> t = tok.encode(wrapped);
         printf("    encode n=%zu:", t.size());
-        for (int32_t id : t) {
+        for (int32_t id: t) {
             std::string piece = tok.decodeToken(id);
             printf(" %d(%s%s)", id, piece.c_str(), tok.isSpecialToken(id) ? "!" : "");
         }

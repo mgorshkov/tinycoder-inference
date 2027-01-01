@@ -1,7 +1,7 @@
 /*
  ⚡ TinyCoder AI
 
- Copyright (c) 2026 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
+ Copyright (c) 2026-2027 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
 
  Permission is hereby granted, free of charge, to any person obtaining a copy
  of this software and associated documentation files (the "Software"), to deal
@@ -339,6 +339,69 @@ namespace tinycoder {
                 result += msg.second + "<end_of_turn>\n";
             }
             if (addGenerationPrompt) result += "<start_of_turn>model\n";
+            return result;
+        }
+
+        // Qwen3 dense (NVIDIA Nemotron-Cascade-14B-Thinking): the model card's
+        // ChatML template with /think on the last user turn and /no_think on
+        // the history; its Jinja template carries namespaces and the tool
+        // protocol, so the non-tool path is rendered directly.  The empty
+        // think block is the engine's qwen35 mechanism for keeping the gate
+        // and CLI inside their token budgets; TINYCODER_THINK_PREFILL=0
+        // restores thinking-first.
+        if (config_.architecture == ARCH_QWEN3) {
+            const char *tp = std::getenv("TINYCODER_THINK_PREFILL");
+            const bool noThink = (tp == nullptr || tp[0] != '0');
+            size_t lastUser = messages.size();
+            for (size_t i = messages.size(); i > 0; --i) {
+                if (messages[i - 1].first == "user") {
+                    lastUser = i - 1;
+                    break;
+                }
+            }
+            std::string result;
+            if (messages.empty() || messages.front().first != "system") {
+                result += "<|im_start|>system\nYou are a helpful and harmless assistant.<|im_end|>\n";
+            }
+            for (size_t i = 0; i < messages.size(); ++i) {
+                const auto &msg = messages[i];
+                result += "<|im_start|>" + msg.first + "\n";
+                if (msg.first == "assistant") {
+                    const size_t close = msg.second.find("</think>");
+                    if (close == std::string::npos) {
+                        result += msg.second;
+                    } else {
+                        std::string reasoning = msg.second.substr(0, close);
+                        const size_t open = reasoning.rfind("<think>");
+                        if (open != std::string::npos) reasoning = reasoning.substr(open + 7);
+                        while (!reasoning.empty() && reasoning.front() == '\n')
+                            reasoning.erase(reasoning.begin());
+                        while (!reasoning.empty() && reasoning.back() == '\n')
+                            reasoning.pop_back();
+                        std::string answer = msg.second.substr(close + 8);
+                        while (!answer.empty() && answer.front() == '\n')
+                            answer.erase(answer.begin());
+                        result += "<think>\n" + reasoning + "\n</think>\n\n" + answer;
+                    }
+                } else if (msg.first == "user") {
+                    result += msg.second;
+                    if (i == lastUser) {
+                        result += noThink ? " /no_think" : " /think";
+                    } else {
+                        result += " /no_think";
+                    }
+                } else if (msg.first == "system" && i != 0) {
+                    result += msg.second + " /no_think";
+                } else {
+                    result += msg.second;
+                }
+                result += "<|im_end|>\n";
+            }
+            if (addGenerationPrompt) {
+                result += "<|im_start|>assistant\n";
+                if (noThink) result += "<think>\n\n</think>\n\n";
+            }
+            logRenderedPrompt(result);
             return result;
         }
 

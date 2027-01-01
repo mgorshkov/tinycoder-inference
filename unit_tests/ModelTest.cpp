@@ -1,7 +1,7 @@
 /*
  ⚡ TinyCoder AI
 
- Copyright (c) 2026 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
+ Copyright (c) 2026-2027 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
 
  Permission is hereby granted, free of charge, to any person obtaining a copy
  of this software and associated documentation files (the "Software"), to deal
@@ -165,6 +165,65 @@ TEST(GGUFMetadataTest, LoadMetadata) {
         // asserted above instead.
         EXPECT_EQ(cfg.headDim, cfg.hiddenSize / cfg.numAttentionHeads);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Test: qwen3 dense checkpoint geometry (NVIDIA Nemotron-Cascade-14B-Thinking)
+// ---------------------------------------------------------------------------
+
+TEST(Qwen3ConfigTest, LoadsGeometry) {
+    if (SharedTestEnv::modelPath.empty()) GTEST_SKIP() << "no model";
+    const auto &path = SharedTestEnv::modelPath;
+    if (path.size() < 5 || path.compare(path.size() - 5, 5, ".gguf") != 0)
+        GTEST_SKIP() << "not a GGUF path: " << path;
+    GGUFLoader loader;
+    ASSERT_TRUE(loader.loadMetadata(path));
+    const auto &cfg = loader.config();
+    if (cfg.architecture != "qwen3")
+        GTEST_SKIP() << "not a qwen3 checkpoint: " << cfg.architecture;
+    ASSERT_TRUE(SharedTestEnv::modelLoaded) << SharedTestEnv::loadError;
+    EXPECT_EQ(cfg.numLayers, 40u);
+    EXPECT_EQ(cfg.hiddenSize, 5120u);
+    EXPECT_EQ(cfg.intermediateSize, 17408u);
+    EXPECT_EQ(cfg.numAttentionHeads, 40u);
+    EXPECT_EQ(cfg.numKVHeads, 8u);
+    EXPECT_EQ(cfg.headDim, 128u);
+    EXPECT_EQ(cfg.vocabSize, 151936u);
+    EXPECT_NEAR(cfg.layerNormEpsilon, 1e-6f, 1e-9f);
+    EXPECT_NEAR(cfg.ropeTheta, 1e6f, 1.0f);
+    EXPECT_TRUE(isSupportedArchitecture("qwen3"));
+}
+
+// ---------------------------------------------------------------------------
+// Test: qwen3 prompt framing (Nemotron-Cascade's non-tool ChatML template)
+// ---------------------------------------------------------------------------
+
+TEST_F(ModelTest, Qwen3PromptFraming) {
+    const auto &cfg = SharedTestEnv::config;
+    if (cfg.architecture != ARCH_QWEN3) GTEST_SKIP() << "qwen3 prompt test";
+    EXPECT_EQ(SharedTestEnv::model->formatChat(
+                      {{"system", "S"}, {"user", "Q"}}, true),
+              "<|im_start|>system\nS<|im_end|>\n"
+              "<|im_start|>user\nQ /no_think<|im_end|>\n"
+              "<|im_start|>assistant\n<think>\n\n</think>\n\n");
+    EXPECT_EQ(SharedTestEnv::model->formatChat({{"user", "Q"}}, true),
+              "<|im_start|>system\nYou are a helpful and harmless assistant.<|im_end|>\n"
+              "<|im_start|>user\nQ /no_think<|im_end|>\n"
+              "<|im_start|>assistant\n<think>\n\n</think>\n\n");
+    const char *old = std::getenv("TINYCODER_THINK_PREFILL");
+    const std::string saved = old ? old : "";
+    setenv("TINYCODER_THINK_PREFILL", "0", 1);
+    EXPECT_EQ(SharedTestEnv::model->formatChat(
+                      {{"system", "S"}, {"user", "Q"}}, true),
+              "<|im_start|>system\nS<|im_end|>\n"
+              "<|im_start|>user\nQ /think<|im_end|>\n"
+              "<|im_start|>assistant\n");
+    if (old)
+        setenv("TINYCODER_THINK_PREFILL", saved.c_str(), 1);
+    else
+        unsetenv("TINYCODER_THINK_PREFILL");
+    EXPECT_EQ(SharedTestEnv::model->tokenize("<think>").size(), 1u);
+    EXPECT_EQ(SharedTestEnv::model->tokenize("</think>").size(), 1u);
 }
 
 // ---------------------------------------------------------------------------
@@ -828,12 +887,13 @@ namespace {
         bool qwen4 = false;
         bool museGlimmer = false;
         bool dory2 = false;
+        bool qwen3Cascade = false;
 
         bool any() const {
             return gptQwen025B || qwen25Coder7B || qwen25Coder15B ||
                    qwen3527B || qwen354B || bonsai || qwen35Moe ||
                    ornith9B || inkling || gigaChat || nemotronBolt ||
-                   glm5Next || qwen4 || museGlimmer || dory2;
+                   glm5Next || qwen4 || museGlimmer || dory2 || qwen3Cascade;
         }
     };
 
@@ -890,6 +950,10 @@ namespace {
         // virtual at four loops), hidden 3072.
         s.dory2 = (cfg.architecture == ARCH_DORY2 &&
                    cfg.hiddenSize == 3072 && cfg.numLayers == 52);
+        // NVIDIA Nemotron-Cascade-14B-Thinking (qwen3 dense): 40 layers,
+        // hidden 5120.
+        s.qwen3Cascade = (cfg.architecture == ARCH_QWEN3 &&
+                          cfg.hiddenSize == 5120 && cfg.numLayers == 40);
         return s;
     }
 
@@ -903,6 +967,7 @@ namespace {
         if (s.qwen25Coder7B) return 96u;
         if (s.ornith9B) return 384u;
         if (s.museGlimmer) return 384u;
+        if (s.qwen3Cascade) return 384u;
         if (s.qwen3527B || s.qwen354B || s.bonsai || s.qwen35Moe || s.inkling)
             return 160u;
         return 64u;
@@ -1022,8 +1087,12 @@ TEST_P(SampleQuestionTest, AnswersQuestion) {
     // Dory2.0-4B answers "<|im_start|>system...<user...<|im_start|>assistant
     // <think></think>" with " Paris." and immediately emits <|im_end|>, so the
     // two-token reply is complete; the keyword assertion is the gate.
+    // Nemotron-Cascade-14B-Thinking answers the factual question in three
+    // tokens ("Paris ✨") and then EOS in the no-think default; the keyword
+    // assertion remains the gate.
     const int minTokensEffective =
-            (shape.qwen25Coder7B || conciseExl3 || shape.bonsai || shape.dory2)
+            (shape.qwen25Coder7B || conciseExl3 || shape.bonsai || shape.dory2 ||
+             shape.qwen3Cascade)
                     ? 1
                     : qa.minTokens;
     EXPECT_GE(tokenCount, minTokensEffective);

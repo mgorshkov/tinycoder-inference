@@ -1,7 +1,7 @@
 /*
  ⚡ TinyCoder AI
 
- Copyright (c) 2026 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
+ Copyright (c) 2026-2027 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
 
  Permission is hereby granted, free of charge, to any person obtaining a copy
  of this software and associated documentation files (the "Software"), to deal
@@ -434,31 +434,31 @@ int main(int argc, char **argv) {
             std::fprintf(stderr, "FAIL: GPU engine missing for state persistence check\n");
             ++failures;
         } else {
-        Glm5Engine cpu2;
-        std::string err2;
-        if (cpu2.load(loader, cfg, &err2)) {
-            std::vector<int32_t> first{tokens[0]};
-            std::vector<int32_t> rest(tokens.begin() + 1, tokens.end());
-            std::vector<float> a, b, ga, gb;
-            gpu->reset();
-            const bool okCpu = cpu2.forward(first, &a) && cpu2.forward(rest, &b);
-            const bool okGpu = gpu->forward(first, &ga) && gpu->forward(rest, &gb);
-            if (!okCpu || !okGpu) {
-                std::fprintf(stderr, "FAIL: two-call state check could not run\n");
-                ++failures;
-            } else {
-                double maxAbs = 0.0;
-                for (size_t i = 0; i < b.size(); ++i)
-                    maxAbs = std::max(maxAbs, std::fabs(static_cast<double>(b[i]) -
-                                                        static_cast<double>(gb[i])));
-                std::printf("two-call state: max |dlogit| = %.3g\n", maxAbs);
-                if (!(maxAbs < tol)) {
-                    std::fprintf(stderr,
-                                 "FAIL: state did not persist across forward() calls\n");
+            Glm5Engine cpu2;
+            std::string err2;
+            if (cpu2.load(loader, cfg, &err2)) {
+                std::vector<int32_t> first{tokens[0]};
+                std::vector<int32_t> rest(tokens.begin() + 1, tokens.end());
+                std::vector<float> a, b, ga, gb;
+                gpu->reset();
+                const bool okCpu = cpu2.forward(first, &a) && cpu2.forward(rest, &b);
+                const bool okGpu = gpu->forward(first, &ga) && gpu->forward(rest, &gb);
+                if (!okCpu || !okGpu) {
+                    std::fprintf(stderr, "FAIL: two-call state check could not run\n");
                     ++failures;
+                } else {
+                    double maxAbs = 0.0;
+                    for (size_t i = 0; i < b.size(); ++i)
+                        maxAbs = std::max(maxAbs, std::fabs(static_cast<double>(b[i]) -
+                                                            static_cast<double>(gb[i])));
+                    std::printf("two-call state: max |dlogit| = %.3g\n", maxAbs);
+                    if (!(maxAbs < tol)) {
+                        std::fprintf(stderr,
+                                     "FAIL: state did not persist across forward() calls\n");
+                        ++failures;
+                    }
                 }
             }
-        }
         }
     }
 

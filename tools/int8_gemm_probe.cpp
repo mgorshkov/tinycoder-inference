@@ -1,7 +1,7 @@
 /*
  ⚡ TinyCoder AI
 
- Copyright (c) 2026 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
+ Copyright (c) 2026-2027 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
 
  Permission is hereby granted, free of charge, to any person obtaining a copy
  of this software and associated documentation files (the "Software"), to deal
@@ -167,6 +167,20 @@ namespace {
             {"ffn_up   (Q4_K) ", GGML_TYPE_Q4_K, 12288, 4096},
             {"ffn_down (Q6_K) ", GGML_TYPE_Q6_K, 4096, 12288},
             {"lm_head  (Q6_K) ", GGML_TYPE_Q6_K, 248320, 4096},
+    };
+
+    // NVIDIA Nemotron-Cascade-14B-Thinking (qwen3 dense), as it runs after the
+    // engine's default ffn_down Q6_K->Q4_K requant.  Q/K/O and gate/up are
+    // Q4_K; attn_v is Q6_K; the lm head is Q6_K.
+    const Shape kQwen3[] = {
+            {"attn_q   (Q4_K)", GGML_TYPE_Q4_K, 5120, 5120},
+            {"attn_k   (Q4_K)", GGML_TYPE_Q4_K, 1024, 5120},
+            {"attn_v   (Q6_K)", GGML_TYPE_Q6_K, 1024, 5120},
+            {"attn_o   (Q4_K)", GGML_TYPE_Q4_K, 5120, 5120},
+            {"ffn_gate (Q4_K)", GGML_TYPE_Q4_K, 17408, 5120},
+            {"ffn_up   (Q4_K)", GGML_TYPE_Q4_K, 17408, 5120},
+            {"ffn_down (Q4_K)", GGML_TYPE_Q4_K, 5120, 17408},
+            {"lm_head  (Q6_K)", GGML_TYPE_Q6_K, 151936, 5120},
     };
 
     // Qwen2.5-Coder-7B `iq3_xxs`: every projection is IQ3_XXS.  Compared
@@ -444,7 +458,7 @@ int main(int argc, char **argv) {
         else if (std::strcmp(argv[i], "--sweep") == 0)
             models = "sweep";
         else {
-            std::fprintf(stderr, "usage: %s [--models 7b|9b|7biq3|7biq2xs|all] [--reps N] [--seqlen N] [--csv]\n", argv[0]);
+            std::fprintf(stderr, "usage: %s [--models 7b|9b|7biq3|7biq2xs|1p5b|qwen3|all] [--reps N] [--seqlen N] [--csv]\n", argv[0]);
             return 2;
         }
     }
@@ -548,6 +562,8 @@ int main(int argc, char **argv) {
         runSel(kSevenBIq3, sizeof(kSevenBIq3) / sizeof(kSevenBIq3[0]));
     if (models == "1p5b" || models == "all")
         runSel(kOneFiveBIq3, sizeof(kOneFiveBIq3) / sizeof(kOneFiveBIq3[0]));
+    if (models == "qwen3" || models == "all")
+        runSel(kQwen3, sizeof(kQwen3) / sizeof(kQwen3[0]));
     if (models == "sweep")
         runSel(kSweepQ4K, sizeof(kSweepQ4K) / sizeof(kSweepQ4K[0]));
     if (compare) cublasDestroy(cb);

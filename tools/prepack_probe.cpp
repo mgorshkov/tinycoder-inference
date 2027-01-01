@@ -1,7 +1,7 @@
 /*
  ⚡ TinyCoder AI
 
- Copyright (c) 2026 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
+ Copyright (c) 2026-2027 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
 
  Permission is hereby granted, free of charge, to any person obtaining a copy
  of this software and associated documentation files (the "Software"), to deal
@@ -38,74 +38,77 @@
 using namespace tinycoder;
 
 namespace {
-// Mirror of SIMDMatMulVec.cpp anonymous-namespace scalar float kernel.
-float floatScalarProbe(const uint8_t *pb, const float *x) {
-    auto halfToFloat = [](uint16_t h) -> float {
-        uint32_t sign = (h >> 15) & 1;
-        uint32_t exp = (h >> 10) & 0x1F;
-        uint32_t mant = h & 0x3FF;
-        uint32_t f32;
-        if (exp == 0) {
-            if (mant == 0) {
-                f32 = sign << 31;
+    // Mirror of SIMDMatMulVec.cpp anonymous-namespace scalar float kernel.
+    float floatScalarProbe(const uint8_t *pb, const float *x) {
+        auto halfToFloat = [](uint16_t h) -> float {
+            uint32_t sign = (h >> 15) & 1;
+            uint32_t exp = (h >> 10) & 0x1F;
+            uint32_t mant = h & 0x3FF;
+            uint32_t f32;
+            if (exp == 0) {
+                if (mant == 0) {
+                    f32 = sign << 31;
+                } else {
+                    int n = 0;
+                    while ((mant & 0x200) == 0 && n < 10) {
+                        mant <<= 1;
+                        n++;
+                    }
+                    mant &= 0x3FF;
+                    uint32_t mant_low = mant - 512;
+                    exp = 112 - n;
+                    f32 = (sign << 31) | (exp << 23) | (mant_low << 14);
+                }
+            } else if (exp == 31) {
+                f32 = (sign << 31) | (0xFF << 23) | (mant << 13);
             } else {
-                int n = 0;
-                while ((mant & 0x200) == 0 && n < 10) { mant <<= 1; n++; }
-                mant &= 0x3FF;
-                uint32_t mant_low = mant - 512;
-                exp = 112 - n;
-                f32 = (sign << 31) | (exp << 23) | (mant_low << 14);
+                exp = exp + (127 - 15);
+                f32 = (sign << 31) | (exp << 23) | (mant << 13);
             }
-        } else if (exp == 31) {
-            f32 = (sign << 31) | (0xFF << 23) | (mant << 13);
-        } else {
-            exp = exp + (127 - 15);
-            f32 = (sign << 31) | (exp << 23) | (mant << 13);
+            float result;
+            std::memcpy(&result, &f32, sizeof(float));
+            return result;
+        };
+        float d = halfToFloat(*(const uint16_t *) (pb + 16));
+        float dmin = halfToFloat(*(const uint16_t *) (pb + 18));
+        const uint8_t *scales = pb;
+        const uint8_t *qs_expanded = pb + 20;
+        double dot = 0.0;
+        int is = 0;
+        for (int n = 0; n < 256; n += 128) {
+            for (int j = 0; j < 4; ++j) {
+                uint8_t sc = scales[is++];
+                float dl = d * (sc & 0xF);
+                float ml = dmin * (sc >> 4);
+                double sum_xq = 0.0, sum_x = 0.0;
+                int base = n + j * 32;
+                for (int l = 0; l < 16; ++l) {
+                    sum_xq += static_cast<double>(x[base + l]) * qs_expanded[l];
+                    sum_x += static_cast<double>(x[base + l]);
+                }
+                dot += static_cast<double>(dl) * sum_xq - static_cast<double>(ml) * sum_x;
+                sc = scales[is++];
+                dl = d * (sc & 0xF);
+                ml = dmin * (sc >> 4);
+                sum_xq = 0.0;
+                sum_x = 0.0;
+                for (int l = 0; l < 16; ++l) {
+                    sum_xq += static_cast<double>(x[base + 16 + l]) * qs_expanded[16 + l];
+                    sum_x += static_cast<double>(x[base + 16 + l]);
+                }
+                dot += static_cast<double>(dl) * sum_xq - static_cast<double>(ml) * sum_x;
+            }
         }
-        float result;
-        std::memcpy(&result, &f32, sizeof(float));
-        return result;
-    };
-    float d = halfToFloat(*(const uint16_t *)(pb + 16));
-    float dmin = halfToFloat(*(const uint16_t *)(pb + 18));
-    const uint8_t *scales = pb;
-    const uint8_t *qs_expanded = pb + 20;
-    double dot = 0.0;
-    int is = 0;
-    for (int n = 0; n < 256; n += 128) {
-        for (int j = 0; j < 4; ++j) {
-            uint8_t sc = scales[is++];
-            float dl = d * (sc & 0xF);
-            float ml = dmin * (sc >> 4);
-            double sum_xq = 0.0, sum_x = 0.0;
-            int base = n + j * 32;
-            for (int l = 0; l < 16; ++l) {
-                sum_xq += static_cast<double>(x[base + l]) * qs_expanded[l];
-                sum_x += static_cast<double>(x[base + l]);
-            }
-            dot += static_cast<double>(dl) * sum_xq - static_cast<double>(ml) * sum_x;
-            sc = scales[is++];
-            dl = d * (sc & 0xF);
-            ml = dmin * (sc >> 4);
-            sum_xq = 0.0;
-            sum_x = 0.0;
-            for (int l = 0; l < 16; ++l) {
-                sum_xq += static_cast<double>(x[base + 16 + l]) * qs_expanded[16 + l];
-                sum_x += static_cast<double>(x[base + 16 + l]);
-            }
-            dot += static_cast<double>(dl) * sum_xq - static_cast<double>(ml) * sum_x;
-        }
+        return static_cast<float>(dot);
     }
-    return static_cast<float>(dot);
-}
-} // namespace
+}// namespace
 
 int main() {
     uint8_t blockData[84] = {};
     blockData[80] = 0x00;
-    blockData[81] = 0x40; // d = 2.0
+    blockData[81] = 0x40;// d = 2.0
     blockData[82] = 0x00;
-    blockData[83] = 0x38; // dmin = 0.5
+    blockData[83] = 0x38;// dmin = 0.5
     for (int i = 0; i < 16; ++i) {
         blockData[i] = static_cast<uint8_t>((i << 4) | (15 - i));
     }

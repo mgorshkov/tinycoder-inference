@@ -1,7 +1,7 @@
 /*
  ⚡ TinyCoder AI
 
- Copyright (c) 2026 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
+ Copyright (c) 2026-2027 Mikhail Gorshkov (mikhail.gorshkov@gmail.com)
 
  Permission is hereby granted, free of charge, to any person obtaining a copy
  of this software and associated documentation files (the "Software"), to deal
@@ -88,7 +88,6 @@ namespace {
         uint32_t rows = 0;
         uint32_t nExperts = 0;
     };
-
 
 
     double eventMs(cudaEvent_t a, cudaEvent_t b) {
@@ -246,7 +245,7 @@ int main(int argc, char **argv) {
     // expert 0: the reference points at t.data; the kernel is exercised on a
     // few experts below to check the [expert][row][k] stride.
     if (!tinycoder::gpu::int8GemmQ2_0(wDev, xDev, outDev, opt.seqLen, t.rows,
-                                       t.cols, nullptr)) {
+                                      t.cols, nullptr)) {
         std::fprintf(stderr, "[q2_0] int8GemmQ2_0 refused the shape\n");
         return 2;
     }
@@ -266,7 +265,7 @@ int main(int argc, char **argv) {
     // The standalone call covers expert 0 only; the grouped call below checks
     // the expert stride on two more experts.
     const uint32_t experts[] = {0u};
-    for (uint32_t e : experts) {
+    for (uint32_t e: experts) {
         const uint8_t *we = t.data + static_cast<uint64_t>(e) * t.rows * rowBytes;
         for (uint32_t r = 0; r < t.rows; r += stride) {
             const std::vector<float> deq = tinycoder::GGMLDequantize::dequantize(
@@ -305,13 +304,16 @@ int main(int argc, char **argv) {
         const std::vector<float> d0 = tinycoder::GGMLDequantize::dequantize(
                 42, t.data, t.cols);
         const uint32_t diagRows[] = {0, 1, 2, 7, 8, 9, 15, 16, 31, 32, 33, 64, 127};
-        for (uint32_t r : diagRows) {
+        for (uint32_t r: diagRows) {
             const float got = outHost[r];
             int bestK = -1;
             float best = 1e30f;
             for (uint32_t k = 0; k < t.cols; ++k) {
                 const float d = std::fabs(got - d0[k]);
-                if (d < best) { best = d; bestK = static_cast<int>(k); }
+                if (d < best) {
+                    best = d;
+                    bestK = static_cast<int>(k);
+                }
             }
             const std::vector<float> dr = tinycoder::GGMLDequantize::dequantize(
                     42, t.data + static_cast<uint64_t>(r) * rowBytes, t.cols);
@@ -357,8 +359,8 @@ int main(int argc, char **argv) {
         cudaMemcpy(counts, countsHost.data(), t.nExperts * sizeof(int32_t),
                    cudaMemcpyHostToDevice);
         if (!tinycoder::gpu::int8GemmQ2_0Grouped(wDev, gx, gout, counts, cap,
-                                                  t.rows, t.cols, t.nExperts,
-                                                  nullptr) ||
+                                                 t.rows, t.cols, t.nExperts,
+                                                 nullptr) ||
             cudaDeviceSynchronize() != cudaSuccess) {
             std::fprintf(stderr, "[q2_0] grouped kernel failed\n");
             return 2;
@@ -369,7 +371,7 @@ int main(int argc, char **argv) {
         double gErr = 0.0, gRef = 0.0;
         size_t gCompared = 0;
         const uint32_t gExperts[] = {0u, t.nExperts / 2u, t.nExperts - 1u};
-        for (uint32_t e : gExperts) {
+        for (uint32_t e: gExperts) {
             const uint8_t *we =
                     t.data + static_cast<uint64_t>(e) * t.rows * rowBytes;
             for (uint32_t r = 0; r < t.rows; r += stride) {
