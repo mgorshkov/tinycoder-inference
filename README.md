@@ -2,7 +2,7 @@
 
 **High-performant local inference engine** behind the [TinyCoder AI](https://github.com/mgorshkov/tinycoder) VS Code extension and the [TinyCoder OpenAI](https://github.com/mgorshkov/tinycoder-openai) API. This repository holds **only the engine**: the C++/CUDA core, headers, tests and benchmarks.
 
-The engine runs the **Qwen2.5** (`qwen2`), **Qwen3.5**, **Qwen3.6** and **Qwen3.8** (`qwen35` dense, `qwen35moe` mixture-of-experts), **Qwen4** (`qwen4exp` mixture-of-experts), **Ornith**, **Gemma 4** (including NVIDIA **Nemotron-3.5-Bolt** with its per-layer input embeddings, per-block sliding-window/full attention and shared-KV blocks), **GigaChat3.1** (`deepseek2`, MLA + MoE), Prism **Ternary-Bonsai**, **Muse-Glimmer 1.5** (`muse-glimmer`, dense local/global attention with gated attention), **Inkling-2-Mini** (`inkling2` / `inkling2_loop`, looped MoE) and **NVIDIA-Nemotron-Labs Dory2.0-4B** (`dory2`, looped gated-delta-product / full-attention / relu2-MLP hybrid) model families from **GGUF**, **EXL3** (`trellis` / `mul1`) checkpoints, or Meta's **Muse-Glimmer packed INT4** folder — e.g. `Qwen3.5-27B` at 1.60 bpw — with **mixed quantization**, **AMX/AVX-512/AVX2 CPU acceleration** (runtime SIMD dispatch), and a **CUDA GPU offload engine**. It is designed to run efficiently on limited hardware.
+The engine runs the **Qwen2.5** (`qwen2`), **Qwen3** (NVIDIA **Nemotron-Cascade-14B-Thinking**, dense `qwen3` with per-head Q/K RMSNorm), **Qwen3.5**, **Qwen3.6** and **Qwen3.8** (`qwen35` dense, `qwen35moe` mixture-of-experts), **Qwen4** (`qwen4exp` mixture-of-experts), **Ornith**, **Gemma 4** (including NVIDIA **Nemotron-3.5-Bolt** with its per-layer input embeddings, per-block sliding-window/full attention and shared-KV blocks), **GigaChat3.1** (`deepseek2`, MLA + MoE), Prism **Ternary-Bonsai**, **Muse-Glimmer 1.5** (`muse-glimmer`, dense local/global attention with gated attention), **Inkling-2-Mini** (`inkling2` / `inkling2_loop`, looped MoE) and **NVIDIA-Nemotron-Labs Dory2.0-4B** (`dory2`, looped gated-delta-product / full-attention / relu2-MLP hybrid) model families from **GGUF**, **EXL3** (`trellis` / `mul1`) checkpoints, or Meta's **Muse-Glimmer packed INT4** folder — e.g. `Qwen3.5-27B` at 1.60 bpw — with **mixed quantization**, **AMX/AVX-512/AVX2 CPU acceleration** (runtime SIMD dispatch), and a **CUDA GPU offload engine**. It is designed to run efficiently on limited hardware.
 
 **Written from scratch — no inference libraries or engines.** Every part of
 TinyCoder is original code in this repository: the C++/CUDA kernels, GEMV/GEMM
@@ -111,7 +111,9 @@ This installs the static library and headers (`install(TARGETS tinycoder_core �
 
 GPU performance against llama.cpp and exllamav3 — the comparison table, the measurement
 protocol, and the procedure used for the exllamav3 baseline — lives in
-[BENCHMARKS-2080TI.md](benchmarks/gpu/BENCHMARKS-2080TI.md), with the Ampere table in
+[BENCHMARKS-2080TI.md](benchmarks/gpu/BENCHMARKS-2080TI.md), the two-card page in
+[BENCHMARKS-2X-2080TI-NVLINK.md](benchmarks/gpu/BENCHMARKS-2X-2080TI-NVLINK.md),
+with the Ampere table in
 [BENCHMARKS-3090.md](benchmarks/gpu/BENCHMARKS-3090.md), the 8 GB Ampere reported row in
 [BENCHMARKS-3070.md](benchmarks/gpu/BENCHMARKS-3070.md) and the Ada/Blackwell templates in
 [BENCHMARKS-4090.md](benchmarks/gpu/BENCHMARKS-4090.md),
@@ -208,108 +210,8 @@ All are fetched automatically; no system packages beyond a compiler, CMake, and 
 
 ## Models
 
-Supported formats, checkpoints and the Inkling-2-Mini specifics are in
+Supported formats, model families and checkpoints are in
 [MODELS.md](MODELS.md).
-
-### Muse-Glimmer-1.5-30B (`muse-glimmer`)
-
-A dense 30B text transformer with 52 blocks in a repeating 3-local + 1-global
-pattern, 32 query heads / 2 KV heads at head_dim 128, hidden 6656 and FFN
-19968. The local blocks use RoPE and a 2048-token window; the global blocks
-are NoPE. Attention has an output gate, Q/K carry per-head RMSNorm with the
-published `qk_scale_factor` folded into Q, and the head applies an output
-multiplier plus a tanh softcap.
-
-The engine reads both the official **`Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`**
-and Meta's **packed INT4 safetensors folder** (`packed_quant_config.json` +
-`config.json` + shards). The packed folder is dequantized and requantized to
-Q4_K at load; the GGUF is used as published. The GPU path is the resident
-`muse-glimmer` engine; the generic CPU forward remains an internal fallback
-and is not part of the gated or benchmarked path. The GPU-only text gate is
-`./scripts/text_gate.sh muse`; the prefill path combines the Q+gate, K+V and
-gate+up projections, uses a materialized fp16 cuBLAS attention for the first
-512-token chunk and block-wise tensor-core attention with online softmax for
-later prompt chunks, shared quantized activations, fused
-norm/SiLU/attention-gate quantizers and register-cached post-norm adds, and
-keeps resident fp16 Q+gate twins when the card has spare VRAM.
-
-The canonical row is in
-[BENCHMARKS-2080TI.md](benchmarks/gpu/BENCHMARKS-2080TI.md): *TinyCoder* 881.8
-pp512 / 66.3 tg128 against llama.cpp 867.4 / 31.75 on one 22 GB RTX 2080 Ti —
-TinyCoder is ~1.7% faster on prefill and ~2.09x faster on decode. The
-checkpoint is 14.6 GiB and does not fit the 11 GB reference card; 49/52 Q+gate
-fp16 twins fit in the 22 GB card's spare VRAM (20,728 MiB residency,
-`TINYCODER_MUSE_FP16=0` disables them). The decode figure is the n-gram drafter
-and is now the default `auto` path (`TINYCODER_SPEC=0` gives 29.7 tok/s). A
-DFlash-2 drafter (`dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`) is implemented
-self-contained on card 1 and is selected only by
-`TINYCODER_SPEC_DRAFTER=dflash`. It is correctness-gated but measured slower,
-not a decode lever:
-K=7 11.51 ± 0.23 tg128 and K=15 6.51 ± 0.09 against 65.5 ± 1.4 for the n-gram
-base at the canonical 512/128 protocol, with pp512 within the base spread. At
-the 512-token prompt the K=7 acceptance is mostly 1/7 and the target
-verification costs ~160 ms for 8 rows (~320 ms for 16), versus ~120/240 ms for
-the base target's 8/16 tokens; the DFlash row method is in
-[BENCHMARKS-2080TI.md](benchmarks/gpu/BENCHMARKS-2080TI.md). The base engine is
-text-only. Auto context stays 2048; an explicit request above 2048 (up to 1M) or
-`TINYCODER_GPUS=2` splits the target 26/26 across the two cards, pins the 49/52
-fp16 Q+gate twins, keeps the 39 local blocks in their 2048 ring and stores the
-13 global blocks' K/V in f16 up to the granted window (1M granted: 13902 MB K/V;
-`TINYCODER_GPUS=1` forces one card and grants 389632). The split prefill has
-an opt-in two-stage chunk pipeline (`TINYCODER_MUSE_SPLIT_PIPELINE=1`); the
-measured default stays sequential because the pipeline measured 646.7 +/- 1.1
-tok/s against 650.6 +/- 2.3 at the 10.8k split. DFlash target taps and
-all-logits verification stay sequential. An opt-in every-layer tensor-parallel
-mode (`TINYCODER_MUSE_TP=1` on the two-card request, with `TINYCODER_SPEC=0`)
-splits each layer's weights and 16/16 Q heads across both cards; its
-GPU-ordered all-reduce at 10.8k measured 1120.2 +/- 4.1 pp tok/s and 39.92 +/- 0.08
-tg against 665.4 +/- 1.3 pp and 27.52 +/- 0.01 tg for the ordered 26/26 split, so
-it is faster on both, but it stays opt-in because the n-gram/DFlash/all-logits/media
-requests use the ordered resident and the default keeps the n-gram drafter. DFlash-2 works across
-the split and at the 1M context with its 2048-position target-feature ring and
-committed-only ingestion. The vision path is implemented: the mmproj/packed vision tower runs as a hybrid (projection GEMMs on the device through the shared int8/BF16 GEMM, norm/RoPE/GELU on the engine thread pool, tiled online-softmax GPU attention), and `Model::forwardMedia`/`forwardVideo` plus the `muse_vision_probe` CLI accept images and 2 fps video frame sequences; a full 50-layer 896x896 image encodes in about 43 s on one 22 GB card. The features match the
-llama.cpp reference's CPU path to within 0.2% (correlation 0.9997 at the projector output); the
-video frames are sized to the aspect-preserving grid of the reference, and the 1M context with
-vision and DFlash capture runs on the two-card split (verified in the slow test). The design
-notes are in
-[docs/specs/2026-12-26-muse-glimmer.md](docs/specs/2026-12-26-muse-glimmer.md)
-and [docs/specs/2026-12-26-muse-glimmer-dflash2.md](docs/specs/2026-12-26-muse-glimmer-dflash2.md)
-and [docs/specs/2026-12-27-muse-glimmer-1m-multicard.md](docs/specs/2026-12-27-muse-glimmer-1m-multicard.md).
-
-### Qwen4-35B-A3B (`qwen4exp`)
-
-The engine reads the Unsloth `Qwen4-35B-A3B-UD-IQ4_XS` checkpoint: a 41-block
-hybrid of 31 gated-delta-net and 10 full-attention blocks, a 256-expert top-8
-MoE with a shared expert in every block, four hyper-connection residual streams
-(4 x 2048 wide, mixed through a rank-256 low rank, which replaces the per-block
-RMSNorm), the QSA pooled-key indexer and the PLE n-gram embedding tables on
-block 1. The checkpoint ships as a two-part split GGUF and both parts are loaded;
-part 2 holds the 11.5 GB PLE table.
-
-**CPU forward implemented, logits parity checked.** The loader binds the whole
-checkpoint (`build/qwen4_load_probe` asserts the geometry: 41 blocks, 2048
-hidden, 16 Q / 2 KV heads, 256 experts top-8, 4 hyper-connection streams, PLE on
-block 1) and the CPU path runs a token-at-a-time forward: hyper-connection
-mixers, gated-delta-net and full-attention blocks, QSA, PLE, MoE and the
-head-side mixer. Measured against llama.cpp on the same token ids (`def hello`
--> `727, 23066`), the top-1 continuation is id 4406 `()` at logit 17.605 versus
-llama.cpp's 17.622 with the same id, and the first four ids agree in order; the
-fifth slot flips by 0.25 logit because this engine quantises activations to Q8_K
-for its CPU GEMV kernels.
-
-Two paths: a **streamed GPU path** (every GEMV on the card, whole matrices
-cached resident, top-k experts gathered per layer — pp512 4.2 / tg128 4.00 on
-the 2080 Ti) and the CPU path (`TINYCODER_QWEN4_GPU=0`, 0.70 / 0.68 pp16/tg1).
-
-Limits that are real today: the GPU path is host-orchestrated rather than a
-device graph, so it is PCIe-bound and prefill is token-at-a-time, QSA runs as
-**dense** attention, which is exact inside the granted 2048-token window (all
-512 pools are selected there) and would diverge beyond it, the MTP block is
-bound but not executed, and a 30 GB checkpoint in 125 GB of RAM runs at about
-0.4 tok/s in both directions on this box (a 7-token factual question answers
-correctly: "The capital of France is Paris ..."). No benchmark rows are published until the text gate and the
-interleaved llama.cpp baseline exist. The milestone plan is in
-[docs/specs/2026-12-11-qwen4-35b-a3b.md](docs/specs/2026-12-11-qwen4-35b-a3b.md).
 
 ## Usage (C++ API)
 

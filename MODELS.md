@@ -78,8 +78,10 @@ Supported now:
   correctness-gated
   but measured slower: K=7 11.51 ± 0.23 and K=15 6.51 ± 0.09 tg128 against
   65.5 ± 1.4 for the n-gram base at 512/128, with prefill within the base
-  spread; the target verification path and long-context draft acceptance are
-  the limits. See the DFlash method in
+  spread. At the 512-token prompt the K=7 acceptance is mostly 1/7 and the
+  target verification costs ~160 ms for 8 rows (~320 ms for 16), versus
+  ~120/240 ms for the base target's 8/16 tokens; the target verification path
+  and long-context draft acceptance are the limits. See the DFlash method in
   [BENCHMARKS-2080TI.md](benchmarks/gpu/BENCHMARKS-2080TI.md).
 - **Text only; auto 2048, explicit 1M with a two-card split.** Auto context
   stays the 2048-token window on one card (the published rows). An explicit
@@ -88,16 +90,27 @@ Supported now:
   in their 2048 ring and stores the 13 global blocks' K/V in f16 to the granted
   window. The split prefill has an opt-in two-stage chunk pipeline
   (`TINYCODER_MUSE_SPLIT_PIPELINE=1`); the measured default stays sequential
-  (10.8k 650.6 vs 646.7 tok/s). DFlash target taps and all-logits verification
+  (10.8k 650.6 +/- 2.3 sequential vs 646.7 +/- 1.1 pipelined). DFlash target taps and all-logits verification
   stay sequential. `TINYCODER_GPUS=1` forces one card (1M request falls back to 389632).
   DFlash-2 works across the split and at the 1M context with its uncompressed
   2048-position target-feature ring and committed-only ingestion. The vision
-  encoder is implemented (hybrid device GEMM + tiled GPU attention; a 50-layer
-  896x896 image encodes in about 43 s on one 22 GB card); `forwardMedia`,
-  `forwardVideo` and `muse_vision_probe` accept images and 2 fps frame sequences.
-  The features match the llama.cpp reference's CPU path to within 0.2% (projector
-  correlation 0.9997); video frames are sized to that reference's aspect-preserving
-  grid; 1M + vision + DFlash runs on the two-card split.
+  path is implemented: the mmproj/packed vision tower runs as a hybrid
+  (projection GEMMs on the device through the shared int8/BF16 GEMM,
+  norm/RoPE/GELU on the engine thread pool, tiled online-softmax GPU attention),
+  and `Model::forwardMedia`/`forwardVideo` plus the `muse_vision_probe` CLI
+  accept images and 2 fps video frame sequences; a full 50-layer 896x896 image
+  encodes in about 43 s on one 22 GB card. The features match the llama.cpp
+  reference's CPU path to within 0.2% (correlation 0.9997 at the projector
+  output); the video frames are sized to the aspect-preserving grid of the
+  reference, and the 1M context with vision and DFlash capture runs on the
+  two-card split (verified in the slow test).
+- **Every-layer tensor-parallel mode (opt-in).** `TINYCODER_MUSE_TP=1` on the
+  two-card request, with `TINYCODER_SPEC=0`, splits each layer's weights and
+  16/16 Q heads across both cards; the GPU-ordered all-reduce at 10.8k measured
+  1120.2 +/- 4.1 pp tok/s and 39.92 +/- 0.08 tg against 665.4 +/- 1.3 pp and
+  27.52 +/- 0.01 tg for the ordered 26/26 split. It is faster on both, but stays
+  opt-in because the n-gram/DFlash/all-logits/media requests use the ordered
+  resident and the default keeps the n-gram drafter.
 
 The canonical row is in
 [BENCHMARKS-2080TI.md](benchmarks/gpu/BENCHMARKS-2080TI.md): *TinyCoder* 881.8
@@ -108,6 +121,11 @@ fp16 twins fit in the 22 GB card's spare VRAM (20,728 MiB residency,
 the 15.7 GB checkpoint. The decode number includes the default n-gram
 speculation (`TINYCODER_SPEC=0` gives 29.7). Both the GGUF and the packed folder
 pass the GPU-only `./scripts/text_gate.sh muse`.
+
+The design notes are in
+[docs/specs/2026-12-26-muse-glimmer.md](docs/specs/2026-12-26-muse-glimmer.md)
+and [docs/specs/2026-12-26-muse-glimmer-dflash2.md](docs/specs/2026-12-26-muse-glimmer-dflash2.md)
+and [docs/specs/2026-12-27-muse-glimmer-1m-multicard.md](docs/specs/2026-12-27-muse-glimmer-1m-multicard.md).
 
 ## Inkling-2-Mini
 
@@ -188,7 +206,8 @@ implementation the model path will be ported from.
 
 ## Qwen4-35B-A3B (`qwen4exp`)
 
-`/data/models/qwen/qwen4/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf` (+
+Unsloth's `Qwen4-35B-A3B-UD-IQ4_XS` checkpoint
+(`/data/models/qwen/qwen4/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf` +
 `-00002-of-00002.gguf`) is a 41-block hybrid: 31 gated-delta-net blocks and 10
 full-attention blocks carrying the QSA indexer, a 256-expert top-8 MoE in every
 block with a shared expert, four hyper-connection residual streams mixed through
@@ -200,7 +219,8 @@ part 2 holds exactly the 11.5 GB PLE table, so the loader reads split GGUFs.
 **Status: CPU forward, logits parity checked.** `Model::load` returns true: the
 loader maps all 912 tensors across both parts, binds every tensor the qwen4exp
 path asks for and shape-checks the settled ones (`build/qwen4_load_probe`
-asserts the geometry). The CPU forward runs the hyper-connection mixers, the 30
+asserts the geometry: 41 blocks, 2048 hidden, 16 Q / 2 KV heads, 256 experts
+top-8, 4 hyper-connection streams, PLE on block 1). The CPU forward runs the hyper-connection mixers, the 30
 gated-delta-net blocks, the 10 full-attention blocks with QSA, the PLE block,
 the 256-expert MoE and the head mixer.
 
@@ -218,7 +238,7 @@ qwen4exp converter does not permute them), and the PLE convolution window is
 TINYCODER_HOST_F16=0 TINYCODER_PREFETCH=0`) produced "The capital of France is
 Paris. It serves as the country's primary political and cultural center ...",
 prefill 16.3 s and generation 119.7 s, i.e. **0.43 tok/s each way** on this
-36-thread Xeon. That is a working forward, not a benchmark: the canonical
+36-thread Xeon (125 GB of RAM). That is a working forward, not a benchmark: the canonical
 `--n-prompts 512 --n-gen 128` protocol and an interleaved llama.cpp baseline have
 not been run.
 
@@ -227,7 +247,7 @@ stays on the host -- whole matrices are cached resident (7 GiB budget) and the
 routed experts' row slices are staged per call, which is what lets a 30 GB
 checkpoint use an 11 GB card. On the 2080 Ti it measures **pp512 203.5 / tg128
 6.0**, ahead of llama.cpp's CPU `-ncmoe 99` 31.86 / 2.02 in the same session;
-`TINYCODER_QWEN4_GPU=0` takes the CPU path. Device GEMV parity on this
+`TINYCODER_QWEN4_GPU=0` takes the CPU path (0.70 pp16 / 0.68 tg1). Device GEMV parity on this
 checkpoint's matrices passes for every quant type the block uses
 (`build/qwen4_gpu_gemv_parity`). There is still no device *graph*: the row is
 PCIe-bound and decode is token-at-a-time, while prefill is layer-major batched
@@ -239,7 +259,7 @@ batched path quantizes activations to Q8_K where decode uses Q8_1, so its
 logits differ slightly from the token-major path (`TINYCODER_QWEN4_BATCH=0`)
 while answering the same; see the card page for the split-prefill caveat.
 
-The limits: CPU only, QSA runs dense (exact inside the granted 2048-token
+The limits: QSA runs dense (exact inside the granted 2048-token
 window, where all 512 pools are selected), the MTP block is bound but not
 executed, and there are no benchmark rows until the text gate and an interleaved
 llama.cpp baseline exist. The milestone plan is in
@@ -308,49 +328,53 @@ Q4_K attention-K and adapter matrices into the x8 layout. The full method and
 limits are in
 [docs/specs/2027-01-01-dory2-support.md](docs/specs/2027-01-01-dory2-support.md).
 
-## NVIDIA Nemotron-Cascade-14B-Thinking
+## NVIDIA Nemotron-Cascade-14B-Thinking (`qwen3`)
 
 A dense Qwen3-14B-Base checkpoint post-trained with Cascade RL and
-thinking-only. GGUF architecture `qwen3`: 40 layers, hidden 5120, FFN 17408,
-40 query / 8 KV heads at head_dim 128, rope theta 1e6, rms epsilon 1e-6, untied
-LM head, and a per-head RMSNorm on Q and K before RoPE
-(`attn_q_norm`/`attn_k_norm`). The official bf16 snapshot is converted to
-Q4_K_M by `scripts/convert_nemotron_cascade_gguf.sh`; the resulting file is
-9,001,762,400 bytes, SHA-256
-`88f39d8644f8d971beb223bc7a2abfa4d85a8dbc3f7967d5afaca09d52b33754`.
+thinking-only. The GGUF architecture is `qwen3`: 40 layers, hidden 5120, FFN
+17408, 40 query / 8 KV heads at head_dim 128, rope theta 1e6, rms epsilon 1e-6,
+an untied LM head, and a per-head RMSNorm on Q and K before RoPE. The CPU
+reference and the resident CUDA dense engine both apply those norms; the
+CUDA-graph decode path is included. The `qwen3` path is GGUF-only and scoped
+to this checkpoint: the prompt branch is the Cascade template, and other
+Qwen3 sizes and templates are not a target.
 
-Supported now:
+The official [bf16 snapshot](https://huggingface.co/nvidia/Nemotron-Cascade-14B-Thinking)
+is converted to `Nemotron-Cascade-14B-Thinking-Q4_K_M.gguf` by
+`scripts/convert_nemotron_cascade_gguf.sh`; it is 9,001,762,400 bytes, SHA-256
+`88f39d8644f8d971beb223bc7a2abfa4d85a8dbc3f7967d5afaca09d52b33754`. The chat
+prompt follows the model card's ChatML framing and `/think`/`/no_think` markers
+with the default system turn. The default is the no-think path (`/no_think` on
+the last user and the empty `<think>\n\n</think>\n\n` prefill);
+`TINYCODER_THINK_PREFILL=0` switches to `/think` and thinking-first generation.
+`<think>`/`</think>` are single vocabulary tokens.
 
-- The `qwen3` architecture is a dense path on the CPU reference and the
-  resident CUDA dense engine, with the Q/K RMSNorm applied before RoPE on both.
-  `TINYCODER_GPU=0` selects the CPU reference; the CUDA-graph decode path is
-  included.
-- The chat prompt follows the model card's ChatML framing: `/think` on the
-  last user turn, `/no_think` on history, the default system turn, and the
-  empty-think prefill controlled by `TINYCODER_THINK_PREFILL` (empty by
-  default, `=0` restores thinking-first). `<think>`/`</think>` are single
-  vocabulary tokens for qwen3.
-- The gate entries are `nemotron cascade 14b q4_k_m` (resident CUDA) and
-  `nemotron cascade 14b q4_k_m cpu` (`TINYCODER_GPU=0 TINYCODER_NUMA=off`);
-  both answer "Paris".
-- Measured rows (2027-01-02, canonical protocol; the reproducible scripts are
-  `scripts/nemotron_cascade_ab.sh` and `scripts/twocard_bench_all.sh`): the
-  single-card (card 0) 22 GB RTX 2080 Ti and 2x2080Ti rows are pp512 1,570.0 /
-  tg128 128.67 against llama.cpp CUDA 1,567.0 / 54.53 (decode includes the
-  default n-gram speculation; `TINYCODER_SPEC=0` gives 52.76); 2x Xeon
-  E5-2686 v4 (36 threads, `TINYCODER_NUMA=off`) pp16 37.2 / tg1 4.43 against
-  llama.cpp CPU 36.2 / 4.29. The qwen3 prefill optimization and the falsified
-  attempts are in the design doc; the decode path is unchanged. The dense CPU
-  decode path also restores the FFN residual that commit 7678e82 had dropped
-  for non-fused models; a Qwen2.5-7B IQ2_S CPU check answers "The capital of
-  France is Paris." after the fix.
-
-The reference box's `/data` was read-only during this build, so the Q4_K_M
-GGUF is at `/home/mike/models/nvidia/Nemotron-Cascade-14B-Thinking-Q4_K_M.gguf`;
-the conversion script's default output is
-`/data/models/nvidia/nemotron/Nemotron-Cascade-14B-Thinking-Q4_K_M.gguf`.
-The full design is in
+The gate is `./scripts/text_gate.sh "nemotron cascade 14b q4_k_m"` (the resident
+CUDA row and the `TINYCODER_GPU=0 TINYCODER_NUMA=off` CPU row both answer
+"Paris"). On card 0 of the 2x2080Ti box the measured row is **1,570.0 pp512 /
+128.67 tg128** against llama.cpp CUDA **1,567.0 / 54.53** — prefill +0.2%,
+decode 2.36x (the single-card 2080 Ti row is the same session; the [2x Xeon CPU
+row](benchmarks/cpu/BENCHMARKS-2X-XEON-E5-2686-V4.md) is 37.2 pp16 / 4.43 tg1
+against 36.2 / 4.29). The decode default includes
+n-gram speculation (`TINYCODER_SPEC=0` gives 52.76); at load the engine
+requantises `ffn_down` from the file's Q6_K to Q4_K
+(`TINYCODER_REQUANT_DOWN=0` keeps Q6_K), while llama.cpp keeps Q6_K. The rows
+are in
+[BENCHMARKS-2X-2080TI-NVLINK.md](benchmarks/gpu/BENCHMARKS-2X-2080TI-NVLINK.md)
+and [BENCHMARKS-2080TI.md](benchmarks/gpu/BENCHMARKS-2080TI.md); the prefill
+tuning (int8 Q/K/V projections, per-KV-group batched attention, the qwen3 FP16
+FFN twin budget and the gate/up block hint) that moved prefill from 1,341.2 to
+1,570.0, and the falsified attempts, are in
 [docs/superpowers/specs/2027-01-01-nemotron-cascade-14b-thinking-design.md](docs/superpowers/specs/2027-01-01-nemotron-cascade-14b-thinking-design.md).
+
+The dense CPU decode path also restores the FFN residual that commit 7678e82 had
+dropped for non-fused models; a Qwen2.5-7B IQ2_S CPU check answers "The capital of
+France is Paris." after the fix.
+
+The reference box's `/data` was read-only during this build, so the Q4_K_M GGUF is
+at `/home/mike/models/nvidia/Nemotron-Cascade-14B-Thinking-Q4_K_M.gguf`; the
+conversion script's default output is
+`/data/models/nvidia/nemotron/Nemotron-Cascade-14B-Thinking-Q4_K_M.gguf`.
 
 ---
 
