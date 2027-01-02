@@ -8,16 +8,18 @@
 # knob.  The TinyCoder side is
 #   tinycoder_bench --model <m> --gpu --n-prompts 512 --n-gen 128 \
 #       --reps 1 --threads 36
-# with TINYCODER_GPUS unset (the default is 0 = every detected card; only the
-# qwen4 paths use a peer card).  Rows other than qwen4 set
-# CUDA_VISIBLE_DEVICES=0 for both engines, because those TinyCoder paths are
-# single-device; qwen4 rows use both cards for both engines.  The baseline side
-# is the engine each row is published against: llama.cpp CUDA, the PrismML fork
-# for Bonsai, the Unsloth inkling2-loop fork for Inkling, exllamav3 1.6.6 for
-# EXL3.  Every llama.cpp row offloads all layers: the Qwen4, Ornith-35B and
-# Inkling rows pass -ngl 99, the rest use llama-bench's default -ngl -1 (which
-# also offloads all layers); the Ornith-35B row keeps -ncmoe 99 to match its
-# hybrid mode.
+# with CUDA_VISIBLE_DEVICES=0,1 and TINYCODER_GPUS=2; every baseline also runs
+# on devices 0,1.  Each process, warmup included, must exit 0 and prove that
+# both cards did the work before its timing is recorded: the TinyCoder log
+# needs a completed two-card forward, ExLlamaV3 needs positive memory on both
+# devices, and llama-family runs need layer placement on CUDA0 and CUDA1.  The
+# baseline side is the engine each row is published against: llama.cpp CUDA,
+# the PrismML fork for Bonsai, the Unsloth inkling2-loop fork for Inkling,
+# exllamav3 1.6.6 for EXL3.  Every llama-bench baseline passes -v -sm layer so
+# the per-layer device placement is in its log; every llama.cpp row offloads
+# all layers: the Qwen4, Ornith-35B and Inkling rows pass -ngl 99, the rest use
+# llama-bench's default -ngl -1 (which also offloads all layers); the
+# Ornith-35B row keeps -ncmoe 99 to match its hybrid mode.
 #
 # The text gate for every selected checkpoint runs first unless SKIP_GATE=1
 # (only valid after the full `scripts/text_gate.sh` passed on this tree).
@@ -31,6 +33,7 @@
 #   OUT           log/receipt directory (default /tmp/twocard_bench)
 #   PAIRS         alternating pairs (default 3)
 #   SKIP_GATE=1   skip the per-row text gate
+#   AUDIT         two-card audit (default scripts/twocard_audit.py)
 set -uo pipefail
 
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
@@ -44,6 +47,7 @@ LLAMA_BENCH="${LLAMA_BENCH:-/home/mike/git/llama.cpp/build-cuda/bin/llama-bench}
 PRISM_BENCH="${PRISM_BENCH:-/home/mike/git/llama-prism/build/bin/llama-bench}"
 INKLING_BENCH="${INKLING_BENCH:-/home/mike/git/llama-inkling/build/bin/llama-bench}"
 EXL3_PYTHON="${EXL3_PYTHON:-/tmp/exl3venv/bin/python}"
+AUDIT="${AUDIT:-$HERE/scripts/twocard_audit.py}"
 FILTER="${1:-}"
 
 [ -x "$BENCH" ] || { echo "missing $BENCH" >&2; exit 2; }
@@ -77,11 +81,20 @@ ROWS=(
   "gigachat-q6k|/data/models/gigachat/GigaChat3.1-10B-A1.8B-q6_K.gguf|gigachat q6_K|TINYCODER_DEEPSEEK2_RESIDENT=1 TINYCODER_DS2_NOGRAPH=1|--active-gb 0.67|llama||"
   "gigachat-q4km|/data/models/gigachat/GigaChat3.1-10B-A1.8B-q4_K_M.gguf|gigachat q4_K_M|TINYCODER_DEEPSEEK2_RESIDENT=1 TINYCODER_DS2_NOGRAPH=1 TINYCODER_DS2_CHUNK=128|--active-gb 0.67|llama||"
   "nemotron-e4b|/data/models/nvidia/nemotron/NVIDIA-Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf|nemotron bolt e4b|TINYCODER_GEMMA4_GPU=1||llama||"
+  # The resident dory2 engine has no two-card path yet; the row stays in the
+  # inventory and its TinyCoder process fails the audit until Plan 3 adds it.
+  "dory2-4b|/data/models/nvidia/nemotron/Dory2.0-4B-Q4_K_M.gguf|dory2 q4_k_m|||llama||"
   "nemotron-cascade-14b|/home/mike/models/nvidia/Nemotron-Cascade-14B-Thinking-Q4_K_M.gguf|nemotron cascade 14b q4_k_m|||llama||"
-  "qwen4-35b|/data/models/qwen/qwen4/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf|qwen4|||llama||-ngl 99"
+  "qwen4-35b|/data/models/qwen/qwen4/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf|qwen4-35b-a3b 2card default|||llama||-ngl 99"
   # The legacy two-card expert split is no longer the default; keep its row so
   # the default layer split can be compared with the published mode.
-  "qwen4-35b-legacy|/data/models/qwen/qwen4/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf|qwen4|TINYCODER_GPUS=2 TINYCODER_QWEN4_EXPERT_SPLIT=1 TINYCODER_QWEN4_TOKEN_FRONT_DEV=0||llama||-ngl 99"
+  "qwen4-35b-legacy|/data/models/qwen/qwen4/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf|qwen4-35b-a3b 2card legacy|TINYCODER_GPUS=2 TINYCODER_QWEN4_EXPERT_SPLIT=1 TINYCODER_QWEN4_TOKEN_FRONT_DEV=0||llama||-ngl 99"
+  # The Muse engine proves a two-card forward, so this row is a passing
+  # two-card row; llama.cpp places its layers across both cards.
+  "muse-glimmer|/data/models/muse-glimmer/Muse-Glimmer-1.5-30B-INT4-GGUF/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf|muse-glimmer 30b gguf 2card|||llama||"
+  # The combined two-card layer+expert split, like the default and legacy rows,
+  # runs through the aligned Qwen4 pair script.
+  "qwen4-35b-combined|/data/models/qwen/qwen4/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf|qwen4-35b-a3b 2card combined|||llama||-ngl 99"
 )
 
 idle() {
@@ -148,12 +161,10 @@ for row in "${ROWS[@]}"; do
   read -r -a tiny_args_arr <<<"$tiny_args"
   read -r -a base_env_arr <<<"$base_env"
   read -r -a base_args_arr <<<"$base_args"
-  # Rows other than qwen4 are single-device in TinyCoder, so the baseline is
-  # restricted to card 0 as well.  Both engines get the same device count.
-  if [[ "$key" != qwen4-* ]]; then
-    tiny_env_arr=(CUDA_VISIBLE_DEVICES=0 "${tiny_env_arr[@]}")
-    base_env_arr=(CUDA_VISIBLE_DEVICES=0 "${base_env_arr[@]}")
-  fi
+  # Every row is a two-card row: both engines see devices 0 and 1.  The
+  # row-specific variables come after these, so a row can still override one.
+  tiny_env_arr=(CUDA_VISIBLE_DEVICES=0,1 TINYCODER_GPUS=2 "${tiny_env_arr[@]}")
+  base_env_arr=(CUDA_VISIBLE_DEVICES=0,1 "${base_env_arr[@]}")
   case "$base_kind" in
     llama)   BASE="$LLAMA_BENCH";;
     prism)   BASE="$PRISM_BENCH";;
@@ -178,14 +189,15 @@ for row in "${ROWS[@]}"; do
   # The Qwen4 rows use the aligned pair: the same prompt file, a 1024-token
   # context, greedy sampling in the timed decode, no speculation and one
   # installed llama.cpp build.  The pair script replaces both the per-row
-  # TinyCoder and llama-bench runs for these two rows only.
+  # TinyCoder and llama-bench runs for these rows only.
   if [[ "$key" == qwen4-* ]]; then
     mkdir -p "$OUT/$key"
     mode=default
     [[ "$key" == *-legacy ]] && mode=legacy
+    [[ "$key" == *-combined ]] && mode=combined
     if ! PAIRS="$PAIRS" MODEL="$model" BENCH="$BENCH" \
          LLAMA_SRC="${LLAMA_SRC:-/home/mike/git/llama.cpp}" \
-         OUT="$OUT/$key" ./scripts/qwen4_pair_bench.sh "$mode" \
+         OUT="$OUT/$key" AUDIT="$AUDIT" ./scripts/qwen4_pair_bench.sh "$mode" \
          > "$OUT/$key/pair.log" 2>&1; then
       echo "$key: aligned pair benchmark failed" >&2
       exit 1
@@ -207,6 +219,14 @@ for row in "${ROWS[@]}"; do
         --n-gen 128 --reps 1 --threads 36 "${tiny_args_arr[@]}" \
         > "$OUT/$key/tc_${tag}.log" 2>&1
     tc_rc=$?
+    if [ "$tc_rc" -ne 0 ]; then
+      echo "$key: TinyCoder exited $tc_rc; refusing its timing" >&2
+      exit 1
+    fi
+    if ! python3 "$AUDIT" --kind tinycoder --log "$OUT/$key/tc_${tag}.log"; then
+      echo "$key: TinyCoder has no two-card proof; refusing its timing" >&2
+      exit 1
+    fi
     read -r tc_pp tc_tg <<<"$(parse_tc "$OUT/$key/tc_${tag}.log")"
     echo "   tc rc=$tc_rc pp512=$tc_pp tg128=$tc_tg"
     if [ "$pair" -ne 0 ]; then
@@ -220,12 +240,28 @@ for row in "${ROWS[@]}"; do
           "$EXL3_PYTHON" scripts/exl3_baseline_bench.py "$model" \
           > "$OUT/$key/base_${tag}.log" 2>&1
       base_rc=$?
-      read -r base_pp base_tg <<<"$(parse_exl3 "$OUT/$key/base_${tag}.log")"
     else
       env "${base_env_arr[@]}" LD_LIBRARY_PATH="$(dirname "$BASE")" timeout 1800 \
-          "$BASE" -m "$model" -p 512 -n 128 -t 36 -r 1 "${base_args_arr[@]}" \
+          "$BASE" -m "$model" -p 512 -n 128 -t 36 -r 1 -v -sm layer \
+          "${base_args_arr[@]}" \
           > "$OUT/$key/base_${tag}.log" 2>&1
       base_rc=$?
+    fi
+    if [ "$base_rc" -ne 0 ]; then
+      echo "$key: $base_kind exited $base_rc; refusing its timing" >&2
+      exit 1
+    fi
+    case "$base_kind" in
+      exl3) audit_kind=exl3;;
+      *)    audit_kind=llama;;
+    esac
+    if ! python3 "$AUDIT" --kind "$audit_kind" --log "$OUT/$key/base_${tag}.log"; then
+      echo "$key: $base_kind has no two-card proof; refusing its timing" >&2
+      exit 1
+    fi
+    if [ "$base_kind" = exl3 ]; then
+      read -r base_pp base_tg <<<"$(parse_exl3 "$OUT/$key/base_${tag}.log")"
+    else
       read -r base_pp base_tg <<<"$(parse_llama "$OUT/$key/base_${tag}.log")"
     fi
     echo "   base rc=$base_rc pp512=$base_pp tg128=$base_tg"
