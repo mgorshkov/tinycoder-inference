@@ -84,7 +84,7 @@ ROWS=(
   # The resident dory2 engine has no two-card path yet; the row stays in the
   # inventory and its TinyCoder process fails the audit until Plan 3 adds it.
   "dory2-4b|/data/models/nvidia/nemotron/Dory2.0-4B-Q4_K_M.gguf|dory2 q4_k_m|||llama||"
-  "nemotron-cascade-14b|/home/mike/models/nvidia/Nemotron-Cascade-14B-Thinking-Q4_K_M.gguf|nemotron cascade 14b q4_k_m|||llama||"
+  "nemotron-cascade-14b|/data/models/nvidia/nemotron/Nemotron-Cascade-14B-Thinking-Q4_K_M.gguf|nemotron cascade 14b q4_k_m|||llama||"
   "qwen4-35b|/data/models/qwen/qwen4/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf|qwen4-35b-a3b 2card default|||llama||-ngl 99"
   # The legacy two-card expert split is no longer the default; keep its row so
   # the default layer split can be compared with the published mode.

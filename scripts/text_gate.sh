@@ -112,8 +112,8 @@ MODELS=(
   # NVIDIA Nemotron-Cascade-14B-Thinking (qwen3 dense, Q4_K_M built by
   # scripts/convert_nemotron_cascade_gguf.sh).  The default entry runs the
   # resident dense CUDA path; the cpu entry is the CPU reference.
-  "/home/mike/models/nvidia/Nemotron-Cascade-14B-Thinking-Q4_K_M.gguf|Paris|nemotron cascade 14b q4_k_m|"
-  "/home/mike/models/nvidia/Nemotron-Cascade-14B-Thinking-Q4_K_M.gguf|Paris|nemotron cascade 14b q4_k_m cpu|TINYCODER_GPU=0 TINYCODER_NUMA=off"
+  "/data/models/nvidia/nemotron/Nemotron-Cascade-14B-Thinking-Q4_K_M.gguf|Paris|nemotron cascade 14b q4_k_m|"
+  "/data/models/nvidia/nemotron/Nemotron-Cascade-14B-Thinking-Q4_K_M.gguf|Paris|nemotron cascade 14b q4_k_m cpu|TINYCODER_GPU=0 TINYCODER_NUMA=off"
   # Muse-Glimmer-1.5-30B-INT4 (official Q4_K GGUF and the packed INT4 folder;
   # 52 dense blocks, 3 local + 1 global attention, gated attention, NoPE
   # globals, logit softcap).  GPU path only: the resident Muse engine for the

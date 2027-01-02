@@ -26,7 +26,7 @@
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-MODEL="${1:-/home/mike/models/nvidia/Nemotron-Cascade-14B-Thinking-Q4_K_M.gguf}"
+MODEL="${1:-/data/models/nvidia/nemotron/Nemotron-Cascade-14B-Thinking-Q4_K_M.gguf}"
 PAIRS="${2:-3}"
 BENCH="${TINYCODER_BENCH:-$ROOT/build-release/benchmarks/tinycoder_bench}"
 TEST_BIN="${TEST_BIN:-$ROOT/build-release/unit_tests/tinycoder_test}"
