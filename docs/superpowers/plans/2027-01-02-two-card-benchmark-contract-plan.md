@@ -43,6 +43,7 @@
 - `scripts/qwen4_pair_bench.sh` — both-card environment, stale-runner rebuild, per-pair audit.
 - `scripts/twocard_bench_all.sh` — 20-row inventory, both-card environment, per-process audit.
 - `scripts/text_gate.sh` — explicit two-card entries and proof check for `2card` labels.
+- `scripts/nemotron_cascade_ab.sh` and `MODELS.md` — current Nemotron-Cascade checkpoint path correction (Task 5b).
 - `.superpowers/sdd/2027-01-02-two-card-benchmark-contract/progress.md` — plan-1 evidence.
 
 ---
@@ -426,6 +427,49 @@ publish a one-card generic row.
 ```bash
 git add scripts/twocard_bench_all.sh
 git commit -m "bench: require two-card proof in the two-card runner"
+```
+
+---
+
+### Task 5b: Correct the stale Nemotron-Cascade checkpoint path
+
+**Files:**
+- Modify: `scripts/twocard_bench_all.sh`
+- Modify: `scripts/text_gate.sh`
+- Modify: `scripts/nemotron_cascade_ab.sh`
+- Modify: `MODELS.md`
+
+**Interfaces:**
+- Consumes: the actual checkpoint at `/data/models/nvidia/nemotron/Nemotron-Cascade-14B-Thinking-Q4_K_M.gguf`.
+- Produces: no current operational reference to the old `/home/mike/models/nvidia/` path.
+
+- [ ] **Step 1: Replace the five current operational path references**
+
+Change the Nemotron-Cascade checkpoint path in the task runner row, both text-gate
+entries (two references), the baseline helper's default, and the current model
+note in `MODELS.md` to
+`/data/models/nvidia/nemotron/Nemotron-Cascade-14B-Thinking-Q4_K_M.gguf`. Leave
+historical design documents alone.
+
+- [ ] **Step 2: Verify the path correction**
+
+Run:
+
+```bash
+grep -RIn '/home/mike/models/nvidia/Nemotron-Cascade' scripts MODELS.md
+ls -l /data/models/nvidia/nemotron/Nemotron-Cascade-14B-Thinking-Q4_K_M.gguf
+bash -n scripts/twocard_bench_all.sh scripts/text_gate.sh scripts/nemotron_cascade_ab.sh
+```
+
+Expected: grep finds no current-path reference, the file exists, and syntax checks
+exit 0. Then check every row in `scripts/twocard_bench_all.sh` has an existing
+model path (`19/20` existed at Task 5; now `20/20`).
+
+- [ ] **Step 3: Commit**
+
+```bash
+git add scripts/twocard_bench_all.sh scripts/text_gate.sh scripts/nemotron_cascade_ab.sh MODELS.md
+git commit -m "bench: correct the Nemotron-Cascade checkpoint path"
 ```
 
 ---
