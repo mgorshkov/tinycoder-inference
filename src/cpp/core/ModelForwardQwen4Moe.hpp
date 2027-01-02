@@ -362,6 +362,18 @@ auto moeFfn = [&](const LayerWeights &lw, const float *x, float *out,
                 lw.ffnGateExps.rows == E * FF &&
                 lw.ffnUpExps.rows == E * FF &&
                 lw.ffnDownExpsMoe.rows == E * H;
+        if (tokenPeerReady && tokenSplitPolicy.expertSplit && !splittable) {
+            static bool expertSplitSkipLogged = false;
+            if (!expertSplitSkipLogged) {
+                expertSplitSkipLogged = true;
+                std::fprintf(stderr,
+                             "[qwen4] ep: token expert split skipped "
+                             "(E=%u FF=%u H=%u rows=%u/%u/%u); "
+                             "single-card fallback\n",
+                             E, FF, H, lw.ffnGateExps.rows,
+                             lw.ffnUpExps.rows, lw.ffnDownExpsMoe.rows);
+            }
+        }
         const auto fT0 = std::chrono::steady_clock::now();
         if (splittable) {
             // Reused across layers and tokens: the split runs once per
@@ -559,7 +571,7 @@ auto moeFfn = [&](const LayerWeights &lw, const float *x, float *out,
                     epFellBack = true;
                     std::fprintf(stderr,
                                  "[qwen4] ep: combined token service "
-                                 "unavailable\n");
+                                 "unavailable; single-card fallback\n");
                 } else {
                     svc->tokenX.assign(x, x + H);
                     svc->tokenIds = idsLo;
@@ -716,7 +728,7 @@ auto moeFfn = [&](const LayerWeights &lw, const float *x, float *out,
                         std::fprintf(stderr,
                                      "[qwen4] ep: combined token split "
                                      "unavailable (lo=%d hi=%d loErr=%s "
-                                     "hiErr=%s)\n",
+                                     "hiErr=%s); single-card fallback\n",
                                      static_cast<int>(loOk),
                                      static_cast<int>(hiOk),
                                      loErr.c_str(), hiErr.c_str());

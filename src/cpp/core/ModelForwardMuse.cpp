@@ -245,6 +245,15 @@ namespace tinycoder::musegpu {
             return gpu2 || m.config().maxSeqLen > 2048u;
         }
 
+        /// @brief True when a split fallback must be reported even without
+        /// TINYCODER_MUSE_DEBUG: the explicit two-card benchmark mode has to
+        /// make a one-card fallback visible to the audit.
+        bool splitFallbackVisible() {
+            const char *gpu = std::getenv("TINYCODER_GPUS");
+            if (gpu != nullptr && gpu[0] == '2' && gpu[1] == '\0') return true;
+            return std::getenv("TINYCODER_MUSE_DEBUG") != nullptr;
+        }
+
         bool tpRequested(const Model &m) {
             const char *e = std::getenv("TINYCODER_MUSE_TP");
             if (e == nullptr || e[0] != '1' || e[1] != '\0') return false;
@@ -816,15 +825,23 @@ namespace tinycoder {
                 S.R0.mediaRows.clear();
                 S.R0.mediaPositions.clear();
                 if (src == 1) {
+                    static bool proofLogged = false;
+                    if (!proofLogged) {
+                        proofLogged = true;
+                        std::fprintf(stderr,
+                                     "[musegpu] two-card forward complete: "
+                                     "card 0 layers [0,%u), card 1 layers [%u,%u)\n",
+                                     S.split, S.split, S.R0.modelLayers);
+                    }
                     museGpuRan_ = true;
                     kvCache_.pos += tokens.size();
                     return logits;
                 }
                 if (abortRequested()) return {};
-                if (std::getenv("TINYCODER_MUSE_DEBUG") != nullptr)
+                if (tinycoder::musegpu::splitFallbackVisible())
                     std::fprintf(stderr, "[musegpu] split failed, single-card fallback: %s\n",
                                  err.c_str());
-            } else if (std::getenv("TINYCODER_MUSE_DEBUG") != nullptr) {
+            } else if (tinycoder::musegpu::splitFallbackVisible()) {
                 std::fprintf(stderr, "[musegpu] split build failed, single-card fallback: %s\n",
                              err.c_str());
             }

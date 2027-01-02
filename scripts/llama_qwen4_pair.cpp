@@ -159,8 +159,13 @@ namespace {
         return true;
     }
 
+    // Keep the load-time layer map the two-card audit counts, plus errors; the
+    // rest of llama's load log stays suppressed.
     void quietLog(enum ggml_log_level level, const char *text, void *) {
-        if (level == GGML_LOG_LEVEL_ERROR) std::fprintf(stderr, "%s", text);
+        if (text == nullptr) return;
+        if (level == GGML_LOG_LEVEL_ERROR ||
+            std::strstr(text, "assigned to device") != nullptr)
+            std::fprintf(stderr, "%s", text);
     }
 
 }// namespace

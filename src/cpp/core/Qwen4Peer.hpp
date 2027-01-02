@@ -32,6 +32,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
@@ -133,6 +134,13 @@ namespace tinycoder {
         void join(uint32_t card);
         void join() { join(1u); }
 
+        /// @brief Number of peer jobs joined successfully since process start.
+        /// A forward snapshots this before its work and claims a two-card
+        /// completion only when the count increased during that forward.
+        uint64_t completedPeerJobs() const {
+            return completedPeerJobs_.load(std::memory_order_acquire);
+        }
+
         /// @brief Bind a model's thread pool on every peer worker so the
         /// card-0 and peer kernels use the same pool.
         void setPool(ThreadPool *pool) { pool_.store(pool); }
@@ -178,6 +186,7 @@ namespace tinycoder {
         cudaEvent_t mainEvent_ = nullptr;
         std::atomic<gpu::GPUModel *> mainModel_{nullptr};
         std::atomic<cudaStream_t> mainStream_{nullptr};
+        std::atomic<uint64_t> completedPeerJobs_{0};
         uint32_t cards_ = 1;
         State state_ = State::Unknown;
     };

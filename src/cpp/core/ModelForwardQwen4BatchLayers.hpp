@@ -905,6 +905,19 @@ auto runLayer = [&](uint32_t layer) -> bool {
                 w.ffnGateExps.rows == E * FF &&
                 w.ffnUpExps.rows == E * FF &&
                 w.ffnDownExpsMoe.rows == E * H;
+        if (batchSplitPolicy.expertSplit && !splitExperts) {
+            static bool expertSplitSkipLogged = false;
+            if (!expertSplitSkipLogged) {
+                expertSplitSkipLogged = true;
+                std::fprintf(stderr,
+                             "[qwen4] ep: batch expert split skipped "
+                             "(N=%zu max=%u E=%u epHalf=%u rows=%u/%u/%u); "
+                             "single-card fallback\n",
+                             N, batchSplitMax, E, epHalf,
+                             w.ffnGateExps.rows, w.ffnUpExps.rows,
+                             w.ffnDownExpsMoe.rows);
+            }
+        }
         // Keep the MoE accumulator on device through the shared expert
         // and the FFN hc_combine: no acc D2H, no shexp down D2H, no
         // combine block H2D.  A split accumulator is summed on the host,
