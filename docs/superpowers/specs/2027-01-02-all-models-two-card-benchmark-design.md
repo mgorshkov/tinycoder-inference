@@ -45,10 +45,11 @@ two-card stages need that host staging per stage, not a new expert cache.
 The baseline side is mostly ready. llama.cpp uses layer split by default, and
 our verbose check on `qwen2.5-coder-1.5b-q2_k` showed `CUDA0` receiving layers
 0-14 and `CUDA1` receiving 15-28. Prism and Inkling use llama.cpp forks with the
-same split machinery. ExLlamaV3 1.6.6 accepts `tensor_p=False` and autosplits
-across visible devices. The Qwen4 paired runner already sets
-`LLAMA_SPLIT_MODE_LAYER`. The baseline work is therefore to stop hiding card 1,
-prove placement, and make ExLlamaV3 synchronise every device it used.
+same split machinery. ExLlamaV3 1.6.6 accepts `tensor_p=False` and an explicit
+per-device split; we force both cards rather than relying on autosplit. The
+Qwen4 paired runner already sets `LLAMA_SPLIT_MODE_LAYER`. The baseline work is
+therefore to stop hiding card 1, prove placement, and make ExLlamaV3 synchronise
+every device it used.
 
 ## Goals and non-goals
 
@@ -136,9 +137,11 @@ Baselines:
   `-ngl`/`-ncmoe` settings but run with both cards visible and an explicit
   `-sm layer`. Each process reports its load-time layer-to-device map; verbose
   loading is allowed because that record is outside the timed region.
-- ExLlamaV3 stays on layer split (`tensor_p=False`), uses both visible devices
-  through its autosplit, and synchronises all devices after prefill and decode.
-  The script must not time an operation that is still running on card 1.
+- ExLlamaV3 stays on layer split (`tensor_p=False`) and is given an explicit
+  per-device split that leaves at least one layer on each card; do not rely on
+  autosplit when the model fits one card. It synchronises all devices after
+  prefill and decode. The script must not time an operation that is still
+  running on card 1.
 - The Qwen4 paired runner keeps its layer-split llama runner on both cards.
 - Muse uses its existing two-card layer split and a two-card llama.cpp baseline.
 
@@ -147,8 +150,10 @@ those processes must carry its own placement record. A row is not measurable
 unless each measured process proves that both cards held and executed work. For
 a layer-split mode that means at least one whole layer on each card; for an
 expert-shard or tensor-parallel mode it means a non-empty weight shard and a
-recorded forward on each card. The audit may be load-time and outside the timed
-region, but it is never sampled only in the warmup.
+recorded forward on each card. A baseline placement record may be load-time. A
+TinyCoder record is emitted only after a successful two-card forward, once per
+process, and a fallback diagnostic invalidates the run. The audit is never
+sampled only in the warmup.
 
 This makes the existing two-card engines part of the scope even though their
 layer maths is not redesigned: under `TINYCODER_GPUS=2`, Qwen4 and Muse must
@@ -304,8 +309,8 @@ No phase publishes a partial page.
   looped K/V slots.
 - Whether per-stage graph capture is practical per engine; if not, the row must
   state graph off and the page must still have a fair two-card comparison.
-- The precise ExLlamaV3 1.6.6 autosplit invocation and its per-device layer map
-  for the placement audit.
+- The precise ExLlamaV3 1.6.6 explicit-split values and its per-device placement
+  report for the audit.
 - Which existing rows currently depend on a fast path that the split cannot
   preserve; each one needs an explicit row-mode decision, not an implicit
   fallback.
