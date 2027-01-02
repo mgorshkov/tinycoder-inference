@@ -141,7 +141,11 @@ Baselines:
   per-device split that leaves at least one layer on each card; do not rely on
   autosplit when the model fits one card. It synchronises all devices after
   prefill and decode. The script must not time an operation that is still
-  running on card 1.
+  running on card 1. Its 1.6.6 sm_75 prefill path has a missing device guard;
+  the baseline script wraps the private KV-update call in the tensors' device
+  context. That wrapper is arithmetic-neutral and documented in the script.
+  The baseline venv pins `tokenizers==0.23.3`, because tokenizers 1.0 removed
+  the `no_truncation`/`no_padding` methods exllamav3 1.6.6 calls.
 - The Qwen4 paired runner keeps its layer-split llama runner on both cards.
 - Muse uses its existing two-card layer split and a two-card llama.cpp baseline.
 
