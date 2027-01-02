@@ -21,6 +21,7 @@
  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  SOFTWARE.
 */
+#include "TinyCoderVersion.hpp"
 
 // exl3_kernel_bench.cpp
 //
@@ -208,7 +209,8 @@ namespace {
 
 }// namespace
 
-int main(int /*argc*/, char ** /*argv*/) {
+int main(int argc, char **argv) {
+    if (tinycoder::handleVersionOption(argc, argv)) return 0;
     if (!tinycoder::exl3gpu::available()) {
         std::fprintf(stderr, "EXL3 CUDA module unavailable (no device?)\n");
         return 2;

@@ -21,6 +21,7 @@
  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  SOFTWARE.
 */
+#include "TinyCoderVersion.hpp"
 
 // Isolation probe for the Inkling-2-Mini batched attention kernel.
 //
@@ -51,6 +52,7 @@
 #include <vector>
 
 int main(int argc, char **argv) {
+    if (tinycoder::handleVersionOption(argc, argv)) return 0;
     uint32_t nHeads = 24, nKv = 8, tokens = 128, keys = 512, extent = 1024,
              window = 1024, swa = 1;
     int reps = 20;

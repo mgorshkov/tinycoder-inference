@@ -21,6 +21,7 @@
  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  SOFTWARE.
 */
+#include "TinyCoderVersion.hpp"
 
 // qwen4_batch_route_parity.cpp -- device grouping vs the host CSR reference.
 //
@@ -213,7 +214,8 @@ namespace {
 
 }// namespace
 
-int main() {
+int main(int argc, char **argv) {
+    if (tinycoder::handleVersionOption(argc, argv)) return 0;
     checkShape("layer-split", 512, 8, 256, 0, 8, 1);
     checkShape("expert-split-low", 512, 8, 128, 0, 8, 2);
     checkShape("expert-split-high", 512, 8, 128, 128, 8, 3);

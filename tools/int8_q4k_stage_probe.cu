@@ -21,6 +21,7 @@
  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  SOFTWARE.
 */
+#include "TinyCoderVersion.hpp"
 
 // int8_q4k_stage_probe.cu — how much of the Q4_K prefill stage is the wait?
 //
@@ -244,7 +245,8 @@ namespace {
 
 }// namespace
 
-int main() {
+int main(int argc, char **argv) {
+    if (tinycoder::handleVersionOption(argc, argv)) return 0;
     const int stages = 256, iters = 20, bytes = 64 * 1024 * 1024;
     std::vector<int> host(bytes / 4);
     for (size_t i = 0; i < host.size(); ++i) host[i] = static_cast<int>(i * 2654435761u);

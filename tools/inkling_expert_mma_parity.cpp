@@ -21,6 +21,7 @@
  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  SOFTWARE.
 */
+#include "TinyCoderVersion.hpp"
 
 // Parity + microbenchmark for the grouped gate/up expert MMQ
 // (src/cpp/core/cuda/inkling/InklingExpertMma.cu).
@@ -161,6 +162,7 @@ namespace {
 }// namespace
 
 int main(int argc, char **argv) {
+    if (tinycoder::handleVersionOption(argc, argv)) return 0;
     Options opt;
     for (int i = 1; i < argc; ++i) {
         const char *a = argv[i];

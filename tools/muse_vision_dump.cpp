@@ -21,6 +21,7 @@
  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  SOFTWARE.
 */
+#include "TinyCoderVersion.hpp"
 
 // muse_vision_dump: write the Muse vision features for a raw RGB buffer.
 //
@@ -41,6 +42,7 @@
 #include <vector>
 
 int main(int argc, char **argv) {
+    if (tinycoder::handleVersionOption(argc, argv)) return 0;
     if (argc < 4) {
         std::fprintf(stderr, "usage: %s <model> <rgb.bin> <out.f32> [cpu]\n", argv[0]);
         return 2;

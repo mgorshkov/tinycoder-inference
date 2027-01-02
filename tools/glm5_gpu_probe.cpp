@@ -21,6 +21,7 @@
  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  SOFTWARE.
 */
+#include "TinyCoderVersion.hpp"
 
 // glm5_gpu_probe.cpp -- parity + timing gate for the GLM-5.3-Flash CUDA backend.
 //
@@ -101,6 +102,7 @@ namespace {
 }// namespace
 
 int main(int argc, char **argv) {
+    if (tinycoder::handleVersionOption(argc, argv)) return 0;
     if (argc < 2) {
         std::fprintf(stderr,
                      "usage: %s <model.gguf> [--tokens 3,4,5] [--tol 1e-3] "

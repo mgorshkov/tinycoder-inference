@@ -21,6 +21,7 @@
  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  SOFTWARE.
 */
+#include "TinyCoderVersion.hpp"
 
 // qwen4_moe_bench.cpp
 //
@@ -156,7 +157,8 @@ namespace {
 
 }// namespace
 
-int main() {
+int main(int argc, char **argv) {
+    if (tinycoder::handleVersionOption(argc, argv)) return 0;
     if (!tinycoder::gpu::int8GemmAvailable()) {
         std::fprintf(stderr, "[moe-bench] int8 tensor-core path unavailable\n");
         return 2;

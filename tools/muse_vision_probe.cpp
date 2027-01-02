@@ -21,6 +21,7 @@
  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  SOFTWARE.
 */
+#include "TinyCoderVersion.hpp"
 
 // muse_vision_probe: decode an image, splice the Muse image tokens into the
 // chat prompt, run the media prefill, then greedily decode a few tokens.
@@ -40,6 +41,7 @@
 #include <vector>
 
 int main(int argc, char **argv) {
+    if (tinycoder::handleVersionOption(argc, argv)) return 0;
     bool raw = false;
     int argBase = 1;
     if (argc < 3) {

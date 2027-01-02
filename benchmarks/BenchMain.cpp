@@ -21,6 +21,7 @@
  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  SOFTWARE.
 */
+#include "TinyCoderVersion.hpp"
 
 // -----------------------------------------------------------------------------
 // tinycoder_bench — prefill/generation benchmark.
@@ -618,6 +619,7 @@ namespace {
                      "                   ceiling; without it only the decode check runs\n"
                      "  --print-caps     print the device, the roof and the dispatch policy\n"
                      "                   as one machine-readable line, then exit\n"
+                     "  --version        print the project version and exit\n"
                      "  --prompt-text T  tokenise T as the prompt (for measuring speculative\n"
                      "                   decoding on repetitive/code-like text)\n"
                      "  --prompt-ids F   read whitespace-separated token ids from F as the prompt\n"
@@ -641,6 +643,7 @@ namespace {
 }// namespace
 
 int main(int argc, char **argv) {
+    if (tinycoder::handleVersionOption(argc, argv)) return 0;
     BenchOpts opt;
     for (int i = 1; i < argc; ++i) {
         auto next = [&]() -> std::string {

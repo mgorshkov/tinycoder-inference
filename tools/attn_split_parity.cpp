@@ -21,6 +21,7 @@
  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  SOFTWARE.
 */
+#include "TinyCoderVersion.hpp"
 
 // -----------------------------------------------------------------------------
 // attn_split_parity — correctness harness for the split-KV decode attention.
@@ -81,6 +82,7 @@ namespace {
 }// namespace
 
 int main(int argc, char **argv) {
+    if (tinycoder::handleVersionOption(argc, argv)) return 0;
     const std::string modelPath =
             argc > 1 ? argv[1]
                      : "/data/models/qwen/qwen2.5-coder-1.5b-instruct-q2_k.gguf";

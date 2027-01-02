@@ -21,6 +21,7 @@
  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  SOFTWARE.
 */
+#include "TinyCoderVersion.hpp"
 
 // tiny_logits_probe.cpp
 //
@@ -66,6 +67,7 @@ static std::string readFile(const char *path) {
 }
 
 int main(int argc, char **argv) {
+    if (tinycoder::handleVersionOption(argc, argv)) return 0;
     const char *modelPath = std::getenv("TINYCODER_MODEL_PATH");
     std::string prompt;
     std::string promptLabel;

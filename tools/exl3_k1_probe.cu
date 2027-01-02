@@ -21,6 +21,7 @@
  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  SOFTWARE.
 */
+#include "TinyCoderVersion.hpp"
 
 // exl3_k1_probe -- per-output-element correctness probe for the DECODE GEMV.
 //
@@ -258,6 +259,7 @@ namespace {
 }// namespace
 
 int main(int argc, char **argv) {
+    if (tinycoder::handleVersionOption(argc, argv)) return 0;
     if (argc < 2) {
         std::fprintf(stderr,
                      "usage: %s <model_dir> [tensor_base] [--tag NAME] [--dump DIR]\n"

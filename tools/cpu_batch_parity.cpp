@@ -21,6 +21,7 @@
  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  SOFTWARE.
 */
+#include "TinyCoderVersion.hpp"
 
 // cpu_batch_parity.cpp
 //
@@ -99,6 +100,7 @@ namespace {
 }// namespace
 
 int main(int argc, char **argv) {
+    if (tinycoder::handleVersionOption(argc, argv)) return 0;
     if (argc < 2) {
         std::fprintf(stderr,
                      "usage: %s <model.gguf> [--seqlen 1,8,16,64] [--tolerance 1e-4] "

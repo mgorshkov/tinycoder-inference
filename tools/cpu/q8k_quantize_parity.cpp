@@ -21,6 +21,7 @@
  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  SOFTWARE.
 */
+#include "TinyCoderVersion.hpp"
 
 // Bit-exactness gate for the vectorised quantizeQ8K against a verbatim copy of the
 // scalar reference, over adversarial data (exact .5 ties, zeros, denormals, both
@@ -64,7 +65,8 @@ static void scalarRef(const float *x, uint32_t n, Q8KBlock *out) {
         blk.d = 1.0f / iscale;
     }
 }
-int main() {
+int main(int argc, char **argv) {
+    if (tinycoder::handleVersionOption(argc, argv)) return 0;
     // Fixed seed: this parity probe must be reproducible, not random.
     std::mt19937 rng(12345);//-V1057
     std::vector<float> cases;

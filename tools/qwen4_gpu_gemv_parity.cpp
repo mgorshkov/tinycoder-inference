@@ -21,6 +21,7 @@
  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  SOFTWARE.
 */
+#include "TinyCoderVersion.hpp"
 
 // qwen4_gpu_gemv_parity.cpp
 //
@@ -89,6 +90,7 @@ namespace {
 }// namespace
 
 int main(int argc, char **argv) {
+    if (tinycoder::handleVersionOption(argc, argv)) return 0;
     if (argc < 2) {
         std::fprintf(stderr,
                      "usage: %s <part-1.gguf> [--gathered-only]\n", argv[0]);

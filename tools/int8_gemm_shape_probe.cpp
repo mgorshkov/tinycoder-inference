@@ -21,6 +21,7 @@
  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  SOFTWARE.
 */
+#include "TinyCoderVersion.hpp"
 
 // int8_gemm_shape_probe.cpp
 //
@@ -97,6 +98,7 @@ namespace {
 }// namespace
 
 int main(int argc, char **argv) {
+    if (tinycoder::handleVersionOption(argc, argv)) return 0;
     std::vector<Probe> probes;
     std::string source = "/data/models/ornith/Ornith-1.5-9B-Q4_K_M.gguf";
     double tolerance = 2e-3;

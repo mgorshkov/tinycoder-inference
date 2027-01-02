@@ -17,6 +17,12 @@ cmake_minimum_required(VERSION 3.18.0)
 project(tinycoder_inference VERSION 1.1.2 DESCRIPTION "High-Performant local inference engine" LANGUAGES CXX)
 enable_testing()
 
+# The version every tool prints with --version.  A build-wide definition (not
+# just the core's) so the standalone CUDA probes that do not link tinycoder_core
+# still compile TinyCoderVersion.hpp.
+add_compile_definitions(TINYCODER_VERSION="${PROJECT_VERSION}")
+include_directories(${CMAKE_CURRENT_SOURCE_DIR}/include)
+
 # ---- Target architecture ----
 # The CPU SIMD kernels (AVX2 / AVX-512 / AMX) are x86-only. On aarch64
 # (e.g. Jetson Orin) the engine builds and runs with its scalar
@@ -542,6 +548,7 @@ set(TINYCODER_HEADERS
     include/SpeculativeDecode.hpp
     include/ThreadPool.hpp
     include/TinyArray.hpp
+    include/TinyCoderVersion.hpp
     include/Tokenizer.hpp
     # gpu/Qwen4Head.hpp is reached by <tinycoder/Model.hpp> and must keep its
     # gpu/ subdirectory under include/tinycoder; it is installed separately
