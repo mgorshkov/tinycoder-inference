@@ -220,6 +220,26 @@ namespace tinycoder::gpu {
         uint32_t n17408 = 0;
     };
 
+    /// @brief Contiguous layer range + embedding/head mode of one dense stage.
+    ///
+    /// The uploaded `layers` vector must already hold exactly the stage slice
+    /// `[firstLayer, firstLayer + layerCount)` of the model (the adapter slices
+    /// it); forwardStage() runs that uploaded slice from index 0.  `firstLayer`
+    /// is the model-global start and is metadata for the coordinator.  The
+    /// default is the full one-card model: all uploaded layers, token-embedding
+    /// gather and final norm + LM head enabled.
+    struct StageSpec {
+        uint32_t firstLayer = 0;
+        /// Layers in this stage; must equal the number of uploaded layers.
+        /// 0 means "all uploaded layers" and is accepted only for the default
+        /// full-model spec.  A staged spec (fromHidden or runHead == false)
+        /// must state the count explicitly.
+        uint32_t layerCount = 0;
+        bool runEmbedding = true;
+        bool runHead = true;
+        bool fromHidden = false;
+    };
+
     /// @brief GPU model runtime: owns device memory, hosts the persistent KV cache
     /// and drives a full forward pass (quantized GEMV generation or cuBLAS fp16
     /// GEMM prefill).
@@ -255,6 +275,23 @@ namespace tinycoder::gpu {
                              std::string &errMsg,
                              const Exl3LinearInfo *lmHeadExl3 = nullptr);
 
+        /// @brief upload() with a dense stage placement recorded on the model.
+        /// The upload itself is unchanged; forwardStage() then runs only the
+        /// uploaded layer slice and follows the spec's embedding/head flags.
+        bool upload(const std::vector<DeviceLayer> &layers, const ModelGeometry &geom,
+                    const void *embedQ, uint32_t embedType, uint32_t embedRowBytes,
+                    const void *lmHeadQ, uint32_t lmHeadType, uint32_t lmHeadRowBytes,
+                    std::string &errMsg, const Exl3LinearInfo *lmHeadExl3,
+                    const StageSpec &stage);
+        /// @brief uploadWithPrism() with a dense stage placement.
+        bool uploadWithPrism(const std::vector<DeviceLayer> &layers,
+                             const ModelGeometry &geom, const void *embedQ,
+                             uint32_t embedType, uint32_t embedRowBytes,
+                             const void *lmHeadQ, uint32_t lmHeadType,
+                             uint32_t lmHeadRowBytes, const PrismGPUConfig &prism,
+                             std::string &errMsg, const Exl3LinearInfo *lmHeadExl3,
+                             const StageSpec &stage);
+
         /// @brief Grouped-expert GPU MMQ for prefill.
         ///
         /// Streams one expert's gate/up/down slice to the device, batches all
@@ -289,6 +326,23 @@ namespace tinycoder::gpu {
         bool forward(const std::vector<int32_t> &tokens, bool computeAllLogits,
                      float *logitsOut, std::string &errMsg);
 
+        /// @brief Run one dense stage uploaded with a StageSpec.
+        /// @param tokens Token IDs; only tokens.size() and (unless fromHidden)
+        ///        the embedding lookup use them.
+        /// @param hiddenIn Host [seqLen][hiddenSize] hidden state; required and
+        ///        copied into the GPU hidden buffer when StageSpec.fromHidden.
+        /// @param position KV/RoPE position of the first row of this stage; the
+        ///        model's KV position becomes position + tokens.size() on success.
+        /// @param computeAllLogits Compute logits for all rows (head stages).
+        /// @param hiddenOut Optional host [seqLen][hiddenSize] copy of the stage
+        ///        hidden state when the head does not run; may be null, in which
+        ///        case the hidden state stays on the device for copyHiddenOut().
+        /// @param logitsOut Host logits buffer (head stages).
+        bool forwardStage(const std::vector<int32_t> &tokens,
+                          const float *hiddenIn, uint32_t position,
+                          bool computeAllLogits, float *hiddenOut,
+                          float *logitsOut, std::string &errMsg);
+
         /// @brief Zero the GPU KV cache and reset the cache position.
         void clearKVCache();
 
@@ -297,6 +351,14 @@ namespace tinycoder::gpu {
         /// draft tokens).  Only lowers the position; a larger value is ignored.
         void truncateKV(size_t newPos) {
             if (newPos <= kvPos_) kvPos_ = newPos;
+        }
+
+        /// @brief Set the device KV write position explicitly.  Each two-card
+        /// stage owns its own position; a subsequent forwardStage() uses this
+        /// value and still refuses a request that would pass the window.
+        void setKvPosition(uint32_t position) {
+            kvPos_ = position;
+            contextFull_ = false;
         }
 
         /// @brief Snapshot / restore the persistent recurrent (qwen35 gated-
@@ -1609,6 +1671,9 @@ namespace tinycoder::gpu {
         MoeCpuFn moeCpuFn_;
         MoeStageFn moeStageFn_;
         size_t kvPos_ = 0;
+        // Stage placement recorded by the staged upload overloads; the default
+        // is the full one-card model.
+        StageSpec stage_;
         /// Set when a forward was refused because kvPos_ + seqLen would exceed
         /// maxSeqLen; cleared on upload and by clearKVCache().
         bool contextFull_ = false;
@@ -1719,6 +1784,14 @@ namespace tinycoder::gpu {
         float *attnPartialL_ = nullptr;
         uint32_t attnChunk_ = 16;// KV rows per split window (chunk size)
         uint32_t attnChunks_ = 0;// ceil(maxSeqLen / attnChunk_)
+
+        /// @brief Shared dense forward body.  `spec` is the uploaded StageSpec;
+        /// `forward` and `forwardStage` differ only in their public arguments.
+        bool forwardStageImpl(const StageSpec &spec,
+                              const std::vector<int32_t> &tokens,
+                              const float *hiddenIn, uint32_t position,
+                              bool computeAllLogits, float *hiddenOut,
+                              float *logitsOut, std::string &errMsg);
 
         bool ensureScratch(uint32_t seqLen, std::string &errMsg);
         void destroyScratch();

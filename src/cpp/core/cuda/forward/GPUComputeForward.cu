@@ -122,10 +122,13 @@ namespace tinycoder::gpu {
             }
         }
     }// namespace
-    bool GPUModel::forward(const std::vector<int32_t> &tokens, bool computeAllLogits,
-                           float *logitsOut, std::string &errMsg) {
-        // forward() never initialises CUDA state (upload does), so a null
-        // stream here means this thread skipped cudaSetDevice/ensureThreadCuda.
+    bool GPUModel::forwardStageImpl(const StageSpec &spec,
+                                    const std::vector<int32_t> &tokens,
+                                    const float *hiddenIn, uint32_t position,
+                                    bool computeAllLogits, float *hiddenOut,
+                                    float *logitsOut, std::string &errMsg) {
+        // forwardStageImpl never initialises CUDA state (upload does), so a
+        // null stream here means this thread skipped cudaSetDevice/ensureThreadCuda.
         // Refuse instead of launching on the legacy default stream, which is a
         // cross-device ordering race rather than a launch error.
         if (g_stream == nullptr) {
@@ -141,12 +144,29 @@ namespace tinycoder::gpu {
             return false;
         }
         if (tokens.empty()) return true;
+        // The staged API is implemented for the dense qwen2/qwen3 path only;
+        // the qwen35 families have their own prefix forwards.
+        if (geom_.architecture != 0) {
+            errMsg = "GPU forwardStage supports only dense qwen2/qwen3 (architecture 0)";
+            return false;
+        }
+        // A stage either gathers token embeddings or starts from host hidden
+        // state; "no embedding and no hidden input" would run on stale scratch.
+        if (!spec.runEmbedding && !spec.fromHidden) {
+            errMsg = "GPU forwardStage: runEmbedding=false requires fromHidden=true";
+            return false;
+        }
+        if (spec.fromHidden && hiddenIn == nullptr) {
+            errMsg = "GPU forwardStage: fromHidden=true requires a hiddenIn buffer";
+            return false;
+        }
         // The device K/V is a fixed [kvSlots_][maxSeqLen] allocation: a request
-        // that would grow kvPos_ past the window must be refused here, before
-        // any kernel writes, instead of running off the end of the cache.
-        if (static_cast<uint64_t>(kvPos_) + tokens.size() > geom_.maxSeqLen) {
+        // that would grow the stage position past the window must be refused
+        // here, before any kernel writes, instead of running off the end of
+        // the cache.
+        if (static_cast<uint64_t>(position) + tokens.size() > geom_.maxSeqLen) {
             contextFull_ = true;
-            errMsg = "context full: " + std::to_string(kvPos_) + " cached + " +
+            errMsg = "context full: " + std::to_string(position) + " cached + " +
                      std::to_string(tokens.size()) + " new > " +
                      std::to_string(geom_.maxSeqLen) + "-token window";
             return false;
@@ -165,11 +185,21 @@ namespace tinycoder::gpu {
         uint32_t seqLen = static_cast<uint32_t>(tokens.size());
         uint32_t nGpu = geom_.numGpuLayers;
         if (nGpu == 0) nGpu = geom_.numLayers;
+        // A stage must name its layer count; 0 is only the default full model.
+        const bool staged = spec.fromHidden || !spec.runHead;
+        if (spec.layerCount != nGpu && (staged || spec.layerCount != 0)) {
+            errMsg = "GPU forwardStage: layerCount must equal the " +
+                     std::to_string(nGpu) +
+                     " uploaded layer(s); a stage needs an explicit count";
+            return false;
+        }
         uint32_t H = geom_.hiddenSize, I = geom_.intermediateSize;
         uint32_t nHeads = geom_.numAttentionHeads, nKV = geom_.numKVHeads;
         uint32_t hd = geom_.headDim;
         uint32_t qLen = nHeads * hd, kvLen = nKV * hd;
         bool fullOffload = (nGpu == geom_.numLayers);
+        // The head runs when the stage owns it and the uploaded range is whole.
+        bool stageRunsHead = spec.runHead && fullOffload;
 
         if (!ensureScratch(seqLen, errMsg)) return false;
         DeviceScratch &s = scratch_;
@@ -177,7 +207,7 @@ namespace tinycoder::gpu {
                         cudaMemcpyHostToDevice, g_stream);
         cudaStreamSynchronize(g_stream);
 
-        uint32_t pos = static_cast<uint32_t>(kvPos_);
+        uint32_t pos = position;
         // Speculative verification batch (2..8 rows) uses the batched DP4A
         // GEMV instead of the fp16/cuBLAS prefill path; see int8GemvShapeOk.
         static const bool smallBatchGemvEnv = [] {
@@ -198,8 +228,14 @@ namespace tinycoder::gpu {
         // run itself computes the first token's logits; then the end-of-forward
         // capture block calls cudaStreamEndCapture + instantiateGraph().  A
         // capture failure reroutes all subsequent decodes to the eager path.
+        // The two-card stage API is eager-only whenever a stage starts from
+        // host hidden state or stops before the head: the graph bakes the
+        // full-model embedding/head sequence.  Replay also requires the
+        // supplied position to equal the model's current KV position.
         const bool graphWanted = (seqLen == 1) && !computeAllLogits &&
                                  fullOffload && (geom_.architecture == 0) &&
+                                 spec.runHead && !spec.fromHidden &&
+                                 static_cast<size_t>(pos) == kvPos_ &&
                                  !graphCaptureFailed_;
         if (graphWanted && !graphBuilt_ && !graphCaptureActive_) {
             // The capture body may not call cudaMalloc: a lazy q8k_ growth in
@@ -260,7 +296,7 @@ namespace tinycoder::gpu {
         if (graphWanted && graphBuilt_ && !graphCaptureActive_) {
             // Steady-state replay.
             if (replayDecodeGraph(pos, logitsOut, errMsg)) {
-                kvPos_ += seqLen;
+                kvPos_ = static_cast<size_t>(position) + seqLen;
                 return true;
             }
             // Replay failure: fall through to the eager path once.
@@ -269,8 +305,20 @@ namespace tinycoder::gpu {
             graphCaptureFailed_ = true;
         }
 
-        // ---- Embedding ----
-        {
+        // ---- Embedding / host hidden input ----
+        if (spec.fromHidden) {
+            // Stage 1 starts from the previous stage's hidden state: copy all
+            // rows straight into the residual stream and skip the gather.
+            cudaError_t he = cudaMemcpyAsync(
+                    s.hidden, hiddenIn,
+                    static_cast<size_t>(seqLen) * H * sizeof(float),
+                    cudaMemcpyHostToDevice, g_stream);
+            if (he != cudaSuccess) {
+                errMsg = std::string("GPU stage hidden input: ") +
+                         cudaGetErrorString(he);
+                return false;
+            }
+        } else {
             uint32_t blocksPerRow = hostBlocksPerRow(embedType_, H);
             const uint8_t *eQ = reinterpret_cast<const uint8_t *>(embedQ_);
             if (embedType_ == kTypeF16) {
@@ -1614,18 +1662,30 @@ namespace tinycoder::gpu {
             evL0 = evL1 = nullptr;
         }
 
-        kvPos_ += seqLen;
+        kvPos_ = static_cast<size_t>(position) + seqLen;
 
-        if (!fullOffload) {
-            // Partial offload: forward() stops after the offloaded layer prefix
-            // and leaves the hidden state on the device.  The caller picks it up
-            // via copyHiddenOut() and continues the remaining layers on the CPU
-            // against the host KV cache.  (kvPos_ has already advanced.)
+        if (!stageRunsHead) {
+            // The stage does not own the head (stage 0) or its layer range is
+            // not the whole device model (partial offload): stop before the
+            // final norm/LM head and leave the hidden state for the caller.
+            // A supplied hiddenOut gets the exact host copy now; a null
+            // hiddenOut leaves the copy to copyHiddenOut().
             cudaStreamSynchronize(g_stream);
+            if (hiddenOut != nullptr) {
+                cudaError_t he = cudaMemcpy(
+                        hiddenOut, s.hidden,
+                        static_cast<size_t>(seqLen) * H * sizeof(float),
+                        cudaMemcpyDeviceToHost);
+                if (he != cudaSuccess) {
+                    errMsg = std::string("GPU stage hidden output: ") +
+                             cudaGetErrorString(he);
+                    return false;
+                }
+            }
             return true;
         }
 
-        // ---- Full offload: final RMSNorm + LM head ----
+        // ---- Head stage: final RMSNorm + LM head ----
         TIMING_TAG("layer loop done");
         // TINYCODER_FUSE_HEAD_NORM_Q81=1 (default OFF -- measured below the
         // noise floor, see the ledger): the final RMSNorm also emits the
@@ -1853,8 +1913,10 @@ namespace tinycoder::gpu {
                              "[gpu] CUDA-graph instantiate failed; running this "
                              "token eagerly\n");
                 graphCaptureFailed_ = true;
-                kvPos_ -= seqLen;
-                return forward(tokens, computeAllLogits, logitsOut, errMsg);
+                kvPos_ = position;
+                return forwardStageImpl(spec, tokens, hiddenIn, position,
+                                        computeAllLogits, hiddenOut, logitsOut,
+                                        errMsg);
             }
             TIMING_TAG("forward complete (graph captured)");
             return true;
@@ -1867,6 +1929,49 @@ namespace tinycoder::gpu {
         }
         TIMING_TAG("forward complete");
         return true;
+    }
+
+    bool GPUModel::upload(const std::vector<DeviceLayer> &layers,
+                          const ModelGeometry &geom, const void *embedQ,
+                          uint32_t embedType, uint32_t embedRowBytes,
+                          const void *lmHeadQ, uint32_t lmHeadType,
+                          uint32_t lmHeadRowBytes, std::string &errMsg,
+                          const Exl3LinearInfo *lmHeadExl3,
+                          const StageSpec &stage) {
+        // Record the spec before upload so a retried upload keeps the stage mode.
+        stage_ = stage;
+        return upload(layers, geom, embedQ, embedType, embedRowBytes, lmHeadQ,
+                      lmHeadType, lmHeadRowBytes, errMsg, lmHeadExl3);
+    }
+
+    bool GPUModel::uploadWithPrism(const std::vector<DeviceLayer> &layers,
+                                   const ModelGeometry &geom, const void *embedQ,
+                                   uint32_t embedType, uint32_t embedRowBytes,
+                                   const void *lmHeadQ, uint32_t lmHeadType,
+                                   uint32_t lmHeadRowBytes,
+                                   const PrismGPUConfig &prism,
+                                   std::string &errMsg,
+                                   const Exl3LinearInfo *lmHeadExl3,
+                                   const StageSpec &stage) {
+        stage_ = stage;
+        return uploadWithPrism(layers, geom, embedQ, embedType, embedRowBytes,
+                               lmHeadQ, lmHeadType, lmHeadRowBytes, prism,
+                               errMsg, lmHeadExl3);
+    }
+
+    bool GPUModel::forwardStage(const std::vector<int32_t> &tokens,
+                                const float *hiddenIn, uint32_t position,
+                                bool computeAllLogits, float *hiddenOut,
+                                float *logitsOut, std::string &errMsg) {
+        return forwardStageImpl(stage_, tokens, hiddenIn, position,
+                                computeAllLogits, hiddenOut, logitsOut, errMsg);
+    }
+
+    bool GPUModel::forward(const std::vector<int32_t> &tokens,
+                           bool computeAllLogits, float *logitsOut,
+                           std::string &errMsg) {
+        return forwardStage(tokens, nullptr, static_cast<uint32_t>(kvPos_),
+                            computeAllLogits, nullptr, logitsOut, errMsg);
     }
 
     // CUDA-graph decode (TINYCODER_GPU_GRAPH=1). The dense decode path
