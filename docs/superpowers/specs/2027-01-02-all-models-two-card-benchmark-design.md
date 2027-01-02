@@ -157,11 +157,11 @@ sampled only in the warmup.
 
 This makes the existing two-card engines part of the scope even though their
 layer maths is not redesigned: under `TINYCODER_GPUS=2`, Qwen4 and Muse must
-either prove the two-card placement on every forward or refuse the request.
-The current Qwen4 `staying single-card` path and Muse's silent resident
-fallback are not acceptable fallbacks in benchmark mode. The old Qwen4
-anti-goal applies here: **a two-card row measured while one card did the work is
-not a row.**
+prove a completed two-card forward, and any fallback must be visible so the
+benchmark runner or gate rejects the row. The current Qwen4 `staying
+single-card` path and Muse's silent resident fallback are not acceptable
+fallbacks in benchmark mode. The old Qwen4 anti-goal applies here: **a two-card
+row measured while one card did the work is not a row.**
 
 The text gate gains a two-card mode. The benchmark runner calls that mode for
 each row, with the row's GPU environment plus `TINYCODER_GPUS=2`. The existing
