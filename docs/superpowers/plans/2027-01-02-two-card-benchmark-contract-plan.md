@@ -58,7 +58,7 @@
 - Consumes: a process log on stdin or at `--log FILE`.
 - Produces: `twocard_audit.py --kind {llama,tinycoder,exl3} [--log FILE]`; exit 0 only when both cards are proven, 1 when proof is missing/one-card, 2 on usage errors.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 ```python
 # scripts/tests/test_twocard_audit.py
@@ -119,12 +119,12 @@ if __name__ == "__main__":
     unittest.main()
 ```
 
-- [ ] **Step 2: Run the tests and verify they fail because the audit does not exist**
+- [x] **Step 2: Run the tests and verify they fail because the audit does not exist**
 
 Run: `python3 -m unittest discover -s scripts/tests -p 'test_twocard_audit.py' -v`  
 Expected: failure with `No such file or directory` for `scripts/twocard_audit.py`.
 
-- [ ] **Step 3: Implement `scripts/twocard_audit.py`**
+- [x] **Step 3: Implement `scripts/twocard_audit.py`**
 
 Use these exact patterns:
 
@@ -146,12 +146,12 @@ cards. `exl3` passes when devices 0 and 1 both report a positive byte count. Rea
 the proof lines; print the reason and exit 1 when the proof is missing. Reject
 trailing/degenerate cases such as `0` bytes and a single-card fallback message.
 
-- [ ] **Step 4: Run the tests and verify they pass**
+- [x] **Step 4: Run the tests and verify they pass**
 
 Run: `python3 -m unittest discover -s scripts/tests -p 'test_twocard_audit.py' -v`  
 Expected: all tests pass.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add scripts/twocard_audit.py scripts/tests/test_twocard_audit.py
@@ -172,7 +172,7 @@ git commit -m "bench: audit two-card placement per process"
 - Produces: Muse writes `[musegpu] two-card forward complete: card 0 layers [0,S), card 1 layers [S,N)` after a successful split forward, once per process.
 - Produces: the custom llama runner prints its `load_tensors: layer ... assigned to device CUDA...` lines.
 
-- [ ] **Step 1: Add the Qwen4 forward-complete line**
+- [x] **Step 1: Add the Qwen4 forward-complete line**
 
 In `ModelForwardQwen4.cpp`, log once per process, only after a successful forward
 that used the peer path and produced logits. The line covers the default layer
@@ -181,7 +181,7 @@ peer setup or before the forward can fail. Leave the existing
 `[qwen4] ep: ... split active` and `token layer split active` diagnostics in
 place.
 
-- [ ] **Step 2: Add the Muse forward-complete line**
+- [x] **Step 2: Add the Muse forward-complete line**
 
 In `ModelForwardMuse.cpp`, in the successful split-forward branch (the branch
 that sets `museGpuRan_ = true` and returns logits), log once per process:
@@ -195,14 +195,14 @@ unconditional when `TINYCODER_GPUS=2` is set (they are currently hidden behind
 audit, even if the fallback still answers the question on one card. The normal
 debug-only behavior for single-card users is unchanged.
 
-- [ ] **Step 3: Make the Qwen4 llama runner print its layer map**
+- [x] **Step 3: Make the Qwen4 llama runner print its layer map**
 
 In `scripts/llama_qwen4_pair.cpp`, replace the logger that only prints errors
 with one that also prints lines containing `assigned to device`. Keep the error
 lines. The runner must still work with `llama_log_set` and must not print the
 whole llama load log.
 
-- [ ] **Step 4: Build and verify the C++ change**
+- [x] **Step 4: Build and verify the C++ change**
 
 Run:
 
@@ -224,7 +224,7 @@ grep -a '\[musegpu\] two-card forward complete' /tmp/muse_twocard_proof.log
 Expected: the forward-complete line is present. The model path is the published
 Muse GGUF. A build-only line does not satisfy the audit.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/cpp/core/ModelForwardQwen4.cpp src/cpp/core/ModelForwardMuse.cpp scripts/llama_qwen4_pair.cpp
@@ -242,7 +242,7 @@ git commit -m "bench: prove Qwen4 and Muse two-card forwards"
 - Produces: `TWOCARD exl3 device=0 bytes=N` and `TWOCARD exl3 device=1 bytes=N` after model load.
 - Consumes: the audit from Task 1 as `--kind exl3`.
 
-- [ ] **Step 1: Add all-device synchronisation and placement reporting**
+- [x] **Step 1: Add all-device synchronisation and placement reporting**
 
 Replace the one-device `torch.cuda.synchronize()` calls with a helper that loops
 `for i in range(torch.cuda.device_count()): torch.cuda.synchronize(i)`. Call it
@@ -257,7 +257,7 @@ layer split has at least one layer on each card. The exact values can be tuned i
 a layer does not fit, but both `memory_allocated` values must be positive. Use
 the existing `max_chunk_size=MAXLEN`.
 
-- [ ] **Step 2: Verify the script parses and the audit recognises its output**
+- [x] **Step 2: Verify the script parses and the audit recognises its output**
 
 Run: `python3 -m py_compile scripts/exl3_baseline_bench.py`  
 Expected: exit 0.
@@ -276,7 +276,7 @@ python3 scripts/twocard_audit.py --kind exl3 --log /tmp/exl3_twocard.log
 Expected: exit 0; both device lines are present and nonzero. If the baseline
 still uses one card, stop and fix the load before continuing.
 
-- [ ] **Step 3: Commit**
+- [x] **Step 3: Commit**
 
 ```bash
 git add scripts/exl3_baseline_bench.py
@@ -294,21 +294,21 @@ git commit -m "bench: run ExLlamaV3 baseline on both cards"
 - Consumes: `twocard_audit.py` from Task 1 and the runner log from Task 2.
 - Produces: one audit after every TinyCoder and llama process, including warmup.
 
-- [ ] **Step 1: Set two-card devices and the explicit TinyCoder mode**
+- [x] **Step 1: Set two-card devices and the explicit TinyCoder mode**
 
 At the top of the script, after the environment is cleared, set
 `CUDA_VISIBLE_DEVICES=0,1`. Give the default Qwen4 mode `TINYCODER_GPUS=2` in
 `ROW_ENV`; legacy and combined already set it. This removes the default-mode
 ambiguity.
 
-- [ ] **Step 2: Rebuild a stale llama runner**
+- [x] **Step 2: Rebuild a stale llama runner**
 
 Change the rebuild condition so it also fires when
 `scripts/llama_qwen4_pair.cpp` is newer than `$LLAMA_RUNNER`. Add
 `AUDIT="${AUDIT:-$HERE/scripts/twocard_audit.py}"`. The measured pair still uses
 the same runner flags.
 
-- [ ] **Step 3: Audit every pair**
+- [x] **Step 3: Audit every pair**
 
 In `run_pair`, after the TinyCoder process, fail if its return code is nonzero,
 then audit and fail if the proof is missing:
@@ -322,7 +322,7 @@ After the llama process, do the same with `ll_rc` and `--kind llama`. Run the
 audit before parsing/printing results. Both warmup and measured pairs go through
 `run_pair`, so this audits all of them.
 
-- [ ] **Step 4: Verify with a short warmup**
+- [x] **Step 4: Verify with a short warmup**
 
 Run:
 
@@ -334,7 +334,7 @@ grep -a 'twocard audit' /tmp/qwen4_pair_audit.log
 Expected: two audit summaries, one `kind=tinycoder` and one `kind=llama`, both
 passing; exit 0. If the runner is not rebuilt, the llama audit fails.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add scripts/qwen4_pair_bench.sh
@@ -353,7 +353,7 @@ git commit -m "bench: audit Qwen4 paired two-card runs"
 - Produces: the 20-row runner with both cards and a proof check after every
   TinyCoder and baseline process.
 
-- [ ] **Step 1: Remove the card-0 restriction and set the contract**
+- [x] **Step 1: Remove the card-0 restriction and set the contract**
 
 Remove the `if [[ "$key" != qwen4-* ]]` block that prepends
 `CUDA_VISIBLE_DEVICES=0`. For every row prepend `CUDA_VISIBLE_DEVICES=0,1` and
@@ -364,7 +364,7 @@ variables and the user's filter semantics.
 For every llama-family baseline add `-v` and `-sm layer` to the commands. Keep
 the existing `-ngl`, `-ncmoe`, and other row flags.
 
-- [ ] **Step 2: Add the missing rows**
+- [x] **Step 2: Add the missing rows**
 
 Add these three rows, which are present in the published table but absent from
 the runner:
@@ -383,7 +383,7 @@ the two-card audit in this plan. The Dory2 row's TinyCoder engine does not gain
 two-card support until Plan 3, so that row is expected to fail the audit for
 now; both rows stay in the inventory so it is complete.
 
-- [ ] **Step 3: Audit after every process**
+- [x] **Step 3: Audit after every process**
 
 Add `AUDIT="${AUDIT:-$HERE/scripts/twocard_audit.py}"`. After each non-Qwen4
 TinyCoder run, exit nonzero if the process return code is nonzero or
@@ -396,7 +396,7 @@ before the audit passes.
 In the Qwen4 branch, pass the combined mode through to the pair script. The pair
 script already audits its own processes.
 
-- [ ] **Step 4: Verify the runner and the two-card rows**
+- [x] **Step 4: Verify the runner and the two-card rows**
 
 Run:
 
@@ -410,7 +410,7 @@ SKIP_GATE=1 PAIRS=0 ./scripts/twocard_bench_all.sh muse
 Expected: each exits 0 and each log contains a passing `twocard audit`. With
 `PAIRS=0` these are warmup-only smoke runs, not published numbers.
 
-- [ ] **Step 5: Verify the runner rejects an unsupported row**
+- [x] **Step 5: Verify the runner rejects an unsupported row**
 
 Run:
 
@@ -422,7 +422,7 @@ Expected: nonzero exit and a `twocard audit` failure. This is intentional until
 Plan 2 adds generic `GPUModel` stages; it proves the runner cannot silently
 publish a one-card generic row.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add scripts/twocard_bench_all.sh
@@ -443,7 +443,7 @@ git commit -m "bench: require two-card proof in the two-card runner"
 - Consumes: the actual checkpoint at `/data/models/nvidia/nemotron/Nemotron-Cascade-14B-Thinking-Q4_K_M.gguf`.
 - Produces: no current operational reference to the old `/home/mike/models/nvidia/` path.
 
-- [ ] **Step 1: Replace the five current operational path references**
+- [x] **Step 1: Replace the five current operational path references**
 
 Change the Nemotron-Cascade checkpoint path in the task runner row, both text-gate
 entries (two references), the baseline helper's default, and the current model
@@ -451,7 +451,7 @@ note in `MODELS.md` to
 `/data/models/nvidia/nemotron/Nemotron-Cascade-14B-Thinking-Q4_K_M.gguf`. Leave
 historical design documents alone.
 
-- [ ] **Step 2: Verify the path correction**
+- [x] **Step 2: Verify the path correction**
 
 Run:
 
@@ -465,7 +465,7 @@ Expected: grep finds no current-path reference, the file exists, and syntax chec
 exit 0. Then check every row in `scripts/twocard_bench_all.sh` has an existing
 model path (`19/20` existed at Task 5; now `20/20`).
 
-- [ ] **Step 3: Commit**
+- [x] **Step 3: Commit**
 
 ```bash
 git add scripts/twocard_bench_all.sh scripts/text_gate.sh scripts/nemotron_cascade_ab.sh MODELS.md
@@ -484,7 +484,7 @@ git commit -m "bench: correct the Nemotron-Cascade checkpoint path"
 - Produces: explicit two-card gate entries and a per-run proof check for labels
   containing `2card`.
 
-- [ ] **Step 1: Add the two-card entries**
+- [x] **Step 1: Add the two-card entries**
 
 Add Qwen4 default, legacy, and combined entries with labels
 `qwen4-35b-a3b 2card default`, `qwen4-35b-a3b 2card legacy`, and
@@ -494,7 +494,7 @@ combined entry uses `TINYCODER_QWEN4_LAYER_SPLIT=1 TINYCODER_QWEN4_EXPERT_SPLIT=
 Add `muse-glimmer 30b gguf 2card` with `TINYCODER_GPUS=2`. Leave the existing
 one-card entries in place.
 
-- [ ] **Step 2: Audit the answer run when the label says `2card`**
+- [x] **Step 2: Audit the answer run when the label says `2card`**
 
 After the existing answer check, if `[[ "$label" == *2card* ]]`, pipe the
 captured test output to:
@@ -508,7 +508,7 @@ must run even when the answer itself contains `Paris`; a correct single-card
 answer is still a failed two-card gate. Keep the Muse-specific DFlash/long-prefill
 checks unchanged.
 
-- [ ] **Step 3: Verify the labels and the gates**
+- [x] **Step 3: Verify the labels and the gates**
 
 Run:
 
@@ -530,7 +530,7 @@ Expected: the first passes and contains its split proof. The second must fail
 the two-card placement check even if the answer is otherwise correct; that proves
 the gate rejects a one-card fallback.
 
-- [ ] **Step 4: Commit**
+- [x] **Step 4: Commit**
 
 ```bash
 git add scripts/text_gate.sh
@@ -544,7 +544,7 @@ git commit -m "bench: gate Qwen4 and Muse two-card paths"
 **Files:**
 - Create: `.superpowers/sdd/2027-01-02-two-card-benchmark-contract/progress.md`
 
-- [ ] **Step 1: Run the clean warning build and header check**
+- [x] **Step 1: Run the clean warning build and header check**
 
 Run:
 
@@ -558,12 +558,12 @@ grep -nE 'warning:|warning #' /tmp/warn-build-twocard.log || echo 'no warnings'
 
 Expected: build exits 0, the grep finds no warning, and the header check exits 0.
 
-- [ ] **Step 2: Run the existing two-card smoke test**
+- [x] **Step 2: Run the existing two-card smoke test**
 
 Run: `./build-release/unit_tests/two_card_smoke`  
 Expected: exit 0, both devices initialise and pass, fresh-thread refusal is reported.
 
-- [ ] **Step 3: Re-run the short two-card harness smoke**
+- [x] **Step 3: Re-run the short two-card harness smoke**
 
 Run:
 
@@ -575,14 +575,14 @@ SKIP_GATE=1 PAIRS=0 ./scripts/twocard_bench_all.sh muse
 Expected: exit 0; each log has passing TinyCoder and baseline audits. Do not
 replace the published numbers: these are warmup-only runs.
 
-- [ ] **Step 4: Record the boundary and evidence**
+- [x] **Step 4: Record the boundary and evidence**
 
 Write `progress.md` with the date, the commands run, the audit results, the
 Qwen4/Muse rows that pass, and the explicit note that Dory2 and the 15 other
 generic/resident/Inkling rows intentionally fail the audit until Plans 2-4. Do
 not edit the benchmark page.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add .superpowers/sdd/2027-01-02-two-card-benchmark-contract/progress.md

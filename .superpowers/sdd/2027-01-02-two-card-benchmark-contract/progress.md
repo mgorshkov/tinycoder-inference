@@ -1,8 +1,17 @@
 # Two-card benchmark contract — Plan 1 evidence
 
 Date: 2027-01-02 (Europe/Moscow)
-Branch: `all-models-two-card-bench` (local, not pushed)
-Tree: `448c6a9 bench: gate Qwen4 and Muse two-card paths`
+Branch: `all-models-two-card-bench`. The remote
+`origin/all-models-two-card-bench` already contains commits through
+`b6712e1 bench: correct the Nemotron-Cascade checkpoint path`; its pushes are
+recorded in the remote reflog (16:21, 17:02 and 18:21 on 2027-01-02) and are
+left untouched by this fix wave. Local-only commits are
+`448c6a9 bench: gate Qwen4 and Muse two-card paths`,
+`7621262 bench: record two-card contract evidence`, and the evidence/docs fix
+commit that carries this file. The plan's final squash into one feature commit
+is still deferred because the five-plan feature is incomplete (do not squash or
+merge now), and nothing is pushed. Tree: benchmark source at `448c6a9`;
+`7621262` and the fix commit add only evidence/docs text.
 
 Plan 1 of 5 is complete. The two-card audit/refusal contract now covers the Qwen4
 and Muse rows and both baseline families. Only these four rows pass the two-card
@@ -72,7 +81,9 @@ SKIP_GATE=1 PAIRS=0 ./scripts/twocard_bench_all.sh muse
 
 Both commands exited 0. Logs: `/tmp/task7_qwen4.log` and `/tmp/task7_muse.log`;
 per-row logs under `/tmp/twocard_bench/`. `PAIRS=0` means one unrecorded warmup
-pair per row; no measured/published numbers were produced or replaced.
+pair per row. The warmup processes print throughput timings (for example
+`pp512=879.0 tg128=70.65` below), but no measured timing row was recorded, no
+row was published, and no published number was replaced.
 
 ### Qwen4
 
@@ -111,6 +122,45 @@ twocard audit: kind=llama result=PASS (layers: CUDA0=27, CUDA1=26)
 
 Both processes reported `rc=0`. The printed throughput is an unrecorded warmup
 value, not a published number.
+
+## Observations / open gates
+
+- Qwen4 legacy and combined warmup runs diverged from llama.cpp at the first
+  token (`first_same_prefix=0`), while the default warmup matched all 129 tokens
+  (`first_same_prefix=129`). The Task 7 report and plan ledger record this;
+  `scripts/qwen4_pair_bench.sh` documents greedy divergence as report-only, and
+  neither the two-card placement audit nor the text gate compares token ids.
+- The design's publish-time single-card-versus-two-card token-id/top-5 parity
+  gate is still open for the later plans (design phases 5-6) and is not
+  evidenced by Plan 1. Plan 1 publishes no rows.
+- The legacy and combined rows had not been run end to end through
+  `scripts/text_gate.sh` before this fix wave. All three commands below exited 0
+  on the current tree (benchmark source unchanged at `448c6a9`):
+
+  ```text
+  $ ./scripts/text_gate.sh 'qwen4-35b-a3b 2card legacy'
+  qwen4-35b-a3b 2card legacy PASS (answers "Paris")
+  twocard audit: kind=tinycoder result=PASS (completed two-card forward)
+  [qwen4] two-card forward complete: 2 cards
+  $ ./scripts/text_gate.sh 'qwen4-35b-a3b 2card combined'
+  qwen4-35b-a3b 2card combined PASS (answers "Paris")
+  twocard audit: kind=tinycoder result=PASS (completed two-card forward)
+  [qwen4] two-card forward complete: 2 cards
+  $ ./scripts/text_gate.sh 'qwen4-35b-a3b'
+  qwen4-35b-a3b  PASS (answers "Paris")
+  qwen4-35b-a3b 2card default PASS (answers "Paris")
+  twocard audit: kind=tinycoder result=PASS (completed two-card forward)
+  [qwen4] two-card forward complete: 2 cards
+  qwen4-35b-a3b 2card legacy PASS (answers "Paris")
+  twocard audit: kind=tinycoder result=PASS (completed two-card forward)
+  [qwen4] two-card forward complete: 2 cards
+  qwen4-35b-a3b 2card combined PASS (answers "Paris")
+  twocard audit: kind=tinycoder result=PASS (completed two-card forward)
+  [qwen4] two-card forward complete: 2 cards
+  ```
+
+  The plain `qwen4-35b-a3b` row is the re-pinned single-card gate
+  (`TINYCODER_GPUS=1`); its passing run has no two-card audit line by design.
 
 ## Plan 1 boundary
 

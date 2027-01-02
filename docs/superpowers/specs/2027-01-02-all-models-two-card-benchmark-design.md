@@ -1,6 +1,6 @@
 # All models on two cards: layer-pipelined benchmark design
 
-Status: proposed, for approval
+Status: approved; Plan 1 implemented, overall remeasurement in progress
 Date: 2027-01-02
 Branch: `all-models-two-card-bench`
 
