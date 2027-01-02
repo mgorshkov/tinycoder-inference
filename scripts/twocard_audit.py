@@ -16,6 +16,9 @@ from collections import Counter
 LLAMA_LAYER = re.compile(r"load_tensors: layer\s+\d+ assigned to device CUDA(\d+)")
 QWEN4_FORWARD = re.compile(r"\[qwen4\] two-card forward complete: ([2-9]\d*) cards")
 MUSE_FORWARD = re.compile(r"\[musegpu\] two-card forward complete")
+PIPELINE_FORWARD = re.compile(
+    r"\[pipeline\] two-card forward complete: ([2-9]\d*) cards, "
+    r"card 0 layers \[(\d+),(\d+)\), card 1 layers \[(\d+),(\d+)\)")
 FALLBACK = re.compile(
     r"staying single-card|single-card fallback|fallback to CPU|TP fallback|split build failed")
 EXL3 = re.compile(r"TWOCARD exl3 device=(\d+) bytes=(\d+)")
@@ -42,12 +45,24 @@ def _audit_llama(lines):
     return True, "", proof, detail
 
 
+def _pipeline_proof(line):
+    match = PIPELINE_FORWARD.search(line)
+    if not match:
+        return False
+    cards, a, b, b2, c = (int(group) for group in match.groups())
+    return (cards >= 2 and a == 0 and 0 < b
+            and b == b2 and b2 < c)
+
+
 def _audit_tinycoder(lines):
     forward_seen = False
     fallback_seen = False
     proof = []
     for line in lines:
-        forward_line = bool(QWEN4_FORWARD.search(line) or MUSE_FORWARD.search(line))
+        forward_line = bool(
+            QWEN4_FORWARD.search(line)
+            or MUSE_FORWARD.search(line)
+            or _pipeline_proof(line))
         fallback_line = bool(FALLBACK.search(line))
         if forward_line:
             forward_seen = True
