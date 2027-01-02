@@ -21,6 +21,7 @@
  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  SOFTWARE.
 */
+#include "TinyCoderVersion.hpp"
 
 // int8_gemm_probe.cpp
 //
@@ -438,6 +439,7 @@ namespace {
 }// namespace
 
 int main(int argc, char **argv) {
+    if (tinycoder::handleVersionOption(argc, argv)) return 0;
     std::string models = "all";
     int reps = 10;
     uint32_t seqLen = 512;

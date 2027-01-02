@@ -21,6 +21,7 @@
  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  SOFTWARE.
 */
+#include "TinyCoderVersion.hpp"
 
 // exl3_gemv_probe -- time ONE production decode projection through the shipped
 // fused GEMV entry point (gemvFused), at a chosen (k, n, K).
@@ -209,6 +210,7 @@ namespace {
 }// namespace
 
 int main(int argc, char **argv) {
+    if (tinycoder::handleVersionOption(argc, argv)) return 0;
     if (!tinycoder::exl3gpu::available()) {
         std::fprintf(stderr, "EXL3 CUDA module unavailable\n");
         return 2;

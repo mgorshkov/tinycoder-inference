@@ -21,6 +21,7 @@
  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  SOFTWARE.
 */
+#include "TinyCoderVersion.hpp"
 
 /*
  * Decode-vs-prefill agreement probe.
@@ -120,6 +121,7 @@ namespace {
 }// namespace
 
 int main(int argc, char **argv) {
+    if (tinycoder::handleVersionOption(argc, argv)) return 0;
     const char *modelPath = std::getenv("TINYCODER_MODEL_PATH");
     std::string prompt;
     int maxPos = 4;

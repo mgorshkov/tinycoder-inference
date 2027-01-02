@@ -21,6 +21,7 @@
  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  SOFTWARE.
 */
+#include "TinyCoderVersion.hpp"
 
 /*
  * exl3_hacc_probe -- can an fp16-accumulate HMMA kernel with an exact
@@ -651,6 +652,7 @@ namespace {
 // main
 // =========================================================================
 int main(int argc, char **argv) {
+    if (tinycoder::handleVersionOption(argc, argv)) return 0;
     const char *dir = argc > 1 ? argv[1]
                                : "/data/models/qwen/qwen3.8-27b/qwen3.8-27B-exl3-1.60bpw";
     const int seq = argc > 2 ? std::atoi(argv[2]) : 512;

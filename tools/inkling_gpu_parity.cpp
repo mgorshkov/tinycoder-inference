@@ -21,6 +21,7 @@
  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  SOFTWARE.
 */
+#include "TinyCoderVersion.hpp"
 
 // GPU parity for the four Inkling GEMV types.  CPU reference is the engine's
 // GGMLDequantize block decoder; the GPU path is inklingGemv.
@@ -272,6 +273,7 @@ static bool testMoeOps();
 static bool testMoeGroupSort();
 
 int main(int argc, char **argv) {
+    if (tinycoder::handleVersionOption(argc, argv)) return 0;
     if (argc < 2) {
         std::fprintf(stderr, "usage: %s <iq2.gguf>\n", argv[0]);
         return 2;

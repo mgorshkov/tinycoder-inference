@@ -21,6 +21,7 @@
  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  SOFTWARE.
 */
+#include "TinyCoderVersion.hpp"
 
 // Measured prototype: can "dequantize an expert layer to FP32 once, then run
 // cuBLAS SGEMM over the token columns" beat the current grouped float GEMV for
@@ -229,6 +230,7 @@ namespace {
 }// namespace
 
 int main(int argc, char **argv) {
+    if (tinycoder::handleVersionOption(argc, argv)) return 0;
     Options opt;
     for (int i = 1; i < argc; ++i) {
         const char *a = argv[i];

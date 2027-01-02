@@ -21,6 +21,7 @@
  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  SOFTWARE.
 */
+#include "TinyCoderVersion.hpp"
 // glm5_forward_probe.cpp
 //
 // Single-file reference forward for the GLM-5.3-Flash (`glm5-next`) text
@@ -1150,6 +1151,7 @@ namespace {
 }// namespace
 
 int main(int argc, char **argv) {
+    if (tinycoder::handleVersionOption(argc, argv)) return 0;
     if (argc < 3) {
         std::fprintf(stderr, "usage: %s model.gguf token [token...]\n", argv[0]);
         return 2;

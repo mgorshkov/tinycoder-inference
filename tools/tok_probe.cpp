@@ -21,6 +21,7 @@
  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  SOFTWARE.
 */
+#include "TinyCoderVersion.hpp"
 
 // tok_probe.cpp
 //
@@ -67,6 +68,7 @@ static std::string buildUnwrapped(const std::string &question) {
 }
 
 int main(int argc, char **argv) {
+    if (tinycoder::handleVersionOption(argc, argv)) return 0;
     if (argc < 2) {
         fprintf(stderr,
                 "usage: %s <model.gguf> [\"<question>\"] | --write-wrapped <out> | "

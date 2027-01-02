@@ -21,6 +21,7 @@
  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  SOFTWARE.
 */
+#include "TinyCoderVersion.hpp"
 
 // End-to-end parity gate for the Inkling-2-Mini CUDA decode graph (Task 5).
 //
@@ -94,6 +95,7 @@ namespace {
 }// namespace
 
 int main(int argc, char **argv) {
+    if (tinycoder::handleVersionOption(argc, argv)) return 0;
     const char *modelPath =
             argc > 1 && argv[1][0] != '-'
                     ? argv[1]

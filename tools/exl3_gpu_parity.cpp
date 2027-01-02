@@ -21,6 +21,7 @@
  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  SOFTWARE.
 */
+#include "TinyCoderVersion.hpp"
 
 // EXL3 GPU kernel parity probe: builds a synthetic trellis, reconstructs it on
 // both the CPU reference (EXL3Codec) and the CUDA module (EXL3Kernels — runs on
@@ -395,7 +396,8 @@ namespace {
 
 }// namespace
 
-int main() {
+int main(int argc, char **argv) {
+    if (tinycoder::handleVersionOption(argc, argv)) return 0;
     if (!tinycoder::exl3gpu::available()) {
         std::fprintf(stderr, "EXL3 CUDA module unavailable (no device?)\n");
         return 2;

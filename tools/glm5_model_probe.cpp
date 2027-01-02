@@ -21,6 +21,7 @@
  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  SOFTWARE.
 */
+#include "TinyCoderVersion.hpp"
 
 // glm5_model_probe.cpp — drive the Model path (not the tool) for GLM-5.3-Flash.
 //
@@ -38,6 +39,7 @@
 using namespace tinycoder;
 
 int main(int argc, char **argv) {
+    if (tinycoder::handleVersionOption(argc, argv)) return 0;
     if (argc < 3) {
         std::fprintf(stderr, "usage: %s <checkpoint.gguf> <prompt>\n", argv[0]);
         return 2;

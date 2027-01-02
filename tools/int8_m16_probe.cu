@@ -21,6 +21,7 @@
  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  SOFTWARE.
 */
+#include "TinyCoderVersion.hpp"
 
 // int8_m16_probe.cu
 //
@@ -137,6 +138,7 @@ namespace {
 }// namespace
 
 int main(int argc, char **argv) {
+    if (tinycoder::handleVersionOption(argc, argv)) return 0;
     std::vector<uint32_t> ms = {8, 16, 32, 64};
     uint32_t iters = 500;
     for (int i = 1; i < argc; ++i) {

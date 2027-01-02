@@ -21,6 +21,7 @@
  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  SOFTWARE.
 */
+#include "TinyCoderVersion.hpp"
 
 // exl3_model_smoke.cpp
 //
@@ -150,6 +151,7 @@ namespace {
 }// namespace
 
 int main(int argc, char **argv) {
+    if (tinycoder::handleVersionOption(argc, argv)) return 0;
     const std::string path = argc > 1 ? argv[1] : "";
     if (path.empty()) {
         std::cerr << "usage: exl3_model_smoke <checkpoint-dir-or-safetensors>" << std::endl;
