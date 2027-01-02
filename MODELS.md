@@ -371,10 +371,9 @@ The dense CPU decode path also restores the FFN residual that commit 7678e82 had
 dropped for non-fused models; a Qwen2.5-7B IQ2_S CPU check answers "The capital of
 France is Paris." after the fix.
 
-The reference box's `/data` was read-only during this build, so the Q4_K_M GGUF is
-at `/home/mike/models/nvidia/Nemotron-Cascade-14B-Thinking-Q4_K_M.gguf`; the
-conversion script's default output is
-`/data/models/nvidia/nemotron/Nemotron-Cascade-14B-Thinking-Q4_K_M.gguf`.
+The reference box keeps the Q4_K_M GGUF at
+`/data/models/nvidia/nemotron/Nemotron-Cascade-14B-Thinking-Q4_K_M.gguf`, the
+conversion script's default output.
 
 ---
 

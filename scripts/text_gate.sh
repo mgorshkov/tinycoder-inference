@@ -65,10 +65,17 @@ MODELS=(
   "/data/models/qwen/qwen3.8-27b/qwen3.8-27B-exl3-1.60bpw|Paris|qwen3.8-27b exl3"
   # Qwen4-35B-A3B (qwen4exp, split GGUF: pass part 1, the loader maps part 2).
   # Its CPU row is in benchmarks/cpu/BENCHMARKS-2X-XEON-E5-2686-V4.md.
-  "/data/models/qwen/qwen4/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf|Paris|qwen4-35b-a3b"
-  # The combined layer+expert split row uses the same checkpoint; gate its
-  # opt-in environment too so the published row is not ungated.
-  "/data/models/qwen/qwen4/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf|Paris|qwen4-35b-a3b combined|TINYCODER_GPUS=2 TINYCODER_QWEN4_LAYER_SPLIT=1 TINYCODER_QWEN4_EXPERT_SPLIT=1"
+  # This plain row is the single-card gate: with TINYCODER_GPUS unset Qwen4
+  # uses every detected card, so pin it to one card explicitly.  The audited
+  # two-card rows below carry the "2card" label and their own environment.
+  "/data/models/qwen/qwen4/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf|Paris|qwen4-35b-a3b|TINYCODER_GPUS=1"
+  # The three two-card Qwen4 rows: default, legacy and combined splits must
+  # each prove both cards completed the forward.  TINYCODER_GPUS=2 keeps a
+  # one-card fallback visible to the audit, and the "2card" label makes the
+  # gate audit this run instead of accepting a correct single-card answer.
+  "/data/models/qwen/qwen4/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf|Paris|qwen4-35b-a3b 2card default|TINYCODER_GPUS=2"
+  "/data/models/qwen/qwen4/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf|Paris|qwen4-35b-a3b 2card legacy|TINYCODER_GPUS=2 TINYCODER_QWEN4_EXPERT_SPLIT=1 TINYCODER_QWEN4_TOKEN_FRONT_DEV=0"
+  "/data/models/qwen/qwen4/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf|Paris|qwen4-35b-a3b 2card combined|TINYCODER_GPUS=2 TINYCODER_QWEN4_LAYER_SPLIT=1 TINYCODER_QWEN4_EXPERT_SPLIT=1"
   # Inkling-2-Mini (looped MoE, 24 physical blocks run 3x).  Both checkpoints
   # are downloaded from
   #   https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/Inkling-2-Mini-UD-IQ2_XXS.gguf
@@ -112,14 +119,18 @@ MODELS=(
   # NVIDIA Nemotron-Cascade-14B-Thinking (qwen3 dense, Q4_K_M built by
   # scripts/convert_nemotron_cascade_gguf.sh).  The default entry runs the
   # resident dense CUDA path; the cpu entry is the CPU reference.
-  "/home/mike/models/nvidia/Nemotron-Cascade-14B-Thinking-Q4_K_M.gguf|Paris|nemotron cascade 14b q4_k_m|"
-  "/home/mike/models/nvidia/Nemotron-Cascade-14B-Thinking-Q4_K_M.gguf|Paris|nemotron cascade 14b q4_k_m cpu|TINYCODER_GPU=0 TINYCODER_NUMA=off"
+  "/data/models/nvidia/nemotron/Nemotron-Cascade-14B-Thinking-Q4_K_M.gguf|Paris|nemotron cascade 14b q4_k_m|"
+  "/data/models/nvidia/nemotron/Nemotron-Cascade-14B-Thinking-Q4_K_M.gguf|Paris|nemotron cascade 14b q4_k_m cpu|TINYCODER_GPU=0 TINYCODER_NUMA=off"
   # Muse-Glimmer-1.5-30B-INT4 (official Q4_K GGUF and the packed INT4 folder;
   # 52 dense blocks, 3 local + 1 global attention, gated attention, NoPE
   # globals, logit softcap).  GPU path only: the resident Muse engine for the
   # GGUF and for the packed folder (converted to Q4_K at load).
   "/data/models/muse-glimmer/Muse-Glimmer-1.5-30B-INT4-GGUF/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf|Paris|muse-glimmer 30b gguf|"
   "/data/models/muse-glimmer/Muse-Glimmer-1.5-30B-INT4|Paris|muse-glimmer 30b packed|"
+  # The two-card Muse row: TINYCODER_GPUS=2 exposes a single-card split
+  # fallback, and the "2card" label requires the completed two-card forward
+  # proof from this run.
+  "/data/models/muse-glimmer/Muse-Glimmer-1.5-30B-INT4-GGUF/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf|Paris|muse-glimmer 30b gguf 2card|TINYCODER_GPUS=2"
 )
 
 # --list: print the rows a filter selects and exit without running anything.
@@ -155,7 +166,11 @@ for entry in "${MODELS[@]}"; do
   # "bonsai" or "35B-A3B" selects the rows it names, while a path substring
   # ("Ornith-1.5-9B", "gigachat") keeps working.  Matching the path only made
   # label-style filters silently fall through to exit 2.
-  if [ -n "$FILTER" ] && [[ "$model" != *"$FILTER"* && "$label" != *"$FILTER"* ]]; then
+  # "2card" is an audit tag, not part of the model name: a filter written for
+  # the pre-audit label (for example "qwen4-35b-a3b combined") must still
+  # select the audited row.
+  labelAlias="${label/ 2card/}"
+  if [ -n "$FILTER" ] && [[ "$model" != *"$FILTER"* && "$label" != *"$FILTER"* && "$labelAlias" != *"$FILTER"* ]]; then
     continue
   fi
   matched=$((matched + 1))
@@ -186,6 +201,18 @@ for entry in "${MODELS[@]}"; do
     text="$(grep -a -m1 'Output:' <<<"$out" | cut -c1-96)"
     printf '%-14s FAIL (answer lacks "%s") %s\n' "$label" "$want" "$text"
     fail=1
+  fi
+  # A "2card" row promises both cards did the forward.  The answer check above
+  # cannot tell a correct one-card fallback from the split path, so audit the
+  # captured output of this run for the completed two-card forward proof.  The
+  # audit prints its summary and proof lines, which is how a passing two-card
+  # run shows the split that produced the answer.  A failure marks the row
+  # failed even when the answer itself is correct.
+  if [[ "$label" == *2card* ]]; then
+    if ! printf '%s\n' "$out" | python3 "$(dirname "$0")/twocard_audit.py" --kind tinycoder; then
+      printf '%-14s FAIL (two-card placement not proven)\n' "$label"
+      fail=1
+    fi
   fi
   # Muse rows also need the explicit DFlash path proven available.  The normal
   # question run uses the default n-gram drafter and may silently skip DFlash

@@ -254,6 +254,7 @@ namespace tinycoder {
             w.done = false;
         }
         if (err != nullptr) std::rethrow_exception(err);
+        completedPeerJobs_.fetch_add(1, std::memory_order_acq_rel);
     }
 
     namespace {

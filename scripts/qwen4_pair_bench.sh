@@ -14,8 +14,10 @@
 #   scripts/qwen4_pair_bench.sh combined        # layer+expert combined split
 #
 # Environment: MODEL, PROMPT, PAIRS (3), BENCH, LLAMA_SRC, LLAMA_BUILD,
-# LLAMA_RUNNER, OUT.  TINYCODER_* and LLAMA_ARG_* are cleared except the
-# mode's own row switches; TINYCODER_SPEC=0 is explicit.
+# LLAMA_RUNNER, OUT, AUDIT.  TINYCODER_* and LLAMA_ARG_* are cleared except the
+# mode's own row switches; TINYCODER_SPEC=0 is explicit.  Both engines run on
+# devices 0,1 and every TinyCoder and llama process, warmup included, must exit
+# 0 and pass the two-card audit before its timings are used.
 set -uo pipefail
 
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
@@ -30,6 +32,7 @@ LLAMA_SRC="${LLAMA_SRC:-/home/mike/git/llama.cpp}"
 LLAMA_BUILD="${LLAMA_BUILD:-$LLAMA_SRC/build-cuda}"
 LLAMA_RUNNER="${LLAMA_RUNNER:-/tmp/llama_qwen4_pair}"
 OUT="${OUT:-/tmp/qwen4_pair_bench}"
+AUDIT="${AUDIT:-$HERE/scripts/twocard_audit.py}"
 CTX=1024
 N_GEN=128
 
@@ -44,15 +47,17 @@ for v in $(compgen -e); do
         TINYCODER_*|LLAMA_ARG_*) unset "$v";;
     esac
 done
+export CUDA_VISIBLE_DEVICES=0,1
 
 case "$MODE" in
-    default) ROW_ENV=();;
+    default) ROW_ENV=(TINYCODER_GPUS=2);;
     legacy)  ROW_ENV=(TINYCODER_GPUS=2 TINYCODER_QWEN4_EXPERT_SPLIT=1 TINYCODER_QWEN4_TOKEN_FRONT_DEV=0);;
     combined) ROW_ENV=(TINYCODER_GPUS=2 TINYCODER_QWEN4_LAYER_SPLIT=1 TINYCODER_QWEN4_EXPERT_SPLIT=1);;
     *) echo "unknown mode: $MODE (default|legacy|combined)" >&2; exit 2;;
 esac
 
-if [ ! -x "$LLAMA_RUNNER" ] || [ "${REBUILD:-0}" = "1" ]; then
+if [ ! -x "$LLAMA_RUNNER" ] || [ "${REBUILD:-0}" = "1" ] ||
+   [ "$HERE/scripts/llama_qwen4_pair.cpp" -nt "$LLAMA_RUNNER" ]; then
     g++ -O2 -std=c++17 -Wno-deprecated-declarations \
         -I "$LLAMA_SRC/include" -I "$LLAMA_SRC/ggml/include" \
         "$HERE/scripts/llama_qwen4_pair.cpp" \
@@ -126,6 +131,8 @@ run_pair() {
         --n-gen "$N_GEN" --reps 1 --threads 36 --ctx "$CTX" \
         > "$OUT/tc_${tag}.log" 2>&1
     local tc_rc=$?
+    [ "$tc_rc" -eq 0 ] || exit 1
+    python3 "$AUDIT" --kind tinycoder --log "$OUT/tc_${tag}.log" || exit 1
     read -r tc_pp tc_tg <<<"$(parse_tc "$OUT/tc_${tag}.log")"
     local tc_tokens="$(last_tc_tokens "$OUT/tc_${tag}.log")"
 
@@ -135,6 +142,8 @@ run_pair() {
         "$LLAMA_RUNNER" "$MODEL" "$PROMPT" "$N_GEN" "$CTX" \
         > "$OUT/llama_${tag}.log" 2>&1
     local ll_rc=$?
+    [ "$ll_rc" -eq 0 ] || exit 1
+    python3 "$AUDIT" --kind llama --log "$OUT/llama_${tag}.log" || exit 1
     read -r ll_pp ll_tg ll_tokens <<<"$(parse_llama "$OUT/llama_${tag}.log")"
 
     python3 - "$tc_tokens" "$ll_tokens" <<'PY'

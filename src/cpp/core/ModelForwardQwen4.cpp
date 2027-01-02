@@ -353,6 +353,8 @@ namespace tinycoder {
         ThreadPoolBinding poolBinding(pool_.get());
 #ifdef USE_CUDA
         Qwen4Peer::instance().setPool(pool_.get());
+        const uint64_t qwen4PeerJobsBefore =
+                Qwen4Peer::instance().completedPeerJobs();
 #endif
         const ModelConfig &c = config_;
         const uint32_t H = c.hiddenSize;    // 2048
@@ -1987,23 +1989,11 @@ namespace tinycoder {
                          "attn-loop %.1f ms (front %.1f ms)\n",
                          fPleMs, fGdnRecMs, fAttnLoopMs, bgMsFront);
         }
-#endif// USE_CUDA
-        if (qw4DumpDir != nullptr && qw4DumpDir[0] != '\0') {
-            auto writeFile = [&](const std::string &name, const std::vector<float> &v) {
-                const std::string path = std::string(qw4DumpDir) + "/" + name + ".bin";
-                std::ofstream f(path, std::ios::binary);
-                f.write(reinterpret_cast<const char *>(v.data()),
-                        static_cast<std::streamsize>(v.size() * sizeof(float)));
-            };
-            writeFile("hc_init", qw4DumpInit);
-            for (uint32_t l = 0; l + 1 < nLayer; ++l) {
-                writeFile("l_last-" + std::to_string(l), qw4Dump[l]);
-            }
-            writeFile("result_norm", qw4DumpHead);
-        }
-
-        kvCache_.pos += tokens.size();
-        return logits;
+#endif  // USE_CUDA
+        // The activation dump, KV advance, split-skip report and two-card
+        // forward proof are a tail fragment so this file stays inside the
+        // 2,000-line rule.
+#include "ModelForwardQwen4Tail.hpp"
     }
 
 }// namespace tinycoder

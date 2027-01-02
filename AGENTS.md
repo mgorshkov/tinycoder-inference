@@ -425,12 +425,16 @@ enough; no source build:
 
 ```bash
 python3 -m venv /tmp/exl3venv
-/tmp/exl3venv/bin/pip install torch exllamav3==1.6.6
+/tmp/exl3venv/bin/pip install torch exllamav3==1.6.6 tokenizers==0.23.3
 PATH=/tmp/exl3venv/bin:$PATH /tmp/exl3venv/bin/python scripts/exl3_baseline_bench.py <checkpoint>
 PATH=/tmp/exl3venv/bin:$PATH /tmp/exl3venv/bin/python scripts/exl3_ask.py <checkpoint> "What is the capital of France?"
 ```
 
 - `ninja` must be on `PATH` for their JIT build (the wheel depends on it but does not add it to PATH).
+- `tokenizers` must stay below 1.0: exllamav3 1.6.6 calls `Tokenizer.no_truncation()` and
+  `no_padding()`, which `tokenizers` 1.0 removed, so an unpinned install fails in
+  `Tokenizer.from_config()` with an `AttributeError`. `tokenizers==0.23.3` satisfies exllamav3's
+  `tokenizers>=0.21.1` and keeps the baseline runnable.
 - `model.load(max_chunk_size=N)` and `Cache(model, max_num_tokens=N)` must agree, and `N` must be a
   multiple of 256, or it asserts / demands more VRAM than the card has.
 - `scripts/exl3_ask.py` is the sanity check that the baseline engine is really inferring, and a way
